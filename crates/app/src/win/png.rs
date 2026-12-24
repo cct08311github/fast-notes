@@ -22,8 +22,7 @@ pub fn draw(
     file: &str,
     theme: Theme,
     scale: f32,
-    caret: Option<usize>,
-    select: Option<(usize, usize)>,
+    (caret, select, compose): (Option<usize>, Option<(usize, usize)>, Option<usize>),
 ) -> std::result::Result<(), String> {
     let mut view = View::new(sample::text(), sample::names(), theme)?;
     if let Some(line) = caret {
@@ -34,7 +33,10 @@ pub fn draw(
     if let Some((from, to)) = select {
         view.select_lines((from, 3), (to, 14));
     }
-    view.focused = caret.is_some() || select.is_some();
+    if let Some(line) = compose {
+        view.compose_sample(line);
+    }
+    view.focused = caret.is_some() || select.is_some() || compose.is_some();
     write(&mut view, file, scale).map_err(|e| e.to_string())
 }
 

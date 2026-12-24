@@ -20,6 +20,7 @@ use crate::flow::{estimate, Flow};
 use crate::paragraph::{paragraph, ChipKind, Kind, Names, Sign};
 use crate::text::moved;
 
+mod compose;
 mod edit;
 pub use edit::Held;
 
@@ -80,6 +81,8 @@ pub struct View {
     marks: Option<usize>,
     /// The caret is at the end of the upper row of a wrap.
     upstream: bool,
+    /// The editor has a composition, which may still be empty.
+    composing: bool,
     /// The x that up and down keep.
     wanted: Option<f32>,
     /// A drag in progress: where the pointer last was.
@@ -113,6 +116,7 @@ impl View {
             size: (0.0, 0.0),
             marks: None,
             upstream: false,
+            composing: false,
             wanted: None,
             drag: None,
             double: None,
@@ -223,7 +227,8 @@ impl View {
     /// A layout of a line as it is now, with or without its marks.
     pub fn shape(&self, number: usize, marks: bool) -> Result<LineLayout> {
         let document = self.editor.document();
-        let shown = paragraph(document, number, marks, &self.names);
+        let mut shown = paragraph(document, number, marks, &self.names);
+        self.add_composed(number, &mut shown);
         let kind = |n: usize| document.lines().get(n).map(|line| line.kind);
         let apart = number > 0 && block(kind(number - 1)) != block(kind(number));
         self.shaper.line(shown, self.size.0, apart)
@@ -406,6 +411,7 @@ impl View {
                         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                     );
                 }
+                self.underline(target, &ink, &line, top, scale);
                 // Through the middle of the characters, Chinese ones too.
                 for run in p.runs.iter().filter(|r| r.style.strike) {
                     for a in line.areas(run.range.clone()) {

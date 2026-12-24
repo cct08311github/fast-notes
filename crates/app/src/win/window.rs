@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::time::Instant;
 
 use fast_ui::d2d::{wheel_step, Renderer};
+use fast_ui::ime::{self, Ime};
 use fast_ui::input::{Event, WheelStep};
 use fast_ui::theme::Theme;
 use windows::core::{w, Result};
@@ -14,7 +15,9 @@ use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -62,6 +65,10 @@ struct App {
 }
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
+// Outside the state, as finishing a composition sends messages back.
+thread_local!(static IME: Ime = const { Ime::new() });
+// What a test has the input method answer when asked to finish.
+thread_local!(static ANSWER: RefCell<Option<String>> = const { RefCell::new(None) });
 
 impl App {
     fn pixels(&self) -> D2D_SIZE_U {
@@ -72,6 +79,18 @@ impl App {
             width: r.right.max(1) as u32,
             height: r.bottom.max(1) as u32,
         }
+    }
+
+    /// The caret in client pixels, if its line is laid out.
+    fn caret_rect(&mut self) -> Option<RECT> {
+        let a = self.view.caret_area()?;
+        let px = |v: f32| (v * self.scale).round() as i32;
+        Some(RECT {
+            left: px(a.x),
+            top: px(a.y),
+            right: px(a.x) + px(self.view.caret_width).max(1),
+            bottom: px(a.y + a.h),
+        })
     }
 
     fn resize(&mut self) {
@@ -223,6 +242,16 @@ impl App {
             WM_CHAR => self.character(wparam.0 as u16),
             WM_SETFOCUS | WM_KILLFOCUS => {
                 self.view.focused = msg == WM_SETFOCUS;
+                // The system caret is never shown; it tells tools where typing is.
+                let height = (20.0 * self.scale) as i32;
+                // SAFETY: a window of this thread.
+                unsafe {
+                    if self.view.focused {
+                        let _ = CreateCaret(self.hwnd, None, 1, height);
+                    } else {
+                        let _ = DestroyCaret();
+                    }
+                }
                 self.blink();
                 self.repaint();
             }
@@ -301,6 +330,11 @@ impl App {
     }
 }
 
+/// The caret rectangle handed to the input method; for tests.
+pub fn caret_rect() -> Option<RECT> {
+    with(|app| app.caret_rect()).flatten()
+}
+
 /// Runs `f` on the state, unless it is busy or gone.
 fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|app| Some(f(app.try_borrow_mut().ok()?.as_mut()?)))
@@ -309,6 +343,62 @@ fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 /// Looks at or changes the view of this thread's window; for tests.
 pub fn with_view<R>(f: impl FnOnce(&mut View) -> R) -> Option<R> {
     with(|app| f(&mut app.view))
+}
+
+/// Follows what the input method reports. The state is not borrowed when it is
+/// called, and not while a refused composition is cancelled.
+pub fn ime_events(hwnd: HWND, events: Vec<ime::Event>) {
+    for event in events {
+        let refused = with(|app| {
+            let refused = !app.view.compose(event);
+            app.typed();
+            refused
+        });
+        if refused == Some(true) {
+            let _ = IME.with(|i| i.cancel(hwnd));
+        }
+    }
+}
+
+/// Has the input method commit what it composes, before something else is done.
+fn finish(hwnd: HWND) {
+    if with(|app| app.view.composing()) != Some(true) {
+        return;
+    }
+    if let Some(text) = ANSWER.with(|a| a.borrow_mut().take()) {
+        ime_events(hwnd, vec![ime::Event::Committed(text)]);
+    }
+    let _ = IME.with(|i| i.commit(hwnd));
+    if !IME.with(Ime::composing) {
+        // Given up without a result: what is shown is dropped.
+        with(|app| {
+            app.view.drop_composed();
+            app.typed();
+        });
+    }
+}
+
+/// Makes the input method answer the next request to finish with this text; for
+/// tests, as build machines have no input method.
+pub fn answer_commit(text: &str) {
+    ANSWER.with(|a| *a.borrow_mut() = Some(text.to_string()));
+}
+
+/// Whether a key does something here that the composed text has to be in for.
+fn ends_composing(key: usize, ctrl: bool) -> bool {
+    let key = VIRTUAL_KEY(key as u16);
+    let moves = [
+        VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_BACK, VK_DELETE,
+        VK_RETURN,
+    ];
+    moves.contains(&key) || (ctrl && [0x41, 0x43, 0x56, 0x58, 0x59, 0x5a].contains(&key.0))
+}
+
+/// Tells the input method where the caret is.
+fn place(hwnd: HWND) {
+    if let Some(Some(caret)) = with(|app| app.caret_rect()) {
+        IME.with(|i| i.place(hwnd, caret));
+    }
 }
 
 /// The clipboard keys. The state is not borrowed while the clipboard is open.
@@ -353,6 +443,19 @@ fn clip(hwnd: HWND, asked: Clip) {
 /// The window procedure. A message sent while another is handled finds the state
 /// busy and goes to the default procedure.
 extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(reply) = IME.with(|i| i.message(hwnd, msg, wparam, lparam)) {
+        ime_events(hwnd, reply.events);
+        return LRESULT(reply.result);
+    }
+    let ends = match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_KILLFOCUS | WM_CLOSE => true,
+        WM_KEYDOWN => ends_composing(wparam.0, held().ctrl),
+        WM_CHAR => char::from_u32(wparam.0 as u32).is_none_or(|c| !c.is_control()),
+        _ => false,
+    };
+    if ends {
+        finish(hwnd);
+    }
     if msg == WM_DESTROY {
         // SAFETY: no pointers.
         unsafe { PostQuitMessage(0) };
@@ -398,7 +501,12 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     }
     let handled = with(|app| app.message(msg, wparam, lparam)).flatten();
     // SAFETY: the parameters are those this procedure was given.
-    handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+    let result = handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) });
+    // After drawing, which follows every change, scroll, size and DPI.
+    if msg == WM_PAINT {
+        place(hwnd);
+    }
+    result
 }
 
 /// Makes the window, not yet shown, with a text in it.

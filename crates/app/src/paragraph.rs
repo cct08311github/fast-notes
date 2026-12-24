@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Document, Inline, InlineKind, Line, LineKind, Marker, State, Style};
+use fastnotes_edit::SegmentStyle;
 
 /// Names of the people, notes and tags a text refers to.
 pub type Names = HashMap<Id, String>;
@@ -136,6 +137,17 @@ impl Map {
     }
 }
 
+/// Text an input method has not committed yet, as a line shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Composed {
+    /// Bytes of the shown text.
+    pub range: Range<usize>,
+    /// The caret of the input method, in the shown text.
+    pub cursor: usize,
+    /// Its parts, in the shown text.
+    pub segments: Vec<(Range<usize>, SegmentStyle)>,
+}
+
 /// One line as the screen shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paragraph {
@@ -151,6 +163,137 @@ pub struct Paragraph {
     pub cells: Vec<Range<usize>>,
     /// Shown and source positions.
     pub map: Map,
+    /// The composition, if it is in this line.
+    pub composed: Option<Composed>,
+}
+
+impl Paragraph {
+    /// Puts composed text in at a position of the source line, in the format of
+    /// that place. `cursor` and `segments` are bytes of `text`. The source
+    /// positions of the rest stay as they are.
+    pub fn compose(
+        &mut self,
+        source: usize,
+        text: &str,
+        cursor: usize,
+        segments: &[(Range<usize>, SegmentStyle)],
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let at = self.map.to_shown(source);
+        // The same length, so that the positions of the input method still hold.
+        let text: String = text
+            .chars()
+            .map(|c| match hostile(c) {
+                true => "?".repeat(c.len_utf8()),
+                false => c.to_string(),
+            })
+            .collect();
+        let added = text.len();
+        // The text before, unless it is a mark; then the text behind, likewise.
+        let near = |run: Option<&Run>| run.filter(|r| !r.dim).map(|r| (r.style, r.code));
+        let before = self
+            .runs
+            .iter()
+            .find(|r| r.range.start < at && at <= r.range.end);
+        let after = self
+            .runs
+            .iter()
+            .find(|r| r.range.start <= at && at < r.range.end);
+        let (style, code) = near(before).or_else(|| near(after)).unwrap_or_default();
+        self.text.insert_str(at, &text);
+        let mut runs = Vec::with_capacity(self.runs.len() + 2);
+        for run in self.runs.drain(..) {
+            if run.range.start < at && run.range.end > at {
+                let mut head = run.clone();
+                head.range.end = at;
+                runs.push(head);
+                let mut tail = run;
+                tail.range = at + added..tail.range.end + added;
+                runs.push(tail);
+            } else {
+                let mut run = run;
+                if run.range.start >= at {
+                    run.range = run.range.start + added..run.range.end + added;
+                }
+                runs.push(run);
+            }
+        }
+        let place = runs.partition_point(|r| r.range.start < at);
+        runs.insert(
+            place,
+            Run {
+                range: at..at + added,
+                style,
+                code,
+                dim: false,
+            },
+        );
+        self.runs = runs;
+        for chip in &mut self.chips {
+            if chip.range.start >= at {
+                chip.range = chip.range.start + added..chip.range.end + added;
+            }
+        }
+        for cell in &mut self.cells {
+            if cell.start > at {
+                cell.start += added;
+            }
+            if cell.end >= at {
+                cell.end += added;
+            }
+        }
+        let mut pieces = Vec::with_capacity(self.map.segments.len() + 2);
+        let mut placed = false;
+        let preedit = Segment {
+            shown: at..at + added,
+            source: source..source,
+            copy: false,
+        };
+        for piece in self.map.segments.drain(..) {
+            if !placed && piece.copy && piece.shown.start < at && at < piece.shown.end {
+                let head = at - piece.shown.start;
+                pieces.push(Segment {
+                    shown: piece.shown.start..at,
+                    source: piece.source.start..piece.source.start + head,
+                    copy: true,
+                });
+                pieces.push(preedit.clone());
+                pieces.push(Segment {
+                    shown: at + added..piece.shown.end + added,
+                    source: piece.source.start + head..piece.source.end,
+                    copy: true,
+                });
+                placed = true;
+            } else if piece.source.start >= source {
+                if !placed {
+                    pieces.push(preedit.clone());
+                    placed = true;
+                }
+                let shown = piece.shown.start + added..piece.shown.end + added;
+                pieces.push(Segment { shown, ..piece });
+            } else {
+                pieces.push(piece);
+            }
+        }
+        if !placed {
+            pieces.push(preedit);
+        }
+        self.map.segments = pieces;
+        let cursor = (0..=cursor.min(added))
+            .rev()
+            .find(|&c| text.is_char_boundary(c))
+            .unwrap_or(0);
+        self.composed = Some(Composed {
+            range: at..at + added,
+            cursor: at + cursor,
+            segments: segments
+                .iter()
+                .map(|(r, style)| (at + r.start.min(added)..at + r.end.min(added), *style))
+                .collect(),
+        });
+    }
 }
 
 /// Characters that are not seen, or that reorder their neighbours. The joiners
@@ -461,6 +604,7 @@ pub fn paragraph(document: &Document, number: usize, caret: bool, names: &Names)
             chips: Vec::new(),
             cells: Vec::new(),
             map: Map::default(),
+            composed: None,
         },
     };
     let Some(line) = line else {

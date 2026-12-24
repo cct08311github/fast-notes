@@ -23,13 +23,21 @@ pub struct Held {
     pub shift: bool,
 }
 
-fn say(error: &EditorError) -> &'static str {
+pub(super) fn say(error: &EditorError) -> &'static str {
     match error {
         EditorError::Composing => "輸入法還在組字",
         EditorError::WouldCreateMark => "在這裡貼上會變成標記，沒有貼上",
         EditorError::WouldBreakCode => "在這裡貼上會破壞程式碼區塊，沒有貼上",
         EditorError::BadRange => "編輯範圍不對",
         EditorError::Syntax(_) | EditorError::CommitRefused { .. } => "超過一篇筆記的上限",
+    }
+}
+
+/// Where the caret is in the shown text: that of the input method while it composes.
+fn shown_caret(line: &LineLayout, at: usize) -> usize {
+    match &line.paragraph.composed {
+        Some(composed) => composed.cursor,
+        None => line.paragraph.map.to_shown(at),
     }
 }
 
@@ -45,7 +53,7 @@ impl View {
 
     /// Lays out what a change touched and keeps the caret in sight; a refusal
     /// is told.
-    fn done(&mut self, result: Result<Change, EditorError>) {
+    pub(super) fn done(&mut self, result: Result<Change, EditorError>) {
         match result {
             Ok(change) => {
                 self.changed(change);
@@ -74,7 +82,7 @@ impl View {
     }
 
     /// Shows the marks of a line and hides those of the one that had them.
-    fn show_marks(&mut self, number: usize) {
+    pub(super) fn show_marks(&mut self, number: usize) {
         if self.marks == Some(number) {
             return;
         }
@@ -104,7 +112,7 @@ impl View {
         let (number, at) = self.head();
         let Ok(line) = self.line(number) else { return };
         self.flow.set(number, line.height);
-        let a = line.caret(line.paragraph.map.to_shown(at), self.upstream);
+        let a = line.caret(shown_caret(&line, at), self.upstream);
         let top = self.flow.top(number) + f64::from(PAD + a.y);
         let offset = self.bar.offset();
         if top < offset {
@@ -128,7 +136,7 @@ impl View {
     pub fn caret_area(&mut self) -> Option<Area> {
         let (number, at) = self.head();
         let line = self.cache.get(&number)?.clone();
-        let a = line.caret(line.paragraph.map.to_shown(at), self.upstream);
+        let a = line.caret(shown_caret(&line, at), self.upstream);
         Some(Area {
             x: MARGIN + a.x,
             y: self.top_of(number) + a.y,

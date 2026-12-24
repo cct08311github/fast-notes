@@ -39,11 +39,11 @@ pub fn current_theme() -> Theme {
 /// Opens the window, or with `--png FILE` draws the sample to a file.
 ///
 /// Also `--theme light|dark|contrast`, `--scale S` `--caret LINE` (from 1) and
-/// `--select FIRST-LAST` (lines).
+/// `--select FIRST-LAST` (lines) and `--compose LINE` (a composition, for a picture).
 pub fn run(args: Vec<String>) -> Result<(), String> {
     let mut args = args.into_iter();
     let (mut file, mut theme, mut scale, mut caret) = (None, None, 1.0f32, None);
-    let mut select = None;
+    let (mut select, mut compose) = (None, None);
     while let Some(name) = args.next() {
         let value = args.next().ok_or_else(|| format!("{name} needs a value"))?;
         let bad = || format!("bad value for {name}: {value}");
@@ -69,6 +69,10 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                 let line: usize = value.parse().map_err(|_| bad())?;
                 caret = Some(line.checked_sub(1).ok_or_else(bad)?);
             }
+            "--compose" => {
+                let line: usize = value.parse().map_err(|_| bad())?;
+                compose = Some(line.checked_sub(1).ok_or_else(bad)?);
+            }
             "--select" => {
                 let (from, to) = value.split_once('-').ok_or_else(bad)?;
                 let line = |v: &str| v.parse::<usize>().ok()?.checked_sub(1);
@@ -78,7 +82,12 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         }
     }
     match file {
-        Some(file) => png::draw(&file, theme.unwrap_or(LIGHT), scale, caret, select),
+        Some(file) => png::draw(
+            &file,
+            theme.unwrap_or(LIGHT),
+            scale,
+            (caret, select, compose),
+        ),
         None => window::open(theme, caret).map_err(|e| e.to_string()),
     }
 }
