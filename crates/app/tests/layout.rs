@@ -22,10 +22,13 @@ fn every_position_maps_to_a_point_and_back() {
                     let line = shaper.line(shown, page, number % 2 == 0).unwrap();
                     assert!(line.height > 0.0);
                     for at in line.stops() {
-                        if at == line.paragraph.text.len() {
-                            continue;
-                        }
-                        let (x, y) = line.point_of(at).unwrap();
+                        // The end is reached from behind the last character.
+                        let (x, y) = if at == line.paragraph.text.len() {
+                            let a = line.caret(at, true);
+                            (a.x, a.y + a.h / 2.0)
+                        } else {
+                            line.point_of(at).unwrap()
+                        };
                         let pixel = |v: f32| (v * scale).round() / scale;
                         let back = line.position_at(pixel(x), pixel(y));
                         // The end of one table cell and the start of the next are one.

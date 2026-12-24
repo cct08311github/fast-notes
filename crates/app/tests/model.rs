@@ -3,8 +3,10 @@
 
 use fastnotes_app::flow::Flow;
 use fastnotes_app::paragraph::{paragraph, ChipKind, Kind, Names};
+use fastnotes_app::text::{moved, word_at};
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::Document;
+use fastnotes_edit::Change;
 
 const PERSON: &str = "0123456789abcdef0123456789abcdef";
 
@@ -163,4 +165,33 @@ fn flow_finds_lines_and_keeps_the_view() {
     assert_eq!(flow.line_at(-5.0), 0);
     assert_eq!(flow.line_at(1e12), 9999);
     assert_eq!(Flow::new(Vec::new()).line_at(1.0), 0);
+}
+
+#[test]
+fn a_splice_leaves_the_sums_of_a_fresh_flow() {
+    let mut flow = Flow::new(vec![10.0, 20.0, 30.0, 40.0, 50.0]);
+    flow.splice(1, 2, vec![1.0, 2.0, 3.0]);
+    let fresh = Flow::new(vec![10.0, 1.0, 2.0, 3.0, 40.0, 50.0]);
+    assert_eq!(flow.len(), fresh.len());
+    for line in 0..=fresh.len() {
+        assert_eq!(flow.top(line), fresh.top(line));
+    }
+    flow.splice(6, 5, vec![7.0]);
+    assert_eq!(flow.total(), fresh.total() + 7.0);
+}
+
+#[test]
+fn words_and_moved_lines() {
+    let line = "say hello 中文 😀";
+    assert_eq!(&line[word_at(line, 5)], "hello");
+    assert_eq!(&line[word_at(line, line.len())], "😀");
+    assert_eq!(word_at("", 0), 0..0);
+    let change = Change {
+        first: 2,
+        removed: 1,
+        added: 3,
+    };
+    assert_eq!(moved(1, change), Some(1));
+    assert_eq!(moved(2, change), None);
+    assert_eq!(moved(3, change), Some(5));
 }

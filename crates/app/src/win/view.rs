@@ -124,6 +124,11 @@ impl View {
         })
     }
 
+    /// Width and height in DIPs.
+    pub fn size(&self) -> (f32, f32) {
+        self.size
+    }
+
     /// Number of lines.
     pub fn lines(&self) -> usize {
         self.editor.document().lines().len()
