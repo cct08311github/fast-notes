@@ -1,0 +1,87 @@
+# FastNotes：給開發代理的說明
+
+Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只改這裡，不要在 `CLAUDE.md` 另外寫規則。
+
+> 這是私人儲存庫，內容不可轉貼到公開的 fast-pdf、fast-common、fast-files、fast-edit。
+
+離線筆記與部門工作管理，Windows 專用。Rust：`crates/core`（文字語法）、`crates/edit`（編輯模型，不含畫面）、`crates/work`（工作管理）。核心禁用 `unsafe`。
+
+**工作分支：** claude/project-thread-rg87sw（草稿 PR 1，目標 main）
+
+**現況與下一步：** [docs/HANDOFF.md](docs/HANDOFF.md)
+
+## 建置與測試
+
+- `cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`（Linux 與 Windows 都可）。
+- 隨機測試用環境變數 `FASTNOTES_ROUNDS` 加大次數，搭配 `--release`。
+- 量測：`cargo run --release -p fastnotes-core --example syntax_speed`、`-p fastnotes-edit --example edit_speed`、`-p fastnotes-work --example query_speed`。
+- `cargo deny` 還沒跑過，CI 也還沒有這一項。
+
+先讀的文件：[計畫](docs/plan.md)；工作分支上的 `docs/work.md`（工作管理規則）、`docs/note-syntax.md`（文字語法）、`docs/format.md`（加密格式）、`docs/team.md`（團隊共用）、`docs/exports.md`（匯出）。`docs/storage-tests.md` 是測試設計，不是結果。
+
+## 這個儲存庫要注意的事
+
+- 「今天」一律由參數傳入，程式不自己取時間；查詢只用 `NoteWork::read` 的結果。
+- 欄位只經 `Editor::apply` 修改；外來文字先用 `crates/core` 的 escape。
+- 團隊快照更新筆記時，要連同已驗證的作者一起換掉。
+- `.gitattributes` 的 LF 設定不可拿掉。
+- `Editor::text()` 不含組字中的文字；存檔或關閉前要先結束組字。
+- 行尾欄位是保護區，只能用專用動作修改。
+- `TeamSnapshot` 的作者必須由呼叫端先驗過簽章。
+- 個人庫與團隊快照刻意用不同型別，不可為了方便合併。
+- 使用者的週報原文含公司資訊，不可放進儲存庫。`docs/fixtures/week-report.json` 是代稱版。
+
+## 接力規則（八個儲存庫相同）
+
+Claude 與 Codex 輪流開發，只靠儲存庫內容交接。對話、記憶與本機檔案對方都看不到，沒推上 GitHub 就等於沒做。
+
+**接手**
+
+1. `git fetch origin`，切到上面寫的工作分支。分支裡還沒有 `AGENTS.md` 時，先合併 `origin/main`。
+2. 讀工作分支上的 `docs/HANDOFF.md`。它和 `main` 上的不同時，以工作分支為準。
+3. 看最上面的「接力棒」：
+   - 「可接手」：把它改成「進行中」，寫上自己（Claude 或 Codex）與日期時間，單獨提交並立刻推送。推送被拒絕，代表對方先接了，停下來重讀。
+   - 「進行中」而且不是自己：不要在這個分支提交。請使用者確認對方已停下，才可以接手。
+4. 跑一次測試，確認起點和交接文件寫的一樣；不一樣就先查原因，並寫進文件。
+
+**進行中**
+
+- 小步提交，每完成一段就推送。用量用完時，已推送的部分才接得下去。
+- 沿用工作分支與它的 PR。工具只能推自己的分支時，從工作分支開 `codex/<主題>` 或 `claude/<主題>`，PR 的目標設為工作分支，不是 `main`，並把分支名稱寫進接力棒。
+- 不強制推送，不改寫已推送的歷史，不刪對方的分支。
+- 不同儲存庫可以同時由不同工具進行；同一個儲存庫一次只有一方。
+
+**交棒**
+
+1. 測試通過後推送。沒通過也可以交棒，但要寫明哪一項失敗、查到哪裡，不可略過或刪除測試。
+2. 更新 `docs/HANDOFF.md`：現況、下一步、已試過不要重做的事、哪些還沒審查。只寫確認過的事，推測要標明。
+3. 把接力棒改成「可接手」，提交並推送。
+
+## 使用者的長期規則（八個儲存庫相同）
+
+- 用繁體中文回覆使用者。複雜工作先給步驟計畫；交付前自我檢查並修正。
+- 安全是必要條件，做不到就不交付該功能。不說「沒有弱點」，只說通過哪些測試、還剩什麼風險。
+- 每個正式版本發佈前，要由 Fable 與 Gemini 各自獨立審查全部程式碼，包括安全審查；屬實的問題修正並複查後才發佈。Codex 寫的程式也一樣。無法呼叫其中一方時，在交接文件標明「待 Fable 審查」或「待 Gemini 審查」，不可發佈。Codex 自己的審查可以另外加做，但不能取代這兩方。
+- 直接推進，不逐步請使用者確認。只有安全或資料損壞問題、不可復原的動作、只有使用者能做的事才打擾。
+- 功能完整、介面精緻，而且審查完成後，才請使用者測試一次，並附一份短清單。
+- 架構保持簡潔：每件功能只有一個負責的工具，共用的放 `fast-common`，不重複做，也不預先做用不到的抽象。
+- 速度要用實測數字，並附上環境；沒有同機比較前，不說比某軟體快幾倍。
+- PR 說明與提交訊息不寫使用者的名字或電子郵件。提交用 GitHub 的 noreply 信箱。
+- 公司名稱、個人資料、主機位址、帳號、密碼、使用者貼過的工作內容，任何儲存庫都不可放。測試資料一律自造。
+- 所有操作都在專案目錄內，不用系統的暫存目錄。工具鏈與暫存放在不提交的 `.work/` 或 `artifacts/`。
+- 下列動作要先得到使用者同意：合併到 `main`、發佈、改變儲存庫的公開狀態或規則、建立或更換金鑰。
+
+## 全家桶
+
+| 儲存庫 | 內容 | 語言 | 公開 |
+|---|---|---|---|
+| fast-pdf | PDF 閱讀與編輯 | C# | 是 |
+| fast-files | 檔案管理 | C# | 是 |
+| fast-edit | 文字編輯，含大型表格檢視 | Rust | 是 |
+| fast-common | 溝通格式、外觀、隔離讀取程式、共用畫面元件 | Rust、C# | 是 |
+| fast-remote | 遠端桌面管理 | C# | 否 |
+| fast-notes | 離線筆記與部門工作管理 | Rust | 否 |
+| fast-hub | 啟動中心與安裝程式 FastSetup | Rust | 否 |
+| fast-vault | 離線密碼保險箱 | Rust | 否 |
+
+整體設計與各工具的完整計畫在私人儲存庫 fast-hub 的 `docs/suite.md` 與 `docs/plans/`。看不到時，依本儲存庫的文件進行。溝通格式只以 fast-common 的 `protocol/SPEC.md` 為準。
