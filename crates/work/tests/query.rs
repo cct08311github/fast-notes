@@ -4,6 +4,7 @@
 mod common;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use common::*;
 use fastnotes_core::id::Id;
@@ -121,7 +122,7 @@ fn notices_tell_what_others_did_until_read() {
         let found = page(Some(&team), &vault, ANN, today(), read).notices;
         found
             .iter()
-            .map(|n| (n.kind, n.title.clone()))
+            .map(|n| (n.kind, n.title.to_string()))
             .collect::<Vec<_>>()
     };
     let all = [
@@ -377,4 +378,59 @@ fn random_notes_never_panic() {
         project(&team, id(7), today()).unwrap();
         meeting(&team, id(1), today()).unwrap();
     }
+}
+
+#[test]
+fn a_long_name_is_cut_where_it_is_written_into_a_line() {
+    let long = "長".repeat(101);
+    let just = "短".repeat(100);
+    let team = team_of(vec![
+        member(id(2), &long, false),
+        member(id(3), &just, false),
+        note(
+            7,
+            NoteKind::Plain,
+            "n",
+            &format!("- [ ] x @[n:{}] [[n:{}]] y ^t1", id(2), id(3)),
+        ),
+    ]);
+    let block = &team.note(id(7)).unwrap().tasks[0].at;
+    assert_eq!(
+        team.named(block),
+        format!("x {}… {just} y", "長".repeat(100))
+    );
+}
+
+#[test]
+fn the_logs_of_a_task_share_its_title() {
+    let title = "長".repeat(40 * 1024 / 3);
+    let mut text = format!(
+        "- [ ] {title} @{} due:2027-01-05 by:{} ^t1",
+        person(ANN),
+        person(BOSS)
+    );
+    let names: Vec<String> = (0..1000).map(|n| format!("d{n}")).collect();
+    for name in &names {
+        text +=
+            &format!("\n  - [!log] k:due on:2026-12-24 from:2026-12-31 until:2027-01-05 ^{name}");
+    }
+    let signed: Vec<(&str, Id)> = names.iter().map(|name| (name.as_str(), BOSS)).collect();
+    let mut team = team(&text, &signed);
+    add(&mut team, member(BOSS, "boss", false));
+    add(&mut team, member(ANN, "ann", false));
+    let vault = PersonalSnapshot::new(ANN);
+    let mine = page(Some(&team), &vault, ANN, today(), &HashSet::new());
+    let theirs = page(
+        Some(&team),
+        &PersonalSnapshot::new(BOSS),
+        BOSS,
+        today(),
+        &HashSet::new(),
+    );
+    // One notice for each log and one that the task is new.
+    assert_eq!((mine.notices.len(), theirs.moved.len()), (1001, 1000));
+    let first = &mine.notices[0].title;
+    assert!(mine.notices.iter().all(|n| Arc::ptr_eq(&n.title, first)));
+    let first = &theirs.moved[0].title;
+    assert!(theirs.moved.iter().all(|m| Arc::ptr_eq(&m.title, first)));
 }

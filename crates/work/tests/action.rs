@@ -500,3 +500,94 @@ fn an_editor_applies_the_edits_and_takes_them_back() {
         assert_eq!(editor.text(), outcome.before);
     }
 }
+
+#[test]
+fn an_implausible_earlier_deadline_is_not_counted_from() {
+    let next_due = |from: &str| {
+        let text = base()
+            .replace("due:2026-12-31", "due:2027-01-05")
+            .replace(" by:", " rep:weekly by:")
+            + &format!("\n  - [!log] k:due on:2026-12-20 from:{from} ^d1");
+        let done = run(&case(&text), Action::Finish).unwrap();
+        tasks(&done.after)[1].due
+    };
+    for from in ["2099-01-01", "1990-01-01", "2026-12"] {
+        assert_eq!(next_due(from), Due::parse("2027-01-12"), "{from}");
+    }
+    assert_eq!(next_due("2026-12-31"), Due::parse("2027-01-07"));
+}
+
+fn reopen_without_reason() -> Action {
+    Action::Reopen {
+        reason: String::new(),
+    }
+}
+
+#[test]
+fn only_the_last_done_log_says_who_finished() {
+    let text = format!(
+        "- [x] a @{a} done:2026-12-20 by:{b} ^t1",
+        a = person(ANN),
+        b = person(BOSS)
+    );
+    let mut none = case(&text);
+    none.who = ANN;
+    assert_eq!(
+        run(&none, reopen_without_reason()),
+        Err(ActionError::ReasonNeeded)
+    );
+    let later = format!(
+        "{text}\n  - [!log] k:done on:2026-12-10 ^d1\n  - [!log] k:done on:2026-12-20 by:{b} ^d2",
+        b = person(BOB)
+    );
+    let mut found = case(&later);
+    found.signed = &[("d1", ANN)];
+    assert_eq!(
+        run(&found, reopen_without_reason()),
+        Err(ActionError::ReasonNeeded)
+    );
+}
+
+#[test]
+fn words_nobody_can_see_are_no_words() {
+    let unseen =
+        " \u{200b}\u{200d}\u{202e}\u{2066}\u{ad}\u{feff}\u{fe0f}\u{e0100}\u{3164}\u{115f}\n";
+    let text = base();
+    let reply = Action::Reply {
+        text: unseen.to_string(),
+    };
+    assert_eq!(run(&case(&text), reply), Err(ActionError::EmptyText));
+    let note = Action::Note {
+        text: unseen.to_string(),
+        progress: None,
+    };
+    assert_eq!(run(&case(&text), note), Err(ActionError::EmptyText));
+    let moved = Action::Postpone {
+        due: Due::parse("2027-01-05"),
+        reason: unseen.to_string(),
+    };
+    assert_eq!(run(&case(&text), moved), Err(ActionError::ReasonNeeded));
+}
+
+#[test]
+fn one_edit_does_the_whole_action_and_one_undo_takes_it_back() {
+    let text = format!(
+        "# h\n{}\n  - [!log] 說明 k:note ^l1\n- other",
+        base().replace(" by:", " rep:weekly by:")
+    );
+    let mut first = case(&text);
+    first.line = 1;
+    let done = run(&first, Action::Finish).unwrap();
+    let mut back = case(&done.after);
+    (back.line, back.signed, back.name) = (1, &[("n1", ANN)], "n2");
+    let open = run(&back, reopen_without_reason()).unwrap();
+    assert!(open.edits.len() > 1);
+    for outcome in [done, open] {
+        let edit = outcome.combined();
+        let mut editor = Editor::new(outcome.before.clone()).unwrap();
+        editor.apply(edit.range, &edit.text).unwrap();
+        assert_eq!(editor.text(), outcome.after);
+        editor.undo().unwrap();
+        assert_eq!(editor.text(), outcome.before);
+    }
+}

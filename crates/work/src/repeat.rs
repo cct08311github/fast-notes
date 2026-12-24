@@ -87,14 +87,7 @@ pub fn next(task: &Rule, repeat: Repeat, others: &[Rule]) -> Option<Next> {
 /// line does not depend on who finished.
 pub fn next_line(text: &str, line: &Line, next: &Next) -> String {
     let source = text.get(line.range()).unwrap_or_default();
-    let fields = line.fields();
-    let fields = Fields {
-        due: Some(next.due),
-        limit: None,
-        done: None,
-        anchor: Some(next.anchor),
-        ..fields.clone()
-    };
+    let fields = next_fields(line.fields(), next);
     let words = source.get(..line.content.end as usize).unwrap_or_default();
     let mut words = words.to_string();
     let state = words.get(..line.content.start as usize);
@@ -102,6 +95,17 @@ pub fn next_line(text: &str, line: &Line, next: &Next) -> String {
         words.replace_range(at..at + 3, "[ ]");
     }
     with_fields(words, &fields)
+}
+
+/// The lasting fields of a task, as its next occurrence has them.
+pub(crate) fn next_fields(fields: &Fields, next: &Next) -> Fields {
+    Fields {
+        due: Some(next.due),
+        limit: None,
+        done: None,
+        anchor: Some(next.anchor),
+        ..fields.clone()
+    }
 }
 
 /// `words` with the fields behind them, one space apart.

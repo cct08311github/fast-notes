@@ -1,6 +1,7 @@
 //! 今天: the only query that also looks at the personal vault.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
@@ -63,8 +64,8 @@ pub struct Notice {
     pub kind: NoticeKind,
     /// The task.
     pub task: Source,
-    /// Its text.
-    pub title: String,
+    /// Its text, shared by all that tell of the same task.
+    pub title: Arc<str>,
     /// The line that tells it, by which it is marked as read.
     pub at: Source,
     /// The text of that line.
@@ -91,8 +92,8 @@ pub struct Ask {
 pub struct Move {
     /// The task.
     pub task: Source,
-    /// Its text.
-    pub title: String,
+    /// Its text, shared by all moves of the same task.
+    pub title: Arc<str>,
     /// The log.
     pub at: Source,
     /// The day of the change.
@@ -215,12 +216,15 @@ fn notices(
     found: &mut Vec<Notice>,
 ) {
     let unread = |at: &Source| !at.anchor.is_some_and(|a| read.contains(&(at.note, a)));
+    // A copy for each log would cost logs times the length of the text.
+    let mut title: Option<Arc<str>> = None;
     let mut push = |kind, at: Source, text: String, on| {
         if unread(&at) {
+            let title = title.get_or_insert_with(|| team.named(&task.at).into());
             found.push(Notice {
                 kind,
                 task: task.at.source(note.id),
-                title: team.named(&task.at),
+                title: Arc::clone(title),
                 at,
                 text,
                 on,
@@ -288,6 +292,7 @@ fn moved(team: &TeamSnapshot, today: Date) -> Vec<Move> {
     let mut found = Vec::new();
     for (note, task) in all_tasks(team) {
         let author = |log: &Log| team.author(note.id, log);
+        let mut title: Option<Arc<str>> = None;
         for log in &task.logs {
             // Setting a first deadline has no `from:` and moves nothing.
             let (Some(LogKind::Due), Some(on), Some(from)) = (log.kind, log.on, due(log.from))
@@ -297,9 +302,10 @@ fn moved(team: &TeamSnapshot, today: Date) -> Vec<Move> {
             if !week(on) || judge(log, &author).is_err() {
                 continue;
             }
+            let title = title.get_or_insert_with(|| team.named(&task.at).into());
             found.push(Move {
                 task: task.at.source(note.id),
-                title: team.named(&task.at),
+                title: Arc::clone(title),
                 at: log.at.source(note.id),
                 on,
                 from: Some(from),

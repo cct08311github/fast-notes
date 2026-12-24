@@ -114,7 +114,8 @@ pub enum Repeated {
 /// The result of an action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
-    /// Apart from each other and in order; apply the last one first.
+    /// Apart from each other and in order; apply the last one first. An editor
+    /// should be given [`Outcome::combined`] instead.
     pub edits: Vec<Edit>,
     /// The text before.
     pub before: String,
@@ -125,6 +126,19 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    /// One edit from the first changed place to the last, with the same
+    /// result, so that an action is one step to undo.
+    pub fn combined(&self) -> Edit {
+        let start = self.edits.first().map_or(0, |edit| edit.range.start);
+        let end = self.edits.last().map_or(0, |edit| edit.range.end);
+        let kept = self.before.len().saturating_sub(end);
+        let new = self.after.get(start..self.after.len().saturating_sub(kept));
+        Edit {
+            range: start..end,
+            text: new.unwrap_or_default().to_string(),
+        }
+    }
+
     /// The text to go back to, only while nothing else has changed.
     pub fn undo(&self, current: &str) -> Option<&str> {
         (current == self.after).then_some(self.before.as_str())

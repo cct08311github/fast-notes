@@ -17,10 +17,26 @@ pub(super) struct Change {
     pub text: String,
 }
 
-/// Line breaks become blanks, so that a log stays one line.
+/// Whether a reader would see nothing here.
+fn unseen(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// Line breaks become blanks, so that a log stays one line. Words that nobody
+/// can see are no words, or they would pass for a reason.
 fn flat(text: &str) -> String {
     let text = text.replace("\r\n", " ").replace(['\n', '\r'], " ");
-    text.trim().to_string()
+    match text.chars().all(unseen) {
+        true => String::new(),
+        false => text.trim().to_string(),
+    }
 }
 
 pub(super) fn plan(
@@ -105,7 +121,8 @@ pub(super) fn plan(
     Ok(change)
 }
 
-/// Reopening what someone else, or nobody known, finished needs a reason.
+/// Reopening what someone else, or nobody known, finished needs a reason. Only
+/// the last finish counts: an older one says nothing about this one.
 fn reopen(
     request: &Request,
     found: &Found,
@@ -116,10 +133,9 @@ fn reopen(
         return Err(ActionError::NotDone);
     }
     change.text = flat(reason);
-    let logs = found.task.logs.iter().rev();
-    let finisher = logs
-        .filter(|log| log.kind == Some(LogKind::Done))
-        .find_map(|log| author(request, log).ok());
+    let mut logs = found.task.logs.iter().rev();
+    let last = logs.find(|log| log.kind == Some(LogKind::Done));
+    let finisher = last.and_then(|log| author(request, log).ok());
     let team = matches!(request.space, Space::Team(_));
     if team && finisher != Some(request.person) && change.text.is_empty() {
         return Err(ActionError::ReasonNeeded);

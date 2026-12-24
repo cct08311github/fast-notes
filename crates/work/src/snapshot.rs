@@ -13,6 +13,9 @@ use crate::query::TaskView;
 
 /// Written for a person, note or tag that the snapshot does not hold.
 const UNKNOWN: &str = "（不明）";
+/// The most characters of a name or title written into a line, so that a line
+/// of many links stays about as long as it was.
+const LONGEST_NAME: usize = 100;
 
 #[derive(Clone, Debug, Default)]
 struct Notes(BTreeMap<Id, NoteWork>);
@@ -53,7 +56,14 @@ impl Notes {
         let mut done = 0;
         for mark in &block.marks {
             out.push_str(block.text.get(done..mark.at).unwrap_or_default());
-            out.push_str(self.name_of(mark.target));
+            let name = self.name_of(mark.target);
+            match name.char_indices().nth(LONGEST_NAME) {
+                Some((cut, _)) => {
+                    out.push_str(name.get(..cut).unwrap_or_default());
+                    out.push('…');
+                }
+                None => out.push_str(name),
+            }
             done = mark.at + '\u{fffc}'.len_utf8();
         }
         out.push_str(block.text.get(done..).unwrap_or_default());
