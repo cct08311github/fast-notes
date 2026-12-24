@@ -188,15 +188,34 @@ impl View {
         } else {
             line.caret(0, false)
         };
-        let inside = if down {
-            middle(here) < middle(edge) - 1.0
+        let before = self.editor.selection().head;
+        let row = if down { here.h } else { -here.h };
+        let mut y = middle(here) + row;
+        // Rows of this line first. A row may hold no stop of its own, as inside a
+        // long chip, and then the one behind it is taken.
+        while if down {
+            y < middle(edge) + 1.0
         } else {
-            middle(here) > middle(edge) + 1.0
-        };
-        let (number, line, y) = if inside {
-            let row = if down { here.h } else { -here.h };
-            (number, line, middle(here) + row)
-        } else {
+            y > middle(edge) - 1.0
+        } {
+            let (shown, upstream) = line.hit(x, y);
+            let position = self.start_of(number) + line.paragraph.map.to_source(shown);
+            let there = line.caret(shown, upstream);
+            let onwards = if down {
+                position > before || (position == before && there.y > here.y + 1.0)
+            } else {
+                position < before || (position == before && there.y < here.y - 1.0)
+            };
+            if onwards {
+                self.upstream = upstream;
+                self.goto(position, extend);
+                if position == before || self.editor.selection().head != before {
+                    return true;
+                }
+            }
+            y += row;
+        }
+        let (number, line, y) = {
             let next = if down {
                 Some(number + 1).filter(|&n| n < self.lines())
             } else {
@@ -229,7 +248,7 @@ impl View {
         self.upstream = upstream;
         let position = self.start_of(number) + line.paragraph.map.to_source(shown);
         self.goto(position, extend);
-        true
+        self.editor.selection().head != before
     }
 
     fn page(&mut self, down: bool, extend: bool) {
@@ -240,7 +259,11 @@ impl View {
         };
         let from = place(self);
         let offset = self.bar.offset();
-        while (place(self) - from).abs() < distance {
+        // Bounded, so that a row that cannot be left never holds the window.
+        for _ in 0..500 {
+            if (place(self) - from).abs() >= distance {
+                break;
+            }
             if !self.step(down, extend) {
                 break;
             }
