@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use fastnotes_core::syntax::{escape, Document, InlineKind, LineKind};
+use fastnotes_core::syntax::{escape, Document, Fields, InlineKind, LineKind};
 
 use crate::stops::{is_atom, line_of};
 use crate::{normalise, replace, Change, Editor, EditorError};
@@ -101,11 +101,16 @@ fn links(document: &Document, replaced: Range<usize>) -> HashMap<String, usize> 
                 *found.entry(written.to_string()).or_insert(0) += 1;
             }
         }
-        let fields = line.fields;
+        // Named one by one, so that a new field cannot be forgotten here.
+        let Fields {
+            due,
+            replaces,
+            anchor,
+        } = line.fields;
         let written = [
-            fields.due.map(|due| format!("due:{due}")),
-            fields.replaces.map(|block| format!("replaces:^{block}")),
-            fields.anchor.map(|block| format!("^{block}")),
+            due.map(|due| format!("due:{due}")),
+            replaces.map(|block| format!("replaces:^{block}")),
+            anchor.map(|block| format!("^{block}")),
         ];
         for field in written.into_iter().flatten() {
             *found.entry(field).or_insert(0) += 1;
