@@ -129,6 +129,12 @@ impl Line {
         self.start..self.start + self.len
     }
 
+    /// Number of backticks of the code block that is still open after this
+    /// line, or 0. Together with the text it decides how all later lines parse.
+    pub fn open_fence(&self) -> u32 {
+        self.fence
+    }
+
     /// Parses one line that follows the fence state `fence`.
     /// Returns `None` for a list item that is too deep.
     pub(super) fn parse(source: &str, start: usize, fence: u32) -> Option<Line> {

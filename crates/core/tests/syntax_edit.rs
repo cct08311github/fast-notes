@@ -84,6 +84,13 @@ fn fence_changes_reach_the_following_lines() {
 }
 
 #[test]
+fn lines_tell_which_code_block_stays_open() {
+    let doc = Document::parse("a\n````\n```\n````\nb".to_string()).unwrap();
+    let open: Vec<u32> = doc.lines().iter().map(|line| line.open_fence()).collect();
+    assert_eq!(open, [0, 4, 4, 0, 0]);
+}
+
+#[test]
 fn an_ordinary_edit_reparses_one_line() {
     let text = "- [ ] item **x** ^a\n".repeat(5000) + "```\ncode\n```\nlast";
     let mut doc = Document::parse(text).unwrap();
