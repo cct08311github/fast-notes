@@ -46,16 +46,17 @@ pub struct Part {
     pub y: f32,
     /// Bytes of the paragraph text.
     pub range: Range<usize>,
+    /// Chips that start a wrapped row and so have no room outside their frame.
+    flush: Vec<usize>,
 }
 
 impl Part {
-    /// Colours a range of the paragraph text, and underlines a link.
+    /// Colours a range of the paragraph text.
     pub fn set_color(
         &self,
         text: &str,
         range: &Range<usize>,
         brush: &ID2D1SolidColorBrush,
-        underline: bool,
     ) -> Result<()> {
         let text = text.get(self.range.clone()).unwrap_or_default();
         let from = range.start.clamp(self.range.start, self.range.end) - self.range.start;
@@ -69,10 +70,7 @@ impl Part {
             length: to_units(text, to) - start,
         };
         // SAFETY: the brush outlives the call, and the layout keeps its own reference.
-        unsafe {
-            self.layout.SetUnderline(underline, at)?;
-            self.layout.SetDrawingEffect(brush, at)
-        }
+        unsafe { self.layout.SetDrawingEffect(brush, at) }
     }
 }
 
@@ -149,7 +147,12 @@ impl Shaper {
     }
 
     /// One layout of a range of the paragraph text.
-    fn part(&self, p: &Paragraph, range: Range<usize>, width: f32) -> Result<IDWriteTextLayout> {
+    fn part(
+        &self,
+        p: &Paragraph,
+        range: Range<usize>,
+        width: f32,
+    ) -> Result<(IDWriteTextLayout, Vec<usize>)> {
         let text = p.text.get(range.clone()).unwrap_or_default();
         let (size, row) = metrics(&p.kind);
         let code = matches!(p.kind, Kind::Code | Kind::Fence);
@@ -231,7 +234,41 @@ impl Shaper {
                     spaced.SetCharacterSpacing(0.0, after, 0.0, tail)?;
                 }
             }
-            Ok(layout)
+            let mut flush = Vec::new();
+            for chip in &p.chips {
+                if chip.range.start <= range.start || chip.range.end > range.end {
+                    continue;
+                }
+                let inside = text.get(chip.range.start - range.start..chip.range.end - range.start);
+                let Some(first) = inside.and_then(|t| t.chars().next()) else {
+                    continue;
+                };
+                let start = to_units(text, chip.range.start - range.start);
+                let head = DWRITE_TEXT_RANGE {
+                    startPosition: start,
+                    length: first.len_utf16() as u32,
+                };
+                let place = || -> Result<(f32, f32)> {
+                    let (mut x, mut y) = (0.0, 0.0);
+                    let mut m = DWRITE_HIT_TEST_METRICS::default();
+                    layout.HitTestTextPosition(start, false, &mut x, &mut y, &mut m)?;
+                    Ok((x, y))
+                };
+                let (x, y) = place()?;
+                if x > 0.5 || y <= 0.0 {
+                    continue;
+                }
+                let (mut before, mut after, mut min) = (0.0, 0.0, 0.0);
+                spaced.GetCharacterSpacing(start, &mut before, &mut after, &mut min, None)?;
+                spaced.SetCharacterSpacing(INNER, after, min, head)?;
+                // Without the room it may fit in the row above, where it needs it.
+                if place()?.1 < y {
+                    spaced.SetCharacterSpacing(before, after, min, head)?;
+                } else {
+                    flush.push(chip.range.start);
+                }
+            }
+            Ok((layout, flush))
         }
     }
 
@@ -257,7 +294,9 @@ impl Shaper {
             Kind::Heading(1 | 2) => (16.0, 4.0),
             Kind::Heading(_) => (10.0, 2.0),
             Kind::Code | Kind::Fence | Kind::Table => (0.0, 0.0),
-            _ => (3.0, 0.0),
+            // A list stays compact; paragraphs stand apart.
+            Kind::Item { .. } | Kind::Quote => (2.0, 0.0),
+            Kind::Text | Kind::Rule => (6.0, 0.0),
         };
         let top = gap + above;
         let pad = if paragraph.kind == Kind::Table {
@@ -279,7 +318,7 @@ impl Shaper {
         let mut parts = Vec::with_capacity(ranges.len());
         let mut tallest = row;
         for (range, x, w) in ranges {
-            let layout = self.part(&paragraph, range.clone(), w)?;
+            let (layout, flush) = self.part(&paragraph, range.clone(), w)?;
             let mut m = DWRITE_TEXT_METRICS::default();
             // SAFETY: `m` outlives the call.
             unsafe { layout.GetMetrics(&mut m)? };
@@ -289,6 +328,7 @@ impl Shaper {
                 x,
                 y: top + pad / 2.0,
                 range,
+                flush,
             });
         }
         let height = match paragraph.kind {
@@ -349,7 +389,10 @@ impl LineLayout {
 
     /// The frames of a chip, one for each row, without the room around it.
     pub fn frames(&self, range: Range<usize>) -> Vec<Area> {
-        let leading = self.parts.iter().any(|p| p.range.start == range.start);
+        let leading = self
+            .parts
+            .iter()
+            .any(|p| p.range.start == range.start || p.flush.contains(&range.start));
         let mut areas = self.areas(range);
         if let Some(first) = areas.first_mut().filter(|_| !leading) {
             first.x += OUTER;

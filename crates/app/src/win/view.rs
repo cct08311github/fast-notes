@@ -232,12 +232,13 @@ impl View {
         // SAFETY: the target and brushes are valid COM objects; every reference
         // outlives its call.
         unsafe {
-            target.Clear(Some(&color(theme.bg)));
+            // The page takes the bright surface; what is set off on it the window's colour.
+            target.Clear(Some(&color(theme.surface)));
             let brush = |c: u32| target.CreateSolidColorBrush(&color(c), None);
             let ink = brush(theme.text)?;
             let dim = brush(theme.text_dim)?;
             let link = brush(theme.accent)?;
-            let ground = brush(theme.surface)?;
+            let ground = brush(theme.bg)?;
             let edge = brush(theme.border)?;
             let faint = brush(theme.line)?;
             for (top, line) in seen {
@@ -345,7 +346,7 @@ impl View {
                             (_, true) => &link,
                             _ => continue,
                         };
-                        part.set_color(&p.text, &run.range, effect, linked)?;
+                        part.set_color(&p.text, &run.range, effect)?;
                     }
                     target.DrawTextLayout(
                         Vector2 {
