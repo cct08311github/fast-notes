@@ -45,6 +45,8 @@ pub struct TaskState {
     pub logs: Vec<LogState>,
     /// What it waits for.
     pub waiting: Waiting,
+    /// Which log decides `waiting`, if it waits for something.
+    pub waiting_log: Option<usize>,
     /// The manager answered the last call for help.
     pub manager_replied: bool,
     /// The deadline before any change.
@@ -82,7 +84,7 @@ fn is_valid(log: &Log) -> bool {
     values && target && (log.progress.is_none() || kind == LogKind::Note)
 }
 
-fn judge(log: &Log, author: &Author) -> Result<Id, LogState> {
+pub(crate) fn judge(log: &Log, author: &Author) -> Result<Id, LogState> {
     if !is_valid(log) {
         return Err(LogState::Invalid);
     }
@@ -101,12 +103,14 @@ pub(crate) fn state(task: &Task, today: Date, manager: Option<Id>, author: &Auth
         Err(state) => state,
     });
     let open = !task.done;
+    let (waiting, waiting_log) = match open {
+        true => waiting(task, author),
+        false => (Waiting::No, None),
+    };
     TaskState {
         logs: states.collect(),
-        waiting: match open {
-            true => waiting(task, author),
-            false => Waiting::No,
-        },
+        waiting,
+        waiting_log,
         manager_replied: open && replied(task, manager, author),
         original_due: original_due(task, author),
         overdue: open && task.due.and_then(last_day).is_some_and(|day| day < today),
@@ -114,19 +118,23 @@ pub(crate) fn state(task: &Task, today: Date, manager: Option<Id>, author: &Auth
     }
 }
 
-fn waiting(task: &Task, author: &Author) -> Waiting {
-    for (log, _) in used(task, author).rev() {
+/// The state and the number of the log that decides it.
+fn waiting(task: &Task, author: &Author) -> (Waiting, Option<usize>) {
+    for (number, log) in task.logs.iter().enumerate().rev() {
+        if judge(log, author).is_err() {
+            continue;
+        }
         match log.kind {
             Some(LogKind::Wait) => {
                 let to = log.to.as_ref().map_or("", |to| to.as_str()).to_string();
-                return Waiting::On { to, since: log.on };
+                return (Waiting::On { to, since: log.on }, Some(number));
             }
-            Some(LogKind::Help) => return Waiting::Manager { since: log.on },
-            Some(LogKind::Resume | LogKind::Reopen) => return Waiting::No,
+            Some(LogKind::Help) => return (Waiting::Manager { since: log.on }, Some(number)),
+            Some(LogKind::Resume | LogKind::Reopen) => break,
             _ => {}
         }
     }
-    Waiting::No
+    (Waiting::No, None)
 }
 
 /// A reply of the manager after the last `help`, with no note from the

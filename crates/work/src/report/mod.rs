@@ -20,12 +20,13 @@ use std::collections::BTreeMap;
 
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{Anchor, Due, LogKind, Percent};
+use fastnotes_core::syntax::{Due, LogKind, Percent};
 
-use crate::derive::{LogState, Waiting};
-use crate::note::{NoteKind, NoteWork, Task};
+use crate::derive::{last_day, LogState, TaskState, Waiting};
+use crate::note::{NoteKind, Task};
 use crate::snapshot::TeamSnapshot;
 
+pub use crate::note::Source;
 pub use changes::{apply, Arranged, Change, Changes, Key, Placed, Since};
 
 /// The days a report covers, both included.
@@ -38,7 +39,7 @@ pub struct Period {
 }
 
 /// The four sections, in the order they are shown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Section {
     /// 需關注事項.
     Attention,
@@ -67,17 +68,6 @@ pub struct Topic {
     pub id: Id,
     /// Its title.
     pub title: String,
-}
-
-/// Where a task is written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Source {
-    /// The note.
-    pub note: Id,
-    /// Line of the note, counted from 0.
-    pub line: usize,
-    /// The name of the line.
-    pub anchor: Option<Anchor>,
 }
 
 /// The logs whose text a report may quote.
@@ -149,8 +139,17 @@ pub struct TopicEntry {
     pub items: Vec<Item>,
 }
 
-/// A report. Topics come in the order of the ids of their notes, then the work
-/// without a topic in the order of note id and line.
+impl TopicEntry {
+    /// The earliest day by which open work of it is due.
+    fn deadline(&self) -> Option<Date> {
+        let open = self.items.iter().filter(|item| !item.done);
+        open.filter_map(|item| item.due.and_then(last_day)).min()
+    }
+}
+
+/// A report. Where attention is needed the earliest open deadline comes first,
+/// elsewhere the titles are in order; work without a topic has its text for a
+/// title. Ids only break ties, so that the order is fixed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     sections: BTreeMap<Section, Vec<TopicEntry>>,
@@ -167,6 +166,26 @@ impl Report {
             let topic = topic.clone();
             let entries = self.sections.entry(section).or_default();
             entries.push(TopicEntry { topic, items });
+        }
+    }
+
+    /// Puts every section in the order a reader would look for a topic in.
+    fn sort(&mut self) {
+        for (&section, entries) in &mut self.sections {
+            let urgent = section == Section::Attention;
+            entries.sort_by_cached_key(|entry| {
+                let deadline = urgent.then(|| entry.deadline()).flatten();
+                let first = entry.items.first();
+                let (title, id) = match &entry.topic {
+                    Some(topic) => (topic.title.clone(), Some(topic.id)),
+                    None => (
+                        first.map_or_else(String::new, |i| i.text.clone()),
+                        first.map(|i| i.source.note),
+                    ),
+                };
+                let line = first.map(|i| i.source.line);
+                (deadline.is_none(), deadline, title, id, line)
+            });
         }
     }
 
@@ -190,38 +209,33 @@ impl Report {
     }
 }
 
-/// The project a task belongs to: the one it names, the note it is in, or the
-/// one its heading links to.
-fn topic_of<'a>(team: &'a TeamSnapshot, note: &'a NoteWork, task: &Task) -> Option<&'a NoteWork> {
-    let project = |found: &&NoteWork| matches!(found.kind, NoteKind::Project { .. });
-    let named = task.project.and_then(|id| team.note(id)).filter(project);
-    let heading = || note.headings.get(task.heading?)?.link;
-    named
-        .or_else(|| Some(note).filter(project))
-        .or_else(|| team.note(heading()?).filter(project))
-}
-
 fn reasons(
     team: &TeamSnapshot,
     note: Id,
     task: &Task,
-    used: &[LogState],
-    end: Date,
+    state: &TaskState,
+    period: Period,
 ) -> Vec<Reason> {
-    let logs = task.logs.iter().zip(used);
-    let found = logs.filter_map(|(log, state)| {
+    let logs = task.logs.iter().zip(&state.logs).enumerate();
+    let found = logs.filter_map(|(number, (log, used))| {
         let kind = match log.kind? {
             LogKind::Wait => ReasonKind::Wait,
             LogKind::Help => ReasonKind::Help,
             LogKind::Due => ReasonKind::Due,
             _ => return None,
         };
-        let by_assignee = *state == LogState::Used && team.author(note, log).ok() == task.assignee;
-        let in_time = log.on.is_none_or(|on| on <= end);
+        let by_assignee = *used == LogState::Used && team.author(note, log).ok() == task.assignee;
+        // A wait or a call for help that is over is no longer a reason.
+        let in_time = match kind {
+            ReasonKind::Due => log
+                .on
+                .is_some_and(|on| on >= period.from && on <= period.to),
+            _ => state.waiting_log == Some(number) && log.on.is_none_or(|on| on <= period.to),
+        };
         (by_assignee && in_time).then(|| Reason {
             kind,
             on: log.on,
-            text: log.at.text.clone(),
+            text: team.named(&log.at),
         })
     });
     found.collect()
@@ -243,17 +257,13 @@ fn item(
             to,
         });
     Some(Item {
-        source: Source {
-            note,
-            line: task.at.line,
-            anchor: task.at.anchor,
-        },
-        text: task.at.text.clone(),
+        source: task.at.source(note),
+        text: team.named(&task.at),
         done: task.done,
         due: task.due,
         overdue: state.overdue,
         progress,
-        reasons: reasons(team, note, task, &state.logs, period.to),
+        reasons: reasons(team, note, task, &state, period),
         waiting: state.waiting,
     })
 }
@@ -272,7 +282,7 @@ pub fn weekly(team: &TeamSnapshot, period: Period, today: Date) -> Report {
             let Some(item) = item(team, note.id, number, task, period, today) else {
                 continue;
             };
-            let Some(found) = topic_of(team, note, task) else {
+            let Some(found) = team.topic_of(note, task) else {
                 let items = vec![item];
                 alone.push((false, TopicEntry { topic: None, items }));
                 continue;
@@ -293,5 +303,6 @@ pub fn weekly(team: &TeamSnapshot, period: Period, today: Date) -> Report {
     for (major, entry) in topics.into_values().chain(alone) {
         report.file(major, entry);
     }
+    report.sort();
     report
 }

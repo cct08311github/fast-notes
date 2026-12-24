@@ -123,7 +123,7 @@ pub fn parse(
     let line = line.trim();
     let prefixed = PREFIXES
         .iter()
-        .find_map(|&(word, kind)| Some((line.strip_prefix(word)?, kind)));
+        .find_map(|&(word, kind)| Some((after_word(line, word)?, kind)));
     if let Some((rest, kind)) = prefixed {
         if place == Place::Top {
             return Err(InputError::NotAtTop { kind });
@@ -139,12 +139,20 @@ pub fn parse(
     }
     let todo = ["待辦", "待办"]
         .iter()
-        .find_map(|word| line.strip_prefix(word));
+        .find_map(|word| after_word(line, word));
     if todo.is_none() && name::mentions(line).next().is_none() {
         return filled(line).map(Parsed::Note);
     }
     let rest = todo.map_or(line, after_prefix);
     task(rest, today, me, members).map(Parsed::Task)
+}
+
+/// What follows `word`, if it stands alone and is not the start of a longer
+/// word, as in an ordinary title.
+fn after_word<'a>(line: &'a str, word: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(word)?;
+    let ends = |c: char| c.is_whitespace() || c == ':' || c == '：';
+    rest.chars().next().is_none_or(ends).then_some(rest)
 }
 
 fn after_prefix(rest: &str) -> &str {

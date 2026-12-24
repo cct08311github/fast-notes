@@ -1,13 +1,13 @@
 //! What the queries need from one note, read once when it changes, so that no
 //! query ever parses text.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use fastnotes_core::date::{Date, Month};
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{
     Anchor, Document, Due, Fields, InlineKind, Limit, Line, LineKind, ListItem, LogKind, LogText,
-    Percent, Repeat, State, Value,
+    Percent, Repeat, State, Value, VisibleText,
 };
 
 /// What a note is. The caller knows this from the object, not from the text.
@@ -60,8 +60,51 @@ pub struct Block {
     pub line: usize,
     /// The name of the line.
     pub anchor: Option<Anchor>,
-    /// The text as shown, without markers and fields.
+    /// The text as shown, without markers and fields. Each person, note link
+    /// and tag is one U+FFFC; a snapshot writes it out by name.
     pub text: String,
+    /// What those characters stand for, in order.
+    pub marks: Vec<Mark>,
+}
+
+/// Something shown by a name that is kept elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    /// Byte position of its character in the shown text.
+    pub at: usize,
+    /// What it stands for.
+    pub target: Target,
+}
+
+/// What a mark stands for.
+#[allow(missing_docs)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Person(Id),
+    Note(Id),
+    Tag(Id),
+}
+
+/// Where something is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Source {
+    /// The note.
+    pub note: Id,
+    /// Line of the note, counted from 0.
+    pub line: usize,
+    /// The name of the line.
+    pub anchor: Option<Anchor>,
+}
+
+impl Block {
+    /// Where it is written, in the note `note`.
+    pub(crate) fn source(&self, note: Id) -> Source {
+        Source {
+            note,
+            line: self.line,
+            anchor: self.anchor,
+        }
+    }
 }
 
 /// A heading, which in a meeting is an agenda item.
@@ -153,6 +196,8 @@ pub struct NoteWork {
     pub headings: Vec<Heading>,
     /// Logs that belong to no task, such as why a goal was changed.
     pub loose_logs: Vec<Log>,
+    /// The notes it links to anywhere, sorted and without repeats.
+    pub links: Vec<Id>,
 }
 
 impl Task {
@@ -203,17 +248,26 @@ impl NoteWork {
             milestones: Vec::new(),
             headings: Vec::new(),
             loose_logs: Vec::new(),
+            links: Vec::new(),
         };
         let visible = document.visible_text();
         // The open list items above, outermost first, with their task if any.
         let mut open: Vec<(u8, Option<usize>)> = Vec::new();
         let lines = document.lines().iter().zip(visible.text.split('\n'));
+        let mut offset = 0;
         for (number, (line, shown)) in lines.enumerate() {
+            let links = line.inlines.iter().filter_map(|i| match i.kind {
+                InlineKind::Note { id, .. } => Some(id),
+                _ => None,
+            });
+            note.links.extend(links);
             let at = Block {
+                marks: marks(line, &visible, offset, shown),
                 line: number,
                 anchor: line.fields().anchor,
                 text: shown.to_string(),
             };
+            offset += shown.len() + 1;
             match line.kind {
                 LineKind::ListItem(item) => note.item(&mut open, item, line, at),
                 LineKind::Heading(level) => {
@@ -224,6 +278,8 @@ impl NoteWork {
                 _ => open.clear(),
             }
         }
+        note.links.sort_unstable();
+        note.links.dedup();
         note.mark_shared_anchors(document);
         note
     }
@@ -295,6 +351,33 @@ impl NoteWork {
             log.shared_anchor = log.at.anchor.is_some_and(|a| twice.contains(&a));
         }
     }
+}
+
+/// The marks of a line whose shown text starts at `offset`. A character typed
+/// by the user looks the same, but does not come from a mark in the source.
+fn marks(line: &Line, visible: &VisibleText, offset: usize, shown: &str) -> Vec<Mark> {
+    let targets: HashMap<usize, Target> = line
+        .inlines
+        .iter()
+        .filter_map(|inline| {
+            let target = match inline.kind {
+                InlineKind::Person(id) => Target::Person(id),
+                InlineKind::Note { id, .. } => Target::Note(id),
+                InlineKind::Tag(id) => Target::Tag(id),
+                _ => return None,
+            };
+            Some((line.start + inline.range.start as usize, target))
+        })
+        .collect();
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let found = shown.match_indices('\u{fffc}').filter_map(|(at, object)| {
+        let range = offset + at..offset + at + object.len();
+        let target = *targets.get(&visible.source_range(range)?.start)?;
+        Some(Mark { at, target })
+    });
+    found.collect()
 }
 
 fn first_link(line: &Line) -> Option<Id> {

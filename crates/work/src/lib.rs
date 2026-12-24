@@ -31,5 +31,7 @@ pub mod report;
 mod snapshot;
 
 pub use derive::{last_day, LogState, TaskState, Waiting};
-pub use note::{Block, Entry, Heading, Light, Log, Milestone, NoteKind, NoteWork, Task};
+pub use note::{
+    Block, Entry, Heading, Light, Log, Mark, Milestone, NoteKind, NoteWork, Source, Target, Task,
+};
 pub use snapshot::{PersonalSnapshot, TeamSnapshot};

@@ -420,3 +420,15 @@ fn random_input_never_panics_and_what_it_gives_can_be_written() {
         assert_eq!(read_back(&line, ME), entry, "{text:?}");
     }
 }
+
+#[test]
+fn a_prefix_needs_a_blank_a_colon_or_the_end() {
+    let decision = |text: &str| Ok(Parsed::Decision(text.to_string()));
+    let note = |text: &str| Ok(Parsed::Note(text.to_string()));
+    let risk = |text: &str| Ok(Parsed::Risk(text.to_string()));
+    assert_eq!(top("風險評估報告"), task("風險評估報告", ME, None));
+    assert_eq!(meeting("決議事項整理"), note("決議事項整理"));
+    assert_eq!(meeting("待辦清單"), note("待辦清單"));
+    assert_eq!(meeting("风险\u{3000}延誤"), risk("延誤"));
+    assert_eq!(meeting("决议:通過"), decision("通過"));
+}

@@ -146,8 +146,11 @@ fn the_fixture_week_gives_the_expected_report() {
         let found = expected.entry(section(entry["section"].as_u64().unwrap()));
         found.or_default().push((text(entry, "topic"), items));
     }
+    expected.values_mut().for_each(|found| found.sort());
     assert_eq!(json["expected"].as_array().unwrap().len(), 21);
-    assert_eq!(shape(&report), expected);
+    let mut actual = shape(&report);
+    actual.values_mut().for_each(|found| found.sort());
+    assert_eq!(actual, expected);
 
     let placed = json["user_placement"].as_array().unwrap();
     let matching = placed.iter().filter(|p| {
@@ -156,13 +159,14 @@ fn the_fixture_week_gives_the_expected_report() {
     });
     assert_eq!((matching.count(), placed.len()), (17, 21));
 
-    let percentages: Vec<(u8, u8)> = Section::ALL
+    let mut percentages: Vec<(u8, u8)> = Section::ALL
         .iter()
         .flat_map(|&s| report.entries(s))
         .flat_map(|e| &e.items)
         .filter_map(|i| i.progress)
         .map(|p| (p.from.unwrap().get(), p.to.get()))
         .collect();
+    percentages.sort_unstable();
     assert_eq!(percentages, [(30, 100), (40, 45)]);
 
     let secret = &vault.notes().next().unwrap().tasks[0].at.text;
@@ -296,27 +300,125 @@ fn only(team: &TeamSnapshot) -> Item {
     all.next().unwrap().items[0].clone()
 }
 
+fn reasons_of(body: &str) -> Vec<(ReasonKind, String)> {
+    let item = only(&one(false, &body.replace("{ann}", &person(ANN))));
+    item.reasons.into_iter().map(|r| (r.kind, r.text)).collect()
+}
+
 #[test]
-fn reasons_are_the_assignees_wait_help_and_due_logs() {
-    let body = format!(
-        "- [ ] t @{ann} due:2027-01\n  - [!log] w k:wait to:\"z\" ^a1\n  \
-         - [!log] r k:reply ^a2\n  - [!log] n k:note ^a3\n  - [!log] h k:help ^a4\n  \
-         - [!log] d k:due from:tbd ^a5\n  - [!log] other k:help ^b1\n  \
-         - [!log] unsigned k:help\n  - [!log] later k:help on:2026-12-25 ^a6",
-        ann = person(ANN)
-    );
-    let item = only(&one(false, &body));
-    let reasons: Vec<(ReasonKind, &str)> = item
-        .reasons
-        .iter()
-        .map(|r| (r.kind, r.text.as_str()))
-        .collect();
-    let expected = [
-        (ReasonKind::Wait, "w"),
-        (ReasonKind::Help, "h"),
-        (ReasonKind::Due, "d"),
-    ];
-    assert_eq!(reasons, expected);
+fn reasons_are_what_the_task_still_waits_for_and_moves_of_this_period() {
+    let body = "- [ ] t @{ann} due:2027-01\n  - [!log] w k:wait to:\"z\" ^a1\n  \
+                - [!log] r k:reply ^a2\n  - [!log] h k:help ^a4\n  \
+                - [!log] in k:due on:2026-12-22 from:tbd ^a5\n  \
+                - [!log] old k:due on:2026-12-01 from:tbd ^a6\n  \
+                - [!log] undated k:due from:tbd ^a7\n  - [!log] other k:help ^b1";
+    // Bob's call for help decides the state, and Ann did not write it.
+    assert_eq!(reasons_of(body), [(ReasonKind::Due, "in".to_string())]);
+    let body = "- [ ] t @{ann}\n  - [!log] w k:wait to:\"z\" ^a1\n  - [!log] h k:help ^a2";
+    assert_eq!(reasons_of(body), [(ReasonKind::Help, "h".to_string())]);
+    let body = "- [ ] t @{ann}\n  - [!log] h k:help ^a1\n  - [!log] go k:resume ^a2";
+    assert_eq!(reasons_of(body), []);
+}
+
+#[test]
+fn an_entry_moved_onto_another_of_the_topic_follows_it() {
+    let body =
+        "- [ ] open due:tbd ^t1\n- [x] done done:2026-12-22 ^t2\n- [ ] late due:2026-01-01 ^t3";
+    let mut saved = Changes::of(&report(&one(false, body)));
+    assert_eq!(saved.0.len(), 2);
+    saved.0[0].moved = Some(Section::Done);
+    saved.0[0].text = Some("moved".to_string());
+    saved.0[1].text = Some("there".to_string());
+    let arranged = apply(&report(&one(false, body)), &saved);
+    assert!(arranged.entries(Section::Attention).is_empty());
+    let entries = arranged.entries(Section::Done);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(texts(&entries[0].entry), ["done", "open", "late"]);
+    assert_eq!(entries[0].text.as_deref(), Some("there；moved"));
+    assert!(entries[0].uncovered.is_empty());
+    assert_eq!(entries[0].computed, Section::Done);
+    assert_eq!(entries[0].since, Since::Unchanged);
+    assert_eq!(arranged.changes(), saved);
+
+    saved.0[1].text = None;
+    let arranged = apply(&report(&one(false, body)), &saved);
+    let entry = &arranged.entries(Section::Done)[0];
+    assert_eq!(entry.text.as_deref(), Some("moved"));
+    let uncovered: Vec<_> = entry.uncovered.iter().map(|s| s.anchor).collect();
+    assert_eq!(uncovered, [Some(anchor("t2"))]);
+}
+
+#[test]
+fn a_topic_missing_for_a_period_is_remembered() {
+    let body = "- [ ] a ^t1";
+    let mut saved = Changes::of(&report(&one(false, body)));
+    saved.0[0].text = Some("mine".to_string());
+    let gap = apply(&report(&one(false, "")), &saved).changes();
+    assert_eq!(gap, saved);
+    let back = apply(&report(&one(false, body)), &gap);
+    let entry = &back.entries(Section::Progress)[0];
+    assert_eq!(entry.text.as_deref(), Some("mine"));
+    assert_eq!(entry.since, Since::Unchanged);
+}
+
+/// One project for each title, numbered in the order given.
+fn projects(list: &[(&str, &str)]) -> TeamSnapshot {
+    let mut team = TeamSnapshot::new(BOSS);
+    for (index, (name, body)) in list.iter().enumerate() {
+        team.replace(
+            project(number(index + 1), name, false, body),
+            HashMap::new(),
+        );
+    }
+    team
+}
+
+fn titles(entries: &[&fastnotes_work::report::Placed]) -> Vec<String> {
+    let name = |p: &&fastnotes_work::report::Placed| {
+        let own = texts(&p.entry)[0];
+        p.entry.topic.as_ref().map_or(own, |t| &t.title).to_string()
+    };
+    entries.iter().map(name).collect()
+}
+
+#[test]
+fn attention_is_ordered_by_deadline_and_the_rest_by_title() {
+    let team = projects(&[
+        ("d", "- [ ] x due:tbd"),
+        ("c", "- [ ] x due:2026-11\n- [ ] y due:tbd"),
+        ("b", "- [ ] x due:2026-12-01"),
+        ("z", "- [ ] x"),
+        ("a", "- [ ] x"),
+    ]);
+    let arranged = apply(&report(&team), &Changes::default());
+    let found = titles(&arranged.entries(Section::Attention));
+    assert_eq!(found, ["c", "b", "d"]);
+    assert_eq!(titles(&arranged.entries(Section::Progress)), ["a", "z"]);
+}
+
+#[test]
+fn the_order_seen_before_is_kept_and_new_topics_follow() {
+    let before = projects(&[("m", "- [ ] x"), ("z", "- [ ] x")]);
+    let saved = Changes::of(&report(&before));
+    // Renaming does not reorder; a new topic comes last whatever its title.
+    let after = projects(&[("y", "- [ ] x"), ("b", "- [ ] x"), ("a", "- [ ] x")]);
+    let arranged = apply(&report(&after), &saved);
+    let found = titles(&arranged.entries(Section::Progress));
+    assert_eq!(found, ["y", "b", "a"]);
+}
+
+#[test]
+fn persons_and_notes_are_written_by_name() {
+    let (ann, other) = (person(ANN), person(number(77)));
+    let body = format!("- [ ] ask @{ann} \u{fffc} [[n:{TOPIC}]] @{other} end");
+    let mut team = one(false, &body);
+    let document = Document::parse(String::new()).unwrap();
+    let kind = NoteKind::Person {
+        name: "安".to_string(),
+        left: false,
+    };
+    team.replace(NoteWork::read(ANN, kind, "", &document), HashMap::new());
+    assert_eq!(only(&team).text, "ask 安 \u{fffc} P （不明） end");
 }
 
 #[test]

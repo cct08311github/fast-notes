@@ -8,7 +8,10 @@ use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Anchor, Percent};
 
 use crate::derive::{self, LogState, TaskState};
-use crate::note::{Log, NoteWork, Task};
+use crate::note::{Block, Log, NoteKind, NoteWork, Target, Task};
+
+/// Written for a person, note or tag that the snapshot does not hold.
+const UNKNOWN: &str = "（不明）";
 
 #[derive(Clone, Debug, Default)]
 struct Notes(BTreeMap<Id, NoteWork>);
@@ -16,6 +19,44 @@ struct Notes(BTreeMap<Id, NoteWork>);
 impl Notes {
     fn task(&self, note: Id, task: usize) -> Option<&Task> {
         self.0.get(&note)?.tasks.get(task)
+    }
+
+    /// The project a task belongs to: the one it names, the note it is in, or
+    /// the one its heading links to.
+    fn topic_of<'a>(&'a self, note: &'a NoteWork, task: &Task) -> Option<&'a NoteWork> {
+        let project = |found: &&NoteWork| matches!(found.kind, NoteKind::Project { .. });
+        let named = task.project.and_then(|id| self.0.get(&id)).filter(project);
+        let heading = || note.headings.get(task.heading?)?.link;
+        named
+            .or_else(|| Some(note).filter(project))
+            .or_else(|| self.0.get(&heading()?).filter(project))
+    }
+
+    fn name_of(&self, target: Target) -> &str {
+        let found = match target {
+            Target::Person(id) => self.0.get(&id).and_then(|note| match &note.kind {
+                NoteKind::Person { name, .. } => Some(name),
+                _ => None,
+            }),
+            Target::Note(id) => self.0.get(&id).map(|note| match &note.kind {
+                NoteKind::Person { name, .. } => name,
+                _ => &note.title,
+            }),
+            Target::Tag(_) => None,
+        };
+        found.map_or(UNKNOWN, String::as_str)
+    }
+
+    fn named(&self, block: &Block) -> String {
+        let mut out = String::with_capacity(block.text.len());
+        let mut done = 0;
+        for mark in &block.marks {
+            out.push_str(block.text.get(done..mark.at).unwrap_or_default());
+            out.push_str(self.name_of(mark.target));
+            done = mark.at + '\u{fffc}'.len_utf8();
+        }
+        out.push_str(block.text.get(done..).unwrap_or_default());
+        out
     }
 }
 
@@ -30,6 +71,22 @@ macro_rules! notes {
         /// All notes, in the order of their ids.
         pub fn notes(&self) -> impl Iterator<Item = &NoteWork> {
             self.notes.0.values()
+        }
+
+        /// The text of a block of one of these notes, with persons and notes
+        /// written by name or title.
+        pub fn named(&self, block: &Block) -> String {
+            self.notes.named(block)
+        }
+
+        /// The project a task of `note` belongs to.
+        #[allow(dead_code)] // the personal queries will need it
+        pub(crate) fn topic_of<'a>(
+            &'a self,
+            note: &'a NoteWork,
+            task: &Task,
+        ) -> Option<&'a NoteWork> {
+            self.notes.topic_of(note, task)
         }
     };
 }
@@ -74,6 +131,11 @@ impl TeamSnapshot {
         let found = self.notes.task(note, task)?;
         let author = |log: &Log| self.author(note, log);
         Some(derive::state(found, today, Some(self.manager), &author))
+    }
+
+    /// Who the manager is.
+    pub fn manager(&self) -> Id {
+        self.manager
     }
 
     /// The progress a task had when the day `start` began.
