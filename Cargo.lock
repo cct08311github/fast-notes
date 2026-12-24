@@ -77,6 +77,8 @@ dependencies = [
  "fast-look",
  "fast-ui",
  "fastnotes-core",
+ "fastnotes-edit",
+ "unicode-segmentation",
  "windows",
  "windows-numerics",
 ]

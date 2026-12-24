@@ -10,17 +10,43 @@ use windows::core::{w, Result};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use super::clipboard::{self, Fault};
 use super::current_theme;
-use super::view::View;
+use super::view::{Held, View};
+use crate::paragraph::Names;
 use crate::sample;
 
 const TIMER: usize = 1;
+const BLINK: usize = 2;
+const DRAG: usize = 3;
+
+/// What a key asks of the clipboard.
+#[derive(Clone, Copy)]
+enum Clip {
+    Copy,
+    Cut,
+    Paste,
+}
+
+fn down(key: u16) -> bool {
+    // SAFETY: no pointers.
+    unsafe { GetKeyState(i32::from(key)) < 0 }
+}
+
+fn held() -> Held {
+    Held {
+        ctrl: down(VK_CONTROL.0) && !down(VK_MENU.0),
+        shift: down(VK_SHIFT.0),
+    }
+}
 
 struct App {
     hwnd: HWND,
@@ -31,6 +57,8 @@ struct App {
     /// A theme asked for on the command line stays.
     fixed: Option<Theme>,
     scale: f32,
+    /// The first half of a character outside the basic plane.
+    high: Option<u16>,
 }
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
@@ -103,10 +131,59 @@ impl App {
     }
 
     fn mouse(&mut self, event: Event) {
-        if self.view.mouse(&event) {
+        if self.view.mouse(&event, down(VK_SHIFT.0)) {
             self.repaint();
         }
+        // SAFETY: a window of this thread.
+        unsafe {
+            if self.view.dragging() {
+                SetTimer(Some(self.hwnd), DRAG, 50, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), DRAG);
+            }
+        }
+        if matches!(event, Event::Down(..) | Event::DoubleClick(..)) {
+            self.blink();
+        }
         self.wake();
+    }
+
+    /// Lights the caret and starts its blinking anew, as the system has it.
+    fn blink(&mut self) {
+        self.view.lit = true;
+        // SAFETY: a window of this thread.
+        unsafe {
+            let ms = GetCaretBlinkTime();
+            if self.view.focused && ms > 0 && ms < u32::MAX {
+                SetTimer(Some(self.hwnd), BLINK, ms, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), BLINK);
+            }
+        }
+    }
+
+    /// After a key: paint, blink and messages.
+    fn typed(&mut self) {
+        self.blink();
+        self.repaint();
+        self.wake();
+    }
+
+    /// One UTF-16 unit of typed text.
+    fn character(&mut self, unit: u16) {
+        if (0xd800..0xdc00).contains(&unit) {
+            self.high = Some(unit);
+            return;
+        }
+        let units: Vec<u16> = self.high.take().into_iter().chain([unit]).collect();
+        let Ok(text) = String::from_utf16(&units) else {
+            return;
+        };
+        // The other control characters come with keys that are handled as keys.
+        if text.chars().all(|c| !c.is_control() || c == '\t') {
+            self.view.insert(&text);
+            self.typed();
+        }
     }
 
     /// Sets the timer for the next change of the message.
@@ -137,6 +214,43 @@ impl App {
                 let _ = unsafe { ValidateRect(Some(self.hwnd), None) };
             }
             WM_SIZE => self.resize(),
+            WM_KEYDOWN => {
+                if !self.view.key(wparam.0 as u16, held()) {
+                    return None;
+                }
+                self.typed();
+            }
+            WM_CHAR => self.character(wparam.0 as u16),
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                self.view.focused = msg == WM_SETFOCUS;
+                self.blink();
+                self.repaint();
+            }
+            WM_CAPTURECHANGED => {
+                self.view.release();
+                self.repaint();
+            }
+            WM_SETCURSOR if (lparam.0 & 0xffff) as u32 == HTCLIENT => {
+                let mut at = POINT::default();
+                // SAFETY: `at` outlives the calls.
+                unsafe {
+                    let _ = GetCursorPos(&mut at);
+                    let _ = ScreenToClient(self.hwnd, &mut at);
+                    let (x, y) = (at.x as f32 / self.scale, at.y as f32 / self.scale);
+                    let shape = if self.view.bar.rect.contains(x, y) {
+                        IDC_ARROW
+                    } else {
+                        IDC_IBEAM
+                    };
+                    SetCursor(LoadCursorW(None, shape).ok());
+                }
+                return Some(LRESULT(1));
+            }
+            WM_LBUTTONDBLCLK => {
+                // SAFETY: a window of this thread.
+                unsafe { SetCapture(self.hwnd) };
+                self.mouse(Event::DoubleClick(x, y));
+            }
             WM_LBUTTONDOWN => {
                 // SAFETY: a window of this thread.
                 unsafe { SetCapture(self.hwnd) };
@@ -164,16 +278,76 @@ impl App {
                 }
                 self.repaint();
             }
-            WM_TIMER => {
-                self.view.toast.tick(Instant::now());
-                self.repaint();
-                self.wake();
-            }
+            WM_TIMER => match wparam.0 {
+                BLINK => {
+                    self.view.lit = !self.view.lit;
+                    self.repaint();
+                }
+                DRAG => {
+                    if self.view.drag_tick() {
+                        self.repaint();
+                    }
+                }
+                _ => {
+                    self.view.toast.tick(Instant::now());
+                    self.repaint();
+                    self.wake();
+                }
+            },
             WM_ERASEBKGND => return Some(LRESULT(1)),
             _ => return None,
         }
         Some(LRESULT(0))
     }
+}
+
+/// Runs `f` on the state, unless it is busy or gone.
+fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|app| Some(f(app.try_borrow_mut().ok()?.as_mut()?)))
+}
+
+/// Looks at or changes the view of this thread's window; for tests.
+pub fn with_view<R>(f: impl FnOnce(&mut View) -> R) -> Option<R> {
+    with(|app| f(&mut app.view))
+}
+
+/// The clipboard keys. The state is not borrowed while the clipboard is open.
+fn clip(hwnd: HWND, asked: Clip) {
+    let said = |fault| match fault {
+        Fault::Busy => "剪貼簿被其他程式占用",
+        Fault::TooLong => "剪貼簿的文字超過一篇筆記的上限",
+    };
+    let message = match asked {
+        Clip::Copy | Clip::Cut => {
+            let text = with(|app| app.view.editor.selected_text().to_string());
+            let Some(text) = text.filter(|t| !t.is_empty()) else {
+                return;
+            };
+            match clipboard::write(hwnd, &text) {
+                Ok(()) => {
+                    if matches!(asked, Clip::Cut) {
+                        with(|app| app.view.remove_selection());
+                    }
+                    None
+                }
+                Err(fault) => Some(said(fault)),
+            }
+        }
+        Clip::Paste => match clipboard::read(hwnd, View::paste_limit()) {
+            Ok(Some(text)) => {
+                with(|app| app.view.paste(&text));
+                None
+            }
+            Ok(None) => None,
+            Err(fault) => Some(said(fault)),
+        },
+    };
+    with(|app| {
+        if let Some(message) = message {
+            app.view.tell(message);
+        }
+        app.typed();
+    });
 }
 
 /// The window procedure. A message sent while another is handled finds the state
@@ -210,35 +384,37 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         return LRESULT(0);
     }
-    let handled = APP.with(|app| {
-        let mut app = app.try_borrow_mut().ok()?;
-        app.as_mut()?.message(msg, wparam, lparam)
-    });
+    if msg == WM_KEYDOWN && held().ctrl {
+        let asked = match wparam.0 {
+            0x43 => Some(Clip::Copy),
+            0x58 => Some(Clip::Cut),
+            0x56 => Some(Clip::Paste),
+            _ => None,
+        };
+        if let Some(asked) = asked {
+            clip(hwnd, asked);
+            return LRESULT(0);
+        }
+    }
+    let handled = with(|app| app.message(msg, wparam, lparam)).flatten();
     // SAFETY: the parameters are those this procedure was given.
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
 
-/// Opens the window with the sample and runs until it is closed.
-pub fn open(fixed: Option<Theme>, caret: Option<usize>) -> Result<()> {
-    let mut view = View::new(
-        sample::text(),
-        sample::names(),
-        fixed.unwrap_or_else(current_theme),
-    )
-    .map_err(|e| windows::core::Error::new(E_FAIL, e))?;
-    if let Some(line) = caret {
-        view.set_caret(line);
-    }
+/// Makes the window, not yet shown, with a text in it.
+pub fn create(text: String, names: Names, fixed: Option<Theme>) -> Result<HWND> {
+    let view = View::new(text, names, fixed.unwrap_or_else(current_theme))
+        .map_err(|e| windows::core::Error::new(E_FAIL, e))?;
     // SAFETY: plain calls; the class and title are static strings, and the window
     // procedure has the right signature.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(procedure),
             hInstance: instance,
             lpszClassName: w!("FastNotesTrial"),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };
         RegisterClassW(&class);
@@ -258,7 +434,18 @@ pub fn open(fixed: Option<Theme>, caret: Option<usize>) -> Result<()> {
         )?;
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
         let d2d = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let mut width = 1u32;
+        let _ = SystemParametersInfoW(
+            SPI_GETCARETWIDTH,
+            0,
+            Some((&mut width as *mut u32).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
         APP.with(|app| {
+            let mut view = view;
+            view.caret_width = width as f32;
+            // Until the window has the focus there is no caret to show.
+            view.focused = false;
             *app.borrow_mut() = Some(App {
                 hwnd,
                 view,
@@ -266,6 +453,7 @@ pub fn open(fixed: Option<Theme>, caret: Option<usize>) -> Result<()> {
                 target: None,
                 fixed,
                 scale,
+                high: None,
             });
         });
         let size = |v: f32| (v * scale) as i32;
@@ -278,12 +466,23 @@ pub fn open(fixed: Option<Theme>, caret: Option<usize>) -> Result<()> {
             size(640.0),
             SWP_NOMOVE | SWP_NOZORDER,
         )?;
+        with(|app| app.resize());
+        Ok(hwnd)
+    }
+}
+
+/// Opens the window with the sample and runs until it is closed.
+pub fn open(fixed: Option<Theme>, caret: Option<usize>) -> Result<()> {
+    let hwnd = create(sample::text(), sample::names(), fixed)?;
+    with_view(|view| {
+        if let Some(line) = caret {
+            view.set_caret(line);
+        }
+    });
+    // SAFETY: a window of this thread, and `msg` outlives the calls.
+    unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
-        APP.with(|app| {
-            if let Some(app) = app.borrow_mut().as_mut() {
-                app.resize();
-            }
-        });
+        let _ = SetFocus(Some(hwnd));
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);

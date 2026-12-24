@@ -1,9 +1,10 @@
 //! The thin layer over Windows: the only place with `unsafe`.
 
+pub mod clipboard;
 pub mod layout;
 mod png;
 pub mod view;
-mod window;
+pub mod window;
 
 use fast_ui::d2d::system_theme;
 use fast_ui::theme::{SystemColors, Theme, DARK, LIGHT};
@@ -37,10 +38,12 @@ pub fn current_theme() -> Theme {
 
 /// Opens the window, or with `--png FILE` draws the sample to a file.
 ///
-/// Also `--theme light|dark|contrast`, `--scale S` and `--caret LINE` (from 1).
+/// Also `--theme light|dark|contrast`, `--scale S` `--caret LINE` (from 1) and
+/// `--select FIRST-LAST` (lines).
 pub fn run(args: Vec<String>) -> Result<(), String> {
     let mut args = args.into_iter();
     let (mut file, mut theme, mut scale, mut caret) = (None, None, 1.0f32, None);
+    let mut select = None;
     while let Some(name) = args.next() {
         let value = args.next().ok_or_else(|| format!("{name} needs a value"))?;
         let bad = || format!("bad value for {name}: {value}");
@@ -66,11 +69,16 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                 let line: usize = value.parse().map_err(|_| bad())?;
                 caret = Some(line.checked_sub(1).ok_or_else(bad)?);
             }
+            "--select" => {
+                let (from, to) = value.split_once('-').ok_or_else(bad)?;
+                let line = |v: &str| v.parse::<usize>().ok()?.checked_sub(1);
+                select = Some((line(from).ok_or_else(bad)?, line(to).ok_or_else(bad)?));
+            }
             _ => return Err(format!("unknown argument: {name}")),
         }
     }
     match file {
-        Some(file) => png::draw(&file, theme.unwrap_or(LIGHT), scale, caret),
+        Some(file) => png::draw(&file, theme.unwrap_or(LIGHT), scale, caret, select),
         None => window::open(theme, caret).map_err(|e| e.to_string()),
     }
 }

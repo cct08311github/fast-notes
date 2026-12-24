@@ -48,6 +48,8 @@ jobs:
           $pictures = @{
             "light" = "--theme light"; "dark" = "--theme dark"; "contrast" = "--theme contrast"
             "scale150" = "--theme light --scale 1.5"; "caret" = "--theme light --caret 7"
+            "selection" = "--theme light --select 3-9"
+            "selection-contrast" = "--theme contrast --select 3-9"
           }
           foreach ($name in $pictures.Keys) {
             $list = "--png out/$name.png " + $pictures[$name]

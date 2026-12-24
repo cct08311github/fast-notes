@@ -23,11 +23,18 @@ pub fn draw(
     theme: Theme,
     scale: f32,
     caret: Option<usize>,
+    select: Option<(usize, usize)>,
 ) -> std::result::Result<(), String> {
     let mut view = View::new(sample::text(), sample::names(), theme)?;
     if let Some(line) = caret {
         view.set_caret(line);
     }
+    // Without a size there is nothing to lay out.
+    view.resize(WIDTH, 100_000.0);
+    if let Some((from, to)) = select {
+        view.select_lines((from, 3), (to, 14));
+    }
+    view.focused = caret.is_some() || select.is_some();
     write(&mut view, file, scale).map_err(|e| e.to_string())
 }
 

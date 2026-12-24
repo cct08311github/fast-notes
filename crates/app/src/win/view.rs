@@ -5,11 +5,11 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use fast_ui::d2d::Renderer;
-use fast_ui::input::Event;
 use fast_ui::paint::{Painter, Rect};
-use fast_ui::theme::Theme;
+use fast_ui::theme::{Theme, DARK, LIGHT};
 use fast_ui::widgets::{Axis, Scrollbar, Toast};
-use fastnotes_core::syntax::{Document, LineKind, SyntaxError};
+use fastnotes_core::syntax::{Line, LineKind, SyntaxError};
+use fastnotes_edit::{Change, Editor};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::*;
@@ -18,6 +18,10 @@ use windows_numerics::Vector2;
 use super::layout::{metrics, LineLayout, Shaper, MARGIN};
 use crate::flow::{estimate, Flow};
 use crate::paragraph::{paragraph, ChipKind, Kind, Names, Sign};
+use crate::text::moved;
+
+mod edit;
+pub use edit::Held;
 
 /// Whether a chip is a field of a task, drawn more quietly than the text.
 fn quiet(kind: ChipKind) -> bool {
@@ -60,7 +64,8 @@ fn block(kind: Option<LineKind>) -> u8 {
 
 /// A note and how it is looked at. Positions are DIPs.
 pub struct View {
-    document: Document,
+    /// The only owner of the text, caret, selection and undo.
+    pub editor: Editor,
     names: Names,
     shaper: Shaper,
     /// Draws the widgets.
@@ -72,7 +77,21 @@ pub struct View {
     cache: HashMap<usize, Rc<LineLayout>>,
     size: (f32, f32),
     /// The line with the caret, whose marks are shown.
-    pub caret: Option<usize>,
+    marks: Option<usize>,
+    /// The caret is at the end of the upper row of a wrap.
+    upstream: bool,
+    /// The x that up and down keep.
+    wanted: Option<f32>,
+    /// A drag in progress: where the pointer last was.
+    drag: Option<(f32, f32)>,
+    /// When and where the last double click was, for the third click.
+    double: Option<(Instant, f32, f32)>,
+    /// Whether the window has the caret to show.
+    pub focused: bool,
+    /// The phase of the blinking.
+    pub lit: bool,
+    /// Width of the caret.
+    pub caret_width: f32,
     /// The scrollbar; its offset is the scroll position.
     pub bar: Scrollbar,
     /// Messages.
@@ -82,9 +101,9 @@ pub struct View {
 impl View {
     /// A view of a text; give it a size with [`View::resize`].
     pub fn new(text: String, names: Names, theme: Theme) -> std::result::Result<View, String> {
-        let document = Document::parse(text).map_err(|e: SyntaxError| e.to_string())?;
+        let editor = Editor::new(text).map_err(|e: SyntaxError| e.to_string())?;
         Ok(View {
-            document,
+            editor,
             names,
             shaper: Shaper::new().map_err(|e| e.to_string())?,
             renderer: Renderer::new().map_err(|e| e.to_string())?,
@@ -92,7 +111,14 @@ impl View {
             flow: Flow::default(),
             cache: HashMap::new(),
             size: (0.0, 0.0),
-            caret: None,
+            marks: None,
+            upstream: false,
+            wanted: None,
+            drag: None,
+            double: None,
+            focused: true,
+            lit: true,
+            caret_width: 1.0,
             bar: Scrollbar::new(Axis::Vertical),
             toast: Toast::default(),
         })
@@ -100,7 +126,7 @@ impl View {
 
     /// Number of lines.
     pub fn lines(&self) -> usize {
-        self.document.lines().len()
+        self.editor.document().lines().len()
     }
 
     /// Height of the whole page as far as it is known.
@@ -116,13 +142,8 @@ impl View {
         self.bar.rect = Rect::new(width - Scrollbar::WIDTH, 0.0, Scrollbar::WIDTH, height);
         if again {
             let anchor = self.flow.anchor(self.bar.offset());
-            let text = self.document.text();
-            let guess = |line: &fastnotes_core::syntax::Line| {
-                let source = text.get(line.range()).unwrap_or_default();
-                let (size, row) = metrics(&Kind::Text);
-                estimate(source, size, row, width - 2.0 * MARGIN) + 3.0
-            };
-            self.flow = Flow::new(self.document.lines().iter().map(guess).collect());
+            let lines = self.editor.document().lines();
+            self.flow = Flow::new(lines.iter().map(|line| self.guess(line)).collect());
             self.cache.clear();
             self.range(self.flow.scroll_of(anchor));
         } else {
@@ -130,6 +151,49 @@ impl View {
         }
         self.toast
             .place(Rect::new(0.0, 0.0, width, height), &self.renderer);
+    }
+
+    /// The height of a line before it is laid out.
+    fn guess(&self, line: &Line) -> f32 {
+        let text = self.editor.text();
+        let source = text.get(line.range()).unwrap_or_default();
+        let (size, row) = metrics(&Kind::Text);
+        estimate(source, size, row, self.size.0 - 2.0 * MARGIN) + 6.0
+    }
+
+    /// Follows a change of the editor: only the changed lines are laid out again,
+    /// and the line at the top stays where it is.
+    fn changed(&mut self, change: Change) {
+        if change.removed == 0 && change.added == 0 {
+            return;
+        }
+        let mut anchor = self.flow.anchor(self.bar.offset());
+        let new = self.editor.document().lines();
+        let heights = new
+            .get(change.first..change.first + change.added)
+            .unwrap_or_default();
+        let heights = heights.iter().map(|line| self.guess(line)).collect();
+        self.flow.splice(change.first, change.removed, heights);
+        self.cache = std::mem::take(&mut self.cache)
+            .into_iter()
+            .filter_map(|(number, line)| Some((moved(number, change)?, line)))
+            .collect();
+        // The room above the next line depends on the block of the one before.
+        self.cache.remove(&(change.first + change.added));
+        self.marks = self.marks.and_then(|line| moved(line, change));
+        anchor.line = moved(anchor.line, change).unwrap_or_else(|| {
+            let last = change.first + change.added.saturating_sub(1);
+            anchor.line.min(last)
+        });
+        self.measure(anchor.line);
+        self.range(self.flow.scroll_of(anchor));
+    }
+
+    /// Lays out a line to learn its height.
+    fn measure(&mut self, number: usize) {
+        if let Ok(line) = self.line(number) {
+            self.flow.set(number, line.height);
+        }
     }
 
     fn range(&mut self, offset: f64) {
@@ -143,11 +207,7 @@ impl View {
         if let Some(line) = self.cache.get(&number) {
             return Ok(line.clone());
         }
-        let caret = self.caret == Some(number);
-        let shown = paragraph(&self.document, number, caret, &self.names);
-        let kind = |n: usize| self.document.lines().get(n).map(|line| line.kind);
-        let apart = number > 0 && block(kind(number - 1)) != block(kind(number));
-        let line = Rc::new(self.shaper.line(shown, self.size.0, apart)?);
+        let line = Rc::new(self.shape(number, self.marks == Some(number))?);
         if self.cache.len() >= CACHE {
             self.cache.clear();
         }
@@ -155,9 +215,18 @@ impl View {
         Ok(line)
     }
 
+    /// A layout of a line as it is now, with or without its marks.
+    pub fn shape(&self, number: usize, marks: bool) -> Result<LineLayout> {
+        let document = self.editor.document();
+        let shown = paragraph(document, number, marks, &self.names);
+        let kind = |n: usize| document.lines().get(n).map(|line| line.kind);
+        let apart = number > 0 && block(kind(number - 1)) != block(kind(number));
+        self.shaper.line(shown, self.size.0, apart)
+    }
+
     /// The lines in view with their tops, from the top of the view. Laying them
     /// out corrects their heights and keeps what is at the top in place.
-    pub fn visible(&mut self) -> Result<Vec<(f32, Rc<LineLayout>)>> {
+    pub fn visible(&mut self) -> Result<Vec<(usize, f32, Rc<LineLayout>)>> {
         let anchor = self.flow.anchor(self.bar.offset());
         let mut number = anchor.line;
         let mut y = -anchor.into;
@@ -175,7 +244,7 @@ impl View {
         while number < self.lines() && y < self.size.1 {
             let line = self.line(number)?;
             self.flow.set(number, line.height);
-            seen.push((y, line.clone()));
+            seen.push((number, y, line.clone()));
             y += line.height;
             number += 1;
         }
@@ -185,44 +254,6 @@ impl View {
     /// Scrolls by a distance, towards the end if positive.
     pub fn scroll_by(&mut self, distance: f32) {
         self.bar.scroll_to(self.bar.offset() + f64::from(distance));
-    }
-
-    /// Puts the caret in a line, so that its marks show.
-    pub fn set_caret(&mut self, line: usize) {
-        if self.caret != Some(line) {
-            for number in self.caret.into_iter().chain([line]) {
-                self.cache.remove(&number);
-            }
-            self.caret = Some(line);
-        }
-    }
-
-    /// A mouse event; true if something changed.
-    pub fn mouse(&mut self, event: &Event) -> bool {
-        let now = Instant::now();
-        let mut changed = self.toast.event(event, now);
-        changed |= self.bar.event(event);
-        let Event::Down(x, y) = *event else {
-            return changed;
-        };
-        if self.bar.rect.contains(x, y) {
-            return true;
-        }
-        let number = self.flow.line_at(self.bar.offset() + f64::from(y - PAD));
-        let top = (self.flow.top(number) - self.bar.offset()) as f32 + PAD;
-        if let Ok(line) = self.line(number) {
-            if let Some((ChipKind::Note, range)) = line.chip_at(x - MARGIN, y - top) {
-                let name = line.paragraph.text.get(range).unwrap_or_default();
-                self.toast
-                    .show(&format!("「{name}」：試作版不開啟其他筆記"), None, now);
-                self.toast.place(
-                    Rect::new(0.0, 0.0, self.size.0, self.size.1),
-                    &self.renderer,
-                );
-            }
-        }
-        self.set_caret(number);
-        true
     }
 
     /// Draws the view. `scale` is the pixels in a DIP of the target.
@@ -241,7 +272,11 @@ impl View {
             let ground = brush(theme.bg)?;
             let edge = brush(theme.border)?;
             let faint = brush(theme.line)?;
-            for (top, line) in seen {
+            let chosen = brush(theme.selected)?;
+            let chosen_ink = brush(theme.on_selected)?;
+            // Only high contrast asks for its own text colour on a selection.
+            let recolor = theme != LIGHT && theme != DARK;
+            for (number, top, line) in seen {
                 let p = &line.paragraph;
                 let (_, row) = metrics(&p.kind);
                 let left = MARGIN;
@@ -332,7 +367,12 @@ impl View {
                         }
                 );
                 let base = if muted { &dim } else { &ink };
+                let selected = self.selected_in(number, &line);
+                for a in &selected.0 {
+                    fill(left + a.x, top + a.y, a.w, a.h, &chosen);
+                }
                 for part in &line.parts {
+                    part.reset_colors()?;
                     for run in &p.runs {
                         let chip = p.chips.iter().find(|c| {
                             c.range.start <= run.range.start && run.range.end <= c.range.end
@@ -347,6 +387,9 @@ impl View {
                             _ => continue,
                         };
                         part.set_color(&p.text, &run.range, effect)?;
+                    }
+                    if let Some(range) = selected.1.as_ref().filter(|_| recolor) {
+                        part.set_color(&p.text, range, &chosen_ink)?;
                     }
                     target.DrawTextLayout(
                         Vector2 {
@@ -366,6 +409,15 @@ impl View {
                         target.DrawLine(at(a.x), at(a.x + a.w), base, 1.0 / scale.min(1.0), None);
                     }
                 }
+            }
+        }
+        if let Some(a) = self.caret_area().filter(|_| self.focused && self.lit) {
+            let width = self.caret_width.max(1.0 / scale);
+            let x = ((a.x * scale).round() / scale).min(self.size.0 - width);
+            // SAFETY: as above.
+            unsafe {
+                let ink = target.CreateSolidColorBrush(&color(theme.text), None)?;
+                target.FillRectangle(&rect(x, a.y + 2.0, width, a.h - 4.0), &ink);
             }
         }
         let mut painter = Painter::new(theme, scale, &self.renderer);

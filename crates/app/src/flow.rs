@@ -30,20 +30,35 @@ fn sane(height: f32) -> f64 {
     }
 }
 
+/// The Fenwick tree of the heights.
+fn tree(heights: &[f64]) -> Vec<f64> {
+    let mut tree = vec![0.0; heights.len() + 1];
+    for (i, &h) in heights.iter().enumerate() {
+        let node = i + 1;
+        tree[node] += h;
+        let parent = node + (node & node.wrapping_neg());
+        if parent < tree.len() {
+            tree[parent] += tree[node];
+        }
+    }
+    tree
+}
+
 impl Flow {
     /// From one height for each line.
     pub fn new(heights: Vec<f32>) -> Flow {
         let heights: Vec<f64> = heights.into_iter().map(sane).collect();
-        let mut tree = vec![0.0; heights.len() + 1];
-        for (i, &h) in heights.iter().enumerate() {
-            let node = i + 1;
-            tree[node] += h;
-            let parent = node + (node & node.wrapping_neg());
-            if parent < tree.len() {
-                tree[parent] += tree[node];
-            }
-        }
+        let tree = tree(&heights);
         Flow { heights, tree }
+    }
+
+    /// Replaces `removed` lines from `first` with lines of these heights.
+    pub fn splice(&mut self, first: usize, removed: usize, heights: Vec<f32>) {
+        let first = first.min(self.len());
+        let end = first.saturating_add(removed).min(self.len());
+        self.heights
+            .splice(first..end, heights.into_iter().map(sane));
+        self.tree = tree(&self.heights);
     }
 
     /// Number of lines.

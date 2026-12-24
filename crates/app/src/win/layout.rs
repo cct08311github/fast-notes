@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use windows::core::{Interface, Result, BOOL, PCWSTR};
+use windows::core::{IUnknown, Interface, Result, BOOL, PCWSTR};
 use windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush;
 use windows::Win32::Graphics::DirectWrite::*;
 
@@ -51,6 +51,16 @@ pub struct Part {
 }
 
 impl Part {
+    /// Takes back every colour given with [`Part::set_color`].
+    pub fn reset_colors(&self) -> Result<()> {
+        let all = DWRITE_TEXT_RANGE {
+            startPosition: 0,
+            length: u32::MAX,
+        };
+        // SAFETY: no pointers.
+        unsafe { self.layout.SetDrawingEffect(None::<&IUnknown>, all) }
+    }
+
     /// Colours a range of the paragraph text.
     pub fn set_color(
         &self,
@@ -362,26 +372,32 @@ impl LineLayout {
                 continue;
             }
             let start = to_units(text, from);
-            let mut found = [DWRITE_HIT_TEST_METRICS::default(); 32];
-            let mut count = 0;
-            // SAFETY: the buffer and the count outlive the call.
-            let done = unsafe {
-                part.layout.HitTestTextRange(
-                    start,
-                    to_units(text, to) - start,
-                    part.x,
-                    part.y,
-                    Some(&mut found),
-                    &mut count,
-                )
-            };
-            if done.is_ok() {
-                areas.extend(found.iter().take(count as usize).map(|m| Area {
-                    x: m.left,
-                    y: m.top,
-                    w: m.width,
-                    h: m.height,
-                }));
+            let length = to_units(text, to) - start;
+            let mut found = vec![DWRITE_HIT_TEST_METRICS::default(); 32];
+            // A long selection has more rows than the first buffer: ask again.
+            for _ in 0..2 {
+                let mut count = 0;
+                // SAFETY: the buffer and the count outlive the call.
+                let done = unsafe {
+                    part.layout.HitTestTextRange(
+                        start,
+                        length,
+                        part.x,
+                        part.y,
+                        Some(&mut found),
+                        &mut count,
+                    )
+                };
+                if done.is_ok() {
+                    areas.extend(found.iter().take(count as usize).map(|m| Area {
+                        x: m.left,
+                        y: m.top,
+                        w: m.width,
+                        h: m.height,
+                    }));
+                    break;
+                }
+                found.resize(count as usize, DWRITE_HIT_TEST_METRICS::default());
             }
         }
         areas
@@ -471,15 +487,78 @@ impl LineLayout {
         Some((part.x + x, part.y + m.top + m.height / 2.0))
     }
 
+    /// Where a caret at a shown position is: its left, top and height. At a
+    /// wrap, `upstream` says that it is at the end of the upper row.
+    pub fn caret(&self, at: usize, upstream: bool) -> Area {
+        let holds = |p: &&Part| {
+            let after = if upstream {
+                at > p.range.start
+            } else {
+                at >= p.range.start
+            };
+            after && at <= p.range.end
+        };
+        let part = self
+            .parts
+            .iter()
+            .find(holds)
+            .or_else(|| self.parts.iter().find(|p| at <= p.range.end))
+            .or_else(|| self.parts.last());
+        let mut area = Area {
+            x: self.indent,
+            y: 0.0,
+            w: 0.0,
+            h: metrics(&self.paragraph.kind).1,
+        };
+        let Some(part) = part else { return area };
+        let text = self
+            .paragraph
+            .text
+            .get(part.range.clone())
+            .unwrap_or_default();
+        let inside = at.clamp(part.range.start, part.range.end) - part.range.start;
+        let unit = to_units(text, inside);
+        let trailing = upstream && unit > 0;
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut m = DWRITE_HIT_TEST_METRICS::default();
+        // SAFETY: the results are written to locals.
+        let done = unsafe {
+            part.layout.HitTestTextPosition(
+                unit - u32::from(trailing),
+                trailing,
+                &mut x,
+                &mut y,
+                &mut m,
+            )
+        };
+        if done.is_ok() {
+            area = Area {
+                x: (part.x + x).min(self.width),
+                y: part.y + m.top,
+                w: 0.0,
+                h: m.height,
+            };
+        }
+        area
+    }
+
     /// The shown position nearest to a point of the line.
     pub fn position_at(&self, x: f32, y: f32) -> usize {
+        self.hit(x, y).0
+    }
+
+    /// The same, and whether the point is behind the character before it, which
+    /// at a wrap means the upper row.
+    pub fn hit(&self, x: f32, y: f32) -> (usize, bool) {
         let part = self
             .parts
             .iter()
             .rev()
             .find(|p| x >= p.x - 6.0)
             .or_else(|| self.parts.first());
-        let Some(part) = part else { return 0 };
+        let Some(part) = part else {
+            return (0, false);
+        };
         let text = self
             .paragraph
             .text
@@ -493,10 +572,11 @@ impl LineLayout {
                 .HitTestPoint(x - part.x, y - part.y, &mut trailing, &mut inside, &mut m)
         };
         if done.is_err() {
-            return part.range.start;
+            return (part.range.start, false);
         }
         let after = if trailing.as_bool() { m.length } else { 0 };
-        part.range.start + to_bytes(text, m.textPosition + after)
+        let at = part.range.start + to_bytes(text, m.textPosition + after);
+        (at, after > 0)
     }
 
     /// Where the chip at a point is, if there is one.
