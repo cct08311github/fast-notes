@@ -3,6 +3,9 @@
 
 mod date;
 mod name;
+mod old;
+
+pub use old::{split_report, OldReport, OldTopic};
 
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
