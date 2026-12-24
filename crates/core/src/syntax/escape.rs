@@ -1,5 +1,7 @@
 //! Making foreign text safe to insert into a note.
 
+use super::fields::NAMES;
+
 /// What precedes a position on its line, as far as line start markers care.
 #[derive(Clone, Copy)]
 enum Head {
@@ -41,7 +43,7 @@ pub fn escape(before: &str, text: &str) -> String {
     for c in text.chars() {
         let special = match c {
             '\\' | '`' | '*' | '~' | '[' | ']' | '^' | '|' => true,
-            ':' => line.ends_with("due") || line.ends_with("replaces"),
+            ':' => NAMES.iter().any(|name| line.ends_with(name)),
             // `](` would let a bracket left of the insertion start an attachment target.
             '(' => line.ends_with(']'),
             '#' | '-' | '+' | '>' => matches!(head, Head::Markers),

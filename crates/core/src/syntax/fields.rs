@@ -2,6 +2,13 @@
 
 use std::fmt;
 
+/// Every field name of the syntax, and the two that are parsed next. Text from
+/// elsewhere gets the colon behind any of them escaped.
+pub(super) const NAMES: [&str; 14] = [
+    "due", "limit", "proj", "focus", "rep", "done", "by", "on", "k", "to", "pct", "from", "until",
+    "replaces",
+];
+
 /// Name of a block, written `^name`: 1 to 16 of `a-z0-9`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Anchor {

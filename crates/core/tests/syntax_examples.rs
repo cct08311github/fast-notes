@@ -5,7 +5,7 @@ mod common;
 
 use common::ID;
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{Document, InlineKind, Line, LineKind, Mark};
+use fastnotes_core::syntax::{escape, Document, InlineKind, Line, LineKind, Mark};
 
 /// A line as `kind: inline inline +fields`, short enough to write expectations by hand.
 fn show(source: &str, line: &Line) -> String {
@@ -312,5 +312,18 @@ fn inserted_marks_parse_back() {
             assert_eq!(kinds.len(), 1, "{mark}");
             assert!(!matches!(kinds[0].kind, InlineKind::Text), "{mark}");
         }
+    }
+}
+
+#[test]
+fn the_colon_after_any_field_name_is_escaped() {
+    let names = [
+        "due", "limit", "proj", "focus", "rep", "done", "by", "on", "k", "to", "pct", "from",
+        "until", "replaces",
+    ];
+    for name in names {
+        let expected = format!("x {name}\\:1");
+        assert_eq!(escape("", &format!("x {name}:1")), expected);
+        assert_eq!(escape(&format!("x {name}"), ":1"), "\\:1");
     }
 }
