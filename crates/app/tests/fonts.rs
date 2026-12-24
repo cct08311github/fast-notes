@@ -101,8 +101,10 @@ impl IDWriteTextRenderer_Impl for Recorder_Impl {
 fn chinese_in_headings_and_bold_words_gets_a_bold_face() {
     let shaper = Shaper::new().unwrap();
     let mut thin = Vec::new();
-    for level in 1..=7 {
+    for level in 1..=8 {
+        // Level 8 is plain text: it shows that the measure tells the faces apart.
         let source = match level {
+            8 => "週會筆記".to_string(),
             7 => "這是**週會筆記**".to_string(),
             _ => format!("{} 週會筆記 Weekly 第三層標題，简体会议", "#".repeat(level)),
         };
@@ -120,11 +122,12 @@ fn chinese_in_headings_and_bold_words_gets_a_bold_face() {
                     .unwrap()
             };
             for (text, weight, simulated) in seen.borrow().iter() {
-                if text.contains(['週', '筆', '標']) && *weight < 600 && !simulated {
+                let bold = *weight >= 600 || *simulated;
+                if text.contains(['週', '筆', '標']) && bold == (level == 8) {
                     thin.push((level, caret, text.clone(), *weight));
                 }
             }
         }
     }
-    assert!(thin.is_empty(), "regular: {thin:?}");
+    assert!(thin.is_empty(), "wrong weight: {thin:?}");
 }
