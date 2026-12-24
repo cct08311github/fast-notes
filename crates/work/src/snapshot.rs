@@ -9,6 +9,7 @@ use fastnotes_core::syntax::{Anchor, Percent};
 
 use crate::derive::{self, LogState, TaskState};
 use crate::note::{Block, Log, NoteKind, NoteWork, Target, Task};
+use crate::query::TaskView;
 
 /// Written for a person, note or tag that the snapshot does not hold.
 const UNKNOWN: &str = "（不明）";
@@ -80,7 +81,6 @@ macro_rules! notes {
         }
 
         /// The project a task of `note` belongs to.
-        #[allow(dead_code)] // the personal queries will need it
         pub(crate) fn topic_of<'a>(
             &'a self,
             note: &'a NoteWork,
@@ -136,6 +136,14 @@ impl TeamSnapshot {
     /// Who the manager is.
     pub fn manager(&self) -> Id {
         self.manager
+    }
+
+    /// A task as the queries show it.
+    pub(crate) fn view(&self, note: &NoteWork, task: &Task, today: Date) -> TaskView {
+        let author = |log: &Log| self.author(note.id, log);
+        let state = derive::state(task, today, Some(self.manager), &author);
+        let topic = self.topic_of(note, task).map(|found| found.id);
+        TaskView::new(note.id, task, self.named(&task.at), topic, state)
     }
 
     /// The progress a task had when the day `start` began.
@@ -195,6 +203,13 @@ impl PersonalSnapshot {
     pub fn state(&self, note: Id, task: usize, today: Date) -> Option<TaskState> {
         let found = self.notes.task(note, task)?;
         Some(derive::state(found, today, None, &|_| Ok(self.owner)))
+    }
+
+    /// A task as the queries show it.
+    pub(crate) fn view(&self, note: &NoteWork, task: &Task, today: Date) -> TaskView {
+        let state = derive::state(task, today, None, &|_| Ok(self.owner));
+        let topic = self.topic_of(note, task).map(|found| found.id);
+        TaskView::new(note.id, task, self.named(&task.at), topic, state)
     }
 
     /// The progress a task had when the day `start` began.

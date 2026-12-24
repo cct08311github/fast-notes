@@ -27,6 +27,7 @@
 mod derive;
 pub mod input;
 mod note;
+pub mod query;
 pub mod report;
 mod snapshot;
 
