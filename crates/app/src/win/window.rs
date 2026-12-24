@@ -349,6 +349,10 @@ pub fn with_view<R>(f: impl FnOnce(&mut View) -> R) -> Option<R> {
 /// called, and not while a refused composition is cancelled.
 pub fn ime_events(hwnd: HWND, events: Vec<ime::Event>) {
     for event in events {
+        // What was held for a composition ends with it.
+        if matches!(event, ime::Event::Committed(_) | ime::Event::Cancelled) {
+            ANSWER.with(|a| a.borrow_mut().take());
+        }
         let refused = with(|app| {
             let refused = !app.view.compose(event);
             app.typed();

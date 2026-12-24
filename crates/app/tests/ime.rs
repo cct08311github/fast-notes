@@ -350,3 +350,19 @@ fn random_composing_and_editing_stay_in_step() {
             .unwrap_or_else(|e| panic!("step {step}: {e}"));
     }
 }
+
+#[test]
+fn nothing_of_a_cancelled_composition_comes_back() {
+    let w = Window::new("前後");
+    w.select(3, 3);
+    w.start();
+    w.compose("舊");
+    answer_commit("舊");
+    w.event(Event::Cancelled);
+    // Composed anew, and finished without a result.
+    w.start();
+    w.compose("新");
+    w.send(WM_KILLFOCUS, 0, 0);
+    assert_eq!(w.text(), "前後");
+    assert!(w.view(|v| !v.composing()));
+}
