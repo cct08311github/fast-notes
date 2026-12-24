@@ -3,8 +3,8 @@
 
 use std::ops::Range;
 
-use crate::stops;
-use crate::{incoming, replace, Change, Editor, EditorError, Selection};
+use crate::history::Group;
+use crate::{incoming, replace, splice, stops, Change, Editor, EditorError, Selection};
 
 /// Longest preedit text that is kept, in bytes. What an input method composes
 /// is far shorter; the rest is cut at a character boundary.
@@ -12,10 +12,12 @@ pub const PREEDIT_LIMIT: usize = 4 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Composition {
-    /// Where the preedit text shows and the commit goes.
+    /// Where the preedit text shows.
     pub at: usize,
-    /// The selection text taken out when composing began.
-    removed: String,
+    /// Where the text was changed when composing began, and what was there.
+    removed: (usize, String),
+    /// What is there now.
+    inserted: usize,
     /// The selection from before that.
     selection: Selection,
     pub preedit: String,
@@ -104,18 +106,26 @@ impl Editor {
         if self.composition.is_some() {
             return Ok(None);
         }
+        self.leave_field();
         let selection = self.selection;
         let range = selection.range();
-        let at = range.start;
-        let removed = self.selected_text().to_string();
-        let change = match removed.is_empty() {
-            true => None,
-            false => Some(replace(&mut self.document, range, "")?),
-        };
-        self.selection = Selection::caret(stops::forward(&self.document, at));
+        let mut at = range.start;
+        let mut removed = (at, String::new());
+        let mut inserted = 0;
+        let mut change = None;
+        if !range.is_empty() {
+            let splice = splice::plan(&self.document, range, "")?;
+            let old = self.text().get(splice.range.clone()).unwrap_or_default();
+            removed = (splice.range.start, old.to_string());
+            inserted = splice.text.len();
+            change = Some(replace(&mut self.document, splice.range, &splice.text)?);
+            at = self.resting(splice.caret, false);
+        }
+        self.selection = Selection::caret(at);
         self.composition = Some(Composition {
             at,
             removed,
+            inserted,
             selection,
             preedit: String::new(),
             segments: Vec::new(),
@@ -139,33 +149,29 @@ impl Editor {
             return self.cancel();
         }
         if self.composition.is_none() {
-            return self.insert(text);
+            let text = incoming(text)?;
+            self.leave_field();
+            let group = (!text.contains('\n')).then_some(Group::Typing);
+            let splice = splice::plan(&self.document, self.selection.range(), &text)?;
+            return self.put(splice, group, false);
         }
         let shown = self.preedit_paragraph();
         let Some(composition) = self.composition.take() else {
             return Ok(Change::default());
         };
-        let at = composition.at;
+        // The commit is one replacement of the selection as it was.
+        let restored = self.restore(composition, shown)?;
         let committed = incoming(text).and_then(|text| {
-            let change = replace(&mut self.document, at..at, &text)?;
-            Ok((text, change))
+            let splice = splice::plan(&self.document, self.selection.range(), &text)?;
+            self.put(splice, None, false)
         });
         match committed {
-            Ok((text, change)) => {
-                let before = composition.selection;
-                self.record(at, composition.removed, text, before, None);
-                Ok(shown.then(change))
-            }
-            Err(error) => {
-                let restored = self.restore(composition, shown)?;
-                Err(match error {
-                    EditorError::Syntax(cause) => EditorError::CommitRefused {
-                        cause,
-                        change: restored,
-                    },
-                    other => other,
-                })
-            }
+            Ok(change) => Ok(restored.then(change)),
+            Err(EditorError::Syntax(cause)) => Err(EditorError::CommitRefused {
+                cause,
+                change: restored,
+            }),
+            Err(other) => Err(other),
         }
     }
 
@@ -177,14 +183,14 @@ impl Editor {
         }
     }
 
-    /// Puts the removed selection back after a composition that came to nothing.
+    /// Puts the removed selection back and ends what the composition did.
     fn restore(&mut self, composition: Composition, shown: Change) -> Result<Change, EditorError> {
         self.selection = composition.selection;
-        if composition.removed.is_empty() {
+        let (at, removed) = composition.removed;
+        if removed.is_empty() && composition.inserted == 0 {
             return Ok(shown);
         }
-        let at = composition.at;
-        let change = replace(&mut self.document, at..at, &composition.removed)?;
+        let change = replace(&mut self.document, at..at + composition.inserted, &removed)?;
         Ok(shown.then(change))
     }
 }

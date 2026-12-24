@@ -22,7 +22,7 @@ fn steps(text: &str) -> Vec<String> {
         }
         at.push(head);
     }
-    assert_eq!(*at.last().unwrap(), text.len(), "{text:?}");
+    assert_eq!(at.last(), common::stops(text).last(), "{text:?}");
     let pieces = at
         .windows(2)
         .map(|w| text[w[0]..w[1]].to_string())

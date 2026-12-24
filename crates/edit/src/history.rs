@@ -33,18 +33,28 @@ impl Step {
         size_of::<Step>() + self.removed.len() + self.inserted.len()
     }
 
+    /// Neither step wrote anything, such as a space before fields.
+    fn only_removed(&self, next: &Step) -> bool {
+        self.inserted.is_empty() && next.inserted.is_empty()
+    }
+
     /// Takes in the step that followed, if it continues this one.
     fn join(&mut self, next: &Step, group: Group) -> bool {
         let fits = match group {
-            Group::Typing => next.removed.is_empty() && next.at == self.at + self.inserted.len(),
-            Group::Backspace => self.inserted.is_empty() && next.at + next.removed.len() == self.at,
-            Group::ForwardDelete => self.inserted.is_empty() && next.at == self.at,
+            // Inside what the step wrote too: a space before fields is part of it.
+            Group::Typing => {
+                let offset = next.at.checked_sub(self.at);
+                next.removed.is_empty()
+                    && offset.is_some_and(|at| self.inserted.is_char_boundary(at))
+            }
+            Group::Backspace => self.only_removed(next) && next.at + next.removed.len() == self.at,
+            Group::ForwardDelete => self.only_removed(next) && next.at == self.at,
         };
         if !fits {
             return false;
         }
         match group {
-            Group::Typing => self.inserted.push_str(&next.inserted),
+            Group::Typing => self.inserted.insert_str(next.at - self.at, &next.inserted),
             Group::Backspace => {
                 self.removed.insert_str(0, &next.removed);
                 self.at = next.at;
@@ -90,6 +100,11 @@ impl History {
             };
             self.size -= oldest.size();
         }
+    }
+
+    /// True while a run of typing goes on.
+    pub fn is_typing(&self) -> bool {
+        self.open == Some(Group::Typing)
     }
 
     /// Ends the joining of steps.

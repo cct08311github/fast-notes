@@ -1,9 +1,10 @@
 //! Where a caret may rest.
 //!
-//! A stop is the start or end of a paragraph, an edge of a mark or escape, or a
+//! A stop is the start or content end of a paragraph, an edge of a mark or escape, or a
 //! boundary of an extended grapheme cluster outside all marks and escapes. Only
 //! the neighbourhood of a position is looked at, never a whole line, except
-//! where a long grapheme or row of flags leaves no other way.
+//! where a long grapheme or row of flags leaves no other way. The fields behind
+//! the content, with the space before them, hold no stop.
 
 use fastnotes_core::syntax::{Document, Inline, InlineKind, Line};
 use unicode_segmentation::GraphemeCursor;
@@ -28,10 +29,21 @@ pub(crate) fn line_of(document: &Document, position: usize) -> usize {
     after.saturating_sub(1)
 }
 
-/// The line of a position, its source text and the position within it.
+/// Where the content of a line ends in the text.
+pub(crate) fn content_end(line: &Line) -> usize {
+    line.start + line.content.end as usize
+}
+
+/// The last stop of the text.
+pub(crate) fn text_end(document: &Document) -> usize {
+    document.lines().last().map_or(0, content_end)
+}
+
+/// The line of a position, its content with the marker and the position within
+/// the line, which is past the content inside the fields.
 fn locate(document: &Document, position: usize) -> Option<(&Line, &str, usize)> {
     let line = document.lines().get(line_of(document, position))?;
-    let source = document.text().get(line.range())?;
+    let source = document.text().get(line.start..content_end(line))?;
     Some((line, source, position - line.start))
 }
 
@@ -116,23 +128,31 @@ fn previous_in(line: &Line, source: &str, at: usize) -> usize {
 /// True for a stop of the text.
 fn is_stop(document: &Document, position: usize) -> bool {
     document.text().is_char_boundary(position)
-        && locate(document, position).is_some_and(|(line, source, at)| is_stop_in(line, source, at))
+        && locate(document, position)
+            .is_some_and(|(line, source, at)| at <= source.len() && is_stop_in(line, source, at))
 }
 
-/// The stop after a position, or the end of the text.
+/// The stop after a position, or the last one of the text.
 pub(crate) fn next(document: &Document, position: usize) -> usize {
     match locate(document, position) {
         Some((line, source, at)) if at < source.len() => line.start + next_in(line, source, at),
-        // Over the line break.
-        _ => (position + 1).min(document.text().len()),
+        // Over the fields and the line break.
+        Some((line, ..)) if line.range().end < document.text().len() => line.range().end + 1,
+        _ => text_end(document),
     }
 }
 
 /// The stop before a position, or the start of the text.
 pub(crate) fn previous(document: &Document, position: usize) -> usize {
     match locate(document, position) {
+        Some((line, source, at)) if at > source.len() => line.start + source.len(),
         Some((line, source, at)) if at > 0 => line.start + previous_in(line, source, at),
-        _ => position.saturating_sub(1),
+        _ => {
+            let above = line_of(document, position).checked_sub(1);
+            above
+                .and_then(|n| document.lines().get(n))
+                .map_or(0, content_end)
+        }
     }
 }
 
@@ -144,11 +164,15 @@ pub(crate) fn forward(document: &Document, position: usize) -> usize {
     }
 }
 
-/// The stop closest to any number, the earlier one of two equally close.
+/// The stop closest to any number, the earlier one of two equally close. Inside
+/// fields it is the content end of that line.
 pub(crate) fn nearest(document: &Document, position: usize) -> usize {
     let mut at = position.min(document.text().len());
     while !document.text().is_char_boundary(at) {
         at -= 1;
+    }
+    if let Some(line) = document.lines().get(line_of(document, at)) {
+        at = at.min(content_end(line));
     }
     if is_stop(document, at) {
         return at;

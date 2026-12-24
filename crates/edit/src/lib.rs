@@ -9,6 +9,7 @@
 mod history;
 mod ime;
 mod paste;
+mod splice;
 mod stops;
 mod view;
 
@@ -20,12 +21,14 @@ use fastnotes_core::syntax::{Document, EditError, SyntaxError, MAX_BYTES};
 
 use history::{Group, History, Step};
 use ime::Composition;
+use splice::Splice;
 
 pub use history::HISTORY_LIMIT;
 pub use ime::{ImeEvent, Segment, SegmentStyle, PREEDIT_LIMIT};
 pub use view::{Paragraph, Run, RunKind};
 
 /// The selected part of the text. Both ends are stops; a caret has both equal.
+/// While typing goes on, the caret may also be behind a field just typed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
     /// Where the selection was started.
@@ -58,11 +61,11 @@ pub enum Motion {
     Right,
     /// To the start of the caret's paragraph.
     ParagraphStart,
-    /// To the end of the caret's paragraph.
+    /// To the content end of the caret's paragraph, before its fields.
     ParagraphEnd,
     /// To the start of the text.
     TextStart,
-    /// To the end of the text.
+    /// To the content end of the last paragraph.
     TextEnd,
 }
 
@@ -197,6 +200,7 @@ impl Editor {
     /// Left and right without `extend` first collapse a selection to its edge.
     pub fn move_caret(&mut self, motion: Motion, extend: bool) -> Result<(), EditorError> {
         self.idle()?;
+        self.leave_field();
         let Selection { anchor, head } = self.selection;
         let range = self.selection.range();
         let collapse = !extend && !range.is_empty();
@@ -208,9 +212,9 @@ impl Editor {
             Motion::Left => stops::previous(document, head),
             Motion::Right => stops::next(document, head),
             Motion::ParagraphStart => line().map_or(0, |line| line.start),
-            Motion::ParagraphEnd => line().map_or(0, |line| line.range().end),
+            Motion::ParagraphEnd => line().map_or(0, stops::content_end),
             Motion::TextStart => 0,
-            Motion::TextEnd => document.text().len(),
+            Motion::TextEnd => stops::text_end(document),
         };
         self.set_selection(Selection {
             anchor: if extend { anchor } else { head },
@@ -235,26 +239,34 @@ impl Editor {
         self.idle()?;
         self.set_selection(Selection {
             anchor: 0,
-            head: self.text().len(),
+            head: stops::text_end(&self.document),
         });
         Ok(())
     }
 
     /// Types `text` over the selection, as it is. `\r\n` and `\r` become `\n`.
-    /// An empty text does nothing.
+    /// An empty text does nothing. The fields of a line stay behind it; a field
+    /// typed at its content end keeps the caret behind it while typing goes on.
     pub fn insert(&mut self, text: &str) -> Result<Change, EditorError> {
         self.idle()?;
         if text.is_empty() {
             return Ok(Change::default());
         }
         let text = incoming(text)?;
-        let group = (!text.contains('\n')).then_some(Group::Typing);
-        self.edit(self.selection.range(), text, group)
+        let typing = !text.contains('\n');
+        if !(typing && self.history.is_typing()) {
+            self.leave_field();
+        }
+        let group = typing.then_some(Group::Typing);
+        let splice = splice::plan(&self.document, self.selection.range(), &text)?;
+        self.put(splice, group, typing)
     }
 
-    /// Removes the selection, or else one stop beside the caret.
+    /// Removes the selection, or else one stop beside the caret. Fields are
+    /// kept as the note syntax says.
     pub fn delete(&mut self, direction: Direction) -> Result<Change, EditorError> {
         self.idle()?;
+        self.leave_field();
         let mut range = self.selection.range();
         let mut group = None;
         if range.is_empty() {
@@ -264,7 +276,8 @@ impl Editor {
                 Direction::Forward => range.end = stops::next(&self.document, caret),
             }
             // Removing a line break is a step of its own.
-            if self.text().get(range.clone()) != Some("\n") {
+            let line = |at| stops::line_of(&self.document, at);
+            if line(range.start) == line(range.end) {
                 group = Some(match direction {
                     Direction::Backward => Group::Backspace,
                     Direction::Forward => Group::ForwardDelete,
@@ -274,12 +287,43 @@ impl Editor {
         if range.is_empty() {
             return Ok(Change::default());
         }
-        self.edit(range, String::new(), group)
+        let splice = splice::plan(&self.document, range, "")?;
+        self.put(splice, group, false)
+    }
+
+    /// Replaces a range of bytes as they are, as one step, for actions that
+    /// change fields, such as setting a due date. The range must lie on
+    /// character boundaries. The caret stays at its place in the text, or goes
+    /// to the nearest stop.
+    pub fn apply(&mut self, range: Range<usize>, text: &str) -> Result<Change, EditorError> {
+        self.idle()?;
+        let text = incoming(text)?;
+        let removed = self.text().get(range.clone());
+        let removed = removed.ok_or(EditorError::BadRange)?.to_string();
+        if removed == text {
+            return Ok(Change::default());
+        }
+        self.leave_field();
+        let before = self.selection;
+        let change = replace(&mut self.document, range.clone(), &text)?;
+        let moved = |at: usize| match at {
+            at if at <= range.start => at,
+            at if at >= range.end => at - range.len() + text.len(),
+            at => at.min(range.start + text.len()),
+        };
+        self.selection = Selection {
+            anchor: stops::nearest(&self.document, moved(before.anchor)),
+            head: stops::nearest(&self.document, moved(before.head)),
+        };
+        self.record(range.start, removed, text, before, None);
+        Ok(change)
     }
 
     /// Takes back the last step. With no step left the change is empty.
     pub fn undo(&mut self) -> Result<Change, EditorError> {
         self.idle()?;
+        // Even with nothing to do, it ends a run of typing.
+        self.history.close();
         let Some(step) = self.history.last_done() else {
             return Ok(Change::default());
         };
@@ -293,6 +337,8 @@ impl Editor {
     /// Does the last step taken back again.
     pub fn redo(&mut self) -> Result<Change, EditorError> {
         self.idle()?;
+        // Even with nothing to do, it ends a run of typing.
+        self.history.close();
         let Some(step) = self.history.last_undone() else {
             return Ok(Change::default());
         };
@@ -316,21 +362,85 @@ impl Editor {
         self.history.close();
     }
 
-    /// Replaces a range, puts the caret behind it and records the step.
-    fn edit(
+    /// Takes a caret that stayed behind a typed field back to the content end,
+    /// which every action but more typing does first.
+    fn leave_field(&mut self) {
+        let index = stops::line_of(&self.document, self.selection.head);
+        let line = self.document.lines().get(index);
+        let end = line.map_or(0, stops::content_end);
+        if self.selection.range().is_empty() && self.selection.head > end {
+            self.set_selection(Selection::caret(end));
+        }
+    }
+
+    /// Carries out a planned replacement and records the step.
+    fn put(
         &mut self,
-        range: Range<usize>,
-        text: String,
+        splice: Splice,
         group: Option<Group>,
+        typing: bool,
     ) -> Result<Change, EditorError> {
-        let removed = self.text().get(range.clone()).unwrap_or_default();
-        let removed = removed.to_string();
-        let change = replace(&mut self.document, range.clone(), &text)?;
-        self.record(range.start, removed, text, self.selection, group);
+        let (change, written) = self.write(splice)?;
+        self.finish(written, group, typing);
         Ok(change)
     }
 
-    /// Records a change already made to the document and places the caret.
+    /// Changes the document as planned, without selection or history yet.
+    fn write(&mut self, splice: Splice) -> Result<(Change, Written), EditorError> {
+        let removed = self.text().get(splice.range.clone()).unwrap_or_default();
+        let mut removed = removed.to_string();
+        let change = replace(&mut self.document, splice.range.clone(), &splice.text)?;
+        let mut inserted = splice.text;
+        // Fields written again as they were are not part of the step.
+        let pairs = removed.bytes().rev().zip(inserted.bytes().rev());
+        let mut same = pairs
+            .take(splice.untouched)
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !removed.is_char_boundary(removed.len() - same) {
+            same -= 1;
+        }
+        removed.truncate(removed.len() - same);
+        inserted.truncate(inserted.len() - same);
+        let written = Written {
+            at: splice.range.start,
+            removed,
+            inserted,
+            caret: splice.caret,
+        };
+        Ok((change, written))
+    }
+
+    /// Places the caret behind what was written and records the step.
+    fn finish(&mut self, written: Written, group: Option<Group>, typing: bool) {
+        let before = self.selection;
+        self.selection = Selection::caret(self.resting(written.caret, typing));
+        self.record(written.at, written.removed, written.inserted, before, group);
+    }
+
+    /// Where the caret goes after a change that ends at `position`: to a stop,
+    /// except that typing leaves it at the end of a field it has just formed.
+    fn resting(&self, position: usize, typing: bool) -> usize {
+        let index = stops::line_of(&self.document, position);
+        let Some(line) = self.document.lines().get(index) else {
+            return 0;
+        };
+        let content = stops::content_end(line);
+        if position <= content {
+            // New text may have joined its neighbours into one grapheme or mark.
+            return stops::forward(&self.document, position);
+        }
+        let mut end = line.range().end;
+        for field in line.fields().written().iter().rev() {
+            if typing && end == position {
+                return position;
+            }
+            end = end.saturating_sub(field.len() + 1);
+        }
+        content
+    }
+
+    /// Records a change already made; the selection is what it led to.
     fn record(
         &mut self,
         at: usize,
@@ -339,8 +449,6 @@ impl Editor {
         before: Selection,
         group: Option<Group>,
     ) {
-        // New text may have joined its neighbours into one grapheme or mark.
-        self.selection = Selection::caret(stops::forward(&self.document, at + inserted.len()));
         let step = Step {
             at,
             removed,
@@ -350,6 +458,15 @@ impl Editor {
         };
         self.history.record(step, group);
     }
+}
+
+/// A replacement made in the document: at `at`, `removed` became `inserted`.
+struct Written {
+    at: usize,
+    removed: String,
+    inserted: String,
+    /// Where the replaced selection now ends.
+    caret: usize,
 }
 
 /// Changes the document and tells which paragraphs that touched.

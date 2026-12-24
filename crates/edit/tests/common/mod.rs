@@ -234,7 +234,8 @@ pub fn stops(text: &str) -> BTreeSet<usize> {
     let doc = Document::parse(text.to_string()).unwrap();
     let mut all = BTreeSet::new();
     for line in doc.lines() {
-        let source = &text[line.range()];
+        // Nothing behind the content is a place for the caret.
+        let source = &text[line.start..line.start + line.content.end as usize];
         let mut own: BTreeSet<usize> = source.grapheme_indices(true).map(|g| g.0).collect();
         own.extend([0, source.len()]);
         for inline in line.inlines.iter().filter(|i| is_atom(&i.kind)) {

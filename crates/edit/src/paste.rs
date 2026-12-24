@@ -15,7 +15,7 @@ use std::ops::Range;
 use fastnotes_core::syntax::{escape, Document, InlineKind, Line, LineKind};
 
 use crate::stops::{is_atom, line_of};
-use crate::{check_length, normalise, replace, Change, Editor, EditorError};
+use crate::{check_length, normalise, replace, splice, Change, Editor, EditorError};
 
 /// Where pasted text goes.
 #[derive(Clone, Copy, PartialEq)]
@@ -43,8 +43,10 @@ struct Kept {
     behind: Option<LineKind>,
     /// All code spans there may be.
     spans: Vec<Range<usize>>,
-    /// The marks and fields there may be.
+    /// The marks there may be.
     marks: HashSet<Range<usize>>,
+    /// The fields there may be, as written.
+    fields: Vec<String>,
 }
 
 impl Editor {
@@ -59,6 +61,7 @@ impl Editor {
             return Ok(Change::default());
         }
         check_length(text)?;
+        self.leave_field();
         let range = self.selection.range();
         let place = place(&self.document, &range)?;
         let new = match place {
@@ -75,18 +78,19 @@ impl Editor {
             }
             Place::Block | Place::Span => normalise(text),
         };
-        let kept = Kept::take(&self.document, &range, new.len(), place)?;
-        let removed = self.text().get(range.clone()).unwrap_or_default();
-        let removed = removed.to_string();
+        let splice = splice::plan(&self.document, range.clone(), &new)?;
+        let added = splice.caret - range.start;
+        let mut kept = Kept::take(&self.document, &range, added, place)?;
+        kept.fields.clone_from(&splice.fields);
+        let inserted = range.start..splice.caret;
 
-        let change = replace(&mut self.document, range.clone(), &new)?;
-
-        let inserted = range.start..range.start + new.len();
+        let (change, written) = self.write(splice)?;
         if let Err(error) = kept.check(&self.document, &inserted) {
-            replace(&mut self.document, inserted, &removed)?;
+            let new = written.at..written.at + written.inserted.len();
+            replace(&mut self.document, new, &written.removed)?;
             return Err(error);
         }
-        self.record(range.start, removed, new, self.selection, None);
+        self.finish(written, None, false);
         Ok(change)
     }
 }
@@ -163,6 +167,7 @@ impl Kept {
             behind: (text_behind && !cut_language).then_some(end_line.kind),
             spans: spans.collect(),
             marks: touched.iter().flat_map(marks).filter_map(shifted).collect(),
+            fields: Vec::new(),
         })
     }
 
@@ -202,11 +207,20 @@ impl Kept {
         if !(state_kept && behind_kept && fences_kept && spans_kept) {
             return Err(EditorError::WouldBreakCode);
         }
-        match touched
+        let mut fields = self.fields.clone();
+        let mut known = |field: String| {
+            let found = fields.iter().position(|old| *old == field);
+            found.map(|at| fields.swap_remove(at)).is_some()
+        };
+        let marks_known = touched
             .iter()
             .flat_map(marks)
-            .all(|m| self.marks.contains(&m))
-        {
+            .all(|m| self.marks.contains(&m));
+        let fields_known = touched
+            .iter()
+            .flat_map(|line| line.fields().written())
+            .all(&mut known);
+        match marks_known && fields_known {
             true => Ok(()),
             false => Err(EditorError::WouldCreateMark),
         }
@@ -225,23 +239,13 @@ fn code_spans(line: &Line) -> impl Iterator<Item = Range<usize>> + '_ {
     })
 }
 
-/// Where the marks and fields of a line are.
-fn marks(line: &Line) -> Vec<Range<usize>> {
+/// Where the marks of a line are.
+fn marks(line: &Line) -> impl Iterator<Item = Range<usize>> + '_ {
     let marks = line
         .inlines
         .iter()
         .filter(|inline| is_atom(&inline.kind) && inline.kind != InlineKind::Escape);
-    let mut found: Vec<_> = marks
-        .map(|inline| {
-            line.start + inline.range.start as usize..line.start + inline.range.end as usize
-        })
-        .collect();
-    // They end the line, one space apart.
-    let mut end = line.range().end;
-    for field in line.fields().written().iter().rev() {
-        let start = end - field.len();
-        found.push(start..end);
-        end = start.saturating_sub(1);
-    }
-    found
+    marks.map(|inline| {
+        line.start + inline.range.start as usize..line.start + inline.range.end as usize
+    })
 }
