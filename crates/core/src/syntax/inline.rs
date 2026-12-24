@@ -8,7 +8,7 @@ use std::fmt::{self, Write};
 use std::ops::Range;
 
 use super::escape::escape;
-use super::fields::Anchor;
+use super::values::Anchor;
 use crate::id::Id;
 
 /// A piece of the content of a line.

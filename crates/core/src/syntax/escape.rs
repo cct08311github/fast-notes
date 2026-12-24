@@ -24,6 +24,15 @@ impl Head {
     }
 }
 
+/// True when a colon here could start a value: a field name is only one at the
+/// start of the line or after a blank, which every line start marker ends with.
+fn ends_in_field_name(line: &str) -> bool {
+    NAMES.iter().any(|name| {
+        let head = line.strip_suffix(name);
+        head.is_some_and(|head| head.is_empty() || head.ends_with([' ', '\t', '\n']))
+    })
+}
+
 /// Returns `text` in the form that shows as itself, with no mark, format or
 /// trailing field, when inserted after `before` on the same line. `\r\n` and
 /// `\r` become `\n`.
@@ -43,7 +52,7 @@ pub fn escape(before: &str, text: &str) -> String {
     for c in text.chars() {
         let special = match c {
             '\\' | '`' | '*' | '~' | '[' | ']' | '^' | '|' => true,
-            ':' => NAMES.iter().any(|name| line.ends_with(name)),
+            ':' => ends_in_field_name(&line),
             // `](` would let a bracket left of the insertion start an attachment target.
             '(' => line.ends_with(']'),
             '#' | '-' | '+' | '>' => matches!(head, Head::Markers),

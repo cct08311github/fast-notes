@@ -31,10 +31,7 @@ fn marks(document: &Document, skip: Range<usize>) -> usize {
             );
             count += usize::from(mark && !(start < skip.end && skip.start < end));
         }
-        let fields = line.fields;
-        count += usize::from(fields.due.is_some())
-            + usize::from(fields.replaces.is_some())
-            + usize::from(fields.anchor.is_some());
+        count += line.fields().written().len();
     }
     count
 }
@@ -159,6 +156,9 @@ fn base(rng: &mut common::Rng) -> String {
         "#[t:I] and [a](a:I)",
         "[t:I]",
         "[n:I]",
+        "- [ ] t @[n:I] rep:weekly by:[n:I]",
+        "- [!log] x to:\"a b\" pct:5",
+        "- [!milestone] m on:2026-12-31",
         ":2026-12-31",
         "x due",
         "```a`b",

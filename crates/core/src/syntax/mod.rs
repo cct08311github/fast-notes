@@ -8,16 +8,20 @@ mod escape;
 mod fields;
 mod inline;
 mod line;
+mod tail;
+mod values;
 mod visible;
 
 use std::error::Error;
 use std::fmt;
 use std::ops::Range;
 
+pub use crate::date::{Date, Month};
 pub use escape::escape;
-pub use fields::{Anchor, Date, Fields};
+pub use fields::Fields;
 pub use inline::{Inline, InlineKind, Mark, Style};
 pub use line::{Line, LineKind, ListItem, Marker, State};
+pub use values::{Anchor, Due, Limit, LogKind, LogText, Percent, Repeat, Value};
 pub use visible::VisibleText;
 
 /// Largest text of a note, in bytes.

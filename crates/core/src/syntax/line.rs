@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use super::fields::Fields;
 use super::inline::{self, Inline, InlineKind};
+use super::tail;
 use super::MAX_LIST_DEPTH;
 
 /// One source line. All ranges inside it are relative to its start, so that a
@@ -19,8 +20,8 @@ pub struct Line {
     pub kind: LineKind,
     /// The part between the line start marker and the trailing fields.
     pub content: Range<u32>,
-    /// The values at the end of the line.
-    pub fields: Fields,
+    // Boxed, since few lines have fields and all of them would pay for the room.
+    fields: Option<Box<Fields>>,
     /// Pieces that cover `content` completely, in order.
     pub inlines: Vec<Inline>,
     fields_start: u32,
@@ -102,10 +103,21 @@ pub enum State {
     Decision,
     /// A risk.
     Risk,
+    /// A record of what happened to a task.
+    Log,
+    /// A day to reach.
+    Milestone,
 }
 
 impl State {
-    const ALL: [State; 4] = [State::Todo, State::Done, State::Decision, State::Risk];
+    const ALL: [State; 6] = [
+        State::Todo,
+        State::Done,
+        State::Decision,
+        State::Risk,
+        State::Log,
+        State::Milestone,
+    ];
 
     fn written(self) -> &'static str {
         match self {
@@ -113,6 +125,8 @@ impl State {
             State::Done => "[x]",
             State::Decision => "[!decision]",
             State::Risk => "[!risk]",
+            State::Log => "[!log]",
+            State::Milestone => "[!milestone]",
         }
     }
 }
@@ -127,6 +141,12 @@ impl Line {
     /// The bytes of the line in the text, without the `\n`.
     pub fn range(&self) -> Range<usize> {
         self.start..self.start + self.len
+    }
+
+    /// The values at the end of the line.
+    pub fn fields(&self) -> &Fields {
+        static NONE: Fields = Fields::NONE;
+        self.fields.as_deref().unwrap_or(&NONE)
     }
 
     /// Number of backticks of the code block that is still open after this
@@ -176,26 +196,24 @@ impl Line {
         for inline in &self.inlines {
             inline.write(source, out);
         }
-        if !self.fields.is_empty() {
+        if self.fields.is_some() {
             if self.fields_start > self.content.end {
                 out.push(' ');
             }
-            let _ = write!(out, "{}", self.fields);
+            let _ = write!(out, "{}", self.fields());
         }
     }
 }
 
-/// Returns the trailing fields, where the content ends and where they start.
-fn split_fields(source: &str, prefix: usize, kind: LineKind) -> (Fields, usize, usize) {
+/// Splits off the fields that a line of this kind can have.
+fn split_fields(source: &str, prefix: usize, kind: LineKind) -> tail::Split {
     let state = match kind {
         LineKind::Heading(_) | LineKind::Quote | LineKind::Paragraph => None,
         LineKind::ListItem(item) => item.state,
-        _ => return (Fields::default(), source.len(), source.len()),
+        _ => return (None, source.len(), source.len()),
     };
-    let task = matches!(state, Some(State::Todo | State::Done));
-    let decision = state == Some(State::Decision);
     let text = source.get(prefix..).unwrap_or_default();
-    let (fields, end, start) = Fields::split(text, task, decision);
+    let (fields, end, start) = tail::split(text, state);
     (fields, prefix + end, prefix + start)
 }
 

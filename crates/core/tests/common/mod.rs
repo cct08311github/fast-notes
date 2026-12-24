@@ -50,6 +50,22 @@ pub fn rounds(default: u64, mut test: impl FnMut(&mut Rng)) {
 }
 
 const FRAGMENTS: &[&str] = &[
+    "[!log] ",
+    "[!milestone] ",
+    "@[n:",
+    " by:[n:",
+    " to:\"",
+    "to:",
+    "\"",
+    "\\\"",
+    " pct:5",
+    " k:note",
+    " on:2026-12-31",
+    " from:tbd",
+    " until:2027-01",
+    " rep:yearly",
+    "limit:",
+    "tbd",
     "a",
     "b",
     "1",
@@ -137,12 +153,55 @@ fn mark(rng: &mut Rng) -> String {
     rng.pick(&patterns).replace('I', ID)
 }
 
+/// Values of each field in the order they are written, `I` standing for an identifier.
+const FIELD_WORDS: &[&str] = &[
+    "@[n:I]",
+    "due:tbd",
+    "limit:2027-01",
+    "proj:[n:I]",
+    "focus:[n:I]",
+    "rep:weekly",
+    "done:2026-12-31",
+    "replaces:^a1",
+    "k:note",
+    "on:2024-02-29",
+    "by:[n:I]",
+    "to:\"a \\\"b\\\" \\\\ ^c\"",
+    "pct:50",
+    "from:2027-01-31",
+    "until:[n:I]",
+    "^k3f9",
+];
+
+/// A list item with a state and some field words in order, fitting it or not.
+fn field_line(rng: &mut Rng) -> String {
+    let states = [
+        "[ ]",
+        "[x]",
+        "[!decision]",
+        "[!risk]",
+        "[!log]",
+        "[!milestone]",
+    ];
+    let mut out = format!("- {} a", rng.pick(&states));
+    for word in FIELD_WORDS {
+        if rng.below(4) == 0 {
+            out.push(' ');
+            out.push_str(&word.replace('I', ID));
+        }
+    }
+    out.push('\n');
+    out
+}
+
 /// Syntax pieces glued at random.
 pub fn fragments(rng: &mut Rng, max: usize) -> String {
     let mut out = String::new();
     for _ in 0..rng.below(max + 1) {
         if rng.below(12) == 0 {
             out.push_str(&mark(rng));
+        } else if rng.below(20) == 0 {
+            out.push_str(&field_line(rng));
         } else {
             out.push_str(rng.pick(FRAGMENTS));
         }

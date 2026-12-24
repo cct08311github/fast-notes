@@ -55,8 +55,8 @@ fn show(source: &str, line: &Line) -> String {
             out.push_str(&format!("/{flags}"));
         }
     }
-    if !line.fields.is_empty() {
-        out.push_str(&format!(" +{}", line.fields));
+    if !line.fields().is_empty() {
+        out.push_str(&format!(" +{}", line.fields()));
     }
     out
 }
@@ -325,5 +325,209 @@ fn the_colon_after_any_field_name_is_escaped() {
         let expected = format!("x {name}\\:1");
         assert_eq!(escape("", &format!("x {name}:1")), expected);
         assert_eq!(escape(&format!("x {name}"), ":1"), "\\:1");
+    }
+}
+
+/// Every field a line of that kind takes, in order.
+const ROWS: [(&str, &str); 9] = [
+    (
+        "- [ ] a ",
+        "@[n:ID] due:2026-12-31 limit:2027-01 proj:[n:ID] focus:[n:ID] rep:weekly by:[n:ID] ^a",
+    ),
+    (
+        "- [x] a ",
+        "@[n:ID] due:tbd limit:2027-01-31 proj:[n:ID] focus:[n:ID] rep:yearly done:2026-12-31 by:[n:ID] ^a",
+    ),
+    ("- [!decision] a ", "replaces:^b by:[n:ID] ^a"),
+    ("- [!risk] a ", "by:[n:ID] ^a"),
+    ("- [!milestone] a ", "on:2026-12-31 by:[n:ID] ^a"),
+    (
+        "- [!log] a ",
+        "k:note on:2026-12-31 by:[n:ID] to:\"b c\" pct:50 from:2027-01 until:[n:ID] ^a",
+    ),
+    ("# a ", "^a"),
+    ("> a ", "^a"),
+    ("- a ", "^a"),
+];
+
+fn fields_of(source: &str) -> (String, String) {
+    let doc = Document::parse(source.to_string()).unwrap();
+    common::assert_tiles(&doc);
+    assert_eq!(doc.to_text(), source);
+    let line = &doc.lines()[0];
+    let content = &source[line.content.start as usize..line.content.end as usize];
+    (content.to_string(), line.fields().to_string())
+}
+
+/// The line has the content and the fields given, `ID` standing for an identifier.
+fn split(source: &str, content: &str, fields: &str) {
+    let full = |text: &str| text.replace("ID", ID);
+    assert_eq!(
+        fields_of(&full(source)),
+        (full(content), full(fields)),
+        "{source:?}"
+    );
+}
+
+#[test]
+fn each_row_of_the_field_table() {
+    for (start, fields) in ROWS {
+        split(&format!("{start}{fields}"), "a", fields);
+        // Each field alone is read too.
+        for field in fields.split(' ').filter(|f| *f != "c\"") {
+            let field = field.replace("to:\"b", "to:\"b\"");
+            split(&format!("{start}{field}"), "a", &field);
+        }
+    }
+}
+
+#[test]
+fn fields_of_other_rows_are_content() {
+    for (start, fields) in [
+        ("- [ ] ", "done:2026-12-31"),
+        ("- [ ] ", "on:2026-12-31"),
+        ("- [ ] ", "replaces:^a"),
+        ("- [!decision] ", "due:2026-12-31"),
+        ("- [!risk] ", "replaces:^a"),
+        ("- [!risk] ", "on:2026-12-31"),
+        ("- [!milestone] ", "k:note"),
+        ("- [!log] ", "@[n:ID]"),
+        ("- [!log] ", "due:tbd"),
+        ("- ", "by:[n:ID]"),
+        ("# ", "by:[n:ID]"),
+        ("", "to:\"x\""),
+    ] {
+        let doc = Document::parse(format!("{start}{fields}").replace("ID", ID)).unwrap();
+        assert!(doc.lines()[0].fields().is_empty(), "{start}{fields}");
+    }
+}
+
+#[test]
+fn reading_stops_at_the_first_word_that_does_not_fit() {
+    split("- [ ] a due:tbd @[n:ID]", "a due:tbd", "@[n:ID]");
+    split(
+        "- [ ] @[n:ID] x @[n:ID] due:tbd",
+        "@[n:ID] x",
+        "@[n:ID] due:tbd",
+    );
+    split("- [ ] @[n:ID] @[n:ID]", "@[n:ID]", "@[n:ID]");
+    split("- [ ] a due:tbd due:tbd", "a due:tbd", "due:tbd");
+    split(
+        "- [!log] a on:2026-01-01 k:note",
+        "a on:2026-01-01",
+        "k:note",
+    );
+    split(
+        "- [!log] a by:[n:ID] on:2026-01-01",
+        "a by:[n:ID]",
+        "on:2026-01-01",
+    );
+    split("- [!log] a to:\"x\" to:\"y\"", "a to:\"x\"", "to:\"y\"");
+    split("- [!log] a pct:1  ^a", "a pct:1 ", "^a");
+    split("- [!log] a pct:1 ", "a pct:1 ", "");
+    split("- [!log] a\tpct:1", "a\tpct:1", "");
+}
+
+#[test]
+fn near_miss_values() {
+    let person = "@[n:0123456789ABCDEF0123456789abcdef]";
+    for (state, field) in [
+        ("[ ]", "due:2026-13"),
+        ("[ ]", "due:2026-00"),
+        ("[ ]", "due:0000-01"),
+        ("[ ]", "due:2026-02-30"),
+        ("[ ]", "due:TBD"),
+        ("[ ]", "due:"),
+        ("[ ]", "limit:tbd"),
+        ("[ ]", "limit:2027"),
+        ("[ ]", "rep:daily"),
+        ("[ ]", "proj:[n:ab]"),
+        ("[ ]", "focus:n:ID"),
+        ("[ ]", "by:@[n:ID]"),
+        ("[ ]", "@[n:]"),
+        ("[ ]", person),
+        ("[x]", "done:2027-01"),
+        ("[x]", "done:tbd"),
+        ("[!milestone]", "on:tbd"),
+        ("[!log]", "k:other"),
+        ("[!log]", "pct:05"),
+        ("[!log]", "pct:101"),
+        ("[!log]", "pct:+5"),
+        ("[!log]", "pct:00"),
+        ("[!log]", "pct:"),
+        ("[!log]", "from:[t:ID]"),
+        ("[!log]", "until:soon"),
+        ("[!log]", "to:\"\""),
+        ("[!log]", "to:x"),
+        ("[!log]", "to:\""),
+        ("[!log]", "to:\"a\\b\""),
+        ("[!log]", "to:\"a\"b\""),
+        ("[!log]", "to:\"a\\\""),
+        ("[!log]", "xto:\"a\""),
+        ("[!log]", "to:\"a\rb\""),
+    ] {
+        let source = format!("- {state} z {field}").replace("ID", ID);
+        let (content, fields) = fields_of(&source);
+        assert_eq!(fields, "", "{source:?}");
+        assert!(content.starts_with('z'));
+    }
+    for good in ["pct:0", "pct:5", "pct:100"] {
+        split(&format!("- [!log] {good}"), "", good);
+    }
+}
+
+#[test]
+fn quoted_text_of_a_log() {
+    let read = |field: &str| {
+        let doc = Document::parse(format!("- [!log] {field}")).unwrap();
+        let line = doc.lines()[0].clone();
+        assert_eq!(doc.to_text(), format!("- [!log] {field}"));
+        line.fields().to.as_ref().map(|to| to.as_str().to_string())
+    };
+    assert_eq!(
+        read(r#"to:"say \"hi\" \\ ^a pct:5""#).as_deref(),
+        Some(r#"say "hi" \ ^a pct:5"#)
+    );
+    assert_eq!(read(r#"to:" ""#).as_deref(), Some(" "));
+    assert_eq!(read(r#"to:"to:""#).as_deref(), Some("to:"));
+    assert_eq!(read(r#"to:"to:"x""#), None);
+    let longest = "中".repeat(64);
+    assert_eq!(read(&format!("to:\"{longest}\"")), Some(longest.clone()));
+    assert_eq!(read(&format!("to:\"{longest}中\"")), None);
+    let escaped = r#"\""#.repeat(64);
+    assert_eq!(read(&format!("to:\"{escaped}\"")), Some("\"".repeat(64)));
+}
+
+#[test]
+fn hostile_quoted_lines_keep_their_text() {
+    for piece in ["\"", "\\", "\\\"", "to:\"", " to:\"", "\\\\\""] {
+        for end in ["", "\""] {
+            let source = format!("- [!log] to:\"{}{end}", piece.repeat(100_000));
+            let doc = Document::parse(source.clone()).unwrap();
+            assert_eq!(doc.to_text(), source);
+        }
+    }
+}
+
+#[test]
+fn taken_person_is_not_an_inline() {
+    check(&[
+        ("- [ ] @[n:ID]", "L1 - [ ]: +@[n:ID]"),
+        ("- [ ] @[n:ID] a", "L1 - [ ]: Person T< a>"),
+        ("- [!risk] @[n:ID]", "L1 - [!risk]: Person"),
+        ("- [!log] a", "L1 - [!log]: T<a>"),
+        ("- [!milestone] a", "L1 - [!milestone]: T<a>"),
+    ]);
+}
+
+#[test]
+fn a_word_that_only_ends_in_a_field_name_is_not_escaped() {
+    for text in ["ok: 好", "Book: x", "version:1", "x.by:2", "- ok: 好"] {
+        assert!(!escape("", text).contains("\\:"), "{text}");
+    }
+    assert_eq!(escape("- [ ] ", "ok: 好"), "ok: 好");
+    assert_eq!(escape("Bo", "ok: x"), "ok: x");
+    for before in ["", "- ", "> ", "# ", "- [ ] ", "a\t", "a\n"] {
+        assert_eq!(escape(before, "by:1"), "by\\:1", "{before:?}");
     }
 }

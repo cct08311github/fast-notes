@@ -2,5 +2,6 @@
 
 #![forbid(unsafe_code)]
 
+pub mod date;
 pub mod id;
 pub mod syntax;

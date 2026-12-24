@@ -46,6 +46,13 @@ const BEFORE: &[&str] = &[
     "- [!decision] x replaces",
     "[a]",
     "![a]",
+    "- [x] ",
+    "- [!log] ",
+    "- [!milestone] ",
+    "- [!log] x to",
+    "- [ ] x by",
+    "ok",
+    "x @",
 ];
 
 fn normalised(text: &str) -> String {
@@ -57,7 +64,7 @@ fn check_escape(before: &str, text: &str) {
     let context = format!("before {before:?} text {text:?} gives {whole:?}");
     let doc = Document::parse(whole.clone()).expect(&context);
     for line in doc.lines() {
-        assert!(line.fields.is_empty(), "{context}");
+        assert!(line.fields().is_empty(), "{context}");
         for inline in &line.inlines {
             assert!(
                 !matches!(

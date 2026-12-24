@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use fastnotes_core::syntax::{escape, Document, Fields, InlineKind, Line, LineKind};
+use fastnotes_core::syntax::{escape, Document, InlineKind, Line, LineKind};
 
 use crate::stops::{is_atom, line_of};
 use crate::{check_length, normalise, replace, Change, Editor, EditorError};
@@ -236,20 +236,9 @@ fn marks(line: &Line) -> Vec<Range<usize>> {
             line.start + inline.range.start as usize..line.start + inline.range.end as usize
         })
         .collect();
-    // Named one by one, so that a new field cannot be forgotten here.
-    let Fields {
-        due,
-        replaces,
-        anchor,
-    } = line.fields;
-    let written = [
-        due.map(|due| format!("due:{due}")),
-        replaces.map(|block| format!("replaces:^{block}")),
-        anchor.map(|block| format!("^{block}")),
-    ];
     // They end the line, one space apart.
     let mut end = line.range().end;
-    for field in written.into_iter().rev().flatten() {
+    for field in line.fields().written().iter().rev() {
         let start = end - field.len();
         found.push(start..end);
         end = start.saturating_sub(1);
