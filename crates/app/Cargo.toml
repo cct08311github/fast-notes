@@ -1,0 +1,21 @@
+[package]
+name = "fastnotes-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "fastnotes-trial"
+path = "src/main.rs"
+
+[dependencies]
+fastnotes-core = { path = "../core" }
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"

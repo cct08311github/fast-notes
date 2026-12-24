@@ -56,6 +56,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastnotes-app"
+version = "0.1.0"
+dependencies = [
+ "fastnotes-core",
+]
+
+[[package]]
 name = "fastnotes-core"
 version = "0.1.0"
 dependencies = [
