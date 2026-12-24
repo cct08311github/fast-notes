@@ -289,3 +289,23 @@ fn a_commit_over_the_limit_ends_the_composition_and_restores() {
     assert_eq!(note.undo().unwrap(), Change::default());
     note.insert("b").unwrap();
 }
+
+#[test]
+fn a_long_preedit_is_cut_at_a_character() {
+    let mut note = Editor::new(String::new()).unwrap();
+    let text = "中".repeat(2000);
+    note.handle_ime(ImeEvent::Update {
+        segments: vec![Segment {
+            range: 0..text.len(),
+            style: SegmentStyle::Target,
+        }],
+        cursor: text.len(),
+        text,
+    })
+    .unwrap();
+    let shown = note.paragraph(0).unwrap();
+    // 4096 bytes hold 1365 of these characters.
+    assert_eq!(shown.text.len(), 4095);
+    assert_eq!(shown.runs.last().unwrap().range.end, 4095);
+    assert_eq!(note.caret(), (0, 4095));
+}

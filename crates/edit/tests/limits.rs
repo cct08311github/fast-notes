@@ -62,3 +62,25 @@ fn list_depth_also_when_deleting_reveals_it() {
     note.move_caret(Motion::Left, false).unwrap();
     note.handle_ime(ImeEvent::Start).unwrap();
 }
+
+#[test]
+fn text_too_long_to_fit_is_refused_as_before() {
+    let huge = "a".repeat(2 * MAX_BYTES + 1);
+    let mut note = Editor::new("x".to_string()).unwrap();
+    refuse(&mut note, SyntaxError::TooLong, |e| {
+        e.insert(&huge).unwrap_err()
+    });
+    refuse(&mut note, SyntaxError::TooLong, |e| {
+        e.paste(&huge).unwrap_err()
+    });
+    note.handle_ime(ImeEvent::Start).unwrap();
+    let error = note.handle_ime(ImeEvent::Commit(huge)).unwrap_err();
+    assert!(matches!(
+        error,
+        EditorError::CommitRefused {
+            cause: SyntaxError::TooLong,
+            ..
+        }
+    ));
+    assert_eq!(note.text(), "x");
+}

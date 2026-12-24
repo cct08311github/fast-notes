@@ -16,13 +16,13 @@ use std::error::Error;
 use std::fmt;
 use std::ops::Range;
 
-use fastnotes_core::syntax::{Document, EditError, SyntaxError};
+use fastnotes_core::syntax::{Document, EditError, SyntaxError, MAX_BYTES};
 
 use history::{Group, History, Step};
 use ime::Composition;
 
 pub use history::HISTORY_LIMIT;
-pub use ime::{ImeEvent, Segment, SegmentStyle};
+pub use ime::{ImeEvent, Segment, SegmentStyle, PREEDIT_LIMIT};
 pub use view::{Paragraph, Run, RunKind};
 
 /// The selected part of the text. Both ends are stops; a caret has both equal.
@@ -247,7 +247,7 @@ impl Editor {
         if text.is_empty() {
             return Ok(Change::default());
         }
-        let text = normalise(text);
+        let text = incoming(text)?;
         let group = (!text.contains('\n')).then_some(Group::Typing);
         self.edit(self.selection.range(), text, group)
     }
@@ -367,6 +367,21 @@ fn replace(
         removed: before - kept - parsed.start,
         added: parsed.len(),
     })
+}
+
+/// Refuses, before any copy is made, text that cannot fit into a note: turning
+/// `\r\n` into `\n` halves it at most.
+fn check_length(text: &str) -> Result<(), EditorError> {
+    match text.len() > 2 * MAX_BYTES {
+        true => Err(EditorError::Syntax(SyntaxError::TooLong)),
+        false => Ok(()),
+    }
+}
+
+/// Text from outside, with `\n` as the only line break.
+fn incoming(text: &str) -> Result<String, EditorError> {
+    check_length(text)?;
+    Ok(normalise(text))
 }
 
 fn normalise(text: &str) -> String {

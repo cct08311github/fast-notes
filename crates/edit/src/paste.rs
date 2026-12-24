@@ -4,145 +4,255 @@
 //! may be escaped, so it goes in as it is. Escaping cannot cover everything: a
 //! fence or backtick ends the code, and text around the insertion can complete
 //! what was pasted.
-//! The result is therefore checked, and taken back if it is not harmless.
+//! The result is therefore checked, and taken back if it is not harmless. Lines
+//! before the pasted region cannot change, and neither can those behind it as
+//! long as the code fence state there stays the same, so only the touched lines
+//! are compared.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ops::Range;
 
 use fastnotes_core::syntax::{escape, Document, Fields, InlineKind, Line, LineKind};
 
 use crate::stops::{is_atom, line_of};
-use crate::{normalise, replace, Change, Editor, EditorError};
+use crate::{check_length, normalise, replace, Change, Editor, EditorError};
+
+/// Where pasted text goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// Ordinary text, where it is escaped.
+    Text,
+    /// A code block, or a fence line past its start, which is not parsed either.
+    Block,
+    /// Between the backtick runs of a code span.
+    Span,
+}
+
+/// What the touched lines have to look like after the paste, taken before it.
+/// Positions are those of the new text.
+struct Kept {
+    place: Place,
+    /// Fence state behind the last touched line, if any text follows the selection.
+    state: Option<u32>,
+    /// Whether a fence line is cut behind its start, so that its left part stays.
+    first_fence: bool,
+    /// Whether the last touched line was a fence.
+    last_fence: bool,
+    /// Kind of the last touched line, if part of it is left behind the selection
+    /// and has to stay what it was.
+    behind: Option<LineKind>,
+    /// All code spans there may be.
+    spans: Vec<Range<usize>>,
+    /// The marks and fields there may be.
+    marks: HashSet<Range<usize>>,
+}
 
 impl Editor {
     /// Inserts text from elsewhere over the selection. It shows as itself and
     /// forms no mark, format or field; into code it goes unchanged.
     /// Refused where that cannot be kept: when it would complete a mark or field
-    /// together with its surroundings, or end or split code. An empty
+    /// together with its surroundings, or end, split or start code. An empty
     /// text does nothing.
     pub fn paste(&mut self, text: &str) -> Result<Change, EditorError> {
         self.idle()?;
         if text.is_empty() {
             return Ok(Change::default());
         }
+        check_length(text)?;
         let range = self.selection.range();
-        let lines = self.document.lines();
-        let first = line_of(&self.document, range.start);
-        let last = line_of(&self.document, range.end);
-        let (Some(line), Some(end_line)) = (lines.get(first), lines.get(last)) else {
-            return Err(EditorError::BadRange);
-        };
-        let before = first.checked_sub(1).and_then(|n| lines.get(n));
-        let in_block = before.is_some_and(|line| line.open_fence() > 0);
-        // A fence line past its start takes text unchanged too: it is not parsed.
-        let block = in_block || (line.kind == LineKind::Fence && range.start > line.start);
-        // Strictly inside a code span of an ordinary line.
-        let span = !block && code_spans(line).any(|s| s.start < range.start && range.start < s.end);
-        let raw = block || span;
-        let new = match raw {
-            true => normalise(text),
-            false => {
-                let left = self.text().get(line.start..range.start);
-                escape(left.unwrap_or_default(), text)
+        let place = place(&self.document, &range)?;
+        let new = match place {
+            Place::Text => {
+                let line = self
+                    .document
+                    .lines()
+                    .get(line_of(&self.document, range.start));
+                let start = line.map_or(0, |line| line.start);
+                escape(
+                    self.text().get(start..range.start).unwrap_or_default(),
+                    text,
+                )
             }
+            Place::Block | Place::Span => normalise(text),
         };
-        // Lines behind the pasted region parse as before if this stays the same.
-        let state = (last + 1 < lines.len()).then(|| end_line.open_fence());
-        let fences = (
-            line.kind == LineKind::Fence,
-            end_line.kind == LineKind::Fence,
-        );
-        let mut known = links(&self.document, range.clone());
+        let kept = Kept::take(&self.document, &range, new.len(), place)?;
         let removed = self.text().get(range.clone()).unwrap_or_default();
         let removed = removed.to_string();
 
         let change = replace(&mut self.document, range.clone(), &new)?;
 
         let inserted = range.start..range.start + new.len();
-        let lines = self.document.lines();
-        let end = line_of(&self.document, inserted.end);
-        let kept_state = state.is_none_or(|state| {
-            let line = lines.get(end);
-            line.is_some_and(|line| line.open_fence() == state)
-        });
-        // Raw text must stay code; only the fences that were there may remain.
-        // Into a span, all of it has to stay in one span; escaped text must not
-        // end up in one.
-        let kept_span = match (span, lines.get(first)) {
-            (true, Some(line)) => {
-                code_spans(line).any(|s| s.start < inserted.start && inserted.end < s.end)
-            }
-            (false, _) if !raw && new.contains('`') => (first..=end)
-                .filter_map(|number| lines.get(number))
-                .filter(|line| line.kind != LineKind::Code)
-                .flat_map(code_spans)
-                .all(|s| s.end <= inserted.start || inserted.end <= s.start),
-            _ => true,
-        };
-        let kept_code = !block
-            || (first..=end).all(|number| {
-                lines.get(number).is_some_and(|line| match line.kind {
-                    LineKind::Code => true,
-                    LineKind::Fence => (number == first && fences.0) || (number == end && fences.1),
-                    _ => false,
-                })
-            });
-        let harmless = links(&self.document, 0..0)
-            .into_iter()
-            .all(|(link, count)| known.remove(&link).unwrap_or(0) >= count);
-        let error = match (kept_state && kept_code && kept_span, harmless) {
-            (false, _) => EditorError::WouldBreakCode,
-            (_, false) => EditorError::WouldCreateMark,
-            _ => {
-                self.record(range.start, removed, new, self.selection, None);
-                return Ok(change);
-            }
-        };
-        replace(&mut self.document, inserted, &removed)?;
-        Err(error)
+        if let Err(error) = kept.check(&self.document, &inserted) {
+            replace(&mut self.document, inserted, &removed)?;
+            return Err(error);
+        }
+        self.record(range.start, removed, new, self.selection, None);
+        Ok(change)
     }
 }
 
-/// The code spans of a line, as positions in the text.
+/// Decides how text goes in over `range`, or that it must not: a selection may
+/// cut into a code span only between its backtick runs, with both its ends.
+fn place(document: &Document, range: &Range<usize>) -> Result<Place, EditorError> {
+    let lines = document.lines();
+    let first = line_of(document, range.start);
+    let line = lines.get(first).ok_or(EditorError::BadRange)?;
+    let before = first.checked_sub(1).and_then(|n| lines.get(n));
+    let in_block = before.is_some_and(|line| line.open_fence() > 0);
+    if in_block || (line.kind == LineKind::Fence && range.start > line.start) {
+        return Ok(Place::Block);
+    }
+    let mut place = Place::Text;
+    for position in [range.start, range.end] {
+        let line = lines.get(line_of(document, position));
+        for span in line.into_iter().flat_map(code_spans) {
+            if span.start < position && position < span.end {
+                let written = document.text().get(span.clone()).unwrap_or_default();
+                let run = written.len() - written.trim_start_matches('`').len();
+                if range.start < span.start + run || span.end - run < range.end {
+                    return Err(EditorError::WouldBreakCode);
+                }
+                place = Place::Span;
+            }
+        }
+    }
+    Ok(place)
+}
+
+impl Kept {
+    /// Takes what has to stay when `range` is replaced by `added` bytes.
+    fn take(
+        document: &Document,
+        range: &Range<usize>,
+        added: usize,
+        place: Place,
+    ) -> Result<Kept, EditorError> {
+        let lines = document.lines();
+        let first = line_of(document, range.start);
+        let last = line_of(document, range.end);
+        let touched = lines.get(first..=last).ok_or(EditorError::BadRange)?;
+        let (Some(line), Some(end_line)) = (touched.first(), touched.last()) else {
+            return Err(EditorError::BadRange);
+        };
+        // Where a position behind the selection ends up.
+        let moved = |at: usize| at - range.end + range.start + added;
+        // Where bytes that the paste leaves alone end up.
+        let shifted = |old: Range<usize>| {
+            if old.end <= range.start {
+                Some(old)
+            } else {
+                (old.start >= range.end).then(|| moved(old.start)..moved(old.end))
+            }
+        };
+        let first_fence = line.kind == LineKind::Fence && range.start > line.start;
+        // Behind a cut in a language name the rest of it may move into the block.
+        let cut_language = first_fence && first == last;
+        let text_behind = range.end < end_line.range().end;
+        let spans = touched.iter().flat_map(code_spans).filter_map(|span| {
+            let around = span.start < range.start && range.end < span.end;
+            match place == Place::Span && around {
+                true => Some(span.start..moved(span.end)),
+                false => shifted(span),
+            }
+        });
+        Ok(Kept {
+            place,
+            state: (range.end < document.text().len()).then(|| end_line.open_fence()),
+            first_fence,
+            last_fence: end_line.kind == LineKind::Fence,
+            behind: (text_behind && !cut_language).then_some(end_line.kind),
+            spans: spans.collect(),
+            marks: touched.iter().flat_map(marks).filter_map(shifted).collect(),
+        })
+    }
+
+    /// Tells whether the document with the text at `inserted` is harmless.
+    fn check(&self, document: &Document, inserted: &Range<usize>) -> Result<(), EditorError> {
+        let first = line_of(document, inserted.start);
+        let end = line_of(document, inserted.end);
+        let touched = document.lines().get(first..=end);
+        let touched = touched.ok_or(EditorError::BadRange)?;
+        let state_kept = self
+            .state
+            .is_none_or(|state| touched.last().is_some_and(|l| l.open_fence() == state));
+        let fences_kept = touched.iter().enumerate().all(|(number, line)| {
+            let left_part = number == 0 && self.first_fence;
+            let right_part = number + 1 == touched.len() && self.last_fence;
+            match (self.place, line.kind) {
+                // Only an old fence that the paste went in front of may remain.
+                (Place::Text, LineKind::Fence) => right_part && line.start == inserted.end,
+                (Place::Text, kind) => kind != LineKind::Code,
+                (Place::Block, LineKind::Fence) => left_part || right_part,
+                (Place::Block, kind) => kind == LineKind::Code && !left_part,
+                // The spans tell.
+                (Place::Span, _) => true,
+            }
+        });
+        // What is left of a code or fence line must not change its part.
+        let behind_kept = match self.behind {
+            Some(kind @ (LineKind::Code | LineKind::Fence)) => {
+                touched.last().is_some_and(|line| line.kind == kind)
+            }
+            _ => true,
+        };
+        let spans_kept = touched
+            .iter()
+            .flat_map(code_spans)
+            .eq(self.spans.iter().cloned());
+        if !(state_kept && behind_kept && fences_kept && spans_kept) {
+            return Err(EditorError::WouldBreakCode);
+        }
+        match touched
+            .iter()
+            .flat_map(marks)
+            .all(|m| self.marks.contains(&m))
+        {
+            true => Ok(()),
+            false => Err(EditorError::WouldCreateMark),
+        }
+    }
+}
+
+/// The code spans of a line, as positions in the text. A line of a code block
+/// has none.
 fn code_spans(line: &Line) -> impl Iterator<Item = Range<usize>> + '_ {
     let spans = line
         .inlines
         .iter()
-        .filter(|inline| inline.kind == InlineKind::Code);
+        .filter(|inline| line.kind != LineKind::Code && inline.kind == InlineKind::Code);
     spans.map(|inline| {
         line.start + inline.range.start as usize..line.start + inline.range.end as usize
     })
 }
 
-/// The marks and fields as written, with how often each occurs. Marks touching
-/// `replaced` do not count.
-fn links(document: &Document, replaced: Range<usize>) -> HashMap<String, usize> {
-    let mut found = HashMap::new();
-    for line in document.lines() {
-        for inline in &line.inlines {
-            let start = line.start + inline.range.start as usize;
-            let end = line.start + inline.range.end as usize;
-            let touched = start < replaced.end && replaced.start < end;
-            let mark = is_atom(&inline.kind) && inline.kind != InlineKind::Escape;
-            if mark && !touched {
-                let written = document.text().get(start..end).unwrap_or_default();
-                *found.entry(written.to_string()).or_insert(0) += 1;
-            }
-        }
-        // Named one by one, so that a new field cannot be forgotten here.
-        let Fields {
-            due,
-            replaces,
-            anchor,
-        } = line.fields;
-        let written = [
-            due.map(|due| format!("due:{due}")),
-            replaces.map(|block| format!("replaces:^{block}")),
-            anchor.map(|block| format!("^{block}")),
-        ];
-        for field in written.into_iter().flatten() {
-            *found.entry(field).or_insert(0) += 1;
-        }
+/// Where the marks and fields of a line are.
+fn marks(line: &Line) -> Vec<Range<usize>> {
+    let marks = line
+        .inlines
+        .iter()
+        .filter(|inline| is_atom(&inline.kind) && inline.kind != InlineKind::Escape);
+    let mut found: Vec<_> = marks
+        .map(|inline| {
+            line.start + inline.range.start as usize..line.start + inline.range.end as usize
+        })
+        .collect();
+    // Named one by one, so that a new field cannot be forgotten here.
+    let Fields {
+        due,
+        replaces,
+        anchor,
+    } = line.fields;
+    let written = [
+        due.map(|due| format!("due:{due}")),
+        replaces.map(|block| format!("replaces:^{block}")),
+        anchor.map(|block| format!("^{block}")),
+    ];
+    // They end the line, one space apart.
+    let mut end = line.range().end;
+    for field in written.into_iter().rev().flatten() {
+        let start = end - field.len();
+        found.push(start..end);
+        end = start.saturating_sub(1);
     }
     found
 }

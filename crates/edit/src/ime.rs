@@ -4,7 +4,11 @@
 use std::ops::Range;
 
 use crate::stops;
-use crate::{normalise, replace, Change, Editor, EditorError, Selection};
+use crate::{incoming, replace, Change, Editor, EditorError, Selection};
+
+/// Longest preedit text that is kept, in bytes. What an input method composes
+/// is far shorter; the rest is cut at a character boundary.
+pub const PREEDIT_LIMIT: usize = 4 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Composition {
@@ -70,7 +74,7 @@ impl Editor {
     /// without a composition it types the text. `Cancel`, and a `Commit` of
     /// nothing, put the selection back and leave undo and redo as they were.
     /// Offsets outside the preedit text are brought inside, and line breaks in
-    /// it show as spaces.
+    /// it show as spaces. It is cut at [`PREEDIT_LIMIT`].
     pub fn handle_ime(&mut self, event: ImeEvent) -> Result<Change, EditorError> {
         match event {
             ImeEvent::Start => Ok(self.begin()?.unwrap_or_default()),
@@ -81,7 +85,8 @@ impl Editor {
             } => {
                 let removal = self.begin()?;
                 let shown = self.preedit_paragraph();
-                let text = text.replace('\n', " ");
+                let kept = text.get(..inside(&text, PREEDIT_LIMIT)).unwrap_or_default();
+                let text = kept.replace('\n', " ");
                 if let Some(composition) = &mut self.composition {
                     composition.cursor = inside(&text, cursor);
                     composition.segments = tiled(&text, segments);
@@ -140,10 +145,13 @@ impl Editor {
         let Some(composition) = self.composition.take() else {
             return Ok(Change::default());
         };
-        let text = normalise(text);
         let at = composition.at;
-        match replace(&mut self.document, at..at, &text) {
-            Ok(change) => {
+        let committed = incoming(text).and_then(|text| {
+            let change = replace(&mut self.document, at..at, &text)?;
+            Ok((text, change))
+        });
+        match committed {
+            Ok((text, change)) => {
                 let before = composition.selection;
                 self.record(at, composition.removed, text, before, None);
                 Ok(shown.then(change))
