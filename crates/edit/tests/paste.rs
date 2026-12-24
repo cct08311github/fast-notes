@@ -145,7 +145,7 @@ fn code_is_pasted_as_it_is_and_stays_code() {
     );
     // A shorter fence inside a longer one is only code.
     assert_eq!(pasted("````\n\n````", 5, "```").unwrap(), "````\n```\n````");
-    let broken = Err(EditorError::WouldBreakCodeBlock);
+    let broken = Err(EditorError::WouldBreakCode);
     let mark = format!("```\n[[n:{ID}]]");
     // A fence in the pasted text would end the block.
     assert_eq!(pasted(block, 4, "```\n"), broken);
@@ -157,7 +157,7 @@ fn code_is_pasted_as_it_is_and_stays_code() {
 #[test]
 fn on_and_beside_fences() {
     let block = "```\nab\n```\n**after**";
-    let broken = Err(EditorError::WouldBreakCodeBlock);
+    let broken = Err(EditorError::WouldBreakCode);
     // The language of an opening fence, and code right after it.
     assert_eq!(
         pasted(block, 3, "rust").unwrap(),
@@ -196,7 +196,7 @@ fn on_and_beside_fences() {
 fn replacing_a_fence_alone_is_refused_but_a_whole_block_is_not() {
     let mut note = editor("a\n```\nb\n```\n**c**", 0);
     note.select(8, 11).unwrap();
-    assert_eq!(note.paste("x"), Err(EditorError::WouldBreakCodeBlock));
+    assert_eq!(note.paste("x"), Err(EditorError::WouldBreakCode));
     note.select(2, 11).unwrap();
     note.paste("x").unwrap();
     assert_eq!(note.text(), "a\nx\n**c**");
@@ -205,4 +205,19 @@ fn replacing_a_fence_alone_is_refused_but_a_whole_block_is_not() {
     assert_eq!(note.text(), "\\*y\\*");
     assert_eq!(note.selection(), Selection::caret(5));
     assert_eq!(note.document().lines()[0].kind, LineKind::Paragraph);
+}
+
+#[test]
+fn a_code_span_takes_text_as_it_is_and_stays_whole() {
+    let broken = Err(EditorError::WouldBreakCode);
+    assert_eq!(pasted("`ab` c", 2, "C:\\x*y").unwrap(), "`aC:\\x*yb` c");
+    // A shorter run is only text inside a longer span.
+    assert_eq!(pasted("``a b``", 3, "`").unwrap(), "``a` b``");
+    // A backtick or a line break would end the span.
+    assert_eq!(pasted("`ab` c", 2, "`"), broken);
+    assert_eq!(pasted("`ab` c", 2, "x\ny"), broken);
+    // A lone backtick on the left must not be closed by pasted text.
+    assert_eq!(pasted("`a", 2, "`b"), broken);
+    // Outside the span the text is escaped as usual.
+    assert_eq!(pasted("`ab`", 4, "*").unwrap(), "`ab`\\*");
 }

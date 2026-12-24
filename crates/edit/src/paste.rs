@@ -1,23 +1,24 @@
 //! Bringing in text from elsewhere without letting it act as syntax.
 //!
-//! Outside code the text is escaped. Inside a code block nothing may be escaped,
-//! so it goes in as it is. Escaping cannot cover everything: a fence in code
-//! ends the block, and text behind the insertion can complete what was pasted.
+//! Outside code the text is escaped. Inside a code block or code span nothing
+//! may be escaped, so it goes in as it is. Escaping cannot cover everything: a
+//! fence or backtick ends the code, and text around the insertion can complete
+//! what was pasted.
 //! The result is therefore checked, and taken back if it is not harmless.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
-use fastnotes_core::syntax::{escape, Document, Fields, InlineKind, LineKind};
+use fastnotes_core::syntax::{escape, Document, Fields, InlineKind, Line, LineKind};
 
 use crate::stops::{is_atom, line_of};
 use crate::{normalise, replace, Change, Editor, EditorError};
 
 impl Editor {
     /// Inserts text from elsewhere over the selection. It shows as itself and
-    /// forms no mark, format or field; in a code block it goes in unchanged.
+    /// forms no mark, format or field; into code it goes unchanged.
     /// Refused where that cannot be kept: when it would complete a mark or field
-    /// together with its surroundings, or end or split a code block. An empty
+    /// together with its surroundings, or end or split code. An empty
     /// text does nothing.
     pub fn paste(&mut self, text: &str) -> Result<Change, EditorError> {
         self.idle()?;
@@ -34,7 +35,10 @@ impl Editor {
         let before = first.checked_sub(1).and_then(|n| lines.get(n));
         let in_block = before.is_some_and(|line| line.open_fence() > 0);
         // A fence line past its start takes text unchanged too: it is not parsed.
-        let raw = in_block || (line.kind == LineKind::Fence && range.start > line.start);
+        let block = in_block || (line.kind == LineKind::Fence && range.start > line.start);
+        // Strictly inside a code span of an ordinary line.
+        let span = !block && code_spans(line).any(|s| s.start < range.start && range.start < s.end);
+        let raw = block || span;
         let new = match raw {
             true => normalise(text),
             false => {
@@ -62,7 +66,20 @@ impl Editor {
             line.is_some_and(|line| line.open_fence() == state)
         });
         // Raw text must stay code; only the fences that were there may remain.
-        let kept_code = !raw
+        // Into a span, all of it has to stay in one span; escaped text must not
+        // end up in one.
+        let kept_span = match (span, lines.get(first)) {
+            (true, Some(line)) => {
+                code_spans(line).any(|s| s.start < inserted.start && inserted.end < s.end)
+            }
+            (false, _) if !raw && new.contains('`') => (first..=end)
+                .filter_map(|number| lines.get(number))
+                .filter(|line| line.kind != LineKind::Code)
+                .flat_map(code_spans)
+                .all(|s| s.end <= inserted.start || inserted.end <= s.start),
+            _ => true,
+        };
+        let kept_code = !block
             || (first..=end).all(|number| {
                 lines.get(number).is_some_and(|line| match line.kind {
                     LineKind::Code => true,
@@ -73,8 +90,8 @@ impl Editor {
         let harmless = links(&self.document, 0..0)
             .into_iter()
             .all(|(link, count)| known.remove(&link).unwrap_or(0) >= count);
-        let error = match (kept_state && kept_code, harmless) {
-            (false, _) => EditorError::WouldBreakCodeBlock,
+        let error = match (kept_state && kept_code && kept_span, harmless) {
+            (false, _) => EditorError::WouldBreakCode,
             (_, false) => EditorError::WouldCreateMark,
             _ => {
                 self.record(range.start, removed, new, self.selection, None);
@@ -84,6 +101,17 @@ impl Editor {
         replace(&mut self.document, inserted, &removed)?;
         Err(error)
     }
+}
+
+/// The code spans of a line, as positions in the text.
+fn code_spans(line: &Line) -> impl Iterator<Item = Range<usize>> + '_ {
+    let spans = line
+        .inlines
+        .iter()
+        .filter(|inline| inline.kind == InlineKind::Code);
+    spans.map(|inline| {
+        line.start + inline.range.start as usize..line.start + inline.range.end as usize
+    })
 }
 
 /// The marks and fields as written, with how often each occurs. Marks touching

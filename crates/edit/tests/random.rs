@@ -67,9 +67,7 @@ impl Model {
         assert!(
             matches!(
                 error,
-                EditorError::Syntax(_)
-                    | EditorError::WouldCreateMark
-                    | EditorError::WouldBreakCodeBlock
+                EditorError::Syntax(_) | EditorError::WouldCreateMark | EditorError::WouldBreakCode
             ),
             "{error}"
         );
@@ -100,7 +98,7 @@ impl Model {
                 let escaped = escape(&before.0[line..start], new);
                 let mut expected = replaced(&before.0, before.1, &escaped);
                 if self.editor.text() != expected {
-                    // Inside a code block it goes in as it is.
+                    // Into code it goes in as it is.
                     expected = replaced(&before.0, before.1, &normalised(new));
                 }
                 if new.is_empty() {

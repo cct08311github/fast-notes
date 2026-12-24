@@ -120,8 +120,8 @@ pub enum EditorError {
     },
     /// Pasting here would turn text into a mark or a field.
     WouldCreateMark,
-    /// Pasting here would end or split a code block.
-    WouldBreakCodeBlock,
+    /// Pasting here would end or split a code block or code span.
+    WouldBreakCode,
     /// A range did not fit the text. This would be a fault in this crate.
     BadRange,
 }
@@ -134,9 +134,7 @@ impl fmt::Display for EditorError {
             }
             EditorError::Composing => f.write_str("the input method is still composing"),
             EditorError::WouldCreateMark => f.write_str("pasting here would create a mark"),
-            EditorError::WouldBreakCodeBlock => {
-                f.write_str("pasting here would break a code block")
-            }
+            EditorError::WouldBreakCode => f.write_str("pasting here would break code"),
             EditorError::BadRange => f.write_str("edit range does not fit the text"),
         }
     }
@@ -173,7 +171,9 @@ impl Editor {
         })
     }
 
-    /// The source text, without any preedit text.
+    /// The source text, without any preedit text. While composing it also lacks
+    /// the selection the composition replaces, so end the composition before
+    /// saving or closing, or that text is lost.
     pub fn text(&self) -> &str {
         self.document.text()
     }
