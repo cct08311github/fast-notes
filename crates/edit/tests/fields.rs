@@ -208,12 +208,10 @@ fn a_typed_field_keeps_the_caret_while_typing_goes_on() {
     // Any other action brings the caret back first.
     note.paste("z").unwrap();
     assert_eq!(note.text(), "tz ^k3");
-    for act in [backspace, forward] {
-        let mut note = editor("");
-        keys(&mut note, "ab ^k");
-        act(&mut note);
-        assert!(note.text().ends_with(" ^k"), "{:?}", note.text());
-    }
+    let mut note = editor("");
+    keys(&mut note, "ab ^k");
+    forward(&mut note);
+    assert!(note.text().ends_with(" ^k"), "{:?}", note.text());
     // An input method or a paste never leaves the caret in a field.
     let mut note = editor("t ");
     note.select(2, 2).unwrap();
@@ -281,4 +279,50 @@ fn a_paste_beside_fields_is_taken() {
     case("§ab ^x", paste("1\n2"), "1\n2ab ^x");
     case("§ab ^x", paste("\n"), "\nab ^x");
     case("a§b ^u\nc§d ^l", paste("1\n2"), "a1 ^u\n2d ^l");
+}
+
+#[test]
+fn backspace_behind_a_typed_field_corrects_it_and_the_run_goes_on() {
+    let mut note = marked("- [ ] a§ ^b");
+    keys(&mut note, " due:2027-01-05");
+    backspace(&mut note);
+    assert_eq!(note.text(), "- [ ] a due:2027-01-0 ^b");
+    keys(&mut note, "6");
+    assert_eq!(note.text(), "- [ ] a due:2027-01-06 ^b");
+    assert_eq!(note.selection().head, "- [ ] a due:2027-01-06".len());
+    // Deleting on through the typed text never leaves the run.
+    (0..3).for_each(|_| backspace(&mut note));
+    assert_eq!(note.selection().head, "- [ ] a due:2027-01".len());
+    keys(&mut note, "-07");
+    assert_eq!(note.text(), "- [ ] a due:2027-01-07 ^b");
+    check_state_in_field(&note);
+    note.undo().unwrap();
+    assert_eq!(note.text(), "- [ ] a ^b");
+    note.redo().unwrap();
+    assert_eq!(note.text(), "- [ ] a due:2027-01-07 ^b");
+}
+
+#[test]
+fn backspace_never_reaches_into_fields_from_before_the_run() {
+    let mut note = marked("- [ ] a§ due:2027-01-05 ^b");
+    keys(&mut note, "x");
+    backspace(&mut note);
+    backspace(&mut note);
+    assert_eq!(note.text(), "- [ ] due:2027-01-05 ^b");
+}
+
+#[test]
+fn a_run_that_is_taken_back_entirely_leaves_no_step() {
+    let mut note = marked("a§ ^b");
+    keys(&mut note, "xy");
+    backspace(&mut note);
+    backspace(&mut note);
+    assert_eq!(note.text(), "a ^b");
+    assert!(note.undo().unwrap() == Change::default());
+}
+
+#[test]
+fn a_selection_ending_before_any_of_an_empty_last_line_keeps_its_fields() {
+    case("§one\n§^b", backspace, "^b");
+    case("x§one\n§^b", backspace, "x ^b");
 }

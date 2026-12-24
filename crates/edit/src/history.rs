@@ -42,10 +42,14 @@ impl Step {
     fn join(&mut self, next: &Step, group: Group) -> bool {
         let fits = match group {
             // Inside what the step wrote too: a space before fields is part of it.
+            // Or it takes back a part of that.
             Group::Typing => {
                 let offset = next.at.checked_sub(self.at);
-                next.removed.is_empty()
-                    && offset.is_some_and(|at| self.inserted.is_char_boundary(at))
+                offset.is_some_and(|at| {
+                    let taken = self.inserted.get(at..at + next.removed.len());
+                    taken == Some(next.removed.as_str())
+                        && (next.removed.is_empty() || next.inserted.is_empty())
+                })
             }
             Group::Backspace => self.only_removed(next) && next.at + next.removed.len() == self.at,
             Group::ForwardDelete => self.only_removed(next) && next.at == self.at,
@@ -54,7 +58,11 @@ impl Step {
             return false;
         }
         match group {
-            Group::Typing => self.inserted.insert_str(next.at - self.at, &next.inserted),
+            Group::Typing => {
+                let at = next.at - self.at;
+                self.inserted
+                    .replace_range(at..at + next.removed.len(), &next.inserted);
+            }
             Group::Backspace => {
                 self.removed.insert_str(0, &next.removed);
                 self.at = next.at;
@@ -94,6 +102,12 @@ impl History {
             self.done.push_back(step);
         }
         self.open = group;
+        // A run taken back as a whole leaves nothing to undo.
+        let empty = |step: &Step| step.removed == step.inserted;
+        if joined && self.done.back().is_some_and(empty) {
+            self.size -= self.done.pop_back().map_or(0, |step| step.size());
+            self.open = None;
+        }
         while self.size > HISTORY_LIMIT {
             let Some(oldest) = self.done.pop_front() else {
                 break;

@@ -140,7 +140,7 @@ fn kept_in_line(
 }
 
 /// Across lines: a line selected from its start, or to its content end, is gone
-/// with its fields. Lines that become one take the upper fields, or else the
+/// with its fields; a last line only if some of it is selected. Lines that become one take the upper fields, or else the
 /// lower. Removing only a line break deletes neither line.
 fn kept_across(
     upper: &Line,
@@ -156,7 +156,8 @@ fn kept_across(
         false => Vec::new(),
     };
     let above = fields_if(range.start != upper.start, upper);
-    let below = fields_if(range.end != content_end(lower), lower);
+    let whole = range.end == content_end(lower) && range.end > lower.start;
+    let below = fields_if(!whole, lower);
     match (broken, above.is_empty()) {
         (true, _) => (above, below),
         (false, false) => (Vec::new(), above),

@@ -62,6 +62,7 @@ impl Editor {
         }
         check_length(text)?;
         self.leave_field();
+        self.history.close();
         let range = self.selection.range();
         let place = place(&self.document, &range)?;
         let new = match place {

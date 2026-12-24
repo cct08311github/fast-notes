@@ -107,6 +107,8 @@ impl Editor {
             return Ok(None);
         }
         self.leave_field();
+        // Any other action ends the run of typing, even one that changes nothing.
+        self.history.close();
         let selection = self.selection;
         let range = selection.range();
         let mut at = range.start;

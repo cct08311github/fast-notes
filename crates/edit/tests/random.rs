@@ -8,6 +8,7 @@ use fastnotes_core::syntax::{escape, Document, Line, LineKind, State as ListStat
 use fastnotes_edit::{
     Change, Direction, Editor, EditorError, ImeEvent, Motion, Segment, SegmentStyle, Selection,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 type State = (String, Selection);
 
@@ -70,6 +71,11 @@ fn allowed(kind: LineKind, field: &str) -> bool {
 }
 
 /// Checks that replacing the selection of `old` by text with `breaks` line
+fn end_of(text: &str, at: usize) -> usize {
+    let document = parse(text);
+    content_end(&document.lines()[line_at(&document, at)])
+}
+
 /// breaks, which gave `new`, kept every field that the rules do not take away.
 fn check_fields(old: &str, selection: Selection, breaks: usize, new: &str) {
     let (before, after) = (parse(old), parse(new));
@@ -160,6 +166,8 @@ struct Model {
     typing: bool,
     /// True after undo or redo, which may put the caret back behind a field.
     restored: bool,
+    /// How many states there were when the run of typing began.
+    run: usize,
 }
 
 fn normalised(text: &str) -> String {
@@ -184,6 +192,7 @@ impl Model {
             future: Vec::new(),
             typing: false,
             restored: false,
+            run: 0,
         })
     }
 
@@ -249,6 +258,9 @@ impl Model {
             self.restored = false;
             self.settled()
         };
+        if typing && !self.typing {
+            self.run = self.past.len();
+        }
         match self.editor.insert(new) {
             Ok(change) => {
                 if new.is_empty() {
@@ -297,13 +309,24 @@ impl Model {
     }
 
     fn delete(&mut self, direction: Direction) {
-        (self.typing, self.restored) = (false, false);
-        let before = self.settled();
+        // While typing goes on, Backspace corrects what is behind the caret.
+        let correcting = self.typing
+            && direction == Direction::Backward
+            && self.editor.selection().range().is_empty();
+        (self.typing, self.restored) = (correcting, false);
+        let before = match correcting {
+            true => self.state(),
+            false => self.settled(),
+        };
         let mut range = before.1.range();
         if range.is_empty() {
             let all = stops(&before.0);
             let at = range.start;
             match direction {
+                Direction::Backward if at > end_of(&before.0, at) => {
+                    let typed = before.0[..at].grapheme_indices(true).next_back();
+                    range.start = typed.map_or(at, |(start, _)| start);
+                }
                 Direction::Backward => range.start = *all.range(..at).next_back().unwrap_or(&at),
                 Direction::Forward => range.end = *all.range(at + 1..).next().unwrap_or(&at),
             }
@@ -323,6 +346,11 @@ impl Model {
                     assert_eq!(got, plain, "from {before:?}");
                 }
                 self.edited(before, change, got);
+                // A run taken back as a whole leaves no step behind.
+                let start = self.past.get(self.run);
+                if correcting && start.is_some_and(|state| state.0 == self.text) {
+                    self.past.truncate(self.run);
+                }
             }
             Err(error) => self.refused(before, error),
         }

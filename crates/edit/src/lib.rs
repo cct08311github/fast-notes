@@ -18,6 +18,7 @@ use std::fmt;
 use std::ops::Range;
 
 use fastnotes_core::syntax::{Document, EditError, SyntaxError, MAX_BYTES};
+use unicode_segmentation::UnicodeSegmentation;
 
 use history::{Group, History, Step};
 use ime::Composition;
@@ -266,6 +267,10 @@ impl Editor {
     /// kept as the note syntax says.
     pub fn delete(&mut self, direction: Direction) -> Result<Change, EditorError> {
         self.idle()?;
+        if let Some(range) = self.correction(direction) {
+            let splice = splice::plan(&self.document, range, "")?;
+            return self.put(splice, Some(Group::Typing), true);
+        }
         self.leave_field();
         let mut range = self.selection.range();
         let mut group = None;
@@ -285,10 +290,36 @@ impl Editor {
             }
         }
         if range.is_empty() {
+            // Nothing to remove still ends a run of typing.
+            self.history.close();
             return Ok(Change::default());
         }
         let splice = splice::plan(&self.document, range, "")?;
         self.put(splice, group, false)
+    }
+
+    /// What a Backspace takes from the text of the current run of typing. It
+    /// stays in the run, so that a typo in a field does not send the caret away.
+    fn correction(&self, direction: Direction) -> Option<Range<usize>> {
+        let selected = self.selection.range();
+        if direction != Direction::Backward || !selected.is_empty() || !self.history.is_typing() {
+            return None;
+        }
+        let caret = selected.start;
+        let index = stops::line_of(&self.document, caret);
+        let line = self.document.lines().get(index)?;
+        // Behind a typed field there are no stops.
+        let start = match caret > stops::content_end(line) {
+            true => {
+                let typed = self.text().get(line.start..caret)?;
+                line.start + typed.grapheme_indices(true).next_back()?.0
+            }
+            false => stops::previous(&self.document, caret),
+        };
+        let step = self.history.last_done()?;
+        let written = step.at..=step.at + step.inserted.len();
+        (start < caret && written.contains(&start) && written.contains(&caret))
+            .then_some(start..caret)
     }
 
     /// Replaces a range of bytes as they are, as one step, for actions that
