@@ -15,6 +15,7 @@
 //! ```
 
 mod changes;
+mod period;
 
 use std::collections::BTreeMap;
 
@@ -28,6 +29,7 @@ use crate::snapshot::TeamSnapshot;
 
 pub use crate::note::Source;
 pub use changes::{apply, Arranged, Change, Changes, Key, Placed, Since};
+pub use period::{monthly, yearly, GoalHead, GoalPart};
 
 /// The days a report covers, both included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,12 +273,22 @@ fn item(
 /// The weekly report of the team. A finished task is in it only if it was
 /// finished within the period; one that does not say when is left out.
 pub fn weekly(team: &TeamSnapshot, period: Period, today: Date) -> Report {
+    gather(team, period, today, |_| true)
+}
+
+/// The report of the tasks that `wanted` picks.
+fn gather(
+    team: &TeamSnapshot,
+    period: Period,
+    today: Date,
+    wanted: impl Fn(&Task) -> bool,
+) -> Report {
     let within = |day| day >= period.from && day <= period.to;
     let mut topics: BTreeMap<Id, (bool, TopicEntry)> = BTreeMap::new();
     let mut alone = Vec::new();
     for note in team.notes() {
         for (number, task) in note.tasks.iter().enumerate() {
-            if task.done && !task.done_on.is_some_and(within) {
+            if !wanted(task) || task.done && !task.done_on.is_some_and(within) {
                 continue;
             }
             let Some(item) = item(team, note.id, number, task, period, today) else {
