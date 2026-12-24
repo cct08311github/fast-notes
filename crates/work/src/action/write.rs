@@ -2,9 +2,10 @@
 
 use fastnotes_core::syntax::{escape, Document, Due, Line, LineKind, LogKind, State, Value};
 
-use super::locate::{author, Found};
+use super::locate::Found;
 use super::plan::Change;
 use super::{ActionError, Edit, Outcome, Repeated, Request};
+use crate::derive::is_valid;
 use crate::note::{NoteWork, Task};
 use crate::repeat::{next, next_line, with_fields, Next, Rule};
 
@@ -112,12 +113,13 @@ fn task_line(text: &str, line: &Line, change: &Change) -> Option<Edit> {
     })
 }
 
-/// The first dated deadline a task had.
-fn rule(request: &Request, task: &Task) -> Option<Rule> {
+/// The first dated deadline a task had. Logs of unknown authors count too:
+/// machines that hold the same text must make the same next line.
+fn rule(task: &Task) -> Option<Rule> {
     let moves = task
         .logs
         .iter()
-        .filter(|log| log.kind == Some(LogKind::Due) && author(request, log).is_ok());
+        .filter(|log| log.kind == Some(LogKind::Due) && is_valid(log));
     let first = moves.filter_map(|log| match log.from {
         Some(Value::Due(due)) if due != Due::Undecided => Some(due),
         _ => None,
@@ -129,12 +131,12 @@ fn rule(request: &Request, task: &Task) -> Option<Rule> {
 }
 
 /// What follows the task, if it repeats and says enough.
-fn following(request: &Request, found: &Found) -> Option<Next> {
+fn following(found: &Found) -> Option<Next> {
     let task = &found.task;
     task.due.filter(|due| *due != Due::Undecided)?;
     let others = found.note.tasks.iter();
-    let others: Vec<Rule> = others.filter_map(|t| rule(request, t)).collect();
-    next(&rule(request, task)?, task.repeat?, &others)
+    let others: Vec<Rule> = others.filter_map(rule).collect();
+    next(&rule(task)?, task.repeat?, &others)
 }
 
 fn add_next(
@@ -146,7 +148,7 @@ fn add_next(
     if found.task.repeat.is_none() {
         return Ok(Repeated::No);
     }
-    let Some(next) = following(request, found) else {
+    let Some(next) = following(found) else {
         return Ok(Repeated::NotMade);
     };
     if next.anchor == request.name {
@@ -164,7 +166,7 @@ fn add_next(
 /// The number of the next occurrence's line, if nobody has touched it.
 fn take_next(request: &Request, found: &Found, line: &Line) -> (Repeated, Option<usize>) {
     let lines = request.document.lines();
-    let next = following(request, found);
+    let next = following(found);
     let there = next.and_then(|next| {
         let named = |l: &Line| l.fields().anchor == Some(next.anchor);
         Some((next, lines.iter().position(named)?))

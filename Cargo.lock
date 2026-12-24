@@ -73,6 +73,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "fastnotes-core",
+ "fastnotes-edit",
  "serde_json",
 ]
 

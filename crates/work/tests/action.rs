@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use common::*;
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{escape, Document, Due, LogKind, Percent, Value};
+use fastnotes_edit::Editor;
 use fastnotes_work::action::{act, Action, ActionError, Outcome, Repeated, Request, Space, Target};
 use fastnotes_work::permit::Denied;
 use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, Task, TeamSnapshot};
@@ -448,5 +449,54 @@ fn any_title_and_text_stay_what_they_are() {
         assert_eq!(found[0].at.text, tasks(&text)[0].at.text);
         assert_eq!(found[1].at.text, found[0].at.text);
         assert!(done.after.starts_with("x\n- [x] ") && done.after.ends_with("\ny"));
+    }
+}
+
+// Two machines may have verified different logs of the same text.
+#[test]
+fn the_next_occurrence_depends_on_the_text_alone() {
+    let text = base()
+        .replace("due:2026-12-31", "due:2027-01-05")
+        .replace(" by:", " rep:weekly by:")
+        + "\n  - [!log] k:due on:2026-12-20 from:2026-12-31 ^d1";
+    let finished = |signed: &[(&str, Id)]| {
+        let mut case = case(&text);
+        case.signed = signed;
+        run(&case, Action::Finish).unwrap()
+    };
+    let known = finished(&[("d1", ANN)]);
+    assert_eq!(tasks(&known.after)[1].due, Due::parse("2027-01-07"));
+    assert_eq!(finished(&[]), known);
+    assert_eq!(finished(&[("d1", BOB)]), known);
+
+    let mut vault = PersonalSnapshot::new(ANN);
+    vault.replace(read(&text));
+    let own = ask(&case(&text), Space::Personal(&vault), &Action::Finish).unwrap();
+    assert_eq!(own.after, known.after);
+
+    // A log that is not a valid `due` log still counts for nothing.
+    let invalid = text.replace("k:due", "k:due p:50");
+    let found = run(&case(&invalid), Action::Finish).unwrap();
+    assert_eq!(tasks(&found.after)[1].due, Due::parse("2027-01-12"));
+}
+
+#[test]
+fn an_editor_applies_the_edits_and_takes_them_back() {
+    let text = base().replace(" by:", " rep:weekly by:");
+    let done = run(&case(&text), Action::Finish).unwrap();
+    let mut back = case(&done.after);
+    (back.signed, back.name) = (&[("n1", ANN)], "n2");
+    let reason = String::new();
+    let open = run(&back, Action::Reopen { reason }).unwrap();
+    for outcome in [done, open] {
+        let mut editor = Editor::new(outcome.before.clone()).unwrap();
+        for edit in outcome.edits.iter().rev() {
+            editor.apply(edit.range.clone(), &edit.text).unwrap();
+        }
+        assert_eq!(editor.text(), outcome.after);
+        for _ in &outcome.edits {
+            editor.undo().unwrap();
+        }
+        assert_eq!(editor.text(), outcome.before);
     }
 }

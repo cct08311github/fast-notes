@@ -69,7 +69,7 @@ pub fn last_day(due: Due) -> Option<Date> {
     }
 }
 
-fn is_valid(log: &Log) -> bool {
+pub(crate) fn is_valid(log: &Log) -> bool {
     let Some(kind) = log.kind else {
         return false;
     };

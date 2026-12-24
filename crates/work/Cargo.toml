@@ -10,6 +10,7 @@ blake3 = { version = "=1.8.9", default-features = false, features = ["pure"] }
 fastnotes-core = { path = "../core" }
 
 [dev-dependencies]
+fastnotes-edit = { path = "../edit" }
 serde_json = "=1.0.157"
 
 [lints.rust]
