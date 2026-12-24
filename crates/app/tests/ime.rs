@@ -236,7 +236,10 @@ fn what_else_is_done_commits_first() {
     w.ctrl(0x5a);
 
     // The key the method takes does nothing here.
-    composing();
+    // (No answer is left waiting for the next case.)
+    w.select(3, 3);
+    w.start();
+    w.compose("中");
     w.send(WM_KEYDOWN, usize::from(VK_PROCESSKEY.0), 0);
     assert!(w.view(|v| v.composing()));
     w.event(Event::Cancelled);
