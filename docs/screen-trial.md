@@ -44,7 +44,7 @@
 
 ## 中文粗體字型
 
-未在 Windows 驗證，尚無數字。測試 `cargo test -p fastnotes-app --test fonts -- --nocapture` 會列出實際字型。
+未在 Windows 驗證，尚無數字（GitHub Actions 因帳務限制未啟動，run 51621657602）。測試 `cargo test -p fastnotes-app --test fonts -- --nocapture` 會列出實際字型。
 
 ## 行數
 
@@ -52,6 +52,9 @@ crates/app：程式 4,104 行、測試 1,210 行。
 
 ## 已知限制與未測
 
+- 公司電腦與真實注音等輸入法未測。
+- 上表數字只代表 a365426。之後的修改（換行處組字的游標、測試專用掛鉤移出程式、字型報告測試）
+  只在 Mac 檢查過格式與靜態分析，未在 Windows 編譯執行。
 - 沒有用真的輸入法測過（注音、倉頡、拼音），只有模擬的組字事件。
 - 沒有在有顯示卡的實體電腦、多螢幕不同 DPI、遠端桌面上測過。
 - 沒有無障礙支援（UI Automation），螢幕閱讀器讀不到內容。
