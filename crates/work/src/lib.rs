@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 mod derive;
+pub mod input;
 mod note;
 mod snapshot;
 

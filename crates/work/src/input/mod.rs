@@ -1,0 +1,218 @@
+//! The one line a person types to add something, described in `docs/work.md`
+//! section 5, and the line of a note that it becomes.
+
+mod date;
+mod name;
+
+use fastnotes_core::date::Date;
+use fastnotes_core::id::Id;
+use fastnotes_core::syntax::{escape, Anchor, Due, Fields, Percent};
+
+/// Where the line is typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The input at the top, which only makes tasks.
+    Top,
+    /// Inside a meeting.
+    Meeting,
+}
+
+/// A person who is in the team now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    /// The person.
+    pub id: Id,
+    /// Family name first.
+    pub name: String,
+    /// Whether `主管` means this person.
+    pub manager: bool,
+}
+
+/// A task as typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewTask {
+    /// What to do, as typed.
+    pub title: String,
+    /// Who does it.
+    pub assignee: Id,
+    /// By when.
+    pub due: Option<Due>,
+}
+
+/// What a typed line stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Parsed {
+    /// A task.
+    Task(NewTask),
+    /// A decision of a meeting.
+    Decision(String),
+    /// A risk raised in a meeting.
+    Risk(String),
+    /// Any other line of a meeting.
+    Note(String),
+}
+
+/// A first word that makes a line something else than a task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prefix {
+    /// 決議.
+    Decision,
+    /// 風險.
+    Risk,
+}
+
+/// Why a line is refused. The screen turns this into words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputError {
+    /// Nobody has this name.
+    Unknown {
+        /// As written after `@`.
+        name: String,
+        /// The only member whose name the written word starts with.
+        suggestion: Option<Id>,
+    },
+    /// The name means more than one person.
+    Ambiguous {
+        /// As written after `@`.
+        name: String,
+        /// Everyone it could mean.
+        matches: Vec<Id>,
+    },
+    /// More than one `@`.
+    SeveralPeople,
+    /// The day does not exist.
+    NoSuchDate {
+        /// As written.
+        written: String,
+    },
+    /// A day of this week that is over.
+    DayPassed {
+        /// The day meant.
+        date: Date,
+    },
+    /// A month and day that passed not long ago: the year has to be written.
+    YearNeeded {
+        /// As written.
+        written: String,
+    },
+    /// A decision or a risk typed outside a meeting.
+    NotAtTop {
+        /// Which.
+        kind: Prefix,
+    },
+    /// Nothing is left to be the title.
+    EmptyTitle,
+}
+
+const PREFIXES: [(&str, Prefix); 4] = [
+    ("決議", Prefix::Decision),
+    ("决议", Prefix::Decision),
+    ("風險", Prefix::Risk),
+    ("风险", Prefix::Risk),
+];
+
+/// Reads a typed line. `members` holds the current members only.
+pub fn parse(
+    text: &str,
+    place: Place,
+    today: Date,
+    me: Id,
+    members: &[Member],
+) -> Result<Parsed, InputError> {
+    let line = text.replace(['\r', '\n'], " ");
+    let line = line.trim();
+    let prefixed = PREFIXES
+        .iter()
+        .find_map(|&(word, kind)| Some((line.strip_prefix(word)?, kind)));
+    if let Some((rest, kind)) = prefixed {
+        if place == Place::Top {
+            return Err(InputError::NotAtTop { kind });
+        }
+        let title = filled(after_prefix(rest))?;
+        return Ok(match kind {
+            Prefix::Decision => Parsed::Decision(title),
+            Prefix::Risk => Parsed::Risk(title),
+        });
+    }
+    if place == Place::Top {
+        return task(line, today, me, members).map(Parsed::Task);
+    }
+    let todo = ["待辦", "待办"]
+        .iter()
+        .find_map(|word| line.strip_prefix(word));
+    if todo.is_none() && name::mentions(line).next().is_none() {
+        return filled(line).map(Parsed::Note);
+    }
+    let rest = todo.map_or(line, after_prefix);
+    task(rest, today, me, members).map(Parsed::Task)
+}
+
+fn after_prefix(rest: &str) -> &str {
+    let rest = rest.trim_start();
+    rest.strip_prefix([':', '：']).unwrap_or(rest).trim_start()
+}
+
+fn filled(title: &str) -> Result<String, InputError> {
+    match title.trim() {
+        "" => Err(InputError::EmptyTitle),
+        title => Ok(title.to_string()),
+    }
+}
+
+fn task(line: &str, today: Date, me: Id, members: &[Member]) -> Result<NewTask, InputError> {
+    let (rest, mention) = name::take(line)?;
+    let assignee = match mention {
+        Some(word) => name::resolve(word, me, members)?,
+        None => me,
+    };
+    let (title, due) = date::split(rest.trim_end(), today)?;
+    Ok(NewTask {
+        title: filled(title)?,
+        assignee,
+        due,
+    })
+}
+
+/// The percentage a progress text reports: the only one in it, a whole number
+/// up to 100. Anything less clear reports none.
+pub fn progress(text: &str) -> Option<Percent> {
+    let mut found = None;
+    for (at, _) in text.match_indices(['%', '％']) {
+        let before = text.get(..at)?;
+        let head = before.trim_end_matches(|c: char| c.is_ascii_digit());
+        let digits = before.get(head.len()..)?;
+        if digits.is_empty() {
+            continue;
+        }
+        // A sign, a decimal point or a thousands mark: not a whole number.
+        if found.is_some() || head.ends_with(['.', ',', '-']) {
+            return None;
+        }
+        found = Some(digits.parse().ok().and_then(Percent::new)?);
+    }
+    found
+}
+
+/// The line of a note that `parse` reads back as `entry`, named `anchor` and
+/// made by `by`, who is not recorded on a plain line.
+pub fn write(entry: &Parsed, anchor: Anchor, by: Id) -> String {
+    let mut fields = Fields {
+        by: Some(by),
+        anchor: Some(anchor),
+        ..Fields::default()
+    };
+    let (marker, title) = match entry {
+        Parsed::Task(task) => {
+            fields.assignee = Some(task.assignee);
+            fields.due = task.due;
+            ("- [ ] ", &task.title)
+        }
+        Parsed::Decision(title) => ("- [!decision] ", title),
+        Parsed::Risk(title) => ("- [!risk] ", title),
+        Parsed::Note(title) => {
+            fields.by = None;
+            ("- ", title)
+        }
+    };
+    format!("{marker}{} {fields}", escape(marker, title))
+}
