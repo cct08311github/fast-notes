@@ -21,6 +21,7 @@ pub mod header;
 pub mod keys;
 pub mod recovery;
 pub mod segment;
+pub mod writer;
 
 pub use error::{Error, ErrorKind, Result};
 

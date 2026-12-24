@@ -365,6 +365,10 @@ impl<F> Segment<F> {
         })
     }
 
+    /// Whether a write or sync failed, so that nothing more may be written here.
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
     /// The file header.
     pub fn header(&self) -> &SegmentHeader {
         &self.header
