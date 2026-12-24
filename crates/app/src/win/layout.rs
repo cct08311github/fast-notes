@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use windows::core::{Result, BOOL, PCWSTR};
+use windows::core::{Interface, Result, BOOL, PCWSTR};
 use windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush;
 use windows::Win32::Graphics::DirectWrite::*;
 
@@ -14,6 +14,14 @@ const SIMPLIFIED: &str = "们这说对为发还过时会个简体车门问见长
 pub const MARGIN: f32 = 32.0;
 /// Indent of one list level.
 const LEVEL: f32 = 24.0;
+/// Room between the frame of a chip and its text, and between it and its neighbours.
+const INNER: f32 = 3.0;
+const OUTER: f32 = 4.0;
+/// Room between a quote, code block or table and what is not of its block.
+const GAP: f32 = 7.0;
+/// Where the baseline is in a row, and how far above it the middle of a character is.
+const BASELINE: f32 = 0.76;
+const MIDDLE: f32 = 0.36;
 
 /// A rectangle in DIPs from the top left of the line.
 #[derive(Clone, Copy, Debug)]
@@ -80,14 +88,17 @@ pub struct LineLayout {
     pub width: f32,
     /// Where the text starts.
     pub indent: f32,
+    /// Empty room above, between blocks.
+    pub gap: f32,
 }
 
 /// Size of the text and height of its rows.
 pub fn metrics(kind: &Kind) -> (f32, f32) {
     let size = match kind {
-        Kind::Heading(1) => fast_look::LARGE + 2.0,
-        Kind::Heading(2) => fast_look::LARGE - 2.0,
-        Kind::Heading(3) => fast_look::TITLE + 1.0,
+        Kind::Heading(1) => fast_look::LARGE + 3.0,
+        Kind::Heading(2) => fast_look::LARGE - 1.0,
+        Kind::Heading(3) => fast_look::TITLE + 2.0,
+        Kind::Heading(4) => fast_look::TITLE,
         Kind::Heading(_) => fast_look::TEXT + 1.0,
         _ => fast_look::TEXT + 1.0,
     };
@@ -149,7 +160,7 @@ impl Shaper {
         let locale = wide(if simplified { "zh-CN" } else { "zh-TW" });
         let base = if code { &mono } else { &main };
         let weight = match p.kind {
-            Kind::Heading(_) => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            Kind::Heading(_) => DWRITE_FONT_WEIGHT_BOLD,
             _ => DWRITE_FONT_WEIGHT_NORMAL,
         };
         let utf16: Vec<u16> = text.encode_utf16().collect();
@@ -166,7 +177,7 @@ impl Shaper {
                 PCWSTR(locale.as_ptr()),
             )?;
             // One row height, so that rows with and without Chinese or emoji agree.
-            format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, row, row * 0.76)?;
+            format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, row, row * BASELINE)?;
             let layout = self
                 .dw
                 .CreateTextLayout(&utf16, &format, width.max(1.0), 1.0e6)?;
@@ -188,11 +199,36 @@ impl Shaper {
                 if run.style.italic {
                     layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, at)?;
                 }
-                if run.style.strike {
-                    layout.SetStrikethrough(true, at)?;
-                }
                 if run.code {
                     layout.SetFontFamilyName(PCWSTR(mono.as_ptr()), at)?;
+                }
+            }
+            // Room for the frames of the chips; it belongs to the characters at
+            // their ends, so that positions and points still agree.
+            let spaced: IDWriteTextLayout1 = layout.cast()?;
+            for chip in &p.chips {
+                let from = chip.range.start.clamp(range.start, range.end) - range.start;
+                let to = chip.range.end.clamp(range.start, range.end) - range.start;
+                let inside = text.get(from..to).unwrap_or_default();
+                let (Some(first), Some(last)) = (inside.chars().next(), inside.chars().last())
+                else {
+                    continue;
+                };
+                let before = INNER + if from == 0 { 0.0 } else { OUTER };
+                let after = INNER + OUTER;
+                let head = DWRITE_TEXT_RANGE {
+                    startPosition: to_units(text, from),
+                    length: first.len_utf16() as u32,
+                };
+                let tail = DWRITE_TEXT_RANGE {
+                    startPosition: to_units(text, to) - last.len_utf16() as u32,
+                    length: last.len_utf16() as u32,
+                };
+                if head.startPosition == tail.startPosition {
+                    spaced.SetCharacterSpacing(before, after, 0.0, head)?;
+                } else {
+                    spaced.SetCharacterSpacing(before, 0.0, 0.0, head)?;
+                    spaced.SetCharacterSpacing(0.0, after, 0.0, tail)?;
                 }
             }
             Ok(layout)
@@ -200,7 +236,8 @@ impl Shaper {
     }
 
     /// Lays out a paragraph for a page `page` DIPs wide.
-    pub fn line(&self, paragraph: Paragraph, page: f32) -> Result<LineLayout> {
+    /// `apart` says that the line above is of another block.
+    pub fn line(&self, paragraph: Paragraph, page: f32, apart: bool) -> Result<LineLayout> {
         let (_, row) = metrics(&paragraph.kind);
         let indent = match &paragraph.kind {
             Kind::Item { depth, sign } => {
@@ -215,12 +252,14 @@ impl Shaper {
             _ => 0.0,
         };
         let width = (page - 2.0 * MARGIN).max(120.0);
-        let top = match paragraph.kind {
-            Kind::Heading(1 | 2) => 10.0,
-            Kind::Heading(_) => 6.0,
-            Kind::Code | Kind::Fence | Kind::Table => 0.0,
-            _ => 3.0,
+        let gap = if apart { GAP } else { 0.0 };
+        let (above, below) = match paragraph.kind {
+            Kind::Heading(1 | 2) => (16.0, 4.0),
+            Kind::Heading(_) => (10.0, 2.0),
+            Kind::Code | Kind::Fence | Kind::Table => (0.0, 0.0),
+            _ => (3.0, 0.0),
         };
+        let top = gap + above;
         let pad = if paragraph.kind == Kind::Table {
             6.0
         } else {
@@ -253,8 +292,8 @@ impl Shaper {
             });
         }
         let height = match paragraph.kind {
-            Kind::Fence if paragraph.text.is_empty() => 10.0,
-            _ => top + pad + tallest,
+            Kind::Fence if paragraph.text.is_empty() => gap + 10.0,
+            _ => top + pad + tallest + below,
         };
         Ok(LineLayout {
             paragraph,
@@ -262,6 +301,7 @@ impl Shaper {
             height,
             width,
             indent,
+            gap,
         })
     }
 }
@@ -305,6 +345,26 @@ impl LineLayout {
             }
         }
         areas
+    }
+
+    /// The frames of a chip, one for each row, without the room around it.
+    pub fn frames(&self, range: Range<usize>) -> Vec<Area> {
+        let leading = self.parts.iter().any(|p| p.range.start == range.start);
+        let mut areas = self.areas(range);
+        if let Some(first) = areas.first_mut().filter(|_| !leading) {
+            first.x += OUTER;
+            first.w -= OUTER;
+        }
+        if let Some(last) = areas.last_mut() {
+            last.w -= OUTER;
+        }
+        areas
+    }
+
+    /// The height of the middle of the characters in a row whose top is `top`.
+    pub fn middle(&self, top: f32) -> f32 {
+        let (size, row) = metrics(&self.paragraph.kind);
+        top + row * BASELINE - size * MIDDLE
     }
 
     /// The positions a caret can stand at: the bounds of DirectWrite's clusters.
@@ -400,7 +460,7 @@ impl LineLayout {
     pub fn chip_at(&self, x: f32, y: f32) -> Option<(ChipKind, Range<usize>)> {
         let chip = self.paragraph.chips.iter().find(|chip| {
             let hit = |a: &Area| x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h;
-            self.areas(chip.range.clone()).iter().any(hit)
+            self.frames(chip.range.clone()).iter().any(hit)
         })?;
         Some((chip.kind, chip.range.clone()))
     }

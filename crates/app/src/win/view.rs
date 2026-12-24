@@ -9,7 +9,7 @@ use fast_ui::input::Event;
 use fast_ui::paint::{Painter, Rect};
 use fast_ui::theme::Theme;
 use fast_ui::widgets::{Axis, Scrollbar, Toast};
-use fastnotes_core::syntax::{Document, SyntaxError};
+use fastnotes_core::syntax::{Document, LineKind, SyntaxError};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::*;
@@ -18,6 +18,11 @@ use windows_numerics::Vector2;
 use super::layout::{metrics, LineLayout, Shaper, MARGIN};
 use crate::flow::{estimate, Flow};
 use crate::paragraph::{paragraph, ChipKind, Kind, Names, Sign};
+
+/// Whether a chip is a field of a task, drawn more quietly than the text.
+fn quiet(kind: ChipKind) -> bool {
+    matches!(kind, ChipKind::Assignee | ChipKind::Due | ChipKind::Field)
+}
 
 /// Space above the first line and below the last.
 const PAD: f32 = 16.0;
@@ -40,6 +45,16 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
         top: y,
         right: x + w,
         bottom: y + h,
+    }
+}
+
+/// Which block a line is of; lines of no block are all alike.
+fn block(kind: Option<LineKind>) -> u8 {
+    match kind {
+        Some(LineKind::Code | LineKind::Fence) => 1,
+        Some(LineKind::Quote) => 2,
+        Some(LineKind::TableRow) => 3,
+        _ => 0,
     }
 }
 
@@ -130,7 +145,9 @@ impl View {
         }
         let caret = self.caret == Some(number);
         let shown = paragraph(&self.document, number, caret, &self.names);
-        let line = Rc::new(self.shaper.line(shown, self.size.0)?);
+        let kind = |n: usize| self.document.lines().get(n).map(|line| line.kind);
+        let apart = number > 0 && block(kind(number - 1)) != block(kind(number));
+        let line = Rc::new(self.shaper.line(shown, self.size.0, apart)?);
         if self.cache.len() >= CACHE {
             self.cache.clear();
         }
@@ -222,6 +239,7 @@ impl View {
             let link = brush(theme.accent)?;
             let ground = brush(theme.surface)?;
             let edge = brush(theme.border)?;
+            let faint = brush(theme.line)?;
             for (top, line) in seen {
                 let p = &line.paragraph;
                 let (_, row) = metrics(&p.kind);
@@ -232,28 +250,37 @@ impl View {
                 let frame = |x: f32, y: f32, w: f32, h: f32| {
                     target.DrawRectangle(&rect(x, y, w, h), &edge, 1.0, None);
                 };
+                let (upper, tall) = (top + line.gap, line.height - line.gap);
                 match &p.kind {
-                    Kind::Code | Kind::Fence => fill(left, top, line.width, line.height, &ground),
-                    Kind::Quote => fill(left, top, 3.0, line.height, &edge),
+                    Kind::Code | Kind::Fence => fill(left, upper, line.width, tall, &ground),
+                    Kind::Quote => fill(left, upper, 3.0, tall, &edge),
                     Kind::Rule if p.text.is_empty() => {
                         fill(left, top + line.height / 2.0, line.width, 1.0, &edge);
                     }
                     Kind::Table if !p.cells.is_empty() => {
                         let each = line.width / p.cells.len() as f32;
                         for i in 0..p.cells.len() {
-                            frame(left + each * i as f32, top, each, line.height);
+                            frame(left + each * i as f32, upper, each, tall);
                         }
                     }
                     Kind::Item { sign, .. } if self.caret_free(&line) => {
                         let x = left + line.indent;
-                        let y = top + 3.0;
+                        let part = line.parts.first().map_or(0.0, |part| part.y);
+                        let middle = line.middle(top + part);
+                        // On a whole pixel, so that thin lines stay sharp.
+                        let snap = |v: f32| (v * scale).round() / scale;
                         match sign {
-                            Sign::Bullet => fill(x - 13.0, y + row / 2.0 - 2.0, 5.0, 5.0, &ink),
+                            Sign::Bullet => fill(x - 13.0, snap(middle - 2.5), 5.0, 5.0, &ink),
                             Sign::Task(done) => {
-                                let (bx, by) = (x - 20.0, y + row / 2.0 - 7.0);
+                                let (bx, by) = (snap(x - 20.0), snap(middle - 6.5));
                                 frame(bx, by, 13.0, 13.0);
                                 if *done {
-                                    fill(bx + 3.0, by + 3.0, 8.0, 8.0, &link);
+                                    let at = |x: f32, y: f32| Vector2 {
+                                        X: bx + x,
+                                        Y: by + y,
+                                    };
+                                    target.DrawLine(at(2.5, 6.5), at(5.5, 9.5), &link, 1.8, None);
+                                    target.DrawLine(at(5.5, 9.5), at(10.5, 3.5), &link, 1.8, None);
                                 }
                             }
                             Sign::Number(_) | Sign::Word(_) => {}
@@ -262,14 +289,15 @@ impl View {
                     _ => {}
                 }
                 for chip in &p.chips {
-                    for a in line.areas(chip.range.clone()) {
+                    for a in line.frames(chip.range.clone()) {
                         let shape = D2D1_ROUNDED_RECT {
-                            rect: rect(left + a.x - 2.0, top + a.y + 2.0, a.w + 4.0, a.h - 4.0),
+                            rect: rect(left + a.x, top + a.y + 1.5, a.w, a.h - 3.0),
                             radiusX: 4.0,
                             radiusY: 4.0,
                         };
                         target.FillRoundedRectangle(&shape, &ground);
-                        target.DrawRoundedRectangle(&shape, &edge, 1.0, None);
+                        let border = if quiet(chip.kind) { &faint } else { &edge };
+                        target.DrawRoundedRectangle(&shape, border, 1.0, None);
                     }
                 }
                 for run in p.runs.iter().filter(|r| r.code && p.kind != Kind::Code) {
@@ -294,14 +322,25 @@ impl View {
                         self.renderer.draw(target, &painter.finish())?;
                     }
                 }
+                let muted = matches!(
+                    p.kind,
+                    Kind::Heading(5 | 6)
+                        | Kind::Item {
+                            sign: Sign::Task(true),
+                            ..
+                        }
+                );
+                let base = if muted { &dim } else { &ink };
                 for part in &line.parts {
                     for run in &p.runs {
-                        let linked = p.chips.iter().any(|c| {
-                            matches!(c.kind, ChipKind::Note | ChipKind::Attachment)
-                                && c.range.start <= run.range.start
-                                && run.range.end <= c.range.end
+                        let chip = p.chips.iter().find(|c| {
+                            c.range.start <= run.range.start && run.range.end <= c.range.end
                         });
-                        let effect = match (run.dim, linked) {
+                        let linked = chip.is_some_and(|c| {
+                            matches!(c.kind, ChipKind::Note | ChipKind::Attachment)
+                        });
+                        let effect = match (run.dim || chip.is_some_and(|c| quiet(c.kind)), linked)
+                        {
                             (true, _) => &dim,
                             (_, true) => &link,
                             _ => continue,
@@ -314,9 +353,17 @@ impl View {
                             Y: top + part.y,
                         },
                         &part.layout,
-                        &ink,
+                        base,
                         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                     );
+                }
+                // Through the middle of the characters, Chinese ones too.
+                for run in p.runs.iter().filter(|r| r.style.strike) {
+                    for a in line.areas(run.range.clone()) {
+                        let y = ((line.middle(top + a.y) * scale).floor() + 0.5) / scale;
+                        let at = |x: f32| Vector2 { X: left + x, Y: y };
+                        target.DrawLine(at(a.x), at(a.x + a.w), base, 1.0 / scale.min(1.0), None);
+                    }
                 }
             }
         }
