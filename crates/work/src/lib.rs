@@ -24,6 +24,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod action;
 mod derive;
 pub mod input;
 mod note;

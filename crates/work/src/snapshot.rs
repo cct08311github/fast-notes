@@ -194,6 +194,11 @@ impl PersonalSnapshot {
         self.notes.0.insert(note.id, note);
     }
 
+    /// Whose vault it is.
+    pub fn owner(&self) -> Id {
+        self.owner
+    }
+
     /// Takes out a note.
     pub fn remove(&mut self, id: Id) {
         self.notes.0.remove(&id);
