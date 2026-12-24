@@ -67,3 +67,18 @@ fn a_large_paste_is_read_in_one_pass() {
     let many = "a：b\nc\n".repeat(150_000);
     assert_eq!(split_report(&many).topics.len(), 150_000);
 }
+
+#[test]
+fn a_colon_between_digits_is_part_of_a_figure() {
+    let text = "10:30 開會\n10:30 會議：討論\n1：2 比例\n１０：３０ 例會: 紀錄\n版本２:说明\n";
+    let found = split_report(text);
+    assert_eq!(found.before, ["10:30 開會"]);
+    assert_eq!(
+        found.topics,
+        [
+            topic("10:30 會議", &["討論", "1：2 比例"]),
+            topic("１０：３０ 例會", &["紀錄"]),
+            topic("版本２", &["说明"]),
+        ]
+    );
+}

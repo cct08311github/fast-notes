@@ -50,10 +50,21 @@ pub fn split_report(text: &str) -> OldReport {
 /// The title and the rest of a line that starts a topic.
 fn heading(line: &str) -> Option<(&str, &str)> {
     let mut near = line.char_indices().take(TITLE + 1);
-    let (at, colon) = near.find(|(_, c)| matches!(c, ':' | '：'))?;
+    let (at, colon) =
+        near.find(|&(at, c)| matches!(c, ':' | '：') && !between_digits(line, at, c))?;
     let title = line.get(..at)?.trim();
     let rest = line.get(at + colon.len_utf8()..)?.trim();
     (!title.is_empty()).then_some((title, rest))
+}
+
+/// `10:30` or `1：2`: a digit directly on both sides.
+fn between_digits(line: &str, at: usize, colon: char) -> bool {
+    let digit = |c: char| c.is_ascii_digit() || ('０'..='９').contains(&c);
+    let before = line.get(..at).and_then(|text| text.chars().next_back());
+    let after = line
+        .get(at + colon.len_utf8()..)
+        .and_then(|text| text.chars().next());
+    before.is_some_and(digit) && after.is_some_and(digit)
 }
 
 /// The line without the bullets and numbers in front of it.
