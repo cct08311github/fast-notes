@@ -272,9 +272,9 @@ impl Builder<'_> {
     /// The name behind `[n:…]` in a field.
     fn referred(&self, value: &str) -> String {
         let id = value
-            .strip_prefix("[n:")
-            .and_then(|v| v.strip_suffix(']'))
-            .and_then(Id::parse);
+            .trim_start_matches(['@', '#', '['])
+            .split_once(':')
+            .and_then(|(_, rest)| Id::parse(rest.trim_end_matches(']')));
         id.map_or_else(|| value.to_string(), |id| self.name(&id).to_string())
     }
 
@@ -334,7 +334,11 @@ impl Builder<'_> {
                     range: start..self.out.text.len(),
                     kind: ChipKind::Attachment,
                 });
-                self.mark(label.end..range.end);
+                // The bracket is a mark; the target behind it holds an id, which is
+                // never shown.
+                let bracket = (label.end + 1).min(range.end);
+                self.mark(label.end..bracket);
+                self.push("", bracket..range.end, false, Format::default());
             }
         }
     }

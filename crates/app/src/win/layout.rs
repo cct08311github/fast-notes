@@ -138,6 +138,12 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
+/// Chinese characters and the punctuation written with them.
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{3000}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')
+        || matches!(c, '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}')
+}
+
 /// The first family of a list such as those of `fast-look`.
 fn family(list: &str, number: usize) -> Vec<u16> {
     wide(list.split(", ").nth(number).unwrap_or("Segoe UI"))
@@ -195,6 +201,28 @@ impl Shaper {
                 .dw
                 .CreateTextLayout(&utf16, &format, width.max(1.0), 1.0e6)?;
             layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
+            if matches!(p.kind, Kind::Heading(_)) {
+                // The base weight alone did not reach the fallback font of
+                // Traditional Chinese; a weight set on the text does, as for bold.
+                let all = DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: utf16.len() as u32,
+                };
+                layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, all)?;
+                let han = family(fast_look::FONT_MAIN, 1);
+                let han = if simplified {
+                    wide("Microsoft YaHei UI")
+                } else {
+                    han
+                };
+                for (at, c) in text.char_indices().filter(|&(_, c)| is_han(c)) {
+                    let one = DWRITE_TEXT_RANGE {
+                        startPosition: to_units(text, at),
+                        length: c.len_utf16() as u32,
+                    };
+                    layout.SetFontFamilyName(PCWSTR(han.as_ptr()), one)?;
+                }
+            }
             for run in &p.runs {
                 let from = run.range.start.clamp(range.start, range.end) - range.start;
                 let to = run.range.end.clamp(range.start, range.end) - range.start;

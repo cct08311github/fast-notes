@@ -80,6 +80,7 @@ dependencies = [
  "fastnotes-edit",
  "unicode-segmentation",
  "windows",
+ "windows-core",
  "windows-numerics",
 ]
 

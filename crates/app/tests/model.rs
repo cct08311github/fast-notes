@@ -195,3 +195,17 @@ fn words_and_moved_lines() {
     assert_eq!(moved(2, change), None);
     assert_eq!(moved(3, change), Some(5));
 }
+
+#[test]
+fn ids_are_never_shown() {
+    let id = PERSON;
+    let inline = format!("@[n:{id}] [[n:{id}]] #[t:{id}] [a.pdf](a:{id}) ![b](a:{id})");
+    let fields = format!("- [ ] x proj:[n:{id}] @[n:{id}]");
+    let decision = format!("- [!decision] x by:@[n:{id}]");
+    for source in [inline, fields, decision] {
+        for caret in [false, true] {
+            let p = shown(&source, caret);
+            assert!(!p.text.contains(id), "{}", p.text);
+        }
+    }
+}
