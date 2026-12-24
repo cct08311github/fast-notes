@@ -1,0 +1,594 @@
+//! The vault header `vault.hdr`, its copies, and the order they are rewritten
+//! in (§2, §3). The byte layout is in §13.
+
+use std::path::{Path, PathBuf};
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+use crate::disk::Disk;
+use crate::env::Rng;
+use crate::keys::{self, Argon2Params, MasterKey, Password, Purpose, Secret};
+use crate::recovery::RecoveryKey;
+use crate::{Error, ErrorKind, Id, Result, FORMAT_VERSION};
+
+const MAGIC: &[u8; 4] = b"FNVH";
+const FIXED: usize = 64;
+const SLOT: usize = 109;
+const MAC: usize = 32;
+/// Every header file has this length, so a rewrite never has to shrink one.
+pub const HEADER_LEN: usize = FIXED + 2 * SLOT + MAC;
+
+const SLOT_PASSWORD: u8 = 1;
+const SLOT_RECOVERY: u8 = 2;
+
+/// Personal vaults are opened by their slots; a team's local vault has none and
+/// its key is an object in the personal vault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Opened by password or recovery key.
+    Personal,
+    /// A local copy of a team space.
+    Team,
+}
+
+/// The wrapped master key and what is needed to unwrap it. Nothing in it is
+/// secret.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Slot {
+    kind: u8,
+    created: u64,
+    /// All zero in the recovery slot.
+    params: Argon2Params,
+    salt: [u8; 16],
+    nonce: [u8; 24],
+    wrapped: [u8; 48],
+}
+
+const NO_PARAMS: Argon2Params = Argon2Params {
+    memory_kib: 0,
+    passes: 0,
+    lanes: 0,
+};
+
+impl Slot {
+    /// Vault id, slot kind, KDF parameters, format version, the header
+    /// generation the slot was made at.
+    fn aad(&self, vault: &Id) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(55);
+        aad.extend_from_slice(vault);
+        aad.push(self.kind);
+        self.put_params(&mut aad);
+        aad.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        aad.extend_from_slice(&self.created.to_le_bytes());
+        aad
+    }
+
+    fn put_params(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.params.memory_kib.to_le_bytes());
+        out.extend_from_slice(&self.params.passes.to_le_bytes());
+        out.extend_from_slice(&self.params.lanes.to_le_bytes());
+        out.extend_from_slice(&self.salt);
+    }
+}
+
+/// A header as read or about to be written. Holds no secrets.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Header {
+    kind: Kind,
+    vault: Id,
+    generation: u64,
+    /// For locked quick notes (§8); all zero until there is one.
+    inbox_key: [u8; 32],
+    password: Option<Slot>,
+    recovery: Option<Slot>,
+    /// The HMAC as read or as computed.
+    mac: [u8; 32],
+}
+
+impl std::fmt::Debug for Header {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Header")
+    }
+}
+
+/// Takes the next `N` bytes.
+fn take<const N: usize>(from: &mut &[u8]) -> Result<[u8; N]> {
+    let (head, rest) = from
+        .split_first_chunk::<N>()
+        .ok_or(Error::new(ErrorKind::Damaged))?;
+    *from = rest;
+    Ok(*head)
+}
+
+fn mac_of(mk: &MasterKey, vault: &Id) -> Result<Hmac<Sha256>> {
+    let key: Secret = keys::sub_key(mk, vault, Purpose::Header, vault)?;
+    <Hmac<Sha256> as Mac>::new_from_slice(&*key).map_err(|_| ErrorKind::Damaged.into())
+}
+
+impl Header {
+    /// The vault's id.
+    pub fn vault(&self) -> Id {
+        self.vault
+    }
+    /// The header generation.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    /// Personal or team.
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+    /// The settings of the password slot.
+    pub fn password_params(&self) -> Option<Argon2Params> {
+        self.password.map(|s| s.params)
+    }
+
+    /// Everything the HMAC covers.
+    fn body(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER_LEN);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.push(match self.kind {
+            Kind::Personal => 1,
+            Kind::Team => 2,
+        });
+        let slots: Vec<&Slot> = self.password.iter().chain(self.recovery.iter()).collect();
+        out.push(slots.len() as u8);
+        out.extend_from_slice(&self.vault);
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&self.inbox_key);
+        for slot in slots {
+            out.push(slot.kind);
+            out.extend_from_slice(&slot.created.to_le_bytes());
+            slot.put_params(&mut out);
+            out.extend_from_slice(&slot.nonce);
+            out.extend_from_slice(&slot.wrapped);
+        }
+        // The area of an absent slot is zero.
+        out.resize(FIXED + 2 * SLOT, 0);
+        out
+    }
+
+    /// The bytes of the file.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = self.body();
+        out.extend_from_slice(&self.mac);
+        out
+    }
+
+    fn seal(&mut self, mk: &MasterKey) -> Result<()> {
+        let mut mac = mac_of(mk, &self.vault)?;
+        mac.update(&self.body());
+        self.mac = mac.finalize().into_bytes().into();
+        Ok(())
+    }
+
+    /// Whether the HMAC holds under this key.
+    fn verify(&self, mk: &MasterKey) -> Result<()> {
+        let mut mac = mac_of(mk, &self.vault)?;
+        mac.update(&self.body());
+        mac.verify_slice(&self.mac)
+            .map_err(|_| ErrorKind::WrongSecretOrDamaged.into())
+    }
+
+    /// Reads the layout. Nothing is authenticated yet.
+    pub fn parse(bytes: &[u8]) -> Result<Header> {
+        let damaged = || Error::new(ErrorKind::Damaged);
+        let mut rest = bytes;
+        if take::<4>(&mut rest)? != *MAGIC {
+            return Err(damaged());
+        }
+        match u16::from_le_bytes(take(&mut rest)?) {
+            FORMAT_VERSION => {}
+            v if v > FORMAT_VERSION => return Err(ErrorKind::NewerVersion.into()),
+            _ => return Err(damaged()),
+        }
+        if bytes.len() != HEADER_LEN {
+            return Err(damaged());
+        }
+        let kind = match take::<1>(&mut rest)? {
+            [1] => Kind::Personal,
+            [2] => Kind::Team,
+            _ => return Err(damaged()),
+        };
+        let [count] = take::<1>(&mut rest)?;
+        if count > 2 || (kind == Kind::Personal) != (count > 0) {
+            return Err(damaged());
+        }
+        let mut header = Header {
+            kind,
+            vault: take(&mut rest)?,
+            generation: u64::from_le_bytes(take(&mut rest)?),
+            inbox_key: take(&mut rest)?,
+            password: None,
+            recovery: None,
+            mac: [0; 32],
+        };
+        for _ in 0..count {
+            let [slot_kind] = take::<1>(&mut rest)?;
+            let slot = Slot {
+                kind: slot_kind,
+                created: u64::from_le_bytes(take(&mut rest)?),
+                params: Argon2Params {
+                    memory_kib: u32::from_le_bytes(take(&mut rest)?),
+                    passes: u32::from_le_bytes(take(&mut rest)?),
+                    lanes: u32::from_le_bytes(take(&mut rest)?),
+                },
+                salt: take(&mut rest)?,
+                nonce: take(&mut rest)?,
+                wrapped: take(&mut rest)?,
+            };
+            if slot.created > header.generation {
+                return Err(damaged());
+            }
+            // Password first, then recovery, each at most once.
+            match slot.kind {
+                SLOT_PASSWORD if header.password.is_none() && header.recovery.is_none() => {
+                    header.password = Some(slot)
+                }
+                SLOT_RECOVERY
+                    if header.recovery.is_none()
+                        && slot.params == NO_PARAMS
+                        && slot.salt == [0; 16] =>
+                {
+                    header.recovery = Some(slot)
+                }
+                _ => return Err(damaged()),
+            }
+        }
+        for _ in count..2 {
+            if take::<SLOT>(&mut rest)? != [0; SLOT] {
+                return Err(damaged());
+            }
+        }
+        header.mac = take(&mut rest)?;
+        Ok(header)
+    }
+}
+
+/// A newly made header with its master key, not yet on disk. The first segment
+/// is to be written before the header (§2).
+#[derive(Debug)]
+pub struct Unlocked {
+    /// The header.
+    pub header: Header,
+    /// The master key.
+    pub key: MasterKey,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn password_slot(
+    vault: &Id,
+    generation: u64,
+    password: &Password,
+    params: Argon2Params,
+    physical_memory: u64,
+    mk: &MasterKey,
+    rng: &mut impl Rng,
+) -> Result<Slot> {
+    let mut slot = Slot {
+        kind: SLOT_PASSWORD,
+        created: generation,
+        params,
+        salt: [0; 16],
+        nonce: [0; 24],
+        wrapped: [0; 48],
+    };
+    rng.fill(&mut slot.salt)?;
+    rng.fill(&mut slot.nonce)?;
+    let kek = keys::password_kek(password, &slot.salt, params, physical_memory)?;
+    slot.wrapped = keys::wrap(&kek, &slot.nonce, &slot.aad(vault), mk)?;
+    Ok(slot)
+}
+
+/// Makes a personal vault's header: new master key, password slot and recovery
+/// slot. The recovery key is returned once, to be shown and written down.
+pub fn new_personal(
+    password: &str,
+    params: Argon2Params,
+    physical_memory: u64,
+    rng: &mut impl Rng,
+) -> Result<(Unlocked, RecoveryKey)> {
+    let password = Password::new_master(password)?;
+    params.check(physical_memory)?;
+    let key = MasterKey::random(rng)?;
+    let mut vault = Id::default();
+    rng.fill(&mut vault)?;
+    build_personal(key, vault, &password, params, physical_memory, rng)
+}
+
+/// As [`new_personal`] with a chosen key and id, for tests and vectors.
+#[cfg(feature = "test-hooks")]
+pub fn new_personal_for_test(
+    key: MasterKey,
+    vault: Id,
+    password: &str,
+    params: Argon2Params,
+    physical_memory: u64,
+    rng: &mut impl Rng,
+) -> Result<(Unlocked, RecoveryKey)> {
+    let password = Password::new_master(password)?;
+    build_personal(key, vault, &password, params, physical_memory, rng)
+}
+
+fn build_personal(
+    key: MasterKey,
+    vault: Id,
+    password: &Password,
+    params: Argon2Params,
+    physical_memory: u64,
+    rng: &mut impl Rng,
+) -> Result<(Unlocked, RecoveryKey)> {
+    let generation = 1;
+    let password = password_slot(
+        &vault,
+        generation,
+        password,
+        params,
+        physical_memory,
+        &key,
+        rng,
+    )?;
+    let recovery_key = RecoveryKey::random(rng)?;
+    let mut slot = Slot {
+        kind: SLOT_RECOVERY,
+        created: generation,
+        params: NO_PARAMS,
+        salt: [0; 16],
+        nonce: [0; 24],
+        wrapped: [0; 48],
+    };
+    rng.fill(&mut slot.nonce)?;
+    slot.wrapped = keys::wrap(
+        &recovery_key.kek(&vault)?,
+        &slot.nonce,
+        &slot.aad(&vault),
+        &key,
+    )?;
+    let mut header = Header {
+        kind: Kind::Personal,
+        vault,
+        generation,
+        inbox_key: [0; 32],
+        password: Some(password),
+        recovery: Some(slot),
+        mac: [0; 32],
+    };
+    header.seal(&key)?;
+    Ok((Unlocked { header, key }, recovery_key))
+}
+
+/// Makes a team's local vault: a new key and a header without slots.
+pub fn new_team(rng: &mut impl Rng) -> Result<Unlocked> {
+    let key = MasterKey::random(rng)?;
+    let mut vault = Id::default();
+    rng.fill(&mut vault)?;
+    let mut header = Header {
+        kind: Kind::Team,
+        vault,
+        generation: 1,
+        inbox_key: [0; 32],
+        password: None,
+        recovery: None,
+        mac: [0; 32],
+    };
+    header.seal(&key)?;
+    Ok(Unlocked { header, key })
+}
+
+/// Where the copies of a header are.
+#[derive(Clone, Debug)]
+pub struct HeaderPaths {
+    /// `vault.hdr`.
+    pub first: PathBuf,
+    /// `vault.hdr2`.
+    pub second: PathBuf,
+    /// The third copy, outside the vault folder.
+    pub outside: PathBuf,
+}
+
+/// The header in one file; reads at most one byte more than a header has.
+fn read_copy<D: Disk>(disk: &mut D, path: &Path) -> Result<Header> {
+    let file = disk.open(path)?;
+    let mut bytes = [0u8; HEADER_LEN + 1];
+    let n = disk.read_at(&file, 0, &mut bytes)?;
+    Header::parse(bytes.get(..n).unwrap_or_default())
+}
+
+/// The copies in the vault folder, or the outside one if neither can be read
+/// as a header. A copy from a newer version stops everything.
+fn candidates<D: Disk>(disk: &mut D, paths: &HeaderPaths) -> Result<[Option<Header>; 3]> {
+    let mut found: [Option<Header>; 3] = [None, None, None];
+    let mut failure = None;
+    let all = [&paths.first, &paths.second, &paths.outside];
+    for (slot, path) in found.iter_mut().zip(all) {
+        match read_copy(disk, path) {
+            Ok(header) => *slot = Some(header),
+            Err(e) if e.kind == ErrorKind::NewerVersion => return Err(e),
+            Err(e) if e.kind == ErrorKind::NotFound => {}
+            Err(e) => failure = Some(e),
+        }
+    }
+    if found.iter().all(Option::is_none) {
+        return Err(failure.unwrap_or_else(|| ErrorKind::NotFound.into()));
+    }
+    Ok(found)
+}
+
+/// The newest copy whose slot opens and whose HMAC holds. The copies in the
+/// vault folder come first; the outside one only when neither of them works.
+fn choose<D: Disk>(
+    disk: &mut D,
+    paths: &HeaderPaths,
+    mut open: impl FnMut(&Header) -> Result<MasterKey>,
+) -> Result<Unlocked> {
+    let [first, second, outside] = candidates(disk, paths)?;
+    let mut inside: Vec<Header> = [first, second].into_iter().flatten().collect();
+    inside.sort_by_key(|h| std::cmp::Reverse(h.generation));
+    let mut failure: Error = ErrorKind::WrongSecretOrDamaged.into();
+    for header in inside.into_iter().chain(outside) {
+        match open(&header).and_then(|key| header.verify(&key).map(|()| key)) {
+            Ok(key) => return Ok(Unlocked { header, key }),
+            Err(e) if e.kind == ErrorKind::WrongSecretOrDamaged => failure = e,
+            Err(e) if e.kind == ErrorKind::ParamsOutOfRange => failure = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(failure)
+}
+
+/// Opens with the master password.
+pub fn open_with_password<D: Disk>(
+    disk: &mut D,
+    paths: &HeaderPaths,
+    password: &str,
+    physical_memory: u64,
+) -> Result<Unlocked> {
+    let password = Password::new(password);
+    // The copies usually share the slot, so derive once for each distinct one.
+    let mut derived: Option<([u8; 16], Argon2Params, Secret)> = None;
+    choose(disk, paths, |header| {
+        let slot = header.password.ok_or(ErrorKind::WrongSecretOrDamaged)?;
+        let kek = match &derived {
+            Some((salt, params, kek)) if *salt == slot.salt && *params == slot.params => {
+                kek.clone()
+            }
+            _ => keys::password_kek(&password, &slot.salt, slot.params, physical_memory)?,
+        };
+        derived = Some((slot.salt, slot.params, kek.clone()));
+        keys::unwrap(&kek, &slot.nonce, &slot.aad(&header.vault), &slot.wrapped)
+    })
+}
+
+/// Opens with the recovery key.
+pub fn open_with_recovery<D: Disk>(
+    disk: &mut D,
+    paths: &HeaderPaths,
+    recovery: &RecoveryKey,
+) -> Result<Unlocked> {
+    choose(disk, paths, |header| {
+        let slot = header.recovery.ok_or(ErrorKind::WrongSecretOrDamaged)?;
+        let kek = recovery.kek(&header.vault)?;
+        keys::unwrap(&kek, &slot.nonce, &slot.aad(&header.vault), &slot.wrapped)
+    })
+}
+
+/// Opens a team's local vault with the key kept in the personal vault.
+pub fn open_team<D: Disk>(disk: &mut D, paths: &HeaderPaths, key: MasterKey) -> Result<Unlocked> {
+    let copy = MasterKey(key.0.clone());
+    let mut unlocked = choose(disk, paths, |header| {
+        if header.kind != Kind::Team {
+            return Err(ErrorKind::WrongSecretOrDamaged.into());
+        }
+        Ok(MasterKey(copy.0.clone()))
+    })?;
+    unlocked.key = key;
+    Ok(unlocked)
+}
+
+/// Writes one copy, syncs it and its folder, and reads it back.
+fn write_copy<D: Disk>(disk: &mut D, path: &Path, bytes: &[u8]) -> Result<()> {
+    let file = match disk.open(path) {
+        Ok(file) if disk.len(&file)? <= HEADER_LEN as u64 => file,
+        // Longer than any header, so worthless: the other copy stands.
+        Ok(_) => {
+            disk.remove(path)?;
+            disk.create_new(path)?
+        }
+        Err(e) if e.kind == ErrorKind::NotFound => disk.create_new(path)?,
+        Err(e) => return Err(e),
+    };
+    disk.write_at(&file, 0, bytes)?;
+    disk.sync_file(&file)?;
+    disk.sync_dir(path.parent().unwrap_or(Path::new(".")))?;
+    let mut back = [0u8; HEADER_LEN + 1];
+    let n = disk.read_at(&file, 0, &mut back)?;
+    if back.get(..n) != Some(bytes) {
+        return Err(ErrorKind::Io.into());
+    }
+    Ok(())
+}
+
+/// Writes all three copies: first the invalid or older one of the two in the
+/// vault, then the other, then the outside one. A failure stops at once.
+fn rewrite<D: Disk>(disk: &mut D, paths: &HeaderPaths, unlocked: &Unlocked) -> Result<()> {
+    let rank = |disk: &mut D, path: &Path| match read_copy(disk, path) {
+        Ok(h) if h.vault == unlocked.header.vault && h.verify(&unlocked.key).is_ok() => {
+            Ok(Some(h.generation))
+        }
+        Ok(_) => Ok(None),
+        Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::NotFound) => Ok(None),
+        // A copy that cannot be read might be the only good one.
+        Err(e) => Err(e),
+    };
+    let first = rank(disk, &paths.first)?;
+    let second = rank(disk, &paths.second)?;
+    // None (invalid) sorts before any generation.
+    let order = if second < first {
+        [&paths.second, &paths.first]
+    } else {
+        [&paths.first, &paths.second]
+    };
+    let bytes = unlocked.header.to_bytes();
+    for path in order {
+        write_copy(disk, path, &bytes)?;
+    }
+    write_copy(disk, &paths.outside, &bytes)
+}
+
+/// Writes the header of a new vault. Refuses to replace one.
+pub fn write_new<D: Disk>(disk: &mut D, paths: &HeaderPaths, unlocked: &Unlocked) -> Result<()> {
+    for path in [&paths.first, &paths.second] {
+        match disk.open(path) {
+            Ok(_) => return Err(ErrorKind::Exists.into()),
+            Err(e) if e.kind == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    rewrite(disk, paths, unlocked)
+}
+
+/// Replaces the password slot; the recovery slot and everything else stay
+/// (§9). On failure `unlocked` is unchanged and either password may work.
+pub fn change_password<D: Disk>(
+    disk: &mut D,
+    paths: &HeaderPaths,
+    unlocked: &mut Unlocked,
+    new_password: &str,
+    params: Argon2Params,
+    physical_memory: u64,
+    rng: &mut impl Rng,
+) -> Result<()> {
+    if unlocked.header.kind != Kind::Personal {
+        return Err(ErrorKind::Damaged.into());
+    }
+    let password = Password::new_master(new_password)?;
+    // Past every generation on disk, also of copies that were not chosen.
+    let mut newest = unlocked.header.generation;
+    for header in candidates(disk, paths)?.into_iter().flatten() {
+        if header.verify(&unlocked.key).is_ok() {
+            newest = newest.max(header.generation);
+        }
+    }
+    let generation = newest.checked_add(1).ok_or(ErrorKind::Overflow)?;
+    let mut header = unlocked.header.clone();
+    header.generation = generation;
+    header.password = Some(password_slot(
+        &header.vault,
+        generation,
+        &password,
+        params,
+        physical_memory,
+        &unlocked.key,
+        rng,
+    )?);
+    header.seal(&unlocked.key)?;
+    let next = Unlocked {
+        header,
+        key: MasterKey(unlocked.key.0.clone()),
+    };
+    rewrite(disk, paths, &next)?;
+    unlocked.header = next.header;
+    Ok(())
+}

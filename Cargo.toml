@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/app", "crates/core", "crates/edit", "crates/work"]
+members = ["crates/app", "crates/core", "crates/edit", "crates/vault", "crates/work"]
 resolver = "2"
 
 [workspace.package]
@@ -14,3 +14,15 @@ codegen-units = 1
 panic = "abort"
 strip = true
 overflow-checks = true
+
+# Key derivation and ciphers are far too slow to test without optimisation.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.blake3]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3

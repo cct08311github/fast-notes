@@ -1,0 +1,231 @@
+//! The master key, the keys derived from it and from passwords, and the slots
+//! that wrap the master key (§3).
+
+use argon2::{Algorithm, Argon2, Block, Params, Version};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
+use hkdf::Hkdf;
+use sha2::Sha256;
+use unicode_normalization::UnicodeNormalization;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::env::Rng;
+use crate::{ErrorKind, Id, Result};
+
+/// The fewest characters, after NFC, a master password may have.
+pub const MIN_PASSWORD_CHARS: usize = 12;
+
+/// The smallest and largest Argon2 memory, in KiB: 64 MiB and 1 GiB.
+pub const MEMORY_KIB: (u32, u32) = (64 * 1024, 1024 * 1024);
+/// The smallest and largest number of Argon2 passes.
+pub const PASSES: (u32, u32) = (3, 16);
+
+/// A 32-byte secret key that clears itself.
+pub(crate) type Secret = Zeroizing<[u8; 32]>;
+
+/// The master key of one vault. It cannot be read out of the crate.
+pub struct MasterKey(pub(crate) Secret);
+
+impl std::fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MasterKey")
+    }
+}
+
+impl MasterKey {
+    pub(crate) fn random(rng: &mut impl Rng) -> Result<Self> {
+        let mut key = Secret::default();
+        rng.fill(&mut *key)?;
+        Ok(MasterKey(key))
+    }
+
+    /// A chosen key, for tests and vectors only.
+    #[cfg(feature = "test-hooks")]
+    pub fn from_bytes_for_test(bytes: [u8; 32]) -> Self {
+        MasterKey(Zeroizing::new(bytes))
+    }
+
+    /// The key bytes, for tests only.
+    #[cfg(feature = "test-hooks")]
+    pub fn bytes_for_test(&self) -> [u8; 32] {
+        *self.0
+    }
+}
+
+/// What a sub key is for. Each purpose and each thing has its own key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// The HMAC of the vault header; the id is the vault's.
+    Header,
+    /// The HMAC of a segment's file header; the id is the segment's.
+    SegmentHeader,
+    /// The records of a segment; the id is the segment's.
+    Segment,
+}
+
+impl Purpose {
+    fn label(self) -> &'static str {
+        match self {
+            Purpose::Header => "header",
+            Purpose::SegmentHeader => "segment-header",
+            Purpose::Segment => "segment",
+        }
+    }
+
+    /// The HKDF `info` bytes: `fastnotes/v1/<purpose>/` and the id.
+    pub fn info(self, id: &Id) -> Vec<u8> {
+        let mut info = b"fastnotes/v1/".to_vec();
+        info.extend_from_slice(self.label().as_bytes());
+        info.push(b'/');
+        info.extend_from_slice(id);
+        info
+    }
+}
+
+pub(crate) fn hkdf(input: &[u8], vault: &Id, info: &[u8]) -> Result<Secret> {
+    let mut out = Secret::default();
+    Hkdf::<Sha256>::new(Some(vault), input)
+        .expand(info, &mut *out)
+        .map_err(|_| ErrorKind::TooLarge)?;
+    Ok(out)
+}
+
+pub(crate) fn sub_key(mk: &MasterKey, vault: &Id, purpose: Purpose, id: &Id) -> Result<Secret> {
+    hkdf(&*mk.0, vault, &purpose.info(id))
+}
+
+/// A sub key's bytes, for tests and vectors only.
+#[cfg(feature = "test-hooks")]
+pub fn sub_key_for_test(mk: &MasterKey, vault: &Id, purpose: Purpose, id: &Id) -> Result<[u8; 32]> {
+    sub_key(mk, vault, purpose, id).map(|k| *k)
+}
+
+/// A password in NFC, the only form that is ever hashed.
+pub struct Password(Zeroizing<String>);
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password")
+    }
+}
+
+impl Password {
+    /// Normalises what was typed. No minimum: this is for opening.
+    pub fn new(typed: &str) -> Self {
+        // NFC at most triples the UTF-8 length; reserving it all at once
+        // leaves no half-written copies behind.
+        let mut text = Zeroizing::new(String::with_capacity(typed.len().saturating_mul(3)));
+        text.extend(typed.nfc());
+        Password(text)
+    }
+
+    /// For a new password: at least [`MIN_PASSWORD_CHARS`] characters after NFC.
+    pub fn new_master(typed: &str) -> Result<Self> {
+        let password = Password::new(typed);
+        if password.0.chars().count() < MIN_PASSWORD_CHARS {
+            return Err(ErrorKind::PasswordTooShort.into());
+        }
+        Ok(password)
+    }
+
+    /// The bytes that are hashed, for tests only.
+    #[cfg(feature = "test-hooks")]
+    pub fn bytes_for_test(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+/// Argon2id settings of a password slot. Parallelism is always 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Argon2Params {
+    /// Memory in KiB.
+    pub memory_kib: u32,
+    /// Passes.
+    pub passes: u32,
+    /// Lanes; only 1 is accepted.
+    pub lanes: u32,
+}
+
+impl Argon2Params {
+    /// The smallest accepted settings.
+    pub const MINIMUM: Self = Argon2Params {
+        memory_kib: MEMORY_KIB.0,
+        passes: PASSES.0,
+        lanes: 1,
+    };
+
+    /// Refuses anything outside 64 MiB to min(1 GiB, half of physical memory),
+    /// 3 to 16 passes and one lane. Nothing is allocated before this passes.
+    pub fn check(&self, physical_memory_bytes: u64) -> Result<()> {
+        let half_kib = physical_memory_bytes / 2 / 1024;
+        let largest = u64::from(MEMORY_KIB.1).min(half_kib);
+        let memory = u64::from(self.memory_kib);
+        if memory < u64::from(MEMORY_KIB.0)
+            || memory > largest
+            || !(PASSES.0..=PASSES.1).contains(&self.passes)
+            || self.lanes != 1
+        {
+            return Err(ErrorKind::ParamsOutOfRange.into());
+        }
+        Ok(())
+    }
+}
+
+/// The key that wraps the master key in the password slot.
+pub(crate) fn password_kek(
+    password: &Password,
+    salt: &[u8; 16],
+    params: Argon2Params,
+    physical_memory_bytes: u64,
+) -> Result<Secret> {
+    params.check(physical_memory_bytes)?;
+    let settings = Params::new(params.memory_kib, params.passes, params.lanes, Some(32))
+        .map_err(|_| ErrorKind::ParamsOutOfRange)?;
+    let count = settings.block_count();
+    let mut blocks: Vec<Block> = Vec::new();
+    blocks
+        .try_reserve_exact(count)
+        .map_err(|_| ErrorKind::OutOfMemory)?;
+    blocks.resize(count, Block::default());
+    let mut out = Secret::default();
+    let done = Argon2::new(Algorithm::Argon2id, Version::V0x13, settings)
+        .hash_password_into_with_memory(password.0.as_bytes(), salt, &mut *out, &mut blocks);
+    for block in &mut blocks {
+        block.zeroize();
+    }
+    done.map_err(|_| ErrorKind::ParamsOutOfRange)?;
+    Ok(out)
+}
+
+/// The master key encrypted under a key-encryption key: ciphertext and tag.
+pub(crate) fn wrap(kek: &Secret, nonce: &[u8; 24], aad: &[u8], mk: &MasterKey) -> Result<[u8; 48]> {
+    let mut body = Secret::new(*mk.0);
+    let tag = XChaCha20Poly1305::new((&**kek).into())
+        .encrypt_in_place_detached(XNonce::from_slice(nonce), aad, &mut *body)
+        .map_err(|_| ErrorKind::TooLarge)?;
+    let mut out = [0u8; 48];
+    let (head, tail) = out.split_at_mut(32);
+    head.copy_from_slice(&*body);
+    tail.copy_from_slice(&tag);
+    Ok(out)
+}
+
+pub(crate) fn unwrap(
+    kek: &Secret,
+    nonce: &[u8; 24],
+    aad: &[u8],
+    wrapped: &[u8; 48],
+) -> Result<MasterKey> {
+    let (body, tag) = wrapped.split_at(32);
+    let mut key = Secret::default();
+    key.copy_from_slice(body);
+    XChaCha20Poly1305::new((&**kek).into())
+        .decrypt_in_place_detached(
+            XNonce::from_slice(nonce),
+            aad,
+            &mut *key,
+            Tag::from_slice(tag),
+        )
+        .map_err(|_| ErrorKind::WrongSecretOrDamaged)?;
+    Ok(MasterKey(key))
+}
