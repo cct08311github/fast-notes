@@ -70,4 +70,61 @@ mac = hmac.new(hkdf(mk, vault, info("header", vault)), body, hashlib.sha256).dig
 put("header.covered", len(body))
 put("header", body + mac)
 
+# Segments (sections 4 and 13): two of them, chained, three transactions.
+rng = Stream()
+clock = 1767225600000  # 2026-01-01T00:00:00Z
+
+def tick():
+    global clock
+    clock += 1000
+    return clock - 1000
+
+chain = blake3(b"fastnotes/v1/chain" + vault)
+put("chain.0", chain)
+
+def plain(kind, number, obj, generation, attachments, content):
+    return (bytes([kind]) + le64(number) + obj + le64(generation) + le64(tick()) + b"\0"
+            + le32(len(attachments)) + b"".join(attachments) + content)
+
+def build(name, segment, previous, previous_len, transactions):
+    global chain
+    head = (b"FNSG" + le16(1) + b"\x01" + vault + segment + le64(1) + le32(0)
+            + previous + le64(previous_len) + chain)
+    head += hmac.new(hkdf(mk, vault, info("segment-header", segment)), head, hashlib.sha256).digest()
+    put(f"{name}.header", head)
+    data = bytearray(8192)
+    data[0:len(head)] = head
+    data[4096:4096 + len(head)] = head
+    key = hkdf(mk, vault, info("segment", segment))
+    seq = 0
+
+    def record(body):
+        nonlocal seq
+        nonce = rng.take(24)
+        length = le32(len(body) + 16)
+        aad = head + b"FNR1" + length + le64(seq) + le64(len(data))
+        put(f"{name}.record{seq}.aad", aad)
+        ct, tag = xchacha_seal(key, nonce, body, aad)
+        data.extend(b"FNR1" + length + le64(seq) + nonce + ct + tag)
+        seq += 1
+        return tag
+
+    for number, records in transactions:
+        tags = b"".join(record(plain(kind, number, obj, gen, att, content))
+                        for kind, obj, gen, att, content in records)
+        put(f"chain.{number}.input", chain + le64(number) + tags)
+        chain = blake3(chain + le64(number) + tags)
+        put(f"chain.{number}", chain)
+        record(plain(3, number, bytes(16), 0, [], chain + le32(len(records))))
+    put(f"{name}.file", bytes(data))
+    return len(data)
+
+one, two, note, other = b"\x5b" * 16, b"\x5c" * 16, b"\x11" * 16, b"\x22" * 16
+end = build("first", one, bytes(16), 0, [
+    (1, [(4, bytes(16), 0, [], b"checkpoint")]),
+    (2, [(1, note, 1, [b"\x77" * 16], "first note 第一則".encode())])])
+put("first.len", end)
+build("second", two, one, end, [
+    (3, [(1, other, 1, [], b"second note"), (2, note, 2, [], b"")])])
+
 open("format_v1.txt", "w").write("\n".join(out) + "\n")

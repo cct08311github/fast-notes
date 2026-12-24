@@ -1,0 +1,829 @@
+//! Segment files: the file header in two copies, encrypted records, the commit
+//! chain (§4). The byte layout is in §13.
+
+use std::path::{Path, PathBuf};
+
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::disk::Disk;
+use crate::env::Rng;
+use crate::keys::{sub_key, MasterKey, Purpose, Secret};
+use crate::{Error, ErrorKind, Id, Result, FORMAT_VERSION};
+
+const FILE_MAGIC: &[u8; 4] = b"FNSG";
+const RECORD_MAGIC: &[u8; 4] = b"FNR1";
+/// One copy of the file header, its HMAC included.
+pub const FILE_HEADER_LEN: usize = 139;
+/// Where the second copy starts.
+pub const SECOND_COPY: u64 = 4096;
+/// Where records start.
+pub const RECORDS_START: u64 = 8192;
+/// Marker, length, sequence number, nonce.
+const PREFIX: usize = 40;
+const TAG: usize = 16;
+/// The largest ciphertext and tag of one record.
+pub const MAX_SEALED: usize = 16 << 20;
+/// The most bytes one transaction may take, its Commit included.
+pub const MAX_TRANSACTION: u64 = 256 << 20;
+/// Kind, transaction, object, generation, time, version flag, attachment count.
+const PLAIN_FIXED: usize = 1 + 8 + 16 + 8 + 8 + 1 + 4;
+
+/// A value of the commit chain.
+pub type Chain = [u8; 32];
+
+/// The chain before the first transaction of a vault.
+pub fn chain_start(vault: &Id) -> Chain {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"fastnotes/v1/chain");
+    hasher.update(vault);
+    hasher.finalize().into()
+}
+
+/// Whether a segment is in use or kept as history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentKind {
+    /// In `live/`, part of the chain.
+    Live,
+    /// In `hist/`.
+    History,
+}
+
+/// The authenticated file header of a segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentHeader {
+    /// Live or history.
+    pub kind: SegmentKind,
+    /// The vault.
+    pub vault: Id,
+    /// This segment.
+    pub segment: Id,
+    /// Compaction generation.
+    pub generation: u64,
+    /// Which try at continuing after the previous segment this is.
+    pub attempt: u32,
+    /// The segment this one continues; zero for none.
+    pub previous: Id,
+    /// How much of the previous segment is committed.
+    pub previous_len: u64,
+    /// The chain value there.
+    pub previous_chain: Chain,
+}
+
+impl SegmentHeader {
+    fn body(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(FILE_HEADER_LEN);
+        out.extend_from_slice(FILE_MAGIC);
+        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.push(match self.kind {
+            SegmentKind::Live => 1,
+            SegmentKind::History => 2,
+        });
+        out.extend_from_slice(&self.vault);
+        out.extend_from_slice(&self.segment);
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&self.attempt.to_le_bytes());
+        out.extend_from_slice(&self.previous);
+        out.extend_from_slice(&self.previous_len.to_le_bytes());
+        out.extend_from_slice(&self.previous_chain);
+        out
+    }
+
+    fn mac(&self, mk: &MasterKey) -> Result<Hmac<Sha256>> {
+        let key = sub_key(mk, &self.vault, Purpose::SegmentHeader, &self.segment)?;
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&*key)
+            .map_err(|_| Error::new(ErrorKind::Damaged))?;
+        mac.update(&self.body());
+        Ok(mac)
+    }
+
+    /// One copy as stored.
+    pub fn to_bytes(&self, mk: &MasterKey) -> Result<[u8; FILE_HEADER_LEN]> {
+        let mut out = [0; FILE_HEADER_LEN];
+        let mut bytes = self.body();
+        bytes.extend_from_slice(&self.mac(mk)?.finalize().into_bytes());
+        out.copy_from_slice(&bytes);
+        Ok(out)
+    }
+
+    fn parse(bytes: &[u8; FILE_HEADER_LEN], mk: &MasterKey, vault: &Id) -> Result<Self> {
+        let damaged = || Error::new(ErrorKind::Damaged);
+        let mut r = Reader(bytes);
+        if r.take::<4>()? != *FILE_MAGIC {
+            return Err(damaged());
+        }
+        match u16::from_le_bytes(r.take()?) {
+            FORMAT_VERSION => {}
+            v if v > FORMAT_VERSION => return Err(ErrorKind::NewerVersion.into()),
+            _ => return Err(damaged()),
+        }
+        let kind = match r.take::<1>()? {
+            [1] => SegmentKind::Live,
+            [2] => SegmentKind::History,
+            _ => return Err(damaged()),
+        };
+        let header = SegmentHeader {
+            kind,
+            vault: r.take()?,
+            segment: r.take()?,
+            generation: u64::from_le_bytes(r.take()?),
+            attempt: u32::from_le_bytes(r.take()?),
+            previous: r.take()?,
+            previous_len: u64::from_le_bytes(r.take()?),
+            previous_chain: r.take()?,
+        };
+        let stored: [u8; 32] = r.take()?;
+        if header.vault != *vault {
+            return Err(damaged());
+        }
+        header
+            .mac(mk)?
+            .verify_slice(&stored)
+            .map_err(|_| damaged())?;
+        Ok(header)
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let (head, rest) = self
+            .0
+            .split_first_chunk::<N>()
+            .ok_or(Error::new(ErrorKind::Damaged))?;
+        self.0 = rest;
+        Ok(*head)
+    }
+}
+
+/// What a record does. Commits are made and checked inside this module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordKind {
+    /// A new state of an object.
+    Put,
+    /// An object is removed or redirected.
+    Delete,
+    /// The list a compaction wrote; its content is not read here.
+    Checkpoint,
+}
+
+const COMMIT: u8 = 3;
+
+/// The version id of a team object (§6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VersionId {
+    /// The seat that made it.
+    pub seat: Id,
+    /// That seat's sequence number.
+    pub sequence: u64,
+    /// Position within the change file.
+    pub index: u32,
+}
+
+/// One record in the clear. The content clears itself.
+pub struct Record {
+    /// What it does.
+    pub kind: RecordKind,
+    /// The object.
+    pub object: Id,
+    /// The object's generation.
+    pub object_generation: u64,
+    /// UTC milliseconds when written here.
+    pub time_ms: u64,
+    /// Team vaults only.
+    pub version: Option<VersionId>,
+    /// Attachments the object refers to.
+    pub attachments: Vec<Id>,
+    /// The object's bytes.
+    pub content: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Record {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Record")
+    }
+}
+
+/// A committed transaction.
+#[derive(Debug)]
+pub struct Transaction {
+    /// Its number.
+    pub number: u64,
+    /// Its records, without the Commit.
+    pub records: Vec<Record>,
+}
+
+/// What follows the last committed transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tail {
+    /// Nothing.
+    Clean,
+    /// At most one unfinished or damaged transaction, from this offset.
+    Torn(u64),
+    /// Damage at this offset with something later after it, or a hole in what
+    /// a successor says is committed.
+    Middle(u64),
+}
+
+/// A segment as far as it can be believed.
+#[derive(Debug)]
+pub struct SegmentContent {
+    /// The file header.
+    pub header: SegmentHeader,
+    /// Committed transactions, in order.
+    pub transactions: Vec<Transaction>,
+    /// The offset after the last Commit.
+    pub committed_len: u64,
+    /// The chain value there.
+    pub chain: Chain,
+    /// The number of the last transaction, or the one passed in.
+    pub last_transaction: u64,
+    /// What comes after.
+    pub tail: Tail,
+}
+
+// ---- writing ----
+
+/// The plaintext of a record, in one allocation that clears itself.
+#[allow(clippy::too_many_arguments)]
+fn plaintext(
+    kind: u8,
+    number: u64,
+    object: &Id,
+    generation: u64,
+    time_ms: u64,
+    version: Option<VersionId>,
+    attachments: &[Id],
+    content: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let len = attachments
+        .len()
+        .checked_mul(16)
+        .and_then(|n| n.checked_add(content.len()))
+        .and_then(|n| n.checked_add(PLAIN_FIXED + if version.is_some() { 28 } else { 0 }))
+        .filter(|n| *n <= MAX_SEALED - TAG)
+        .ok_or(Error::new(ErrorKind::TooLarge))?;
+    let count = u32::try_from(attachments.len()).map_err(|_| Error::new(ErrorKind::TooLarge))?;
+    let mut out = Zeroizing::new(Vec::with_capacity(len));
+    out.push(kind);
+    out.extend_from_slice(&number.to_le_bytes());
+    out.extend_from_slice(object);
+    out.extend_from_slice(&generation.to_le_bytes());
+    out.extend_from_slice(&time_ms.to_le_bytes());
+    match version {
+        None => out.push(0),
+        Some(v) => {
+            out.push(1);
+            out.extend_from_slice(&v.seat);
+            out.extend_from_slice(&v.sequence.to_le_bytes());
+            out.extend_from_slice(&v.index.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&count.to_le_bytes());
+    for id in attachments {
+        out.extend_from_slice(id);
+    }
+    out.extend_from_slice(content);
+    Ok(out)
+}
+
+fn aad(header: &[u8; FILE_HEADER_LEN], len: u32, sequence: u64, offset: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(FILE_HEADER_LEN + 24);
+    out.extend_from_slice(header);
+    out.extend_from_slice(RECORD_MAGIC);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&sequence.to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out
+}
+
+/// A segment being appended to. After any failure it refuses further writes:
+/// what is on disk past the last Commit is then unknown.
+pub struct Segment<F> {
+    header: SegmentHeader,
+    header_bytes: [u8; FILE_HEADER_LEN],
+    key: Secret,
+    path: PathBuf,
+    file: F,
+    committed_len: u64,
+    chain: Chain,
+    last_transaction: u64,
+    sequence: u64,
+    broken: bool,
+}
+
+impl<F> std::fmt::Debug for Segment<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Segment")
+    }
+}
+
+/// The name of a segment's file.
+pub fn file_name(segment: &Id) -> String {
+    let hex: String = segment.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{hex}.fns")
+}
+
+impl<F> Segment<F> {
+    /// Creates the file with both header copies and makes file and name
+    /// durable. `last_transaction` is the number the chain stands at.
+    pub fn create<D: Disk<File = F>>(
+        disk: &mut D,
+        dir: &Path,
+        mk: &MasterKey,
+        header: SegmentHeader,
+        last_transaction: u64,
+    ) -> Result<Self> {
+        let header_bytes = header.to_bytes(mk)?;
+        let key = sub_key(mk, &header.vault, Purpose::Segment, &header.segment)?;
+        let mut start = vec![0u8; RECORDS_START as usize];
+        for at in [0, SECOND_COPY as usize] {
+            if let Some(copy) = start.get_mut(at..at + FILE_HEADER_LEN) {
+                copy.copy_from_slice(&header_bytes);
+            }
+        }
+        let path = dir.join(file_name(&header.segment));
+        let file = disk.create_new(&path)?;
+        disk.write_at(&file, 0, &start)?;
+        disk.sync_file(&file)?;
+        disk.sync_dir(dir)?;
+        Ok(Segment {
+            header,
+            header_bytes,
+            key,
+            path,
+            file,
+            committed_len: RECORDS_START,
+            chain: header.previous_chain,
+            last_transaction,
+            sequence: 0,
+            broken: false,
+        })
+    }
+
+    /// The file header.
+    pub fn header(&self) -> &SegmentHeader {
+        &self.header
+    }
+    /// Where the file is.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    /// The offset after the last Commit known to be on disk.
+    pub fn committed_len(&self) -> u64 {
+        self.committed_len
+    }
+    /// The chain value there.
+    pub fn chain(&self) -> Chain {
+        self.chain
+    }
+    /// The number of the last transaction known to be on disk.
+    pub fn last_transaction(&self) -> u64 {
+        self.last_transaction
+    }
+
+    /// Writes one transaction and its Commit in one go and syncs. Returns its
+    /// number only when it is durable.
+    pub fn append<D: Disk<File = F>>(
+        &mut self,
+        disk: &mut D,
+        records: &[Record],
+        commit_time_ms: u64,
+        rng: &mut impl Rng,
+    ) -> Result<u64> {
+        if self.broken {
+            return Err(ErrorKind::Io.into());
+        }
+        let number = self
+            .last_transaction
+            .checked_add(1)
+            .ok_or(Error::new(ErrorKind::Overflow))?;
+        let (bytes, chain, sequence) = self.seal(number, records, commit_time_ms, rng)?;
+        let end = self
+            .committed_len
+            .checked_add(bytes.len() as u64)
+            .ok_or(Error::new(ErrorKind::Overflow))?;
+        self.broken = true;
+        disk.write_at(&self.file, self.committed_len, &bytes)?;
+        disk.sync_file(&self.file)?;
+        self.broken = false;
+        self.committed_len = end;
+        self.chain = chain;
+        self.sequence = sequence;
+        self.last_transaction = number;
+        Ok(number)
+    }
+
+    /// The bytes of a transaction; nothing is changed or written.
+    fn seal(
+        &self,
+        number: u64,
+        records: &[Record],
+        commit_time_ms: u64,
+        rng: &mut impl Rng,
+    ) -> Result<(Vec<u8>, Chain, u64)> {
+        if records.is_empty() {
+            return Err(ErrorKind::Damaged.into());
+        }
+        let count = u32::try_from(records.len()).map_err(|_| Error::new(ErrorKind::TooLarge))?;
+        let mut out = Vec::new();
+        let mut sequence = self.sequence;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.chain);
+        hasher.update(&number.to_le_bytes());
+        for record in records {
+            let kind = match record.kind {
+                RecordKind::Put => 1,
+                RecordKind::Delete => 2,
+                RecordKind::Checkpoint => 4,
+            };
+            let plain = plaintext(
+                kind,
+                number,
+                &record.object,
+                record.object_generation,
+                record.time_ms,
+                record.version,
+                &record.attachments,
+                &record.content,
+            )?;
+            let tag = self.push(&mut out, plain, &mut sequence, rng)?;
+            hasher.update(&tag);
+        }
+        let chain: Chain = hasher.finalize().into();
+        let mut content = [0u8; 36];
+        let (head, tail) = content.split_at_mut(32);
+        head.copy_from_slice(&chain);
+        tail.copy_from_slice(&count.to_le_bytes());
+        let plain = plaintext(
+            COMMIT,
+            number,
+            &Id::default(),
+            0,
+            commit_time_ms,
+            None,
+            &[],
+            &content,
+        )?;
+        self.push(&mut out, plain, &mut sequence, rng)?;
+        Ok((out, chain, sequence))
+    }
+
+    /// Encrypts one record onto the end of `out` and returns its tag.
+    fn push(
+        &self,
+        out: &mut Vec<u8>,
+        mut plain: Zeroizing<Vec<u8>>,
+        sequence: &mut u64,
+        rng: &mut impl Rng,
+    ) -> Result<[u8; TAG]> {
+        let too_large = || Error::new(ErrorKind::TooLarge);
+        let sealed = plain.len().checked_add(TAG).ok_or_else(too_large)?;
+        let total = (out.len() as u64).saturating_add((PREFIX + sealed) as u64);
+        if sealed > MAX_SEALED || total > MAX_TRANSACTION {
+            return Err(too_large());
+        }
+        let len = u32::try_from(sealed).map_err(|_| too_large())?;
+        let offset = self
+            .committed_len
+            .checked_add(out.len() as u64)
+            .ok_or_else(too_large)?;
+        let mut nonce = [0u8; 24];
+        rng.fill(&mut nonce)?;
+        let tag: [u8; TAG] = XChaCha20Poly1305::new((&*self.key).into())
+            .encrypt_in_place_detached(
+                XNonce::from_slice(&nonce),
+                &aad(&self.header_bytes, len, *sequence, offset),
+                &mut plain,
+            )
+            .map_err(|_| too_large())?
+            .into();
+        out.extend_from_slice(RECORD_MAGIC);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&sequence.to_le_bytes());
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&plain);
+        out.extend_from_slice(&tag);
+        *sequence = sequence
+            .checked_add(1)
+            .ok_or(Error::new(ErrorKind::Overflow))?;
+        Ok(tag)
+    }
+}
+
+// ---- reading ----
+
+struct Parsed {
+    kind: u8,
+    number: u64,
+    record: Record,
+}
+
+fn parse_plaintext(plain: &[u8]) -> Result<Parsed> {
+    let damaged = || Error::new(ErrorKind::Damaged);
+    let mut r = Reader(plain);
+    let [kind] = r.take::<1>()?;
+    let number = u64::from_le_bytes(r.take()?);
+    let object = r.take()?;
+    let object_generation = u64::from_le_bytes(r.take()?);
+    let time_ms = u64::from_le_bytes(r.take()?);
+    let version = match r.take::<1>()? {
+        [0] => None,
+        [1] => Some(VersionId {
+            seat: r.take()?,
+            sequence: u64::from_le_bytes(r.take()?),
+            index: u32::from_le_bytes(r.take()?),
+        }),
+        _ => return Err(damaged()),
+    };
+    let count = u32::from_le_bytes(r.take()?) as usize;
+    // The count is checked against what is there before anything is reserved.
+    if count > r.0.len() / 16 {
+        return Err(damaged());
+    }
+    let mut attachments = Vec::with_capacity(count);
+    for _ in 0..count {
+        attachments.push(r.take()?);
+    }
+    let record_kind = match kind {
+        1 | COMMIT => RecordKind::Put,
+        2 => RecordKind::Delete,
+        4 => RecordKind::Checkpoint,
+        _ => return Err(damaged()),
+    };
+    Ok(Parsed {
+        kind,
+        number,
+        record: Record {
+            kind: record_kind,
+            object,
+            object_generation,
+            time_ms,
+            version,
+            attachments,
+            content: Zeroizing::new(r.0.to_vec()),
+        },
+    })
+}
+
+struct Source<'a, D: Disk> {
+    disk: &'a mut D,
+    file: D::File,
+    /// Nothing at or after this offset is looked at.
+    end: u64,
+    header: [u8; FILE_HEADER_LEN],
+    key: Secret,
+}
+
+struct Opened {
+    parsed: Parsed,
+    sequence: u64,
+    tag: [u8; TAG],
+    next: u64,
+}
+
+impl<D: Disk> Source<'_, D> {
+    fn exact(&mut self, offset: u64, out: &mut [u8]) -> Result<()> {
+        if self.disk.read_at(&self.file, offset, out)? != out.len() {
+            return Err(Error::at(ErrorKind::Damaged, offset));
+        }
+        Ok(())
+    }
+
+    /// The length field of a record at `offset`, if it can be one.
+    fn length_at(&mut self, offset: u64) -> Result<([u8; PREFIX], u32)> {
+        let damaged = || Error::at(ErrorKind::Damaged, offset);
+        let mut prefix = [0u8; PREFIX];
+        if offset.saturating_add(PREFIX as u64) > self.end {
+            return Err(damaged());
+        }
+        self.exact(offset, &mut prefix)?;
+        let mut r = Reader(&prefix);
+        if r.take::<4>()? != *RECORD_MAGIC {
+            return Err(damaged());
+        }
+        let len = u32::from_le_bytes(r.take()?);
+        let sealed = len as usize;
+        if !(TAG..=MAX_SEALED).contains(&sealed)
+            || offset.saturating_add((PREFIX + sealed) as u64) > self.end
+        {
+            return Err(damaged());
+        }
+        Ok((prefix, len))
+    }
+
+    /// Reads and authenticates the record at `offset`.
+    fn record(&mut self, offset: u64) -> Result<Opened> {
+        let damaged = || Error::at(ErrorKind::Damaged, offset);
+        let (prefix, len) = self.length_at(offset)?;
+        let mut r = Reader(&prefix);
+        r.take::<8>()?;
+        let sequence = u64::from_le_bytes(r.take()?);
+        let nonce: [u8; 24] = r.take()?;
+        let mut body = Zeroizing::new(vec![0u8; len as usize]);
+        self.exact(offset + PREFIX as u64, &mut body)?;
+        let split = body.len() - TAG;
+        let (text, tag_bytes) = body.split_at_mut(split);
+        let mut tag = [0u8; TAG];
+        tag.copy_from_slice(tag_bytes);
+        XChaCha20Poly1305::new((&*self.key).into())
+            .decrypt_in_place_detached(
+                XNonce::from_slice(&nonce),
+                &aad(&self.header, len, sequence, offset),
+                text,
+                Tag::from_slice(&tag),
+            )
+            .map_err(|_| damaged())?;
+        let parsed = parse_plaintext(text).map_err(|_| damaged())?;
+        Ok(Opened {
+            parsed,
+            sequence,
+            tag,
+            next: offset + PREFIX as u64 + u64::from(len),
+        })
+    }
+
+    /// Whether, past `from`, a record of a transaction later than `current`
+    /// still authenticates. The bytes tried are at most four times the file.
+    fn later_record(&mut self, from: u64, current: u64) -> Result<bool> {
+        let mut budget = self.end.saturating_mul(4);
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut at = from.saturating_add(1);
+        while at < self.end {
+            let want = (self.end - at).min(chunk.len() as u64) as usize;
+            let got =
+                self.disk
+                    .read_at(&self.file, at, chunk.get_mut(..want).unwrap_or_default())?;
+            let found: Vec<u64> = chunk
+                .get(..got)
+                .unwrap_or_default()
+                .windows(4)
+                .enumerate()
+                .filter(|(_, w)| w == RECORD_MAGIC)
+                .map(|(i, _)| at + i as u64)
+                .collect();
+            for offset in found {
+                let Ok((_, len)) = self.length_at(offset) else {
+                    continue;
+                };
+                let Some(left) = budget.checked_sub(u64::from(len)) else {
+                    return Ok(false);
+                };
+                budget = left;
+                match self.record(offset) {
+                    Ok(o) if o.parsed.number > current => return Ok(true),
+                    Ok(_) => {}
+                    Err(e) if e.kind == ErrorKind::Damaged => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if got < want || want < chunk.len() {
+                break;
+            }
+            // Overlap, so a marker across two chunks is seen once.
+            at += (got - 3) as u64;
+        }
+        Ok(false)
+    }
+}
+
+/// The first copy of the file header that authenticates.
+fn read_header<D: Disk>(
+    disk: &mut D,
+    file: &D::File,
+    mk: &MasterKey,
+    vault: &Id,
+) -> Result<(SegmentHeader, [u8; FILE_HEADER_LEN])> {
+    let mut found = None;
+    for at in [0, SECOND_COPY] {
+        let mut bytes = [0u8; FILE_HEADER_LEN];
+        if disk.read_at(file, at, &mut bytes)? != bytes.len() {
+            continue;
+        }
+        match SegmentHeader::parse(&bytes, mk, vault) {
+            Ok(header) => match found {
+                None => found = Some((header, bytes)),
+                // Written once and equal; two that differ cannot be trusted.
+                Some((first, _)) if first != header => {
+                    return Err(ErrorKind::Damaged.into());
+                }
+                Some(_) => {}
+            },
+            Err(e) if e.kind == ErrorKind::NewerVersion => return Err(e),
+            Err(_) => {}
+        }
+    }
+    found.ok_or(Error::new(ErrorKind::Damaged))
+}
+
+/// Reads a segment, applying only committed transactions.
+///
+/// `previous_transaction` is the number the chain stands at before this
+/// segment. `committed` is the length a successor records; if given, nothing
+/// past it is read, and anything short of it is damage.
+pub fn read_segment<D: Disk>(
+    disk: &mut D,
+    path: &Path,
+    mk: &MasterKey,
+    vault: &Id,
+    previous_transaction: u64,
+    committed: Option<u64>,
+) -> Result<SegmentContent> {
+    let file = disk.open(path)?;
+    let (header, header_bytes) = read_header(disk, &file, mk, vault)?;
+    let len = disk.len(&file)?;
+    let mut source = Source {
+        end: committed.map_or(len, |c| c.min(len)),
+        key: sub_key(mk, vault, Purpose::Segment, &header.segment)?,
+        header: header_bytes,
+        disk,
+        file,
+    };
+    let mut content = SegmentContent {
+        header,
+        transactions: Vec::new(),
+        committed_len: RECORDS_START,
+        chain: header.previous_chain,
+        last_transaction: previous_transaction,
+        tail: Tail::Clean,
+    };
+    let mut offset = RECORDS_START;
+    let mut sequence = 0u64;
+    let mut pending: Vec<Record> = Vec::new();
+    let mut pending_bytes = 0u64;
+    let mut hasher = blake3::Hasher::new();
+    let damage = loop {
+        if offset >= source.end {
+            break None;
+        }
+        let Some(number) = content.last_transaction.checked_add(1) else {
+            return Err(ErrorKind::Overflow.into());
+        };
+        let opened = match source.record(offset) {
+            Ok(o) => o,
+            Err(e) if e.kind == ErrorKind::Damaged => break Some(offset),
+            Err(e) => return Err(e),
+        };
+        pending_bytes = pending_bytes.saturating_add(opened.next - offset);
+        if opened.sequence != sequence
+            || opened.parsed.number != number
+            || pending_bytes > MAX_TRANSACTION
+        {
+            break Some(offset);
+        }
+        if pending.is_empty() {
+            hasher.reset();
+            hasher.update(&content.chain);
+            hasher.update(&number.to_le_bytes());
+        }
+        if opened.parsed.kind == COMMIT {
+            let chain: Chain = hasher.finalize().into();
+            let mut r = Reader(&opened.parsed.record.content);
+            let stored: Chain = r.take().unwrap_or_default();
+            let count = r.take().map(u32::from_le_bytes).unwrap_or_default();
+            if blake3::Hash::from(stored) != blake3::Hash::from(chain)
+                || !r.0.is_empty()
+                || pending.is_empty()
+                || count as usize != pending.len()
+            {
+                break Some(offset);
+            }
+            content.transactions.push(Transaction {
+                number,
+                records: std::mem::take(&mut pending),
+            });
+            content.chain = chain;
+            content.last_transaction = number;
+            content.committed_len = opened.next;
+            pending_bytes = 0;
+        } else {
+            hasher.update(&opened.tag);
+            pending.push(opened.parsed.record);
+        }
+        offset = opened.next;
+        sequence = sequence.saturating_add(1);
+    };
+    hasher.zeroize();
+    content.tail = match (committed, damage) {
+        (Some(c), _) if content.committed_len != c => Tail::Middle(content.committed_len),
+        (Some(_), _) => Tail::Clean,
+        (None, Some(at)) => {
+            // The unfinished transaction is the next one; anything later than
+            // it means the damage is in the middle.
+            let current = content.last_transaction.saturating_add(1);
+            if source.later_record(at, current)? {
+                Tail::Middle(at)
+            } else {
+                Tail::Torn(content.committed_len)
+            }
+        }
+        (None, None) if content.committed_len == len => Tail::Clean,
+        // Records without a Commit, or a file cut before its records.
+        (None, None) => Tail::Torn(content.committed_len.min(len)),
+    };
+    Ok(content)
+}
