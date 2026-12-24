@@ -115,7 +115,9 @@ impl VisibleText {
                 let start = whole.start + ticks;
                 self.add(inner, start..start + inner.len());
             }
-            InlineKind::Delimiter | InlineKind::CellSeparator => {}
+            InlineKind::Delimiter => {}
+            // A tab, so that a search does not run from one cell into the next.
+            InlineKind::CellSeparator => self.add("\t", whole),
             InlineKind::Note { .. } | InlineKind::Tag(_) | InlineKind::Person(_) => {
                 self.add(OBJECT, whole);
             }

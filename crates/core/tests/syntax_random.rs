@@ -44,6 +44,8 @@ const BEFORE: &[&str] = &[
     "--",
     "![",
     "- [!decision] x replaces",
+    "[a]",
+    "![a]",
 ];
 
 fn normalised(text: &str) -> String {
@@ -103,6 +105,16 @@ fn escaped_text_stays_plain_text() {
 }
 
 #[test]
+fn a_bracket_before_the_insertion_cannot_complete_an_attachment() {
+    let tail = format!("(a:{})", common::ID);
+    for before in ["[a]", "![a]", "x [a]"] {
+        check_escape(before, &tail);
+    }
+    // The bracket may also come from the inserted text itself.
+    check_escape("[a", &format!("]{tail}"));
+}
+
+#[test]
 fn visible_positions_map_back_to_source() {
     common::rounds(2000, |rng| {
         let text = common::mixed(rng);
@@ -118,7 +130,11 @@ fn visible_positions_map_back_to_source() {
             let same = source == c.to_string();
             let escaped = source == format!("\\{c}");
             let mark = c == '\u{fffc}' && source.ends_with(']');
-            assert!(same || escaped || mark, "{c:?} from {source:?} in {text:?}");
+            let cell = c == '\t' && source == "|";
+            assert!(
+                same || escaped || mark || cell,
+                "{c:?} from {source:?} in {text:?}"
+            );
         }
         let all = visible.source_range(0..visible.text.len()).unwrap();
         assert!(all.start <= all.end && all.end <= text.len());
@@ -133,7 +149,10 @@ fn visible_text_drops_markup() {
     );
     let doc = Document::parse(source.clone()).unwrap();
     let visible = doc.visible_text();
-    assert_eq!(visible.text, "T\n*x* c*\nab\n\n**k**\n\n\n\u{fffc} p]q\n  ");
+    assert_eq!(
+        visible.text,
+        "T\n*x* c*\n\ta\tb\t\n\n**k**\n\n\n\u{fffc} p]q\n  "
+    );
     let mark = visible.text.find('\u{fffc}').unwrap();
     let range = visible.source_range(mark..mark + 3).unwrap();
     assert_eq!(source[range], format!("[[n:{id}]]"));

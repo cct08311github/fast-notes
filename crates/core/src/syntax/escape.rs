@@ -42,6 +42,8 @@ pub fn escape(before: &str, text: &str) -> String {
         let special = match c {
             '\\' | '`' | '*' | '~' | '[' | ']' | '^' | '|' => true,
             ':' => line.ends_with("due") || line.ends_with("replaces"),
+            // `](` would let a bracket left of the insertion start an attachment target.
+            '(' => line.ends_with(']'),
             '#' | '-' | '+' | '>' => matches!(head, Head::Markers),
             '.' | ')' => matches!(head, Head::Digits),
             _ => false,
