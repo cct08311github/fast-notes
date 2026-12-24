@@ -9,12 +9,81 @@ use std::rc::Rc;
 use fastnotes_app::paragraph::{paragraph, Names};
 use fastnotes_app::win::layout::Shaper;
 use fastnotes_core::syntax::Document;
-use windows::core::{Interface, Ref, BOOL};
+use windows::core::{Interface, Ref, BOOL, PCWSTR};
 use windows::Win32::Graphics::DirectWrite::*;
 use windows_core::{implement, IUnknown, Result};
 
-/// Text, weight and whether the bold is simulated, of each glyph run.
-type Seen = Rc<RefCell<Vec<(String, i32, bool)>>>;
+/// The text and the face of one glyph run.
+struct Run {
+    text: String,
+    family: String,
+    weight: i32,
+    /// The bold is made by thickening another face.
+    simulated: bool,
+    simulations: i32,
+    file: String,
+}
+
+type Seen = Rc<RefCell<Vec<Run>>>;
+
+/// The first name in a list of names.
+fn first(names: &IDWriteLocalizedStrings) -> Result<String> {
+    // SAFETY: the buffer is as long as the name and its end.
+    unsafe {
+        let mut name = vec![0; names.GetStringLength(0)? as usize + 1];
+        names.GetString(0, &mut name)?;
+        name.pop();
+        Ok(String::from_utf16_lossy(&name))
+    }
+}
+
+/// The name, without folders, of the file of a face, if it is a local one.
+fn file_name(face: &IDWriteFontFace) -> Result<String> {
+    // SAFETY: the calls get the counts and buffers they ask for.
+    unsafe {
+        let mut count = 0;
+        face.GetFiles(&mut count, None)?;
+        let mut files: Vec<Option<IDWriteFontFile>> = vec![None; count as usize];
+        face.GetFiles(&mut count, Some(files.as_mut_ptr()))?;
+        let Some(Some(file)) = files.first() else {
+            return Ok(String::new());
+        };
+        let (mut key, mut size) = (std::ptr::null_mut(), 0);
+        file.GetReferenceKey(&mut key, &mut size)?;
+        let local: IDWriteLocalFontFileLoader = file.GetLoader()?.cast()?;
+        let mut path = vec![0; local.GetFilePathLengthFromKey(key, size)? as usize + 1];
+        local.GetFilePathFromKey(key, size, &mut path)?;
+        path.pop();
+        let path = String::from_utf16_lossy(&path);
+        Ok(path.rsplit('\\').next().unwrap_or_default().to_string())
+    }
+}
+
+/// Whether the system has a face of this family drawn bold, not thickened.
+fn has_bold(family: &str) -> Result<bool> {
+    let name: Vec<u16> = family.encode_utf16().chain([0]).collect();
+    // SAFETY: the name is null-terminated; the results are written to locals.
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let mut all = None;
+        factory.GetSystemFontCollection(&mut all, false)?;
+        let Some(all) = all else { return Ok(false) };
+        let (mut index, mut found) = (0, BOOL::default());
+        all.FindFamilyName(PCWSTR(name.as_ptr()), &mut index, &mut found)?;
+        if !found.as_bool() {
+            println!("system: no family {family}");
+            return Ok(false);
+        }
+        let font = all.GetFontFamily(index)?.GetFirstMatchingFont(
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_FONT_STRETCH_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+        )?;
+        let (weight, simulations) = (font.GetWeight().0, font.GetSimulations().0);
+        println!("system: {family} bold gives weight {weight}, simulations {simulations}");
+        Ok(weight >= 600 && simulations == 0)
+    }
+}
 
 #[implement(IDWriteTextRenderer)]
 struct Recorder(Seen);
@@ -53,13 +122,18 @@ impl IDWriteTextRenderer_Impl for Recorder_Impl {
         // SAFETY: both are valid for the call, with the text as long as it says.
         unsafe {
             let face = (*run).fontFace.as_ref().unwrap();
-            let simulated = face.GetSimulations().0 & DWRITE_FONT_SIMULATIONS_BOLD.0 != 0;
-            let weight = face.cast::<IDWriteFontFace3>()?.GetWeight().0;
+            let full: IDWriteFontFace3 = face.cast()?;
             let text =
                 std::slice::from_raw_parts((*about).string.0, (*about).stringLength as usize);
-            self.0
-                .borrow_mut()
-                .push((String::from_utf16_lossy(text), weight, simulated));
+            let simulations = face.GetSimulations().0;
+            self.0.borrow_mut().push(Run {
+                text: String::from_utf16_lossy(text),
+                family: first(&full.GetFamilyNames()?)?,
+                weight: full.GetWeight().0,
+                simulated: simulations & DWRITE_FONT_SIMULATIONS_BOLD.0 != 0,
+                simulations,
+                file: file_name(face)?,
+            });
         }
         Ok(())
     }
@@ -100,6 +174,12 @@ impl IDWriteTextRenderer_Impl for Recorder_Impl {
 #[test]
 fn chinese_in_headings_and_bold_words_gets_a_bold_face() {
     let shaper = Shaper::new().unwrap();
+    // Both calls are made, so that both are printed.
+    let real = [
+        has_bold("Microsoft JhengHei").unwrap(),
+        has_bold("Microsoft JhengHei UI").unwrap(),
+    ]
+    .contains(&true);
     let mut thin = Vec::new();
     for level in 1..=8 {
         // Level 8 is plain text: it shows that the measure tells the faces apart.
@@ -121,10 +201,25 @@ fn chinese_in_headings_and_bold_words_gets_a_bold_face() {
                     .Draw(None, &renderer, 0.0, 0.0)
                     .unwrap()
             };
-            for (text, weight, simulated) in seen.borrow().iter() {
-                let bold = *weight >= 600 || *simulated;
-                if text.contains(['週', '筆', '標']) && bold == (level == 8) {
-                    thin.push((level, caret, text.clone(), *weight));
+            for run in seen.borrow().iter() {
+                let Run {
+                    text,
+                    family,
+                    weight,
+                    simulated,
+                    simulations,
+                    file,
+                } = run;
+                println!(
+                    "level {level} caret {caret}: {text:?} {family} {weight} sim {simulations} {file}"
+                );
+                if !text.contains(['週', '筆', '標']) {
+                    continue;
+                }
+                // Level 8 is plain. Where a bold face exists, a thickened one will not do.
+                let bold = *weight >= 600 && !*simulated || !real && *simulated;
+                if bold == (level == 8) {
+                    thin.push((level, caret, text.clone(), *weight, *simulated));
                 }
             }
         }
