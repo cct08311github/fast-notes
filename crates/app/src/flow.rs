@@ -56,6 +56,13 @@ impl Flow {
     pub fn splice(&mut self, first: usize, removed: usize, heights: Vec<f32>) {
         let first = first.min(self.len());
         let end = first.saturating_add(removed).min(self.len());
+        // As many lines as before, as in typing: no need to build the sums anew.
+        if end - first == heights.len() {
+            for (line, height) in (first..end).zip(heights) {
+                self.set(line, height);
+            }
+            return;
+        }
         self.heights
             .splice(first..end, heights.into_iter().map(sane));
         self.tree = tree(&self.heights);

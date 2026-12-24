@@ -1,6 +1,6 @@
 //! The window.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use fast_ui::d2d::{wheel_step, Renderer};
@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::clipboard::{self, Fault};
 use super::current_theme;
+use super::times;
 use super::view::{Held, View};
 use crate::paragraph::Names;
 use crate::sample;
@@ -62,8 +63,12 @@ struct App {
     scale: f32,
     /// The first half of a character outside the basic plane.
     high: Option<u16>,
+    /// Frames drawn.
+    frames: u64,
 }
 
+// Set for measuring, so that presenting does not wait for the screen.
+thread_local!(static AT_ONCE: Cell<bool> = const { Cell::new(false) });
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 // Outside the state, as finishing a composition sends messages back.
 thread_local!(static IME: Ime = const { Ime::new() });
@@ -121,7 +126,11 @@ impl App {
                 let window = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                     hwnd: self.hwnd,
                     pixelSize: self.pixels(),
-                    ..Default::default()
+                    presentOptions: if AT_ONCE.get() {
+                        D2D1_PRESENT_OPTIONS_IMMEDIATELY
+                    } else {
+                        D2D1_PRESENT_OPTIONS_NONE
+                    },
                 };
                 // SAFETY: both structures outlive the call.
                 let target = unsafe { self.d2d.CreateHwndRenderTarget(&props, &window)? };
@@ -134,8 +143,13 @@ impl App {
         let ended = unsafe {
             target.SetDpi(dpi, dpi);
             target.BeginDraw();
+            let (laid, started) = (times::so_far(times::LAYOUT), Instant::now());
             let drawn = self.view.draw(&target, self.scale);
+            let laid = times::so_far(times::LAYOUT).saturating_sub(laid);
+            times::add(times::DRAW, started.elapsed().saturating_sub(laid));
+            let span = times::Span::new(times::PRESENT);
             let ended = target.EndDraw(None, None);
+            drop(span);
             ended.and(drawn)
         };
         if ended
@@ -145,6 +159,9 @@ impl App {
             self.target = None;
             self.repaint();
             return Ok(());
+        }
+        if ended.is_ok() {
+            self.frames += 1;
         }
         ended
     }
@@ -328,6 +345,16 @@ impl App {
         }
         Some(LRESULT(0))
     }
+}
+
+/// Makes windows made after this present without waiting for the screen.
+pub fn present_at_once() {
+    AT_ONCE.set(true);
+}
+
+/// Frames drawn by this thread's window so far.
+pub fn frames() -> u64 {
+    with(|app| app.frames).unwrap_or_default()
 }
 
 /// The caret rectangle handed to the input method; for tests.
@@ -566,6 +593,7 @@ pub fn create(text: String, names: Names, fixed: Option<Theme>) -> Result<HWND> 
                 fixed,
                 scale,
                 high: None,
+                frames: 0,
             });
         });
         let size = |v: f32| (v * scale) as i32;

@@ -2,7 +2,9 @@
 
 pub mod clipboard;
 pub mod layout;
+mod measure;
 mod png;
+mod times;
 pub mod view;
 pub mod window;
 
@@ -38,6 +40,8 @@ pub fn current_theme() -> Theme {
 
 /// Opens the window, or with `--png FILE` draws the sample to a file.
 ///
+/// With `--measure FILE` it times the window on a long note and writes a table.
+///
 /// Also `--theme light|dark|contrast`, `--scale S` `--caret LINE` (from 1) and
 /// `--select FIRST-LAST` (lines) and `--compose LINE` (a composition, for a picture).
 pub fn run(args: Vec<String>) -> Result<(), String> {
@@ -48,6 +52,8 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         let value = args.next().ok_or_else(|| format!("{name} needs a value"))?;
         let bad = || format!("bad value for {name}: {value}");
         match name.as_str() {
+            "--measure" => return measure::run(&value),
+            "--first-frame" => return measure::first_frame(&value),
             "--png" => file = Some(value),
             "--theme" => {
                 theme = Some(match value.as_str() {

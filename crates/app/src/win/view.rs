@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows_numerics::Vector2;
 
 use super::layout::{metrics, LineLayout, Shaper, MARGIN};
+use super::times;
 use crate::flow::{estimate, Flow};
 use crate::paragraph::{paragraph, ChipKind, Kind, Names, Sign};
 use crate::text::moved;
@@ -182,7 +183,9 @@ impl View {
             .get(change.first..change.first + change.added)
             .unwrap_or_default();
         let heights = heights.iter().map(|line| self.guess(line)).collect();
+        let span = times::Span::new(times::INDEX);
         self.flow.splice(change.first, change.removed, heights);
+        drop(span);
         self.cache = std::mem::take(&mut self.cache)
             .into_iter()
             .filter_map(|(number, line)| Some((moved(number, change)?, line)))
@@ -226,6 +229,7 @@ impl View {
 
     /// A layout of a line as it is now, with or without its marks.
     pub fn shape(&self, number: usize, marks: bool) -> Result<LineLayout> {
+        let _span = times::Span::new(times::LAYOUT);
         let document = self.editor.document();
         let mut shown = paragraph(document, number, marks, &self.names);
         self.add_composed(number, &mut shown);
