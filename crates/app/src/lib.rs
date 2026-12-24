@@ -3,3 +3,6 @@
 
 pub mod flow;
 pub mod paragraph;
+pub mod sample;
+#[cfg(windows)]
+pub mod win;

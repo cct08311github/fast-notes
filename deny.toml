@@ -17,3 +17,5 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# The shared widgets, pinned to one commit where they are used.
+allow-git = ["https://github.com/cct08311github/fast-common"]

@@ -35,3 +35,30 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --workspace
+      - name: Build the screen trial
+        if: runner.os == 'Windows'
+        run: cargo build --locked --release -p fastnotes-app
+      # The program has no console, so each run is waited for and its code checked.
+      - name: Draw the sample
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target/release/fastnotes-trial.exe out/
+          $pictures = @{
+            "light" = "--theme light"; "dark" = "--theme dark"; "contrast" = "--theme contrast"
+            "scale150" = "--theme light --scale 1.5"; "caret" = "--theme light --caret 7"
+          }
+          foreach ($name in $pictures.Keys) {
+            $list = "--png out/$name.png " + $pictures[$name]
+            $run = Start-Process out/fastnotes-trial.exe -ArgumentList $list -Wait -PassThru -RedirectStandardError out/$name.err
+            Get-Content out/$name.err
+            if ($run.ExitCode -ne 0) { throw "$name failed" }
+            Remove-Item out/$name.err
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Windows'
+        with:
+          name: screen-trial
+          path: out/
+          if-no-files-found: error
