@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use fastnotes_core::syntax::{Document, Due, Repeat};
-use fastnotes_work::{Light, NoteKind, NoteWork};
+use fastnotes_work::{Light, LogState, NoteKind, NoteWork, TeamSnapshot};
 
 #[test]
 fn every_kind_of_line_is_read_with_its_fields() {
@@ -112,10 +112,9 @@ fn twenty_thousand_logs_under_one_task_are_quick() {
         text.push_str(&format!("\n  - [!log] x k:help ^l{number}"));
     }
     let started = Instant::now();
-    let mut snapshot = team(&text, &[]);
-    for number in 0..19_999 {
-        snapshot.set_author(NOTE, anchor(&format!("l{number}")), ANN);
-    }
+    let names: Vec<String> = (0..19_999).map(|number| format!("l{number}")).collect();
+    let signed: Vec<_> = names.iter().map(|name| (name.as_str(), ANN)).collect();
+    let snapshot = team(&text, &signed);
     let state = snapshot.state(NOTE, 0, today()).unwrap();
     assert_eq!(state.logs.len(), 19_999);
     // Generous, for a debug build on a busy machine; quadratic work takes far longer.
@@ -167,11 +166,33 @@ fn random_notes_never_panic_and_read_the_same_twice() {
         let once = NoteWork::read(NOTE, NoteKind::Plain, "", &document);
         let twice = NoteWork::read(NOTE, NoteKind::Plain, "", &document);
         assert_eq!(once, twice);
-        let mut snapshot = team("", &[("a", ANN)]);
-        snapshot.replace(once);
+        let mut snapshot = team("", &[]);
+        snapshot.replace(once, signatures(&[("a", ANN)]));
         for task in 0..twice.tasks.len() {
             assert!(snapshot.state(NOTE, task, today()).is_some());
             snapshot.progress_before(NOTE, task, today());
         }
+    }
+}
+
+#[test]
+fn a_changed_note_keeps_no_old_signature() {
+    let text = "- [ ] a\n  - [!log] x k:help ^h";
+    let mut snapshot = team(text, &[("h", ANN)]);
+    let states = |snapshot: &TeamSnapshot| snapshot.state(NOTE, 0, today()).unwrap().logs;
+    assert_eq!(states(&snapshot), [LogState::Used]);
+    snapshot.replace(
+        read("- [ ] a\n  - [!log] changed k:help ^h"),
+        signatures(&[]),
+    );
+    assert_eq!(states(&snapshot), [LogState::Unverified]);
+}
+
+#[test]
+fn a_name_that_any_other_line_has_vouches_for_no_log() {
+    for other in ["- [ ] b ^h", "# title ^h", "text ^h", "- [!decision] d ^h"] {
+        let text = format!("- [ ] a\n  - [!log] x k:help ^h\n{other}");
+        let found = state(&text, &[("h", ANN)]);
+        assert_eq!(found.logs, [LogState::Unverified], "{other}");
     }
 }

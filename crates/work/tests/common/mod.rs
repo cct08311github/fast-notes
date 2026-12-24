@@ -1,6 +1,8 @@
 //! Shared helpers: ids, dates and one task note seen by a team or its owner.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::HashMap;
+
 use fastnotes_core::date::{Date, Month};
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Anchor, Document};
@@ -36,13 +38,15 @@ pub fn read(text: &str) -> NoteWork {
     NoteWork::read(NOTE, NoteKind::Work, "work", &document)
 }
 
+pub fn signatures(signed: &[(&str, Id)]) -> HashMap<Anchor, Id> {
+    let pairs = signed.iter().map(|(name, by)| (anchor(name), *by));
+    pairs.collect()
+}
+
 /// A team snapshot in which each log with an anchor was signed by its person.
 pub fn team(text: &str, signed: &[(&str, Id)]) -> TeamSnapshot {
     let mut snapshot = TeamSnapshot::new(BOSS);
-    snapshot.replace(read(text));
-    for (name, by) in signed {
-        snapshot.set_author(NOTE, anchor(name), *by);
-    }
+    snapshot.replace(read(text), signatures(signed));
     snapshot
 }
 

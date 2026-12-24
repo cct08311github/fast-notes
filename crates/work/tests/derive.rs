@@ -207,13 +207,13 @@ fn a_personal_snapshot_checks_no_author() {
 #[test]
 fn notes_are_replaced_and_removed_one_at_a_time() {
     let mut snapshot = team(&task(&["x k:help ^a"]), &ann(&["a"]));
-    snapshot.replace(read("- [ ] other"));
+    snapshot.replace(read("- [ ] other"), signatures(&[]));
     assert_eq!(snapshot.note(NOTE).unwrap().tasks[0].at.text, "other");
     assert!(snapshot.state(NOTE, 1, today()).is_none());
     snapshot.remove(NOTE);
     assert!(snapshot.note(NOTE).is_none() && snapshot.notes().next().is_none());
     // The signatures of a removed note are gone with it.
-    snapshot.replace(read(&task(&["x k:help ^a"])));
+    snapshot.replace(read(&task(&["x k:help ^a"])), signatures(&[]));
     let again = snapshot.state(NOTE, 0, today()).unwrap();
     assert_eq!(again.logs, [LogState::Unverified]);
 }

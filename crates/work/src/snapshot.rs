@@ -22,11 +22,6 @@ impl Notes {
 /// What both kinds of snapshot do.
 macro_rules! notes {
     () => {
-        /// Puts in a note, in place of what was read from it before.
-        pub fn replace(&mut self, note: NoteWork) {
-            self.notes.0.insert(note.id, note);
-        }
-
         /// A note.
         pub fn note(&self, id: Id) -> Option<&NoteWork> {
             self.notes.0.get(&id)
@@ -59,10 +54,13 @@ impl TeamSnapshot {
         }
     }
 
-    /// Records whose signature the log `anchor` of `note` carries. The caller
-    /// has verified it.
-    pub fn set_author(&mut self, note: Id, anchor: Anchor, person: Id) {
-        self.authors.entry(note).or_default().insert(anchor, person);
+    /// Puts in a note in place of what was read from it before, together with
+    /// whose signature each named log of this content carries, which the caller
+    /// has verified. Both are replaced at once, because a signature covers one
+    /// exact content and must not survive a change of it.
+    pub fn replace(&mut self, note: NoteWork, authors: HashMap<Anchor, Id>) {
+        self.authors.insert(note.id, authors);
+        self.notes.0.insert(note.id, note);
     }
 
     /// Takes out a note and its signatures.
@@ -112,6 +110,11 @@ impl PersonalSnapshot {
             notes: Notes::default(),
             owner,
         }
+    }
+
+    /// Puts in a note, in place of what was read from it before.
+    pub fn replace(&mut self, note: NoteWork) {
+        self.notes.0.insert(note.id, note);
     }
 
     /// Takes out a note.

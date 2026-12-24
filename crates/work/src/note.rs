@@ -108,7 +108,7 @@ pub struct Log {
     pub progress: Option<Percent>,
     pub from: Option<Value>,
     pub until: Option<Value>,
-    /// Another log of the note has the same name.
+    /// Another line of the note has the same name.
     pub(crate) shared_anchor: bool,
 }
 
@@ -224,7 +224,7 @@ impl NoteWork {
                 _ => open.clear(),
             }
         }
-        note.mark_shared_anchors();
+        note.mark_shared_anchors(document);
         note
     }
 
@@ -282,11 +282,10 @@ impl NoteWork {
         }
     }
 
-    /// A signature names one log, so a name used twice vouches for neither.
-    fn mark_shared_anchors(&mut self) {
+    /// A signature names one line, so a name used twice vouches for neither.
+    fn mark_shared_anchors(&mut self, document: &Document) {
         let (mut seen, mut twice) = (HashSet::new(), HashSet::new());
-        let logs = self.tasks.iter().flat_map(|task| &task.logs);
-        for anchor in logs.chain(&self.loose_logs).filter_map(|log| log.at.anchor) {
+        for anchor in document.lines().iter().filter_map(|l| l.fields().anchor) {
             if !seen.insert(anchor) {
                 twice.insert(anchor);
             }
