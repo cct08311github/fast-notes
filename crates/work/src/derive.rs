@@ -110,7 +110,7 @@ pub(crate) fn state(task: &Task, today: Date, manager: Option<Id>, author: &Auth
         manager_replied: open && replied(task, manager, author),
         original_due: original_due(task, author),
         overdue: open && task.due.and_then(last_day).is_some_and(|day| day < today),
-        progress: progress(task, None, author),
+        progress: progress(task, |_| true, author),
     }
 }
 
@@ -154,9 +154,12 @@ fn original_due(task: &Task, author: &Author) -> Option<Due> {
     first.or(task.due)
 }
 
-/// The last percentage, or with `start` the last one dated before that day.
-pub(crate) fn progress(task: &Task, start: Option<Date>, author: &Author) -> Option<Percent> {
-    let in_time = |log: &Log| start.is_none_or(|start| log.on.is_some_and(|on| on < start));
+/// The last percentage of the logs whose day `counts`.
+pub(crate) fn progress(
+    task: &Task,
+    counts: impl Fn(Option<Date>) -> bool,
+    author: &Author,
+) -> Option<Percent> {
     let mut logs = used(task, author).rev();
-    logs.find_map(|(log, _)| log.progress.filter(|_| in_time(log)))
+    logs.find_map(|(log, _)| log.progress.filter(|_| counts(log.on)))
 }

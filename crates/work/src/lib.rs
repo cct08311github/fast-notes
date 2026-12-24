@@ -27,6 +27,7 @@
 mod derive;
 pub mod input;
 mod note;
+pub mod report;
 mod snapshot;
 
 pub use derive::{last_day, LogState, TaskState, Waiting};

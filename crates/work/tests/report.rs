@@ -1,0 +1,393 @@
+//! The weekly report of `docs/work.md` section 6.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::collections::{BTreeMap, HashMap};
+
+use common::*;
+use fastnotes_core::id::Id;
+use fastnotes_core::syntax::{escape, Anchor, Document, Due};
+use fastnotes_work::report::{
+    apply, weekly, Changes, Item, Period, ReasonKind, Report, Section, Since, TopicEntry,
+};
+use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, TeamSnapshot, Waiting};
+use serde_json::Value as Json;
+
+const FIXTURE: &str = include_str!("../../../docs/fixtures/week-report.json");
+
+fn period() -> Period {
+    Period {
+        from: day("2026-12-21"),
+        to: today(),
+    }
+}
+
+fn number(value: usize) -> Id {
+    let mut bytes = [0; 16];
+    bytes[15] = value as u8;
+    Id(bytes)
+}
+
+fn owner(name: &str) -> Id {
+    let names = ["同事甲", "同事乙", "同事丙", "我"];
+    number(100 + names.iter().position(|n| *n == name).unwrap())
+}
+
+fn text<'a>(item: &'a Json, key: &str) -> &'a str {
+    item[key].as_str().unwrap_or("")
+}
+
+/// The lines of one item of the fixture, and who signed its logs.
+fn lines(item: &Json, number: usize, signed: &mut HashMap<Anchor, Id>) -> String {
+    let who = owner(text(item, "owner"));
+    let done = text(item, "state") == "done";
+    let mut out = format!(
+        "- [{}] {} @{}",
+        if done { "x" } else { " " },
+        escape("- [ ] ", text(item, "text")),
+        person(who)
+    );
+    for key in ["due", "limit", "done"] {
+        if let Some(value) = item[key].as_str() {
+            out += &format!(" {key}:{value}");
+        }
+    }
+    out += &format!(" by:{} ^t{number}\n", person(who));
+    let mut logs: Vec<String> = Vec::new();
+    for log in item["log"].as_array().unwrap() {
+        let pct = log["pct"].as_u64().map(|p| format!(" pct:{p}"));
+        logs.push(format!(
+            "{} k:{} on:{} by:{}{}",
+            escape("- [!log] ", text(log, "text")),
+            text(log, "kind"),
+            text(log, "on"),
+            person(owner(text(log, "by"))),
+            pct.unwrap_or_default()
+        ));
+    }
+    if text(item, "state") == "wait" {
+        logs.push(format!(
+            "等 k:wait on:{} by:{} to:\"{}\"",
+            text(item, "since"),
+            person(who),
+            text(item, "to")
+        ));
+    }
+    for (index, log) in logs.iter().enumerate() {
+        let name = format!("t{number}l{index}");
+        out += &format!("  - [!log] {log} ^{name}\n");
+        signed.insert(anchor(&name), who);
+    }
+    out
+}
+
+fn project(id: Id, title: &str, major: bool, body: &str) -> NoteWork {
+    let document = Document::parse(body.to_string()).unwrap();
+    NoteWork::read(id, NoteKind::Project { major }, title, &document)
+}
+
+/// One project note for each topic, in the order the topics first appear; the
+/// private item goes to the vault.
+fn fixture() -> (Json, TeamSnapshot, PersonalSnapshot) {
+    let json: Json = serde_json::from_str(FIXTURE).unwrap();
+    let mut topics: Vec<(&str, bool, String, HashMap<Anchor, Id>)> = Vec::new();
+    let mut vault = PersonalSnapshot::new(owner("我"));
+    for (index, item) in json["items"].as_array().unwrap().iter().enumerate() {
+        if item["private"].as_bool().unwrap() {
+            let body = lines(item, index, &mut HashMap::new());
+            vault.replace(read(&body));
+            continue;
+        }
+        let title = text(item, "topic");
+        let at = topics.iter().position(|t| t.0 == title).unwrap_or_else(|| {
+            let major = item["major"].as_bool().unwrap();
+            topics.push((title, major, String::new(), HashMap::new()));
+            topics.len() - 1
+        });
+        let topic = &mut topics[at];
+        let body = lines(item, index, &mut topic.3);
+        topic.2 += &body;
+    }
+    let mut team = TeamSnapshot::new(owner("我"));
+    for (index, (title, major, body, signed)) in topics.into_iter().enumerate() {
+        team.replace(project(number(index + 1), title, major, &body), signed);
+    }
+    (json.clone(), team, vault)
+}
+
+fn title(entry: &TopicEntry) -> &str {
+    entry.topic.as_ref().map_or("", |topic| &topic.title)
+}
+
+fn texts(entry: &TopicEntry) -> Vec<&str> {
+    entry.items.iter().map(|item| item.text.as_str()).collect()
+}
+
+fn section(number: u64) -> Section {
+    Section::ALL[number as usize]
+}
+
+fn shape(report: &Report) -> BTreeMap<Section, Vec<(&str, Vec<&str>)>> {
+    let entries = |s| report.entries(s).iter().map(|e| (title(e), texts(e)));
+    let all = Section::ALL.iter().map(|&s| (s, entries(s).collect()));
+    all.filter(|(_, found): &(_, Vec<_>)| !found.is_empty())
+        .collect()
+}
+
+#[test]
+fn the_fixture_week_gives_the_expected_report() {
+    let (json, team, vault) = fixture();
+    let report = weekly(&team, period(), today());
+    let mut expected: BTreeMap<Section, Vec<(&str, Vec<&str>)>> = BTreeMap::new();
+    for entry in json["expected"].as_array().unwrap() {
+        let items = entry["items"].as_array().unwrap();
+        let items = items.iter().map(|i| i.as_str().unwrap()).collect();
+        let found = expected.entry(section(entry["section"].as_u64().unwrap()));
+        found.or_default().push((text(entry, "topic"), items));
+    }
+    assert_eq!(json["expected"].as_array().unwrap().len(), 21);
+    assert_eq!(shape(&report), expected);
+
+    let placed = json["user_placement"].as_array().unwrap();
+    let matching = placed.iter().filter(|p| {
+        let entries = report.entries(section(p["section"].as_u64().unwrap()));
+        entries.iter().any(|e| title(e) == text(p, "topic"))
+    });
+    assert_eq!((matching.count(), placed.len()), (17, 21));
+
+    let percentages: Vec<(u8, u8)> = Section::ALL
+        .iter()
+        .flat_map(|&s| report.entries(s))
+        .flat_map(|e| &e.items)
+        .filter_map(|i| i.progress)
+        .map(|p| (p.from.unwrap().get(), p.to.get()))
+        .collect();
+    assert_eq!(percentages, [(30, 100), (40, 45)]);
+
+    let secret = &vault.notes().next().unwrap().tasks[0].at.text;
+    let mut all = Section::ALL.iter().flat_map(|&s| report.entries(s));
+    assert!(all.all(|e| !texts(e).contains(&secret.as_str())));
+}
+
+const TOPIC: Id = Id([20; 16]);
+
+/// One project with these lines; every log named `a…` is by Ann, `b…` by Bob
+/// and `m…` by the manager.
+fn one(major: bool, body: &str) -> TeamSnapshot {
+    let note = project(TOPIC, "P", major, body);
+    let logs = note.tasks.iter().flat_map(|task| &task.logs);
+    let signed = logs.filter_map(|log| {
+        let name = log.at.anchor?;
+        let by = match name.as_str().chars().next()? {
+            'a' => ANN,
+            'b' => BOB,
+            'm' => BOSS,
+            _ => return None,
+        };
+        Some((name, by))
+    });
+    let signed = signed.collect();
+    let mut team = TeamSnapshot::new(BOSS);
+    team.replace(note, signed);
+    team
+}
+
+fn report(team: &TeamSnapshot) -> Report {
+    weekly(team, period(), today())
+}
+
+fn found(team: &TeamSnapshot) -> Vec<(Section, Vec<String>)> {
+    let report = report(team);
+    let mut out = Vec::new();
+    for section in Section::ALL {
+        for entry in report.entries(*section) {
+            let items = texts(entry).iter().map(|t| t.to_string()).collect();
+            out.push((*section, items));
+        }
+    }
+    out
+}
+
+fn items(list: &[&str]) -> Vec<String> {
+    list.iter().map(|t| t.to_string()).collect()
+}
+
+#[test]
+fn a_major_topic_is_all_in_major_progress() {
+    let team = one(
+        true,
+        "- [ ] late due:2026-01-01\n- [x] done done:2026-12-22\n- [ ] plain",
+    );
+    let expected = [(Section::Major, items(&["late", "done", "plain"]))];
+    assert_eq!(found(&team), expected);
+}
+
+#[test]
+fn each_kind_of_trouble_needs_attention() {
+    for body in [
+        "- [ ] t due:2026-12-23",
+        "- [ ] t due:tbd",
+        "- [ ] t\n  - [!log] x k:help ^a",
+        "- [ ] t\n  - [!log] x k:wait to:\"z\" ^a",
+    ] {
+        let team = one(false, body);
+        assert_eq!(
+            found(&team),
+            [(Section::Attention, items(&["t"]))],
+            "{body}"
+        );
+    }
+    let team = one(false, "- [ ] t due:2026-12-24");
+    assert_eq!(found(&team), [(Section::Progress, items(&["t"]))]);
+}
+
+#[test]
+fn a_topic_can_be_in_attention_and_in_done() {
+    let body = "- [ ] plain\n- [ ] open due:tbd\n- [x] done done:2026-12-22";
+    let expected = [
+        (Section::Attention, items(&["open"])),
+        (Section::Done, items(&["plain", "done"])),
+    ];
+    assert_eq!(found(&one(false, body)), expected);
+    // Without anything done the plain work stays with the trouble.
+    let body = "- [ ] plain\n- [ ] open due:tbd";
+    let expected = [(Section::Attention, items(&["plain", "open"]))];
+    assert_eq!(found(&one(false, body)), expected);
+}
+
+#[test]
+fn only_what_was_done_within_the_period_counts() {
+    let body = "- [x] before done:2026-12-20\n- [x] first done:2026-12-21\n\
+                - [x] last done:2026-12-24\n- [x] after done:2026-12-25\n- [x] undated";
+    let expected = [(Section::Done, items(&["first", "last"]))];
+    assert_eq!(found(&one(false, body)), expected);
+}
+
+#[test]
+fn work_without_a_topic_stands_alone() {
+    let text = "- [ ] a\n- [ ] b\n# agenda\n- [ ] c proj:[n:ffffffffffffffffffffffffff]";
+    let mut team = team(text, &[]);
+    let report = report(&team);
+    let entries = report.entries(Section::Progress);
+    assert_eq!(entries.len(), 3);
+    assert!(entries
+        .iter()
+        .all(|e| e.topic.is_none() && e.items.len() == 1));
+    // A heading of a meeting and `proj:` both give a topic.
+    team.replace(project(TOPIC, "P", false, ""), HashMap::new());
+    let linked = format!(
+        "# x [[n:{TOPIC}]]\n- [ ] a\n# y\n- [ ] b proj:{}",
+        person(TOPIC)
+    );
+    team.replace(read(&linked), HashMap::new());
+    let report = weekly(&team, period(), today());
+    let entries = report.entries(Section::Progress);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        (title(&entries[0]), texts(&entries[0])),
+        ("P", vec!["a", "b"])
+    );
+}
+
+fn only(team: &TeamSnapshot) -> Item {
+    let report = report(team);
+    let mut all = Section::ALL.iter().flat_map(|&s| report.entries(s));
+    all.next().unwrap().items[0].clone()
+}
+
+#[test]
+fn reasons_are_the_assignees_wait_help_and_due_logs() {
+    let body = format!(
+        "- [ ] t @{ann} due:2027-01\n  - [!log] w k:wait to:\"z\" ^a1\n  \
+         - [!log] r k:reply ^a2\n  - [!log] n k:note ^a3\n  - [!log] h k:help ^a4\n  \
+         - [!log] d k:due from:tbd ^a5\n  - [!log] other k:help ^b1\n  \
+         - [!log] unsigned k:help\n  - [!log] later k:help on:2026-12-25 ^a6",
+        ann = person(ANN)
+    );
+    let item = only(&one(false, &body));
+    let reasons: Vec<(ReasonKind, &str)> = item
+        .reasons
+        .iter()
+        .map(|r| (r.kind, r.text.as_str()))
+        .collect();
+    let expected = [
+        (ReasonKind::Wait, "w"),
+        (ReasonKind::Help, "h"),
+        (ReasonKind::Due, "d"),
+    ];
+    assert_eq!(reasons, expected);
+}
+
+#[test]
+fn unverified_logs_are_not_used() {
+    let item = only(&one(
+        false,
+        "- [ ] t\n  - [!log] x k:help\n  - [!log] y k:note on:2026-12-22 pct:5",
+    ));
+    assert_eq!(item.waiting, Waiting::No);
+    assert!(item.progress.is_none() && item.reasons.is_empty());
+}
+
+#[test]
+fn progress_is_taken_at_both_ends_of_the_period() {
+    let log = |on: &str, pct: u8, n: u8| format!("\n  - [!log] x k:note on:{on} pct:{pct} ^a{n}");
+    let read = |logs: String| {
+        let item = only(&one(false, &format!("- [ ] t{logs}")));
+        item.progress.map(|p| (p.from.map(|f| f.get()), p.to.get()))
+    };
+    let edges = log("2026-12-20", 1, 1)
+        + &log("2026-12-21", 2, 2)
+        + &log("2026-12-24", 3, 3)
+        + &log("2026-12-25", 4, 4);
+    assert_eq!(read(edges), Some((Some(1), 3)));
+    assert_eq!(read(log("2026-12-22", 7, 1)), Some((None, 7)));
+    assert_eq!(read(log("2026-12-25", 7, 1)), None);
+}
+
+#[test]
+fn the_users_changes_carry_over_and_changes_are_reported() {
+    let body = "- [ ] a ^t1\n- [ ] b ^t2";
+    let first = report(&one(false, body));
+    let mut saved = Changes::of(&first);
+    saved.0[0].moved = Some(Section::Attention);
+    saved.0[0].text = Some("reworded".to_string());
+
+    let same = apply(&report(&one(false, body)), &saved);
+    let entry = &same.entries(Section::Attention)[0];
+    assert_eq!(entry.text.as_deref(), Some("reworded"));
+    assert_eq!(entry.since, Since::Unchanged);
+    assert_eq!(same.changes(), saved);
+
+    // A line added above moves the tasks but changes none of them.
+    let body = "text\n- [ ] a ^t1\n- [ ] b due:2027-01 ^t2\n- [ ] c ^t3";
+    let next = apply(&report(&one(false, body)), &saved);
+    let entry = &next.entries(Section::Attention)[0];
+    assert_eq!(entry.text.as_deref(), Some("reworded"));
+    let Since::Changed { tasks, gone } = &entry.since else {
+        panic!("{:?}", entry.since);
+    };
+    assert_eq!((tasks.len(), gone.len()), (2, 0));
+    assert_eq!(tasks[0].anchor, Some(anchor("t2")));
+    assert_eq!(tasks[1].anchor, Some(anchor("t3")));
+
+    let fewer = apply(&report(&one(false, "- [ ] a ^t1")), &saved);
+    let entry = &fewer.entries(Section::Attention)[0];
+    assert!(matches!(&entry.since, Since::Changed { tasks, gone }
+        if tasks.is_empty() && gone[0].anchor == Some(anchor("t2"))));
+}
+
+#[test]
+fn order_is_kept_and_new_entries_follow() {
+    let two = team("- [ ] a ^t1\n- [ ] b ^t2\n- [ ] c due:2027-01-01 ^t3", &[]);
+    let mut saved = Changes::of(&report(&two));
+    saved.0[2].order = Some(0);
+    saved.0[0].order = Some(1);
+    saved.0.remove(1);
+    let arranged = apply(&report(&two), &saved);
+    let entries = arranged.entries(Section::Progress);
+    let order: Vec<&str> = entries.iter().map(|e| texts(&e.entry)[0]).collect();
+    assert_eq!(order, ["c", "a", "b"]);
+    assert_eq!(entries[2].since, Since::New);
+    assert_eq!(entries[0].entry.items[0].due, Due::parse("2027-01-01"));
+}

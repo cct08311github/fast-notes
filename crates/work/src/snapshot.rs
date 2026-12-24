@@ -80,10 +80,17 @@ impl TeamSnapshot {
     pub fn progress_before(&self, note: Id, task: usize, start: Date) -> Option<Percent> {
         let found = self.notes.task(note, task)?;
         let author = |log: &Log| self.author(note, log);
-        derive::progress(found, Some(start), &author)
+        derive::progress(found, |on| on.is_some_and(|on| on < start), &author)
     }
 
-    fn author(&self, note: Id, log: &Log) -> Result<Id, LogState> {
+    /// The last progress dated no later than the day `end`.
+    pub(crate) fn progress_by(&self, note: Id, task: usize, end: Date) -> Option<Percent> {
+        let found = self.notes.task(note, task)?;
+        let author = |log: &Log| self.author(note, log);
+        derive::progress(found, |on| on.is_some_and(|on| on <= end), &author)
+    }
+
+    pub(crate) fn author(&self, note: Id, log: &Log) -> Result<Id, LogState> {
         let anchor = log.at.anchor.filter(|_| !log.shared_anchor);
         let signed = anchor.and_then(|anchor| self.authors.get(&note)?.get(&anchor));
         let &person = signed.ok_or(LogState::Unverified)?;
@@ -131,6 +138,7 @@ impl PersonalSnapshot {
     /// The progress a task had when the day `start` began.
     pub fn progress_before(&self, note: Id, task: usize, start: Date) -> Option<Percent> {
         let found = self.notes.task(note, task)?;
-        derive::progress(found, Some(start), &|_| Ok(self.owner))
+        let before = |on: Option<Date>| on.is_some_and(|on| on < start);
+        derive::progress(found, before, &|_| Ok(self.owner))
     }
 }
