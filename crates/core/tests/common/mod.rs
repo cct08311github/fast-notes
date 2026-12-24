@@ -1,6 +1,9 @@
-//! Shared helpers of the randomised tests: a seeded generator and text built from syntax pieces.
+//! Shared helpers: a seeded generator, text built from syntax pieces and short
+//! ways to build a search index.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use fastnotes_core::id::Id;
+use fastnotes_core::search::{Entry, Index, Query};
 use fastnotes_core::syntax::Document;
 
 /// 32 lowercase hexadecimal digits, a valid identifier.
@@ -37,13 +40,17 @@ impl Drop for Seed {
     }
 }
 
-/// Runs `test` once per seed; FASTNOTES_ROUNDS changes the number of seeds.
-pub fn rounds(default: u64, mut test: impl FnMut(&mut Rng)) {
-    let count = std::env::var("FASTNOTES_ROUNDS")
+/// `default` seeds, or as many as FASTNOTES_ROUNDS asks for.
+pub fn round_count(default: u64) -> u64 {
+    std::env::var("FASTNOTES_ROUNDS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(default);
-    for seed in 0..count {
+        .unwrap_or(default)
+}
+
+/// Runs `test` once per seed.
+pub fn rounds(default: u64, mut test: impl FnMut(&mut Rng)) {
+    for seed in 0..round_count(default) {
         let _report = Seed(seed);
         test(&mut Rng::new(seed));
     }
@@ -251,4 +258,43 @@ pub fn assert_tiles(doc: &Document) {
         assert_eq!(at, line.content.end, "{source:?}");
     }
     assert_eq!(next_start, doc.text().len() + 1);
+}
+
+pub fn id(n: usize) -> Id {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+    Id(bytes)
+}
+
+pub fn entry<'a>(n: usize, title: &'a str, body: &'a str) -> Entry<'a> {
+    Entry {
+        id: id(n),
+        title,
+        body,
+        kind: 0,
+        date: n as i64,
+        tags: Vec::new(),
+        people: Vec::new(),
+        project: None,
+    }
+}
+
+pub fn index_of(notes: &[(&str, &str)]) -> Index {
+    let mut index = Index::new();
+    for (n, (title, body)) in notes.iter().enumerate() {
+        index.put(entry(n, title, body));
+    }
+    index
+}
+
+pub fn text(text: &str) -> Query {
+    Query {
+        text: text.to_owned(),
+        ..Query::default()
+    }
+}
+
+pub fn found(index: &Index, query: &str) -> Vec<Id> {
+    let results = index.search(&text(query), usize::MAX);
+    results.hits.iter().map(|hit| hit.id).collect()
 }
