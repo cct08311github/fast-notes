@@ -366,3 +366,29 @@ fn nothing_of_a_cancelled_composition_comes_back() {
     assert_eq!(w.text(), "前後");
     assert!(w.view(|v| !v.composing()));
 }
+
+#[test]
+fn composing_at_the_end_of_a_wrapped_row_stays_there() {
+    // A long word leaves room behind the first one, and a long Chinese line none.
+    for text in [format!("短 {}", "w".repeat(200)), "長".repeat(200)] {
+        let w = Window::new(&text);
+        w.select(0, 0);
+        w.send(WM_KEYDOWN, usize::from(VK_END.0), 0);
+        let area = || w.view(|v| v.caret_area()).unwrap();
+        let end = area();
+        let room = text.starts_with('短');
+        w.start();
+        assert_eq!(area().y, end.y, "started: {room}");
+        w.compose("中");
+        let typed = area();
+        if room {
+            assert_eq!(typed.y, end.y);
+            assert!(typed.x > end.x, "{end:?} {typed:?}");
+        } else {
+            // No room: the text is on the next row, and the caret behind it.
+            assert!(typed.y > end.y, "{end:?} {typed:?}");
+        }
+        w.event(Event::Cancelled);
+        assert_eq!((area().x, area().y), (end.x, end.y), "cancelled: {room}");
+    }
+}

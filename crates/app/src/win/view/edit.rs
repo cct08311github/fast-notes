@@ -33,11 +33,16 @@ pub(super) fn say(error: &EditorError) -> &'static str {
     }
 }
 
-/// Where the caret is in the shown text: that of the input method while it composes.
-fn shown_caret(line: &LineLayout, at: usize) -> usize {
+/// Where the caret is in the shown text, that of the input method while it
+/// composes, and whether it is at the end of the upper row of a wrap: it is
+/// behind what was composed, and else where it was.
+fn shown_caret(line: &LineLayout, at: usize, upstream: bool) -> (usize, bool) {
     match &line.paragraph.composed {
-        Some(composed) => composed.cursor,
-        None => line.paragraph.map.to_shown(at),
+        Some(composed) => (
+            composed.cursor,
+            upstream || composed.cursor > composed.range.start,
+        ),
+        None => (line.paragraph.map.to_shown(at), upstream),
     }
 }
 
@@ -112,7 +117,8 @@ impl View {
         let (number, at) = self.head();
         let Ok(line) = self.line(number) else { return };
         self.flow.set(number, line.height);
-        let a = line.caret(shown_caret(&line, at), self.upstream);
+        let (shown, upstream) = shown_caret(&line, at, self.upstream);
+        let a = line.caret(shown, upstream);
         let top = self.flow.top(number) + f64::from(PAD + a.y);
         let offset = self.bar.offset();
         if top < offset {
@@ -136,7 +142,8 @@ impl View {
     pub fn caret_area(&mut self) -> Option<Area> {
         let (number, at) = self.head();
         let line = self.cache.get(&number)?.clone();
-        let a = line.caret(shown_caret(&line, at), self.upstream);
+        let (shown, upstream) = shown_caret(&line, at, self.upstream);
+        let a = line.caret(shown, upstream);
         Some(Area {
             x: MARGIN + a.x,
             y: self.top_of(number) + a.y,

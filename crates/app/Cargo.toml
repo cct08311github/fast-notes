@@ -14,6 +14,13 @@ fastnotes-core = { path = "../core" }
 fastnotes-edit = { path = "../edit" }
 unicode-segmentation = "1"
 
+# What only tests may do; the tests ask for it through the line below.
+[features]
+test-hooks = []
+
+[dev-dependencies]
+fastnotes-app = { path = ".", features = ["test-hooks"] }
+
 [lints.rust]
 missing_docs = "warn"
 

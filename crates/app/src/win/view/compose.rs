@@ -51,7 +51,12 @@ impl View {
             Event::Cancelled => ImeEvent::Cancel,
             _ => return true,
         };
-        self.upstream = false;
+        // A composition starts where the caret is, on the upper row of a wrap
+        // too; a selection is replaced from its start.
+        let replaces = !self.composing && !self.editor.selection().range().is_empty();
+        if replaces || matches!(event, ImeEvent::Commit(_)) {
+            self.upstream = false;
+        }
         self.wanted = None;
         self.drag = None;
         self.composing = matches!(event, ImeEvent::Start | ImeEvent::Update { .. });

@@ -73,6 +73,7 @@ thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 // Outside the state, as finishing a composition sends messages back.
 thread_local!(static IME: Ime = const { Ime::new() });
 // What a test has the input method answer when asked to finish.
+#[cfg(feature = "test-hooks")]
 thread_local!(static ANSWER: RefCell<Option<String>> = const { RefCell::new(None) });
 
 impl App {
@@ -378,7 +379,7 @@ pub fn ime_events(hwnd: HWND, events: Vec<ime::Event>) {
     for event in events {
         // What was held for a composition ends with it.
         if matches!(event, ime::Event::Committed(_) | ime::Event::Cancelled) {
-            ANSWER.with(|a| a.borrow_mut().take());
+            take_answer();
         }
         let refused = with(|app| {
             let refused = !app.view.compose(event);
@@ -396,7 +397,7 @@ fn finish(hwnd: HWND) {
     if with(|app| app.view.composing()) != Some(true) {
         return;
     }
-    if let Some(text) = ANSWER.with(|a| a.borrow_mut().take()) {
+    if let Some(text) = take_answer() {
         ime_events(hwnd, vec![ime::Event::Committed(text)]);
     }
     let _ = IME.with(|i| i.commit(hwnd));
@@ -409,8 +410,19 @@ fn finish(hwnd: HWND) {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+fn take_answer() -> Option<String> {
+    ANSWER.with(|a| a.borrow_mut().take())
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn take_answer() -> Option<String> {
+    None
+}
+
 /// Makes the input method answer the next request to finish with this text; for
 /// tests, as build machines have no input method.
+#[cfg(feature = "test-hooks")]
 pub fn answer_commit(text: &str) {
     ANSWER.with(|a| *a.borrow_mut() = Some(text.to_string()));
 }

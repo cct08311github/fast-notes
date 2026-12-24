@@ -76,6 +76,7 @@ version = "0.1.0"
 dependencies = [
  "fast-look",
  "fast-ui",
+ "fastnotes-app",
  "fastnotes-core",
  "fastnotes-edit",
  "unicode-segmentation",
