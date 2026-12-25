@@ -88,6 +88,30 @@ impl Layout {
     }
 }
 
+/// Finds the vault in `root` and opens its header with `with`.
+///
+/// Which vault it is decides where the mark is looked for, and before the header is
+/// opened that is only a claim. So if another vault comes out than was claimed, it is
+/// opened again with the right places; else a changed claim would hide the mark.
+pub fn unlock<D: Disk>(
+    disk: &mut D,
+    root: &Path,
+    anchors: &Path,
+    mut with: impl FnMut(&mut D, &HeaderPaths) -> Result<Unlocked>,
+) -> Result<(Layout, Unlocked)> {
+    let claimed = Layout::find(disk, root, anchors)?;
+    let unlocked = with(disk, &claimed.header)?;
+    let layout = Layout::new(root, anchors, &unlocked.header.vault());
+    if layout.mark == claimed.mark {
+        return Ok((layout, unlocked));
+    }
+    let unlocked = with(disk, &layout.header)?;
+    if Layout::new(root, anchors, &unlocked.header.vault()).mark != layout.mark {
+        return Err(ErrorKind::Damaged.into());
+    }
+    Ok((layout, unlocked))
+}
+
 /// The vault id a file claims at this offset.
 fn claimed<D: Disk>(disk: &mut D, path: &Path, magic: &[u8; 4], at: usize) -> Result<Id> {
     let file = disk.open(path)?;
@@ -170,6 +194,8 @@ pub struct Opened {
     pub(crate) tidy: Tidy,
     /// Leave the previous generation until the vault is next opened.
     pub(crate) keep_older: bool,
+    /// Writing was prepared, whether that succeeded or not.
+    started: bool,
 }
 
 impl std::fmt::Debug for Opened {
@@ -435,6 +461,11 @@ pub(crate) fn read<D: Disk>(
     mut replaced: Option<&mut Vec<Record>>,
 ) -> Result<Opened> {
     let vault = unlocked.header.vault();
+    let anchors = layout.mark.parent().unwrap_or(Path::new("."));
+    if Layout::new(&layout.root, anchors, &vault).mark != layout.mark {
+        // The mark of another vault would say nothing; see `unlock`.
+        return Err(ErrorKind::Damaged.into());
+    }
     let mut o = Opening {
         disk,
         mk: &unlocked.key,
@@ -490,7 +521,10 @@ pub(crate) fn read<D: Disk>(
     }
     let mut at = start.file;
     let mut current = start.content;
+    // A segment after the last one that was begun and holds no whole transaction.
+    let mut cut;
     let position = loop {
+        cut = false;
         let id = current.header.segment;
         let mut followers: Vec<(usize, SegmentContent)> = Vec::new();
         let mut unplaced = Vec::new();
@@ -517,7 +551,9 @@ pub(crate) fn read<D: Disk>(
             if matches!(content.tail, Tail::Middle(_)) {
                 o.reason(Reason::MiddleDamage);
             }
-            let path = o.file(index)?.path.clone();
+            let file = o.file(index)?;
+            cut |= file.len > RECORDS_START;
+            let path = file.path.clone();
             o.tidy.stray.push(path);
         }
         rest = unplaced;
@@ -548,6 +584,12 @@ pub(crate) fn read<D: Disk>(
             chain: current.header.previous_chain,
             transaction: 0,
         };
+        // A write that failed can have landed all the same before the next segment was
+        // begun. More than that was written by a program that did not know of it.
+        let beyond = current.transactions.iter().filter(|t| t.end > end);
+        if beyond.count() > 1 {
+            o.reason(Reason::Unreachable);
+        }
         for transaction in std::mem::take(&mut current.transactions) {
             if transaction.end > end {
                 break;
@@ -640,7 +682,7 @@ pub(crate) fn read<D: Disk>(
         objects,
         findings: Findings {
             read_only: o.reasons,
-            torn: o.tidy.torn.is_some(),
+            torn: cut || o.tidy.torn.is_some(),
             history_incomplete,
             mark,
         },
@@ -652,6 +694,7 @@ pub(crate) fn read<D: Disk>(
         times: times.into(),
         tidy: o.tidy,
         keep_older: false,
+        started: false,
     })
 }
 
@@ -674,8 +717,8 @@ impl Opened {
 
     /// Makes what was adopted durable, puts aside what was not, and returns the
     /// writer. `confirmed` says the user accepted the warnings of
-    /// [`Opened::needs_confirmation`]. After an error nothing may be written;
-    /// open the vault again.
+    /// [`Opened::needs_confirmation`]. This is done once: after an error nothing may
+    /// be written until the vault is opened again, and asking again is refused.
     pub fn start_writing<D: Disk>(
         &mut self,
         disk: &mut D,
@@ -684,12 +727,13 @@ impl Opened {
         confirmed: bool,
         now_ms: u64,
     ) -> Result<Writer<D::File>> {
-        if !self.findings.read_only.is_empty() {
+        if !self.findings.read_only.is_empty() || self.started {
             return Err(ErrorKind::ReadOnly.into());
         }
         if self.needs_confirmation(unlocked) && !confirmed {
             return Err(ErrorKind::Unconfirmed.into());
         }
+        self.started = true;
         for (path, _) in &self.tidy.adopted {
             let file = disk.open(path)?;
             disk.sync_file(&file)?;
@@ -732,7 +776,13 @@ impl Opened {
         }
         if let Ok(kept) = disk.list(&layout.recovered) {
             let extra = kept.len().saturating_sub(RECOVERED);
-            for path in kept.iter().take(extra) {
+            // What was put aside just now stays, however many files it is.
+            let new = format!("{now_ms:016x}-");
+            let old = kept.iter().filter(|path| {
+                let name = path.file_name().unwrap_or_default();
+                !name.to_string_lossy().starts_with(&new)
+            });
+            for path in old.take(extra) {
                 let _ = disk.remove(path);
             }
         }

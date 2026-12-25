@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use fastnotes_vault::checkpoint::{Checkpoint, Listed};
-use fastnotes_vault::compact::{self, read_history, thin, Task};
+use fastnotes_vault::compact::{self, read_history, thin, worthwhile, Task};
 use fastnotes_vault::disk::{Disk, Fault, MemDisk};
 use fastnotes_vault::env::{Clock, CountingRng, Rng, SystemRng};
-use fastnotes_vault::header::{new_team, Unlocked};
+use fastnotes_vault::header::{new_team, open_team, Unlocked};
 use fastnotes_vault::open::*;
 use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::segment::*;
@@ -800,4 +800,173 @@ fn on_a_real_disk() {
     drop(lock);
     disk.lock(&l.lock).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn header(disk: &mut MemDisk, u: &Unlocked, path: &Path) -> SegmentHeader {
+    read_segment_header(disk, path, &u.key, &u.header.vault())
+        .unwrap()
+        .0
+}
+
+/// The segment written last.
+fn newest(disk: &mut MemDisk, l: &Layout, u: &Unlocked) -> PathBuf {
+    let files = live(disk, l);
+    files
+        .into_iter()
+        .max_by_key(|path| header(disk, u, path).attempt)
+        .unwrap()
+}
+
+#[test]
+fn two_writers_who_did_not_know_of_each_other_are_noticed() {
+    let mut disk = MemDisk::default();
+    let (u, l) = new(&mut disk);
+    session(&mut disk, &l, &u, 10, &[(1, b"one")]);
+    // The lock keeps this from happening; this is what is left if it did not.
+    let mut one = open(&mut disk, &l, &u).unwrap();
+    let mut a = one.start_writing(&mut disk, &l, &u, false, NOW).unwrap();
+    let rng = &mut Seeded(20);
+    a.commit(&mut disk, &u.key, &[put(2, b"a")], &Fixed, rng)
+        .unwrap();
+    let mut two = open(&mut disk, &l, &u).unwrap();
+    let mut b = two.start_writing(&mut disk, &l, &u, false, NOW).unwrap();
+    b.commit(&mut disk, &u.key, &[put(3, b"b")], &Fixed, rng)
+        .unwrap();
+    for content in [b"later", b"again"] {
+        a.commit(&mut disk, &u.key, &[put(4, content)], &Fixed, rng)
+            .unwrap();
+    }
+    let mut opened = open(&mut disk, &l, &u).unwrap();
+    assert_eq!(opened.findings.read_only, [Reason::Unreachable]);
+    let refused = opened.start_writing(&mut disk, &l, &u, true, NOW);
+    assert_eq!(refused.unwrap_err().kind, ErrorKind::ReadOnly);
+}
+
+#[test]
+fn a_header_naming_another_vault_does_not_hide_the_mark() {
+    let mut disk = MemDisk::default();
+    let (u, l) = new(&mut disk);
+    session(&mut disk, &l, &u, 10, &[(1, b"one")]);
+    let mut old = disk.clone();
+    session(&mut disk, &l, &u, 20, &[(1, b"two")]);
+    // The old vault is put back, and its first header names another vault.
+    for path in [&l.mark, &l.header.outside] {
+        old.put(path, disk.bytes(path).unwrap().to_vec());
+    }
+    let mut first = old.bytes(&l.header.first).unwrap().to_vec();
+    first[8] ^= 1;
+    old.put(&l.header.first, first);
+    let (root, anchors) = (Path::new("vault"), Path::new("anchors"));
+    let claimed = Layout::find(&mut old, root, anchors).unwrap();
+    assert_ne!(claimed.mark, l.mark);
+    assert_eq!(
+        open(&mut old, &claimed, &u).unwrap_err().kind,
+        ErrorKind::Damaged
+    );
+    let (found, unlocked) = unlock(&mut old, root, anchors, |disk, paths| {
+        // The same bytes make the same key.
+        open_team(disk, paths, new_team(&mut CountingRng(0)).unwrap().key)
+    })
+    .unwrap();
+    assert_eq!(found.mark, l.mark);
+    let opened = open(&mut old, &found, &unlocked).unwrap();
+    assert_eq!(opened.findings.mark, MarkCheck::Older);
+}
+
+#[test]
+fn a_first_transaction_that_is_cut_or_damaged_is_told() {
+    let mut disk = MemDisk::default();
+    let (u, l) = new(&mut disk);
+    session(&mut disk, &l, &u, 10, &[(1, b"one")]);
+    let mark = disk.bytes(&l.mark).unwrap().to_vec();
+    let before = newest(&mut disk, &l, &u);
+    let mut cut = 0;
+    for at in 0.. {
+        let mut disk = disk.clone();
+        let mut opened = open(&mut disk, &l, &u).unwrap();
+        let mut w = opened.start_writing(&mut disk, &l, &u, false, NOW).unwrap();
+        disk.fail_at(at, Fault::Stop);
+        let record = put(1, &[9; 5000]);
+        let saved = w.commit(&mut disk, &u.key, &[record], &Fixed, &mut Seeded(20));
+        disk.heal();
+        if saved.is_ok() {
+            break;
+        }
+        let last = newest(&mut disk, &l, &u);
+        let begun = disk.bytes(&last).unwrap().len() as u64 > RECORDS_START;
+        let found = open(&mut disk, &l, &u).unwrap();
+        if last != before && begun && found.objects[&[1; 16]].content.len() == 3 {
+            assert!(found.findings.torn, "stopped at {at}");
+            cut += 1;
+        }
+    }
+    assert!(cut > 0);
+
+    // The same for one that was saved, with the mark a minute behind.
+    session(&mut disk, &l, &u, 20, &[(1, b"two")]);
+    disk.put(&l.mark, mark);
+    let last = newest(&mut disk, &l, &u);
+    let mut bytes = disk.bytes(&last).unwrap().to_vec();
+    bytes[RECORDS_START as usize + 50] ^= 1;
+    disk.put(&last, bytes);
+    let mut opened = open(&mut disk, &l, &u).unwrap();
+    assert!(opened.findings.torn);
+    // It is put aside, and not told again.
+    opened.start_writing(&mut disk, &l, &u, false, NOW).unwrap();
+    assert_eq!(disk.list(&l.recovered).unwrap().len(), 1);
+    assert!(!open(&mut disk, &l, &u).unwrap().findings.torn);
+}
+
+#[test]
+fn after_compacting_it_is_not_worth_it_again() {
+    let mut disk = MemDisk::default();
+    let (u, l) = new(&mut disk);
+    let big = vec![5u8; 1 << 20];
+    let values: Vec<(u8, &[u8])> = (0..6).map(|_| (1, &big[..])).collect();
+    let at = session(&mut disk, &l, &u, 10, &values);
+    let opened = open(&mut disk, &l, &u).unwrap();
+    assert!(worthwhile(&mut disk, &l, &opened, &opened.objects, false).unwrap());
+    let rng = &mut Seeded(30);
+    let done = compact::compact(&mut disk, &l, &u, &at, Task::default(), NOW, rng, &|| false);
+    let mut opened = done.unwrap().opened;
+    opened.start_writing(&mut disk, &l, &u, false, NOW).unwrap();
+    // The generation before is still there, but is not counted.
+    let size: usize = live(&mut disk, &l)
+        .iter()
+        .map(|path| disk.bytes(path).unwrap().len())
+        .sum();
+    assert!(size > 7 << 20);
+    assert!(!worthwhile(&mut disk, &l, &opened, &opened.objects, false).unwrap());
+}
+
+#[test]
+fn writing_is_prepared_only_once() {
+    let mut disk = MemDisk::default();
+    let (u, l) = new(&mut disk);
+    session(&mut disk, &l, &u, 10, &[(1, b"one")]);
+    let last = newest(&mut disk, &l, &u);
+    let mut bytes = disk.bytes(&last).unwrap().to_vec();
+    bytes.extend_from_slice(b"half a record");
+    disk.put(&last, bytes);
+    let mut failures = 0;
+    for at in 0.. {
+        let mut disk = disk.clone();
+        let mut opened = open(&mut disk, &l, &u).unwrap();
+        assert!(opened.findings.torn);
+        disk.fail_at(at, Fault::Once);
+        let first = opened.start_writing(&mut disk, &l, &u, false, NOW);
+        let reached = disk.operations() > at;
+        disk.heal();
+        let again = opened.start_writing(&mut disk, &l, &u, false, NOW);
+        assert_eq!(again.unwrap_err().kind, ErrorKind::ReadOnly);
+        failures += usize::from(first.is_err());
+        // Opened again nothing is missing: the tail is kept.
+        let mut opened = open(&mut disk, &l, &u).unwrap();
+        opened.start_writing(&mut disk, &l, &u, false, NOW).unwrap();
+        assert!(!disk.list(&l.recovered).unwrap().is_empty());
+        if !reached {
+            break;
+        }
+    }
+    assert!(failures > 3);
 }

@@ -70,6 +70,8 @@ struct Held {
 
 /// An opened personal vault.
 pub struct Library<D: Disk> {
+    /// Keeps other programs out as long as this one can write.
+    _lock: D::Lock,
     disk: D,
     layout: Layout,
     unlocked: Unlocked,
@@ -88,12 +90,20 @@ impl<D: Disk> std::fmt::Debug for Library<D> {
 }
 
 impl<D: Disk> Library<D> {
-    /// Reads the whole vault. `me` is the person whose vault it is. Nothing is
-    /// written until [`Library::start_writing`].
-    pub fn open(mut disk: D, layout: Layout, unlocked: Unlocked, me: Id) -> Result<Self, Error> {
+    /// Reads the whole vault. `me` is the person whose vault it is, and `lock` that
+    /// of [`Layout::lock`]: two programs in one vault would lose each other's notes.
+    /// Nothing is written until [`Library::start_writing`].
+    pub fn open(
+        mut disk: D,
+        lock: D::Lock,
+        layout: Layout,
+        unlocked: Unlocked,
+        me: Id,
+    ) -> Result<Self, Error> {
         let mut opened = open(&mut disk, &layout, &unlocked)?;
         let records = std::mem::take(&mut opened.objects);
         let mut library = Library {
+            _lock: lock,
             disk,
             layout,
             unlocked,
@@ -182,7 +192,8 @@ impl<D: Disk> Library<D> {
         Ok(())
     }
 
-    /// Saves all of the changes or none.
+    /// Saves all of the changes or none. An object that cannot be read is not
+    /// replaced: a newer version may have written it.
     pub fn save(
         &mut self,
         changes: Vec<Change>,
@@ -204,6 +215,9 @@ impl<D: Disk> Library<D> {
                 Change::Put(id, object) => (id, Some(object)),
                 Change::Delete(id) => (id, None),
             };
+            if self.unreadable.contains(&id) {
+                return Err(Error::new(ErrorKind::ReadOnly).into());
+            }
             let last = shown.get(&id).map(|(held, _)| held);
             let generation = last
                 .or(self.held.get(&id))
@@ -240,7 +254,6 @@ impl<D: Disk> Library<D> {
         }
         writer.commit(&mut self.disk, &self.unlocked.key, &records, clock, rng)?;
         for (id, (held, document)) in shown {
-            self.unreadable.retain(|other| *other != id);
             self.show(id, held, document.as_ref());
         }
         Ok(())
@@ -412,7 +425,7 @@ fn entry<'a>(
         title: &note.title,
         body,
         kind: kind_number(&note.kind),
-        date: i64::try_from(time_ms / 1000).unwrap_or(i64::MAX),
+        date: i64::try_from(time_ms).unwrap_or(i64::MAX),
         tags,
         people,
         // A project's notes are those that link to it.

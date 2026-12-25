@@ -36,7 +36,7 @@ fn desk() -> (Desk<MemDisk, Hands, SystemRng>, Hands) {
     let vault = unlocked.header.vault();
     let layout = Layout::new(Path::new("v"), Path::new("a"), &vault);
     create(&mut disk, &layout, &unlocked, NOW, &mut SystemRng).unwrap();
-    let library = Library::open(disk, layout, unlocked, Id([9; 16])).unwrap();
+    let library = Library::open(disk, (), layout, unlocked, Id([9; 16])).unwrap();
     let hands = Hands(Rc::new(Cell::new(NOW)));
     let mut desk = Desk::new(library, hands.clone(), SystemRng, TAIPEI);
     desk.start_writing(false).unwrap();
@@ -164,12 +164,7 @@ fn a_vault_on_disk_is_made_locked_and_unlocked() {
 
     let password = "夠長的主密碼 一二三四五六";
     let (made, recovery) = place.create(password).unwrap();
-    let mut desk = Desk::new(
-        made.library,
-        fastnotes_vault::env::SystemClock,
-        SystemRng,
-        0,
-    );
+    let mut desk = Desk::new(made, fastnotes_vault::env::SystemClock, SystemRng, 0);
     desk.start_writing(false).unwrap();
     let id = desk.begin().unwrap();
     desk.touched(Instant::now());
@@ -184,7 +179,6 @@ fn a_vault_on_disk_is_made_locked_and_unlocked() {
     let second = place.unlock(&typed(password)).err().unwrap();
     assert_eq!(second.kind, ErrorKind::Locked);
     drop(desk);
-    drop(made.lock);
 
     assert_eq!(
         place.create(password).err().unwrap().kind,
@@ -194,6 +188,6 @@ fn a_vault_on_disk_is_made_locked_and_unlocked() {
     assert_eq!(wrong.err().unwrap().kind, ErrorKind::WrongSecretOrDamaged);
     for secret in [typed(password), Secret::Recovery(recovery)] {
         let opened = place.unlock(&secret).unwrap();
-        assert_eq!(opened.library.note(id).unwrap().text, "內容");
+        assert_eq!(opened.note(id).unwrap().text, "內容");
     }
 }

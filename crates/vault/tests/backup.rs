@@ -356,3 +356,58 @@ fn a_backup_interrupted_anywhere() {
         }
     }
 }
+
+#[test]
+fn a_vault_that_cannot_be_opened_comes_back_as_it_was() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    v.put(&mut disk, 1, b"one", vec![], NOW);
+    // The first segment, with the Checkpoint, is damaged.
+    let files = disk.list(&v.l.live).unwrap();
+    for path in &files {
+        let mut bytes = disk.bytes(path).unwrap().to_vec();
+        bytes[8192 + 50] ^= 1;
+        disk.put(path, bytes);
+    }
+    let kind = open(&mut disk, &v.l, &v.u).unwrap_err().kind;
+    assert_eq!(kind, ErrorKind::Unusable);
+    assert!(v.back_up(&mut disk, 20260101, NOW).raw);
+    let list = lists(&mut disk, &v.folder()).unwrap().pop().unwrap();
+    let backup = Backup::read(&mut disk, &list).unwrap();
+    backup.verify(&v.u).unwrap();
+    let mut other = MemDisk::default();
+    let l = Layout::new(Path::new("new"), Path::new("anchors"), &v.u.header.vault());
+    let folder = v.folder();
+    backup
+        .restore(&mut disk, &folder, 0, &v.u, &mut other, &l, true)
+        .unwrap();
+    for path in &files {
+        let copy = l.live.join(path.file_name().unwrap());
+        assert_eq!(other.bytes(&copy), disk.bytes(path));
+    }
+    assert!(other.bytes(&l.header.first).is_some());
+}
+
+#[test]
+fn a_restore_that_fails_leaves_the_place_empty() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    v.put(&mut disk, 1, b"one", vec![], NOW);
+    v.back_up(&mut disk, 20260101, NOW);
+    let list = lists(&mut disk, &v.folder()).unwrap().pop().unwrap();
+    let backup = Backup::read(&mut disk, &list).unwrap();
+    let l = Layout::new(Path::new("new"), Path::new("anchors"), &v.u.header.vault());
+    let folder = v.folder();
+    for at in 0.. {
+        let mut other = MemDisk::default();
+        other.fail_at(at, Fault::Once);
+        let first = backup.restore(&mut disk, &folder, 0, &v.u, &mut other, &l, true);
+        other.heal();
+        if first.is_ok() {
+            break;
+        }
+        backup
+            .restore(&mut disk, &folder, 0, &v.u, &mut other, &l, true)
+            .unwrap_or_else(|e| panic!("again after failing at {at}: {e:?}"));
+    }
+}

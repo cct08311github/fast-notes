@@ -12,6 +12,7 @@ use fastnotes_core::id::Id;
 use fastnotes_core::search::Query;
 use fastnotes_note::library::{new_id, Change, Library};
 use fastnotes_note::{Note, Object};
+use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{CountingRng, SystemClock, SystemRng};
 use fastnotes_vault::header::new_team;
 use fastnotes_vault::open::{create, Layout};
@@ -31,7 +32,11 @@ fn main() {
         &unlocked().header.vault(),
     );
     create(&mut RealDisk, &layout, &unlocked(), 1, &mut rng).unwrap();
-    let mut library = Library::open(RealDisk, layout.clone(), unlocked(), Id([1; 16])).unwrap();
+    let open = |layout: &Layout| {
+        let lock = RealDisk.lock(&layout.lock).unwrap();
+        Library::open(RealDisk, lock, layout.clone(), unlocked(), Id([1; 16])).unwrap()
+    };
+    let mut library = open(&layout);
     library.start_writing(false, &clock).unwrap();
     let changes: Vec<Change> = (0..NOTES)
         .map(|n| {
@@ -52,7 +57,7 @@ fn main() {
     drop(library);
 
     let start = Instant::now();
-    let mut library = Library::open(RealDisk, layout, unlocked(), Id([1; 16])).unwrap();
+    let mut library = open(&layout);
     println!("open {NOTES} notes: {:?}", start.elapsed());
     library.start_writing(false, &clock).unwrap();
     let mut times: Vec<_> = (0..100)

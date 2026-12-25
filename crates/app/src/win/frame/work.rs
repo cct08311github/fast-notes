@@ -12,7 +12,7 @@ use fast_ui::widgets::{
 };
 use fastnotes_core::id::Id;
 use fastnotes_vault::env::{SystemClock, SystemRng};
-use fastnotes_vault::real_disk::{Lock, RealDisk};
+use fastnotes_vault::real_disk::RealDisk;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow, SWP_NOACTIVATE};
@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{SWP_NOZORDER, SWP_SHOWWINDOW, SW_H
 use super::edits::Edit;
 use crate::desk::{explain, explain_store, Desk};
 use crate::paragraph::Names;
-use crate::place::Unlocked;
+use crate::place;
 use crate::win::window;
 
 type Notes = Desk<RealDisk, SystemClock, SystemRng>;
@@ -127,8 +127,6 @@ impl Items for Rows<'_> {
 /// The unlocked notes and how they are shown.
 pub struct Work {
     desk: Notes,
-    /// Kept until the notes are gone, so it is dropped after them.
-    _lock: Lock,
     panes: Panes,
     /// Why nothing can be changed, if so.
     fixed: Option<&'static str>,
@@ -152,15 +150,14 @@ pub struct Work {
 
 impl Work {
     /// The notes of an unlocked vault, not to be changed before [`Work::start`].
-    pub fn new(unlocked: Unlocked, panes: Panes, zone_ms: i64) -> Work {
+    pub fn new(library: place::Notes, panes: Panes, zone_ms: i64) -> Work {
         let mut search = Field::new("搜尋筆記");
         search.icon = Some(Icon::Search);
         search.button = Some(Button::icon_only(Icon::Close, "清除搜尋"));
         let mut list = List::two_line("沒有筆記");
         list.wheel = wheel_step();
         Work {
-            desk: Desk::new(unlocked.library, SystemClock, SystemRng, zone_ms),
-            _lock: unlocked.lock,
+            desk: Desk::new(library, SystemClock, SystemRng, zone_ms),
             panes,
             fixed: Some("目前只能看，不能修改。"),
             trouble: None,
@@ -208,6 +205,9 @@ impl Work {
         if lost > 0 {
             let words = format!("有 {lost} 筆內容無法讀取，檔案保留著沒有更動");
             self.toast.show(&words, None, now);
+        } else if self.desk.library().findings().torn {
+            let words = "最後一次修改沒有寫完，殘留的部分已另外保存";
+            self.toast.show(words, None, now);
         }
         self.focus(Stop::List);
     }

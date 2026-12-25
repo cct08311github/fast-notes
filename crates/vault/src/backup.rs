@@ -581,7 +581,11 @@ impl Backup {
 
     /// Copies one of its vaults to an empty place, which may be on another
     /// disk or in memory, and checks that it opens as it was. Only then are the
-    /// header and the mark written. The list must have been verified.
+    /// header and the mark written. The list must have been verified. After an
+    /// error the place is empty again, as far as that is possible.
+    ///
+    /// A vault that could not be opened when it was backed up comes back as it
+    /// was, every file checked, and still cannot be opened.
     #[allow(clippy::too_many_arguments)]
     pub fn restore<S: Disk, T: Disk>(
         &self,
@@ -607,18 +611,41 @@ impl Backup {
         for dir in [&*layout.root, &*layout.live, &*layout.hist, outside] {
             to.create_dir(dir)?;
         }
-        for file in &part.files {
-            if file.kind == FileKind::Attachment && !attachments {
-                continue;
+        let mut made = Vec::new();
+        let restored = (|| {
+            for file in &part.files {
+                if file.kind == FileKind::Attachment && !attachments {
+                    continue;
+                }
+                let path = file.place(layout);
+                copy(from, folder, file, to, &path)?;
+                made.push(path);
             }
-            copy(from, folder, file, to, &file.place(layout))?;
+            // Every vault that opens has at least its first transaction.
+            let position = if part.transaction == 0 {
+                None
+            } else {
+                let opened = open(to, layout, unlocked)?;
+                let at = opened.position;
+                if (at.transaction, at.chain) != (part.transaction, part.chain) {
+                    return Err(ErrorKind::Damaged.into());
+                }
+                Some(at)
+            };
+            header::write_new(to, &layout.header, unlocked)?;
+            match position {
+                Some(position) => save_mark(to, layout, unlocked, &position),
+                None => Ok(()),
+            }
+        })();
+        if restored.is_err() {
+            let header = &layout.header;
+            made.extend([header.first.clone(), header.second.clone()]);
+            for path in made {
+                let _ = to.remove(&path);
+            }
         }
-        let opened = open(to, layout, unlocked)?;
-        if opened.position.transaction != part.transaction || opened.position.chain != part.chain {
-            return Err(ErrorKind::Damaged.into());
-        }
-        header::write_new(to, &layout.header, unlocked)?;
-        save_mark(to, layout, unlocked, &opened.position)
+        restored
     }
 
     /// Copies one attachment to where the vault in use expects it, for a note

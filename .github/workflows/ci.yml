@@ -42,6 +42,20 @@ jobs:
       - name: Show the fonts
         if: runner.os == 'Windows'
         run: cargo test --locked -p fastnotes-app --test fonts -- --nocapture
+      # Also into the log, for those who can read that but not fetch the artifact.
+      - name: Keep the pictures of the main window
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          foreach ($file in Get-ChildItem out/screens/*.bmp -ErrorAction SilentlyContinue) {
+            $image = [System.Drawing.Image]::FromFile($file.FullName)
+            $png = [System.IO.Path]::ChangeExtension($file.FullName, ".png")
+            $image.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+            $image.Dispose()
+            Remove-Item $file
+            Write-Output "picture $($file.BaseName) $([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($png)))"
+          }
       - name: Build the screen trial
         if: runner.os == 'Windows'
         run: cargo build --locked --release -p fastnotes-app

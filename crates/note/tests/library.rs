@@ -55,7 +55,7 @@ fn new_vault() -> MemDisk {
 fn read(disk: &MemDisk) -> Library<MemDisk> {
     // The same bytes make the same keys.
     let unlocked = new_team(&mut CountingRng(0)).unwrap();
-    Library::open(disk.clone(), layout(), unlocked, ME).unwrap()
+    Library::open(disk.clone(), (), layout(), unlocked, ME).unwrap()
 }
 
 fn note(title: &str, text: &str) -> Object {
@@ -83,7 +83,7 @@ const FILE: Id = Id([4; 16]);
 fn saved(changes: Vec<Vec<Change>>) -> MemDisk {
     let shared = Shared::new(new_vault());
     let unlocked = new_team(&mut CountingRng(0)).unwrap();
-    let mut library = Library::open(shared.clone(), layout(), unlocked, ME).unwrap();
+    let mut library = Library::open(shared.clone(), (), layout(), unlocked, ME).unwrap();
     library.start_writing(false, &Fixed).unwrap();
     let mut rng = Seeded(2);
     for changes in changes {
@@ -108,6 +108,7 @@ macro_rules! forward {
     ($($name:ident($($arg:ident: $t:ty),*) -> $r:ty;)*) => {
         impl Disk for Shared {
             type File = <MemDisk as Disk>::File;
+            type Lock = ();
             $(fn $name(&mut self, $($arg: $t),*) -> fastnotes_vault::Result<$r> {
                 self.0.borrow_mut().$name($($arg),*)
             })*
@@ -116,6 +117,7 @@ macro_rules! forward {
 }
 
 forward! {
+    lock(path: &Path) -> ();
     create_new(path: &Path) -> Self::File;
     open(path: &Path) -> Self::File;
     read_at(file: &Self::File, offset: u64, out: &mut [u8]) -> usize;
@@ -198,7 +200,7 @@ fn a_failed_save_changes_nothing_shown() {
     for at in 0.. {
         let shared = Shared::new(new_vault());
         let unlocked = new_team(&mut CountingRng(0)).unwrap();
-        let mut library = Library::open(shared.clone(), layout(), unlocked, ME).unwrap();
+        let mut library = Library::open(shared.clone(), (), layout(), unlocked, ME).unwrap();
         library.start_writing(false, &Fixed).unwrap();
         let mut rng = Seeded(3);
         let first = vec![Change::Put(A, note("甲", "舊的"))];
@@ -248,9 +250,15 @@ fn unreadable_objects_are_reported_and_kept() {
     writer
         .commit(&mut disk, &unlocked.key, &[record], &Fixed, &mut Seeded(4))
         .unwrap();
-    let library = read(&disk);
+    let mut library = read(&disk);
     assert_eq!(library.unreadable(), [A]);
     assert!(library.object(A).is_none());
+    library.start_writing(false, &Fixed).unwrap();
+    for change in [Change::Put(A, note("新的", "")), Change::Delete(A)] {
+        let refused = library.save(vec![change], &Fixed, &mut Seeded(5));
+        assert!(matches!(refused, Err(SaveError::Store(_))));
+    }
+    assert_eq!(library.unreadable(), [A]);
 }
 
 #[test]

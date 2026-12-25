@@ -35,7 +35,7 @@ pub struct Entry<'a> {
     pub body: &'a str,
     /// What sort of note it is; the caller chooses the numbers.
     pub kind: u8,
-    /// UTC seconds.
+    /// UTC milliseconds.
     pub date: i64,
     /// Tags of the note.
     pub tags: Vec<Id>,

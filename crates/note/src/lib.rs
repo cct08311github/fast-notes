@@ -26,6 +26,10 @@ pub const MAX_TEXT: usize = 16 * 1024;
 /// The most tags, attachments or aliases of one note.
 pub const MAX_ITEMS: usize = 10_000;
 
+/// The most bytes of one object, so that it always fits in one record. Only names and
+/// files by the thousand come near it.
+pub const MAX_OBJECT: usize = 8 * 1024 * 1024;
+
 /// Bytes that are not an object this version writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Damaged;
@@ -135,8 +139,8 @@ pub enum Object {
         /// The text.
         text: String,
     },
-    /// What is left of an object that was merged into another; the content of
-    /// a Delete record.
+    /// What takes the place of an object that was merged into another, so that
+    /// links to it can go on to that one.
     Merged {
         /// The object it is part of now.
         into: Id,
@@ -160,7 +164,8 @@ impl Object {
     /// The bytes to store.
     pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>, TooLong> {
         self.check()?;
-        Ok(self.write())
+        let bytes = self.write();
+        (bytes.len() <= MAX_OBJECT).then_some(bytes).ok_or(TooLong)
     }
 
     fn check(&self) -> Result<(), TooLong> {
@@ -218,6 +223,9 @@ impl Object {
 
     /// Reads what [`Object::to_bytes`] wrote and nothing else.
     pub fn from_bytes(bytes: &[u8]) -> Result<Object, Damaged> {
+        if bytes.len() > MAX_OBJECT {
+            return Err(Damaged);
+        }
         let mut input = In(bytes);
         let pairs = input.map(16)?;
         if input.uint()? != 0 {

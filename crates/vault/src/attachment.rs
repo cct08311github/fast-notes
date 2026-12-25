@@ -222,7 +222,7 @@ impl<F> Attachment<F> {
     /// The clear bytes of one chunk.
     pub fn chunk<D: Disk<File = F>>(&self, disk: &mut D, index: u64) -> Result<Zeroizing<Vec<u8>>> {
         let damaged = || Error::new(ErrorKind::Damaged);
-        let last = index + 1 == self.chunks();
+        let last = index.checked_add(1) == Some(self.chunks());
         let position = u32::try_from(index).map_err(|_| damaged())?;
         if index >= self.chunks() {
             return Err(damaged());

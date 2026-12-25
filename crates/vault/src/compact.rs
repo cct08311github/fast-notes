@@ -52,15 +52,19 @@ pub struct Compacted {
 }
 
 /// Whether compacting is worth it: more than half of `live/` is out of date,
-/// or when closing, more than three quarters.
+/// or when closing, more than three quarters. The generation before, which a
+/// compaction leaves until the vault is opened again, does not count.
 pub fn worthwhile<D: Disk>(
     disk: &mut D,
     layout: &Layout,
+    opened: &Opened,
     objects: &Objects,
     closing: bool,
 ) -> Result<bool> {
     let mut live = 0u64;
-    for path in disk.list(&layout.live)? {
+    let mut files = disk.list(&layout.live)?;
+    files.retain(|path| !opened.tidy.older.contains(path));
+    for path in files {
         let file = disk.open(&path)?;
         live = live.saturating_add(disk.len(&file)?);
     }

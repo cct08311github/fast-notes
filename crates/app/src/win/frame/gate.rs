@@ -228,13 +228,7 @@ impl Gate {
         }
         let secret = typed.into_iter().next()?;
         Some(match self.ask {
-            // Written by hand and typed again, so spaces around and case do not matter.
-            Ask::Recovery => {
-                let mut key = Zeroizing::new(String::with_capacity(secret.len()));
-                key.push_str(secret.trim());
-                key.make_ascii_uppercase();
-                key
-            }
+            Ask::Recovery => tidy(&secret),
             _ => secret,
         })
     }
@@ -246,6 +240,20 @@ impl Gate {
             edit.place(None, 1.0);
         }
     }
+}
+
+/// A recovery key as it was shown: written by hand and typed again, it may have other
+/// spaces, lines and case.
+fn tidy(typed: &str) -> Zeroizing<String> {
+    let mut key = Zeroizing::new(String::with_capacity(2 * typed.len()));
+    let parts = typed.chars().filter(|c| !c.is_whitespace() && *c != '-');
+    for (i, c) in parts.enumerate() {
+        if i > 0 && i % 4 == 0 {
+            key.push('-');
+        }
+        key.push(c.to_ascii_uppercase());
+    }
+    key
 }
 
 fn answer(button: usize) -> Answer {

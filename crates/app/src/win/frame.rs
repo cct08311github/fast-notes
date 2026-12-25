@@ -43,7 +43,7 @@ use self::work::{Panes, Work};
 use super::{current_theme, window};
 use crate::desk::explain_store;
 use crate::paragraph::Names;
-use crate::place::{Place, Secret, Unlocked};
+use crate::place::{Notes, Place, Secret};
 
 const TIMER: usize = 1;
 /// `TIME_ZONE_ID_DAYLIGHT`, which the bindings leave out.
@@ -65,7 +65,7 @@ enum Screen {
 }
 
 /// What the thread has done, and the new recovery key if it made a vault.
-type Arrived = std::result::Result<(Unlocked, Option<Zeroizing<String>>), Error>;
+type Arrived = std::result::Result<(Notes, Option<Zeroizing<String>>), Error>;
 
 struct App {
     hwnd: HWND,
@@ -82,6 +82,9 @@ struct App {
     asked: Ask,
     sender: Sender<Arrived>,
     arrived: Receiver<Arrived>,
+    /// When the notes were unlocked, which counts as doing something: programs that
+    /// type for the user may leave the system's own count alone.
+    unlocked: Instant,
 }
 
 /// The looks of the edit controls, apart from the state because they ask for them
@@ -288,13 +291,14 @@ impl App {
 
     /// The vault is open, or could not be opened.
     fn arrived(&mut self) {
+        self.unlocked = Instant::now();
         let Ok(done) = self.arrived.try_recv() else {
             return;
         };
         match done {
             Err(error) => self.refused(error),
-            Ok((unlocked, key)) => {
-                let work = Box::new(Work::new(unlocked, self.panes, zone_ms()));
+            Ok((library, key)) => {
+                let work = Box::new(Work::new(library, self.panes, zone_ms()));
                 match key {
                     Some(key) => self.screen = Screen::Notice(Notice::key(key, work)),
                     None if work.needs_confirmation() => {
@@ -449,7 +453,7 @@ impl App {
         if let Screen::Work(work) = &mut self.screen {
             work.tick(Instant::now());
         }
-        if idle() >= IDLE {
+        if idle().min(self.unlocked.elapsed()) >= IDLE {
             self.lock();
         }
     }
@@ -763,6 +767,7 @@ pub fn create(root: &Path) -> Result<HWND> {
         asked: Ask::Password,
         sender,
         arrived,
+        unlocked: Instant::now(),
     };
     app.restyle();
     match app.place.is_empty() {

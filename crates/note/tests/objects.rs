@@ -145,6 +145,10 @@ fn other_spellings_are_refused() {
 
 #[test]
 fn what_is_too_long_is_not_written() {
+    // Every name is short enough, but not all of them together.
+    let mut many = Note::new(0);
+    many.aliases = vec!["名".repeat(340); fastnotes_note::MAX_ITEMS];
+    assert!(Object::Note(Box::new(many)).to_bytes().is_err());
     let with = |change: &dyn Fn(&mut Note)| {
         let mut note = Note::new(0);
         change(&mut note);

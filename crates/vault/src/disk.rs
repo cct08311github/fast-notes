@@ -9,6 +9,10 @@ use crate::{Error, ErrorKind, Result};
 pub trait Disk {
     /// An open file.
     type File;
+    /// Keeps other programs out of a vault until it is dropped.
+    type Lock;
+    /// Takes the lock file of a vault, or fails with [`ErrorKind::Locked`].
+    fn lock(&mut self, path: &Path) -> Result<Self::Lock>;
     /// Creates an empty file; fails if it exists.
     fn create_new(&mut self, path: &Path) -> Result<Self::File>;
     /// Opens an existing file.
@@ -118,6 +122,12 @@ impl MemDisk {
 
 impl Disk for MemDisk {
     type File = usize;
+    /// Nobody else can have this disk.
+    type Lock = ();
+
+    fn lock(&mut self, _: &Path) -> Result<()> {
+        Ok(())
+    }
 
     fn create_new(&mut self, path: &Path) -> Result<usize> {
         self.step()?;

@@ -59,10 +59,12 @@ fn open_dir(dir: &Path) -> io::Result<File> {
 #[derive(Debug)]
 pub struct Lock(#[allow(dead_code)] File);
 
-impl RealDisk {
-    /// Takes the lock file of a vault, or fails with [`ErrorKind::Locked`].
-    /// The system releases it when the program ends in any way.
-    pub fn lock(&mut self, path: &Path) -> Result<Lock> {
+impl Disk for RealDisk {
+    type File = File;
+    type Lock = Lock;
+
+    /// The system lets go of it when the program ends in any way.
+    fn lock(&mut self, path: &Path) -> Result<Lock> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -76,10 +78,6 @@ impl RealDisk {
             Err(fs::TryLockError::Error(e)) => Err(failed(e)),
         }
     }
-}
-
-impl Disk for RealDisk {
-    type File = File;
 
     fn create_new(&mut self, path: &Path) -> Result<File> {
         OpenOptions::new()
