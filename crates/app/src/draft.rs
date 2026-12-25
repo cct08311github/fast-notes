@@ -19,65 +19,77 @@ use crate::vaults::Home;
 /// Which report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Draft {
-    /// From Monday to Sunday of this week.
-    ThisWeek,
-    /// The week before.
-    LastWeek,
-    /// This month.
-    ThisMonth,
-    /// The month before.
-    LastMonth,
-    /// This year.
-    ThisYear,
-    /// The year before.
-    LastYear,
+    /// From Monday to Sunday of the week with this day.
+    Week(Date),
+    /// A month.
+    Month(Month),
+    /// A year.
+    Year(u16),
 }
 
 impl Draft {
-    /// All of them with their names, in the order they are shown.
-    pub const ALL: [(Draft, &'static str); 6] = [
-        (Draft::ThisWeek, "本週"),
-        (Draft::LastWeek, "上週"),
-        (Draft::ThisMonth, "本月"),
-        (Draft::LastMonth, "上月"),
-        (Draft::ThisYear, "今年"),
-        (Draft::LastYear, "去年"),
-    ];
+    /// The names of what [`Draft::near`] gives, in its order.
+    pub const NEAR: [&'static str; 6] = ["本週", "上週", "本月", "上月", "今年", "去年"];
 
-    /// The days it is about.
-    pub fn period(self, today: Date) -> Option<Period> {
-        let week = |back: i32| {
-            let from = today.add_days(-(today.weekday() as i32) - back)?;
-            let to = from.add_days(6)?;
-            Some(Period { from, to })
-        };
-        let month = |month: Month| {
-            let from = Date::new(month.year(), month.number(), 1)?;
-            let to = month.last_day();
-            Some(Period { from, to })
-        };
-        let year = |year: u16| {
-            let from = Date::new(year, 1, 1)?;
-            let to = Date::new(year, 12, 31)?;
-            Some(Period { from, to })
-        };
-        match self {
-            Draft::ThisYear => year(today.year()),
-            Draft::LastYear => year(today.year().checked_sub(1)?),
-            Draft::ThisWeek => week(0),
-            Draft::LastWeek => week(7),
-            Draft::ThisMonth => month(today.in_month()),
-            Draft::LastMonth => {
-                let first = Date::new(today.year(), today.month(), 1)?;
-                month(first.add_days(-1)?.in_month())
-            }
+    /// One of those that are asked for most, by its place in [`Draft::NEAR`].
+    pub fn near(at: usize, today: Date) -> Option<Draft> {
+        match at {
+            0 => Some(Draft::Week(today)),
+            1 => today.add_days(-7).map(Draft::Week),
+            2 => Some(Draft::Month(today.in_month())),
+            3 => today.in_month().add_months(-1).map(Draft::Month),
+            4 => Some(Draft::Year(today.year())),
+            5 => today.year().checked_sub(1).map(Draft::Year),
+            _ => None,
         }
     }
 
-    fn title(self, period: Period) -> String {
-        let Period { from, to } = period;
-        match self {
-            Draft::ThisWeek | Draft::LastWeek => format!(
+    /// Reads a line such as `產生週報 10/5`, `產生月報 2026/10` or `產生年終 2025`. What
+    /// names no year is the last one that has begun; nothing at all is the present one.
+    /// Any other line is `None`, for it may be a task.
+    pub fn parse(line: &str, today: Date) -> Option<Draft> {
+        let line = line.trim();
+        let mut verbs = ["產生", "产生", "生成"].iter();
+        let rest = verbs.find_map(|verb| line.strip_prefix(verb))?.trim_start();
+        let after = |words: &[&str]| {
+            let rest = words.iter().find_map(|word| rest.strip_prefix(word))?;
+            Some(rest.trim())
+        };
+        if let Some(day) = after(&["週報", "周報", "周报"]) {
+            return week(day, today);
+        }
+        if let Some(month) = after(&["月報", "月报"]) {
+            return a_month(month, today).map(Draft::Month);
+        }
+        let year = after(&["年終報告", "年终报告", "年終", "年终", "年報", "年报"])?;
+        if year.is_empty() {
+            return Some(Draft::Year(today.year()));
+        }
+        let year = year.strip_suffix('年').unwrap_or(year);
+        number(year, 4).filter(|y| *y >= 1000).map(Draft::Year)
+    }
+
+    /// The days it is about.
+    pub fn period(self) -> Option<Period> {
+        let (from, to) = match self {
+            Draft::Week(day) => {
+                let from = day.add_days(-(day.weekday() as i32))?;
+                (from, from.add_days(6)?)
+            }
+            Draft::Month(month) => {
+                let from = Date::new(month.year(), month.number(), 1)?;
+                (from, month.last_day())
+            }
+            Draft::Year(year) => (Date::new(year, 1, 1)?, Date::new(year, 12, 31)?),
+        };
+        Some(Period { from, to })
+    }
+
+    /// What its note is called.
+    pub fn title(self) -> Option<String> {
+        let Period { from, to } = self.period()?;
+        Some(match self {
+            Draft::Week(_) => format!(
                 "週報 {}/{}/{}–{}/{}",
                 from.year(),
                 from.month(),
@@ -85,12 +97,58 @@ impl Draft {
                 to.month(),
                 to.day()
             ),
-            Draft::ThisMonth | Draft::LastMonth => {
-                format!("月報 {} 年 {} 月", from.year(), from.month())
-            }
-            Draft::ThisYear | Draft::LastYear => format!("年終報告 {} 年", from.year()),
-        }
+            Draft::Month(month) => format!("月報 {} 年 {} 月", month.year(), month.number()),
+            Draft::Year(year) => format!("年終報告 {year} 年"),
+        })
     }
+}
+
+/// A number of at most so many digits.
+fn number(text: &str, most: usize) -> Option<u16> {
+    let digits = (1..=most).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+    text.parse().ok().filter(|_| digits)
+}
+
+/// `10/5` or `2026/10/5`, and nothing for this week.
+fn week(text: &str, today: Date) -> Option<Draft> {
+    if text.is_empty() {
+        return Some(Draft::Week(today));
+    }
+    let parts: Vec<&str> = text.split('/').collect();
+    let small = |text| u8::try_from(number(text, 2)?).ok();
+    let day = match parts.as_slice() {
+        [year, month, day] if year.len() == 4 => {
+            Date::new(number(year, 4)?, small(month)?, small(day)?)
+        }
+        [month, day] => {
+            let (month, day) = (small(month)?, small(day)?);
+            let sunday = today.add_days(6 - today.weekday() as i32)?;
+            let this = Date::new(today.year(), month, day);
+            match this.filter(|this| *this <= sunday) {
+                Some(this) => Some(this),
+                None => Date::new(today.year().checked_sub(1)?, month, day),
+            }
+        }
+        _ => None,
+    };
+    day.map(Draft::Week)
+}
+
+/// `10月`, `2026/10` or `2026年10月`, and nothing for this month.
+fn a_month(text: &str, today: Date) -> Option<Month> {
+    if text.is_empty() {
+        return Some(today.in_month());
+    }
+    let short = text.strip_suffix('月');
+    let year_first = text.split_once('/').or_else(|| short?.split_once('年'));
+    let small = |text: &str| u8::try_from(number(text.trim(), 2)?).ok();
+    if let Some((year, month)) = year_first {
+        let year = number(year.trim(), 4).filter(|year| *year >= 1000)?;
+        return Month::new(year, small(month)?);
+    }
+    let month = small(short?)?;
+    let ahead = u16::from(month > today.month());
+    Month::new(today.year().checked_sub(ahead)?, month)
 }
 
 /// The report as the text of a note: a heading for each section and in it one line
@@ -204,9 +262,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// that is there already is told instead, so that no edits are lost. Save the open
     /// note first.
     pub fn draft(&mut self, draft: Draft) -> Result<(Id, bool), SaveError> {
-        let days = self.today().and_then(|day| Some((day, draft.period(day)?)));
-        let (today, period) = days.ok_or(Error::new(ErrorKind::Overflow))?;
-        let title = draft.title(period);
+        let known = self.today().zip(draft.period()).zip(draft.title());
+        let ((today, period), title) = known.ok_or(Error::new(ErrorKind::Overflow))?;
         let there = self
             .vaults()
             .mine
@@ -223,13 +280,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let mut note = Note::new(self.now_ms());
         let team = team.work();
         note.text = match draft {
-            Draft::ThisWeek | Draft::LastWeek => {
-                sections(&weekly(team, period, today), "##", "本週完成")
-            }
-            Draft::ThisMonth | Draft::LastMonth => {
-                sections(&weekly(team, period, today), "##", "本月完成")
-            }
-            Draft::ThisYear | Draft::LastYear => goals(&yearly(team, period.from.year(), today)),
+            Draft::Week(_) => sections(&weekly(team, period, today), "##", "本週完成"),
+            Draft::Month(_) => sections(&weekly(team, period, today), "##", "本月完成"),
+            Draft::Year(year) => goals(&yearly(team, year, today)),
         };
         note.title = title;
         let id = self.note_id()?;

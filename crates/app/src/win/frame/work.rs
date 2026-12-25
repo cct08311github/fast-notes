@@ -106,7 +106,7 @@ enum Stop {
     Tab(usize),
     /// By its place in [`Board::ALL`].
     Board(usize),
-    /// By its place in [`Draft::ALL`].
+    /// By its place in [`Draft::NEAR`].
     Draft(usize),
     /// All the tasks as a file.
     Table,
@@ -327,7 +327,7 @@ impl Work {
             tabs: SIDES.map(|(_, name)| Button::new(name, ButtonKind::Normal)),
             board: Board::Overview,
             boards: Board::ALL.map(|(_, name)| Button::new(name, ButtonKind::Normal)),
-            drafts: Draft::ALL.map(|(_, name)| Button::new(name, ButtonKind::Normal)),
+            drafts: Draft::NEAR.map(|name| Button::new(name, ButtonKind::Normal)),
             drafts_at: Rect::default(),
             table: Button::new("匯出工作總表", ButtonKind::Normal),
             import: Button::new("匯入", ButtonKind::Normal),
@@ -490,8 +490,12 @@ impl Work {
             return self.day.show(Vec::new(), String::new());
         }
         let people = self.desk.vaults().members().len();
-        self.day
-            .explain("寄報告 @姓名 週五，或：人員 姓名", self.board.empty());
+        let example = match self.board {
+            Board::Week => "寄報告 @姓名 週五，或：產生月報 10月",
+            Board::Plan => "寄報告 @姓名 週五，或：產生年終 2025",
+            _ => "寄報告 @姓名 週五，或：人員 姓名",
+        };
+        self.day.explain(example, self.board.empty());
         let parts = self.desk.board(self.board);
         self.day.show(parts, format!("團隊 {people} 人"));
     }
@@ -503,8 +507,17 @@ impl Work {
         }
         match person_line(line).filter(|_| self.side == Side::Team) {
             Some(name) => Ok(format!("Enter 新增同事：{name}")),
-            None => self.desk.preview(self.home(), line),
+            None => match self.typed_draft(line).and_then(Draft::title) {
+                Some(title) => Ok(format!("Enter 產生草稿：{title}")),
+                None => self.desk.preview(self.home(), line),
+            },
         }
+    }
+
+    /// The report that a line typed on the pages of the team asks for.
+    fn typed_draft(&self, line: &str) -> Option<Draft> {
+        let team = self.side == Side::Team && self.desk.in_team();
+        Draft::parse(line, self.desk.today()?).filter(|_| team)
     }
 
     /// Adds a person to the team, whose space is made for the first one.
@@ -852,6 +865,10 @@ impl Work {
         if let Some(name) = person {
             return self.add_person(name, now);
         }
+        if let Some(draft) = self.typed_draft(&line) {
+            self.panes.task[0].set("");
+            return self.draft(draft, now);
+        }
         match self.desk.add_task(self.home(), &line) {
             Ok(at) => {
                 self.panes.task[0].set("");
@@ -1120,10 +1137,10 @@ impl Work {
     }
 
     /// Writes a report of the team as a note of one's own and opens it.
-    fn draft(&mut self, index: usize, now: Instant) {
-        let Some(&(draft, _)) = Draft::ALL.get(index).filter(|_| self.leave(now)) else {
+    fn draft(&mut self, draft: Draft, now: Instant) {
+        if !self.leave(now) {
             return;
-        };
+        }
         match self.desk.draft(draft) {
             Ok((id, new)) => {
                 self.open(id, now);
@@ -1471,7 +1488,7 @@ impl Work {
         }
     }
 
-    /// The drafts that the shown page offers, by their places in [`Draft::ALL`].
+    /// The drafts that the shown page offers, by their places in [`Draft::NEAR`].
     fn offered(&self) -> Range<usize> {
         let team = self.side == Side::Team && !self.founds() && self.fixed.is_none();
         match self.board {
@@ -1482,11 +1499,12 @@ impl Work {
     }
 
     /// Which draft was asked for.
-    fn drafted(&mut self, event: &Event) -> Option<usize> {
+    fn drafted(&mut self, event: &Event) -> Option<Draft> {
         let offered = self.offered();
         let first = offered.start;
         let buttons = self.drafts.get_mut(offered)?;
-        pressed(buttons, event).map(|at| first + at)
+        let at = pressed(buttons, event)?;
+        Draft::near(first + at, self.desk.today()?)
     }
 
     fn usable(&self, stop: Stop) -> bool {
@@ -1805,8 +1823,8 @@ impl Work {
             self.ask_import(now);
             return false;
         }
-        if let Some(at) = self.drafted(event) {
-            self.draft(at, now);
+        if let Some(draft) = self.drafted(event) {
+            self.draft(draft, now);
             return false;
         }
         match self.side {
@@ -2113,8 +2131,8 @@ impl Work {
                 (true, false)
             }
             (_, Some(Stop::Draft(_))) => {
-                if let Some(at) = self.drafted(&Event::Key(key)) {
-                    self.draft(at, now);
+                if let Some(draft) = self.drafted(&Event::Key(key)) {
+                    self.draft(draft, now);
                 }
                 (true, false)
             }

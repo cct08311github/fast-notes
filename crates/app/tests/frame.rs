@@ -558,6 +558,13 @@ fn the_team_from_its_first_name_to_its_report() {
     export_tasks(&file, TableFormat::Csv);
     let written = std::fs::read_to_string(&file).unwrap();
     assert!(written.contains("寄報告"), "{written}");
+    // The report of any other month is typed.
+    frame.write(5, "產生月報 2024/2");
+    frame.picture("38-typed-draft");
+    add("產生月報 2024/2");
+    assert_eq!(frame.read(3), "月報 2024 年 2 月");
+    assert_eq!(stored(), Some(2));
+    frame.key(VK_3, true);
     frame.picture("25b-table");
 
     frame.key(VK_1, true);

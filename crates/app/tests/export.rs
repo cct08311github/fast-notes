@@ -135,7 +135,9 @@ fn a_draft_is_a_private_note_that_is_not_written_twice() {
     let at = desk.add_task(Home::Team, "- 看*合約* 1/9").unwrap();
     desk.act(at, Deed::Report("看了 40%")).unwrap();
 
-    let (id, new) = desk.draft(Draft::ThisWeek).unwrap();
+    let (id, new) = desk
+        .draft(Draft::near(0, desk.today().unwrap()).unwrap())
+        .unwrap();
     assert!(new);
     assert_eq!(desk.vaults().home(id), Some(Home::Mine));
     let note = desk.vaults().note(id).unwrap();
@@ -146,8 +148,14 @@ fn a_draft_is_a_private_note_that_is_not_written_twice() {
          - \\- 看\\*合約\\*，進度 40%，預計 1/9 完成\n\n## 重大項目進度\n\
          - 系統更換：訂測試日期，原訂 12/30，已逾期\n"
     );
-    assert_eq!(desk.draft(Draft::ThisWeek).unwrap(), (id, false));
-    let (month, _) = desk.draft(Draft::LastMonth).unwrap();
+    assert_eq!(
+        desk.draft(Draft::near(0, desk.today().unwrap()).unwrap())
+            .unwrap(),
+        (id, false)
+    );
+    let (month, _) = desk
+        .draft(Draft::near(3, desk.today().unwrap()).unwrap())
+        .unwrap();
     assert_eq!(
         desk.vaults().note(month).unwrap().title,
         "月報 2025 年 12 月"
@@ -172,7 +180,9 @@ fn the_report_of_a_year_goes_by_its_goals() {
         "雜項",
         "- [x] 換鎖 done:2025-05-02\n",
     );
-    let (id, _) = desk.draft(Draft::LastYear).unwrap();
+    let (id, _) = desk
+        .draft(Draft::near(5, desk.today().unwrap()).unwrap())
+        .unwrap();
     let note = desk.vaults().note(id).unwrap();
     assert_eq!(note.title, "年終報告 2025 年");
     assert_eq!(
@@ -184,14 +194,43 @@ fn the_report_of_a_year_goes_by_its_goals() {
 
 #[test]
 fn the_days_of_a_draft() {
-    let day = Date::parse("2027-03-01").unwrap();
-    let days = |draft: Draft| {
-        let period = draft.period(day).unwrap();
+    let today = Date::parse("2027-03-01").unwrap();
+    let days = |draft: Option<Draft>| {
+        let period = draft.unwrap().period().unwrap();
         (period.from.to_string(), period.to.to_string())
     };
     let of = |from: &str, to: &str| (from.to_string(), to.to_string());
-    assert_eq!(days(Draft::ThisWeek), of("2027-03-01", "2027-03-07"));
-    assert_eq!(days(Draft::LastWeek), of("2027-02-22", "2027-02-28"));
-    assert_eq!(days(Draft::LastMonth), of("2027-02-01", "2027-02-28"));
-    assert_eq!(days(Draft::LastYear), of("2026-01-01", "2026-12-31"));
+    let near = |at| days(Draft::near(at, today));
+    assert_eq!(near(0), of("2027-03-01", "2027-03-07"));
+    assert_eq!(near(1), of("2027-02-22", "2027-02-28"));
+    assert_eq!(near(3), of("2027-02-01", "2027-02-28"));
+    assert_eq!(near(5), of("2026-01-01", "2026-12-31"));
+    assert_eq!(Draft::near(Draft::NEAR.len(), today), None);
+
+    for (line, from, to) in [
+        ("產生週報", "2027-03-01", "2027-03-07"),
+        // Later in this week, and no day of this year yet.
+        ("產生週報 3/7", "2027-03-01", "2027-03-07"),
+        ("產生 週報 3/8", "2026-03-02", "2026-03-08"),
+        ("生成周报 2025/12/31", "2025-12-29", "2026-01-04"),
+        ("產生月報", "2027-03-01", "2027-03-31"),
+        ("產生月報 3月", "2027-03-01", "2027-03-31"),
+        ("產生月報 10月", "2026-10-01", "2026-10-31"),
+        ("產生月報 2024/2", "2024-02-01", "2024-02-29"),
+        ("產生月報 2024年2月", "2024-02-01", "2024-02-29"),
+        ("產生年終 2025", "2025-01-01", "2025-12-31"),
+    ] {
+        assert_eq!(days(Draft::parse(line, today)), of(from, to), "{line}");
+    }
+    for task in [
+        "週報 3/5",
+        "產生週報 給主管 3/5",
+        "產生週報 2/30",
+        "產生月報 13月",
+        "產生月報 3/5",
+        "產生年終 25",
+        "產生報告",
+    ] {
+        assert_eq!(Draft::parse(task, today), None, "{task}");
+    }
 }
