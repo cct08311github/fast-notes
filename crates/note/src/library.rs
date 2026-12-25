@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use fastnotes_core::fold::fold_unit;
 use fastnotes_core::id::Id;
 use fastnotes_core::search::{Entry, Highlights, Index, Query, Results};
-use fastnotes_core::syntax::{Document, InlineKind, SyntaxError};
+use fastnotes_core::syntax::{Anchor, Document, InlineKind, SyntaxError};
 use fastnotes_vault::compact::read_older;
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
@@ -19,7 +19,7 @@ use fastnotes_vault::{Error, ErrorKind};
 use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, TeamSnapshot};
 use zeroize::Zeroizing;
 
-use crate::shelf::Print;
+use crate::vouch::{Cause, Vouch};
 use crate::{Note, Object, Personal, Shelf, Space, Team};
 
 /// Why nothing was saved. What is shown stays as it was.
@@ -56,11 +56,35 @@ impl From<Error> for SaveError {
 pub enum Change {
     /// A new object or a new state of one.
     Put(Id, Object),
+    /// The same, made by an action of the user that wrote the log of this name.
+    Say(Id, Object, Anchor),
+    /// The object becomes again what it was once.
+    Back(Older),
     /// The object goes; its older versions stay in the history.
     Delete(Id),
 }
 
+impl Change {
+    /// The object it is about.
+    pub fn id(&self) -> Id {
+        match self {
+            Change::Put(id, _) | Change::Say(id, ..) | Change::Delete(id) => *id,
+            Change::Back(older) => older.id,
+        }
+    }
+
+    /// What the object becomes, unless it goes.
+    pub fn object(&self) -> Option<&Object> {
+        match self {
+            Change::Put(_, object) | Change::Say(_, object, _) => Some(object),
+            Change::Back(older) => Some(&older.object),
+            Change::Delete(_) => None,
+        }
+    }
+}
+
 /// An object as it was.
+#[derive(Clone, Debug)]
 pub struct Older {
     /// The object.
     pub id: Id,
@@ -69,6 +93,8 @@ pub struct Older {
     pub time_ms: u64,
     /// What it was.
     pub object: Object,
+    /// What the user vouched for in it.
+    pub vouched: Vec<Vouch>,
 }
 
 /// What is remembered of a record.
@@ -215,7 +241,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
     }
 
     /// Puts a state into everything that is searched.
-    fn show(&mut self, at: Id, held: Held, document: Option<&Document>, vouched: &[Print]) {
+    fn show(&mut self, at: Id, held: Held, document: Option<&Document>, vouched: &[Vouch]) {
         let id = held.id;
         match (&held.object, document) {
             (Some(Object::Note(note)), Some(document)) => {
@@ -289,10 +315,9 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         rng: &mut impl Rng,
     ) -> Result<(), SaveError> {
         for change in &changes {
-            let (Change::Put(id, _) | Change::Delete(id)) = change;
-            let held = self.held.get(&self.shelf.record(*id));
+            let held = self.held.get(&self.shelf.record(change.id()));
             let is_space = |object: &Object| matches!(object, Object::Space(_));
-            let put = matches!(change, Change::Put(_, object) if is_space(object));
+            let put = change.object().is_some_and(is_space);
             if put || held.and_then(|h| h.object.as_ref()).is_some_and(is_space) {
                 return Err(Error::new(ErrorKind::ReadOnly).into());
             }
@@ -315,11 +340,18 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             .ok_or(Error::new(ErrorKind::ReadOnly))?;
         let time_ms = clock.now_ms();
         let mut records = Vec::with_capacity(changes.len());
-        let mut shown: BTreeMap<Id, (Held, Option<Document>, Vec<Print>)> = BTreeMap::new();
+        let mut shown: BTreeMap<Id, (Held, Option<Document>, Vec<Vouch>)> = BTreeMap::new();
         for change in changes {
-            let (id, object) = match change {
-                Change::Put(id, object) => (id, Some(object)),
-                Change::Delete(id) => (id, None),
+            let id = change.id();
+            let vouched;
+            let (object, cause) = match change {
+                Change::Put(_, object) => (Some(object), Cause::Written),
+                Change::Say(_, object, name) => (Some(object), Cause::Said(name)),
+                Change::Back(older) => {
+                    vouched = older.vouched;
+                    (Some(older.object), Cause::Older(&vouched))
+                }
+                Change::Delete(_) => (None, Cause::Written),
             };
             let at = self.shelf.record(id);
             if self.unreadable.contains(&at) {
@@ -337,7 +369,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             };
             let (content, vouched) = match &object {
                 Some(object) => {
-                    let written = self.shelf.write(id, object, document.as_ref());
+                    let written = self.shelf.write(id, object, document.as_ref(), cause);
                     written.map_err(|_| SaveError::TooLong)?
                 }
                 None => (Zeroizing::default(), Vec::new()),
@@ -442,11 +474,12 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         let read = records.iter().filter_map(|record| {
             let at = Id(record.object);
             let time = wanted(at)?;
-            let (id, object, _) = self.shelf.read(at, &record.content).ok()?;
+            let (id, object, vouched) = self.shelf.read(at, &record.content).ok()?;
             shown(&&object).then_some(Older {
                 id,
                 time_ms: time.unwrap_or(record.time_ms),
                 object,
+                vouched,
             })
         });
         Ok((read.collect(), whole))

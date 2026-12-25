@@ -35,7 +35,7 @@ fn add(team: &mut TeamSnapshot, note: NoteWork) {
                 'm' => BOSS,
                 _ => return None,
             };
-            Some((name, by))
+            Some((name, by.into()))
         })
         .collect();
     team.replace(note, signed);

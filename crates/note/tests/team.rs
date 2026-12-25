@@ -8,8 +8,9 @@ use std::path::Path;
 use common::Shared;
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
+use fastnotes_core::syntax::Anchor;
 use fastnotes_note::library::{Change, Library, SaveError};
-use fastnotes_note::{Note, Object, Personal, Shelf, Space, Team};
+use fastnotes_note::{Cause, Note, Object, Personal, Shelf, Space, Team};
 use fastnotes_vault::disk::MemDisk;
 use fastnotes_vault::env::{SystemClock, SystemRng};
 use fastnotes_vault::header::{new_team, open_team, write_new, HeaderPaths};
@@ -71,6 +72,15 @@ fn save<S: Shelf>(library: &mut Library<Shared, S>, id: Id, text: &str) {
         .unwrap();
 }
 
+/// Saves what an action of mine made, which wrote the log of this name.
+fn say(library: &mut Library<Shared, Team>, id: Id, text: &str, name: &str) {
+    library.start_writing(false, &SystemClock).unwrap();
+    let change = Change::Say(id, note(text), Anchor::parse(name).unwrap());
+    library
+        .save(vec![change], &SystemClock, &mut SystemRng)
+        .unwrap();
+}
+
 fn states(library: &Library<Shared, Team>, id: Id) -> Vec<LogState> {
     let today = Date::parse("2026-12-25").unwrap();
     library.work().state(id, 0, today).unwrap().logs
@@ -81,28 +91,41 @@ fn log(by: Id, name: &str) -> String {
 }
 
 #[test]
-fn only_what_i_wrote_is_vouched_for_and_it_stays_so() {
+fn only_what_an_action_wrote_for_me_is_vouched_for() {
     let kept = kept();
-    let text = format!(
+    let typed = format!(
         "- [ ] 選廠商 ^task\n{}{}  - [!log] 沒寫是誰 k:note ^who\n",
-        log(ME, "mine"),
+        log(ME, "typed"),
         log(ANN, "hers")
     );
+    let text = format!("{typed}{}", log(ME, "said"));
     let check = |library: &Library<Shared, Team>| {
-        let expected = [LogState::Used, LogState::Unverified, LogState::Unverified];
+        let mut expected = [LogState::Unverified; 4];
+        expected[3] = LogState::Used;
         assert_eq!(states(library, NOTE), expected);
         let today = Date::parse("2026-12-25").unwrap();
         let state = library.work().state(NOTE, 0, today).unwrap();
         assert_eq!(state.waiting, Waiting::Manager { since: None });
-        assert_eq!(library.note(NOTE).unwrap().text, text);
-        assert_eq!(library.objects().next().unwrap().0, NOTE);
     };
     let mut library = kept.open();
-    save(&mut library, NOTE, &text);
+    save(&mut library, NOTE, &typed);
+    assert_eq!(states(&library, NOTE), [LogState::Unverified; 3]);
+    // Only with the name that the action gave it, and only under the hand of its author.
+    for other in ["typed", "hers"] {
+        save(&mut library, NOTE, &typed);
+        say(&mut library, NOTE, &text, other);
+        let used = states(&library, NOTE).contains(&LogState::Used);
+        assert!(!used, "{other}");
+    }
+    save(&mut library, NOTE, &typed);
+    say(&mut library, NOTE, &text, "said");
     check(&library);
     drop(library);
-    let library = kept.open();
+    let mut library = kept.open();
     assert!(library.unreadable().is_empty());
+    check(&library);
+    // It stays so when something else is written.
+    save(&mut library, NOTE, &format!("前言\n\n{text}"));
     check(&library);
 }
 
@@ -115,9 +138,38 @@ fn a_log_without_names_of_its_own_is_not_vouched_for() {
         format!("- [ ] 甲 ^t\n{}- 乙 ^a\n", log(ME, "a")),
     ] {
         let mut library = kept().open();
-        save(&mut library, NOTE, &text);
+        say(&mut library, NOTE, &text, "a");
         assert_eq!(states(&library, NOTE), [LogState::Unverified], "{text}");
     }
+}
+
+#[test]
+fn what_i_said_stays_mine_when_it_is_brought_back() {
+    let kept = kept();
+    let mut library = kept.open();
+    let with = format!("- [ ] 甲 ^t\n{}", log(ME, "a"));
+    say(&mut library, NOTE, &with, "a");
+    // Taken out and put back at once, the line or the whole note.
+    save(&mut library, NOTE, "- [ ] 甲 ^t\n");
+    save(&mut library, NOTE, &with);
+    assert_eq!(states(&library, NOTE), [LogState::Used]);
+    let gone = || vec![Change::Delete(NOTE)];
+    library.save(gone(), &SystemClock, &mut SystemRng).unwrap();
+    save(&mut library, NOTE, &with);
+    assert_eq!(states(&library, NOTE), [LogState::Used]);
+    library.save(gone(), &SystemClock, &mut SystemRng).unwrap();
+    drop(library);
+
+    // Another day the same words typed again say nothing, but the old version does.
+    let mut library = kept.open();
+    save(&mut library, NOTE, &with);
+    assert_eq!(states(&library, NOTE), [LogState::Unverified]);
+    library.save(gone(), &SystemClock, &mut SystemRng).unwrap();
+    let (older, _) = library.older(NOTE).unwrap();
+    let old = older.into_iter().find(|old| !old.vouched.is_empty());
+    let back = vec![Change::Back(old.unwrap())];
+    library.save(back, &SystemClock, &mut SystemRng).unwrap();
+    assert_eq!(states(&library, NOTE), [LogState::Used]);
 }
 
 #[test]
@@ -141,7 +193,9 @@ fn a_record_is_read_only_as_what_was_written_for_it() {
     let team = Team::new(ME, ME);
     let text = format!("- [ ] 甲 ^t\n{}", log(ME, "a"));
     let document = fastnotes_core::syntax::Document::parse(text.clone()).unwrap();
-    let (bytes, vouched) = team.write(NOTE, &note(&text), Some(&document)).unwrap();
+    let said = Cause::Said(Anchor::parse("a").unwrap());
+    let written = team.write(NOTE, &note(&text), Some(&document), said);
+    let (bytes, vouched) = written.unwrap();
     assert_eq!(vouched.len(), 1);
     let at = team.record(NOTE);
     assert_eq!(team.read(at, &bytes).unwrap(), (NOTE, note(&text), vouched));

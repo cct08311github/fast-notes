@@ -62,6 +62,8 @@ pub struct TaskView {
     pub overdue: bool,
     /// The last percentage reported.
     pub progress: Option<Percent>,
+    /// Someone else changed the words of the task after the last log that counts.
+    pub reworded: bool,
 }
 
 impl TaskView {
@@ -86,6 +88,7 @@ impl TaskView {
             original_due: state.original_due,
             overdue: state.overdue,
             progress: state.progress,
+            reworded: state.reworded,
         }
     }
 }

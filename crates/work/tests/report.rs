@@ -11,7 +11,7 @@ use fastnotes_core::syntax::{escape, Anchor, Document, Due};
 use fastnotes_work::report::{
     apply, weekly, Changes, Item, Period, ReasonKind, Report, Section, Since, TopicEntry,
 };
-use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, TeamSnapshot, Waiting};
+use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, Signed, TeamSnapshot, Waiting};
 use serde_json::Value as Json;
 
 const FIXTURE: &str = include_str!("../../../docs/fixtures/week-report.json");
@@ -39,7 +39,7 @@ fn text<'a>(item: &'a Json, key: &str) -> &'a str {
 }
 
 /// The lines of one item of the fixture, and who signed its logs.
-fn lines(item: &Json, number: usize, signed: &mut HashMap<Anchor, Id>) -> String {
+fn lines(item: &Json, number: usize, signed: &mut HashMap<Anchor, Signed>) -> String {
     let who = owner(text(item, "owner"));
     let done = text(item, "state") == "done";
     let mut out = format!(
@@ -77,7 +77,7 @@ fn lines(item: &Json, number: usize, signed: &mut HashMap<Anchor, Id>) -> String
     for (index, log) in logs.iter().enumerate() {
         let name = format!("t{number}l{index}");
         out += &format!("  - [!log] {log} ^{name}\n");
-        signed.insert(anchor(&name), who);
+        signed.insert(anchor(&name), who.into());
     }
     out
 }
@@ -91,7 +91,7 @@ fn project(id: Id, title: &str, major: bool, body: &str) -> NoteWork {
 /// private item goes to the vault.
 fn fixture() -> (Json, TeamSnapshot, PersonalSnapshot) {
     let json: Json = serde_json::from_str(FIXTURE).unwrap();
-    let mut topics: Vec<(&str, bool, String, HashMap<Anchor, Id>)> = Vec::new();
+    let mut topics: Vec<(&str, bool, String, HashMap<Anchor, Signed>)> = Vec::new();
     let mut vault = PersonalSnapshot::new(owner("我"));
     for (index, item) in json["items"].as_array().unwrap().iter().enumerate() {
         if item["private"].as_bool().unwrap() {
@@ -189,7 +189,7 @@ fn one(major: bool, body: &str) -> TeamSnapshot {
             'm' => BOSS,
             _ => return None,
         };
-        Some((name, by))
+        Some((name, by.into()))
     });
     let signed = signed.collect();
     let mut team = TeamSnapshot::new(BOSS);

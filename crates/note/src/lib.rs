@@ -11,8 +11,10 @@
 mod cbor;
 pub mod library;
 mod shelf;
+mod vouch;
 
 pub use shelf::{Personal, Shelf, Team};
+pub use vouch::{Cause, Vouch};
 
 use fastnotes_core::date::{Date, Month};
 use fastnotes_core::id::Id;

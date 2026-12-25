@@ -408,10 +408,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// Stores all of these or none.
     fn change(&mut self, home: Home, changes: Vec<Change>) -> Result<(), SaveError> {
-        let changed = changes.iter().map(|change| match change {
-            Change::Put(id, _) | Change::Delete(id) => *id,
-        });
-        let changed: Vec<Id> = changed.collect();
+        let changed: Vec<Id> = changes.iter().map(Change::id).collect();
         self.vaults
             .save(home, changes, &self.clock, &mut self.rng)?;
         for id in changed {
@@ -460,10 +457,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// The same for several objects at once.
     pub(crate) fn steps(&mut self, home: Home, changes: Vec<Change>) -> Result<(), SaveError> {
         let parts = changes.iter().map(|change| {
-            let (id, after) = match change {
-                Change::Put(id, object) => (*id, Some(object.clone())),
-                Change::Delete(id) => (*id, None),
-            };
+            let (id, after) = (change.id(), change.object().cloned());
             let before = self.vaults.object(id).cloned();
             Part { id, before, after }
         });

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use fastnotes_core::date::{Date, Month};
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Anchor, Document};
-use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, TaskState, TeamSnapshot};
+use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, Signed, TaskState, TeamSnapshot};
 
 pub const NOTE: Id = Id([1; 16]);
 pub const BOSS: Id = Id([9; 16]);
@@ -38,8 +38,8 @@ pub fn read(text: &str) -> NoteWork {
     NoteWork::read(NOTE, NoteKind::Work, "work", &document)
 }
 
-pub fn signatures(signed: &[(&str, Id)]) -> HashMap<Anchor, Id> {
-    let pairs = signed.iter().map(|(name, by)| (anchor(name), *by));
+pub fn signatures(signed: &[(&str, Id)]) -> HashMap<Anchor, Signed> {
+    let pairs = signed.iter().map(|(name, by)| (anchor(name), (*by).into()));
     pairs.collect()
 }
 

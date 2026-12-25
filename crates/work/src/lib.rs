@@ -38,4 +38,4 @@ pub use derive::{last_day, LogState, TaskState, Waiting};
 pub use note::{
     Block, Entry, Heading, Light, Log, Mark, Milestone, NoteKind, NoteWork, Source, Target, Task,
 };
-pub use snapshot::{PersonalSnapshot, TeamSnapshot};
+pub use snapshot::{PersonalSnapshot, Signed, TeamSnapshot};

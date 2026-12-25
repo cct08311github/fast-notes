@@ -8,7 +8,7 @@ use fastnotes_core::date::{Date, Month};
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Anchor, Document};
 use fastnotes_work::report::{weekly, Period};
-use fastnotes_work::{Light, NoteKind, NoteWork, TeamSnapshot};
+use fastnotes_work::{Light, NoteKind, NoteWork, Signed, TeamSnapshot};
 
 const BOSS: Id = Id([9; 16]);
 const ANN: Id = Id([2; 16]);
@@ -31,8 +31,8 @@ fn put(
     let document = Document::parse(text.into()).unwrap();
     let by = by
         .iter()
-        .map(|(name, who)| (Anchor::parse(name).unwrap(), *who));
-    let by: HashMap<Anchor, Id> = by.collect();
+        .map(|(name, who)| (Anchor::parse(name).unwrap(), (*who).into()));
+    let by: HashMap<Anchor, Signed> = by.collect();
     team.replace(NoteWork::read(id, kind, title, &document), by);
 }
 

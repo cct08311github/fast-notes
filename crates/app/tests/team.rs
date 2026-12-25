@@ -62,6 +62,7 @@ fn a_task_of_the_team_is_reported_and_finished() {
     let page = desk.board(Board::Overview);
     let all = page.iter().flat_map(|part| &part.items);
     let row = all.clone().find(|item| item.title == "寄報告").unwrap();
+    assert!(row.detail.contains("40%"), "{}", row.detail);
     let at = row.at;
     desk.act(at, Deed::Finish).unwrap();
     let team = desk.vaults().team.as_ref().unwrap();

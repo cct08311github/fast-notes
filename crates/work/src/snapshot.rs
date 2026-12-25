@@ -110,11 +110,30 @@ macro_rules! notes {
     };
 }
 
+/// What is known of a log that someone vouched for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Signed {
+    /// Who wrote it.
+    pub by: Id,
+    /// The task above it says something else than it did then.
+    pub reworded: bool,
+}
+
+impl From<Id> for Signed {
+    /// Written by this person, about the task as it is.
+    fn from(by: Id) -> Signed {
+        Signed {
+            by,
+            reworded: false,
+        }
+    }
+}
+
 /// The notes of the team space, with who signed each log.
 #[derive(Clone, Debug)]
 pub struct TeamSnapshot {
     notes: Notes,
-    authors: HashMap<Id, HashMap<Anchor, Id>>,
+    authors: HashMap<Id, HashMap<Anchor, Signed>>,
     manager: Id,
 }
 
@@ -134,7 +153,7 @@ impl TeamSnapshot {
     /// who has vouched for each named log of this content (`docs/format.md` 15.10),
     /// which the caller has verified. Both are replaced at once, because what was
     /// vouched for is one exact line and must not survive a change of it.
-    pub fn replace(&mut self, note: NoteWork, authors: HashMap<Anchor, Id>) {
+    pub fn replace(&mut self, note: NoteWork, authors: HashMap<Anchor, Signed>) {
         self.authors.insert(note.id, authors);
         self.notes.0.insert(note.id, note);
     }
@@ -147,9 +166,20 @@ impl TeamSnapshot {
 
     /// The state of task number `task` of a note.
     pub fn state(&self, note: Id, task: usize, today: Date) -> Option<TaskState> {
-        let found = self.notes.task(note, task)?;
+        Some(self.derive(note, self.notes.task(note, task)?, today))
+    }
+
+    fn derive(&self, note: Id, task: &Task, today: Date) -> TaskState {
         let author = |log: &Log| self.author(note, log);
-        Some(derive::state(found, today, Some(self.manager), &author))
+        let mut state = derive::state(task, today, Some(self.manager), &author);
+        let last = task.logs.iter().zip(&state.logs).rev();
+        let last = last.map(|(log, state)| (log.at.anchor, state));
+        let last = last
+            .into_iter()
+            .find(|(_, state)| **state == LogState::Used);
+        let signed = last.and_then(|(name, _)| self.authors.get(&note)?.get(&name?));
+        state.reworded = signed.is_some_and(|signed| signed.reworded);
+        state
     }
 
     /// Who the manager is.
@@ -159,8 +189,7 @@ impl TeamSnapshot {
 
     /// A task as the queries show it.
     pub(crate) fn view(&self, note: &NoteWork, task: &Task, today: Date) -> TaskView {
-        let author = |log: &Log| self.author(note.id, log);
-        let state = derive::state(task, today, Some(self.manager), &author);
+        let state = self.derive(note.id, task, today);
         let topic = self.topic_of(note, task).map(|found| found.id);
         TaskView::new(note.id, task, self.named(&task.at), topic, state)
     }
@@ -182,7 +211,7 @@ impl TeamSnapshot {
     pub(crate) fn author(&self, note: Id, log: &Log) -> Result<Id, LogState> {
         let anchor = log.at.anchor.filter(|_| !log.shared_anchor);
         let signed = anchor.and_then(|anchor| self.authors.get(&note)?.get(&anchor));
-        let &person = signed.ok_or(LogState::Unverified)?;
+        let person = signed.ok_or(LogState::Unverified)?.by;
         match log.by {
             Some(by) if by != person => Err(LogState::Unverified),
             _ => Ok(person),

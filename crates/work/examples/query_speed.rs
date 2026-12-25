@@ -10,7 +10,7 @@ use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Anchor, Document, SyntaxError};
 use fastnotes_work::query::{meeting, overview, plan, plan_month, project, today};
 use fastnotes_work::report::{weekly, Period};
-use fastnotes_work::{Light, NoteKind, NoteWork, PersonalSnapshot, TeamSnapshot};
+use fastnotes_work::{Light, NoteKind, NoteWork, PersonalSnapshot, Signed, TeamSnapshot};
 
 const NOTES: u32 = 10_000;
 const TASKS_PER_NOTE: u32 = 2;
@@ -140,9 +140,9 @@ fn main() -> Result<(), SyntaxError> {
         } else {
             Default::default()
         };
-        let signed: HashMap<Anchor, Id> = signed
+        let signed: HashMap<Anchor, Signed> = signed
             .iter()
-            .filter_map(|(name, who)| Some((Anchor::parse(name)?, *who)))
+            .filter_map(|(name, who)| Some((Anchor::parse(name)?, (*who).into())))
             .collect();
         notes.push((n, kind, text, signed));
     }

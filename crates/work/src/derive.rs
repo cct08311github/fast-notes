@@ -53,6 +53,8 @@ pub struct TaskState {
     pub overdue: bool,
     /// The last percentage reported.
     pub progress: Option<Percent>,
+    /// Someone else changed the words of the task after the last log that counts.
+    pub reworded: bool,
 }
 
 /// Who wrote a log, or why that is not known.
@@ -113,6 +115,7 @@ pub(crate) fn state(task: &Task, today: Date, manager: Option<Id>, author: &Auth
         original_due: original_due(task, author),
         overdue: open && task.due.and_then(last_day).is_some_and(|day| day < today),
         progress: progress(task, |_| true, author),
+        reworded: false,
     }
 }
 

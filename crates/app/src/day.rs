@@ -7,7 +7,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use fastnotes_core::date::{Date, Weekday};
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Anchor, Document, Due, SyntaxError};
-use fastnotes_note::library::SaveError;
+use fastnotes_note::library::{Change, SaveError};
 use fastnotes_note::{Note, Object};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
@@ -308,8 +308,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             today: day,
             name: self.line_name()?,
         };
+        let name = request.name;
         note.text = act(&request, &action)?.after;
-        self.step(home, at.note, Object::Note(Box::new(note)))?;
+        let note = Object::Note(Box::new(note));
+        self.steps(home, vec![Change::Say(at.note, note, name)])?;
         Ok(())
     }
 }
@@ -331,6 +333,9 @@ pub(crate) fn task_item(task: TaskView, place: Option<String>, today: Date) -> I
     }
     if let Some(progress) = task.progress {
         parts.push(format!("{}%", progress.get()));
+    }
+    if task.reworded {
+        parts.push("上次回報後，工作內容被改過".into());
     }
     if let Some(due) = task.original_due.filter(|due| Some(*due) != task.due) {
         parts.push(format!("原定 {}", day_words(due, today)));

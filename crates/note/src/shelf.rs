@@ -1,21 +1,19 @@
 //! How the personal vault and that of a team space differ: how an object is kept, and
 //! what is known of who wrote the logs in it (`docs/format.md` 15.9, 15.10).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Anchor, Document};
-use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, TeamSnapshot};
+use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, Signed, TeamSnapshot};
 use zeroize::Zeroizing;
 
 use crate::cbor::{In, Out};
+use crate::vouch::{written, Cause, Mine, Vouch, Written};
 use crate::{derived, id, key, Damaged, Object, TooLong, MAX_OBJECT};
 
-/// Stands for one log, exactly as it is written, below one task, by one person.
-pub type Print = [u8; 16];
-
 /// The most logs one person can vouch for in one object.
-const MAX_PRINTS: usize = 65_536;
+const MAX_VOUCHED: usize = 65_536;
 /// A version that has not been sent to the others.
 const PENDING: u64 = 17;
 
@@ -24,19 +22,21 @@ pub trait Shelf: sealed::Sealed {
     /// The record an object is kept in.
     fn record(&self, object: Id) -> Id;
 
-    /// What to store of an object, and what is vouched for with it.
+    /// What to store of an object in place of the one that is shown, and what is vouched
+    /// for with it.
     fn write(
         &self,
         id: Id,
         object: &Object,
         document: Option<&Document>,
-    ) -> Result<(Zeroizing<Vec<u8>>, Vec<Print>), TooLong>;
+        cause: Cause,
+    ) -> Result<(Zeroizing<Vec<u8>>, Vec<Vouch>), TooLong>;
 
     /// Reads what [`Shelf::write`] gave for this record.
-    fn read(&self, record: Id, bytes: &[u8]) -> Result<(Id, Object, Vec<Print>), Damaged>;
+    fn read(&self, record: Id, bytes: &[u8]) -> Result<(Id, Object, Vec<Vouch>), Damaged>;
 
     /// Puts in a note in place of what was read from it before.
-    fn show(&mut self, note: NoteWork, document: &Document, vouched: &[Print]);
+    fn show(&mut self, note: NoteWork, document: &Document, vouched: &[Vouch]);
 
     /// Takes out a note.
     fn remove(&mut self, id: Id);
@@ -72,19 +72,20 @@ impl Shelf for Personal {
         id: Id,
         object: &Object,
         _: Option<&Document>,
-    ) -> Result<(Zeroizing<Vec<u8>>, Vec<Print>), TooLong> {
+        _: Cause,
+    ) -> Result<(Zeroizing<Vec<u8>>, Vec<Vouch>), TooLong> {
         debug_assert!(!matches!(object, Object::Space(space) if space.id() != id));
         Ok((object.to_bytes()?, Vec::new()))
     }
 
-    fn read(&self, record: Id, bytes: &[u8]) -> Result<(Id, Object, Vec<Print>), Damaged> {
+    fn read(&self, record: Id, bytes: &[u8]) -> Result<(Id, Object, Vec<Vouch>), Damaged> {
         match Object::from_bytes(bytes)? {
             Object::Space(space) if space.id() != record => Err(Damaged),
             object => Ok((record, object, Vec::new())),
         }
     }
 
-    fn show(&mut self, note: NoteWork, _: &Document, _: &[Print]) {
+    fn show(&mut self, note: NoteWork, _: &Document, _: &[Vouch]) {
         self.0.replace(note);
     }
 
@@ -103,6 +104,7 @@ impl Shelf for Personal {
 pub struct Team {
     pub(crate) work: TeamSnapshot,
     pub(crate) me: Id,
+    mine: HashMap<Id, Mine>,
 }
 
 impl Team {
@@ -111,10 +113,11 @@ impl Team {
         Team {
             work: TeamSnapshot::new(manager),
             me,
+            mine: HashMap::new(),
         }
     }
 
-    /// Only the people and this note, in which I vouch for what is mine.
+    /// Only the people and this note, with what I vouch for in it so far.
     pub(crate) fn with(&self, note: NoteWork, document: &Document) -> TeamSnapshot {
         let mut alone = Team::new(self.work.manager(), self.me);
         let people = self.work.notes();
@@ -122,20 +125,10 @@ impl Team {
         for person in people {
             alone.work.replace(person.clone(), HashMap::new());
         }
-        let mine = self.mine(note.id, document);
-        alone.show(note, document, &mine);
+        let mine = self.mine.get(&note.id);
+        let vouched = mine.map_or(&[][..], |mine| &mine.vouched);
+        alone.show(note, document, vouched);
         alone.work
-    }
-
-    /// What I vouch for. No version of another person is there yet that one of these
-    /// logs could be from.
-    fn mine(&self, id: Id, document: &Document) -> Vec<Print> {
-        let logs = prints(id, document).into_iter();
-        let mine = logs.filter(|log| log.by == self.me);
-        let mut mine: Vec<Print> = mine.map(|log| log.print).collect();
-        mine.sort_unstable();
-        mine.dedup();
-        mine
     }
 }
 
@@ -149,21 +142,27 @@ impl Shelf for Team {
         id: Id,
         object: &Object,
         document: Option<&Document>,
-    ) -> Result<(Zeroizing<Vec<u8>>, Vec<Print>), TooLong> {
+        cause: Cause,
+    ) -> Result<(Zeroizing<Vec<u8>>, Vec<Vouch>), TooLong> {
         if matches!(object, Object::Space(_)) {
             return Err(TooLong);
         }
-        let mine = document.map(|document| self.mine(id, document));
-        let mine = mine.unwrap_or_default();
-        if mine.len() > MAX_PRINTS {
+        let logs = match (object, document) {
+            (Object::Note(note), Some(document)) => written(id, &note.title, document),
+            _ => Vec::new(),
+        };
+        let new = Mine::default();
+        let mine = self.mine.get(&id).unwrap_or(&new);
+        let mine = mine.next(&logs, self.me, cause);
+        if mine.len() > MAX_VOUCHED {
             return Err(TooLong);
         }
         let inner = object.to_bytes()?;
         Ok((pending(id, &mine, &inner), mine))
     }
 
-    fn read(&self, record: Id, bytes: &[u8]) -> Result<(Id, Object, Vec<Print>), Damaged> {
-        if bytes.len() > MAX_OBJECT + MAX_PRINTS * 16 + 64 {
+    fn read(&self, record: Id, bytes: &[u8]) -> Result<(Id, Object, Vec<Vouch>), Damaged> {
+        if bytes.len() > MAX_OBJECT + MAX_VOUCHED * 32 + 64 {
             return Err(Damaged);
         }
         let mut input = In(bytes);
@@ -175,13 +174,22 @@ impl Shelf for Team {
         let mut vouched = Vec::new();
         if pairs == 4 {
             let bytes = key(&mut input, 4)?.bytes()?;
-            let all = bytes.chunks(16).map(Print::try_from);
-            vouched = all.collect::<Result<_, _>>().map_err(|_| Damaged)?;
+            let vouch = |bytes: &[u8]| {
+                let (log, words) = bytes.split_at_checked(16)?;
+                Some(Vouch {
+                    log: log.try_into().ok()?,
+                    words: words.try_into().ok()?,
+                })
+            };
+            let all = bytes.chunks(32).map(vouch);
+            vouched = all.collect::<Option<_>>().ok_or(Damaged)?;
         }
         let inner = key(&mut input, 5)?.bytes()?;
-        let ordered = vouched.windows(2).all(|two| matches!(two, [a, b] if a < b));
+        let ordered = vouched
+            .windows(2)
+            .all(|two| matches!(two, [a, b] if a.log < b.log));
         let same = **pending(object, &vouched, inner) == *bytes;
-        if !ordered || vouched.len() > MAX_PRINTS || !same || self.record(object) != record {
+        if !ordered || vouched.len() > MAX_VOUCHED || !same || self.record(object) != record {
             return Err(Damaged);
         }
         match Object::from_bytes(inner)? {
@@ -190,16 +198,20 @@ impl Shelf for Team {
         }
     }
 
-    fn show(&mut self, note: NoteWork, document: &Document, vouched: &[Print]) {
-        let vouched: HashSet<&Print> = vouched.iter().collect();
-        let known = prints(note.id, document).into_iter();
-        let known = known.filter(|log| vouched.contains(&log.print));
-        let authors: HashMap<Anchor, Id> = known.map(|log| (log.anchor, log.by)).collect();
-        self.work.replace(note, authors);
+    fn show(&mut self, note: NoteWork, document: &Document, vouched: &[Vouch]) {
+        let logs = written(note.id, &note.title, document);
+        self.mine
+            .entry(note.id)
+            .or_default()
+            .show(&logs, self.me, vouched);
+        self.work.replace(note, signed(&logs, vouched));
     }
 
     fn remove(&mut self, id: Id) {
         self.work.remove(id);
+        if let Some(mine) = self.mine.get_mut(&id) {
+            mine.remove();
+        }
     }
 
     fn notes(&self) -> impl Iterator<Item = &NoteWork> {
@@ -207,8 +219,23 @@ impl Shelf for Team {
     }
 }
 
-fn pending(id: Id, vouched: &[Print], object: &[u8]) -> Zeroizing<Vec<u8>> {
-    let size = object.len() + 16 * vouched.len() + 64;
+/// Who wrote each log, for those that are vouched for.
+fn signed(logs: &[Written], vouched: &[Vouch]) -> HashMap<Anchor, Signed> {
+    let vouched: HashMap<_, _> = vouched.iter().map(|v| (v.log, v.words)).collect();
+    let logs = logs.iter().filter(|log| log.alone);
+    let signed = logs.filter_map(|log| {
+        let words = vouched.get(&log.vouch.log)?;
+        let signed = Signed {
+            by: log.by,
+            reworded: *words != log.vouch.words,
+        };
+        Some((log.anchor, signed))
+    });
+    signed.collect()
+}
+
+fn pending(id: Id, vouched: &[Vouch], object: &[u8]) -> Zeroizing<Vec<u8>> {
+    let size = object.len() + 32 * vouched.len() + 64;
     let mut bytes = Zeroizing::new(Vec::with_capacity(size));
     let mut out = Out(&mut bytes);
     out.map(if vouched.is_empty() { 3 } else { 4 });
@@ -218,50 +245,10 @@ fn pending(id: Id, vouched: &[Print], object: &[u8]) -> Zeroizing<Vec<u8>> {
     out.bytes(&id.0);
     if !vouched.is_empty() {
         out.uint(4);
-        out.bytes(vouched.as_flattened());
+        let parts = vouched.iter().flat_map(|vouch| [vouch.log, vouch.words]);
+        out.bytes(parts.collect::<Vec<_>>().as_flattened());
     }
     out.uint(5);
     out.bytes(object);
     bytes
-}
-
-/// A log that can be vouched for.
-struct Vouch {
-    anchor: Anchor,
-    by: Id,
-    print: Print,
-}
-
-/// The logs of a note that say who wrote them and that nothing else in it can be taken
-/// for: they and the task above them have a name that no other line has.
-fn prints(id: Id, document: &Document) -> Vec<Vouch> {
-    let mut names: HashMap<Anchor, usize> = HashMap::new();
-    for anchor in document.lines().iter().filter_map(|l| l.fields().anchor) {
-        *names.entry(anchor).or_default() += 1;
-    }
-    let alone = |anchor: &Anchor| names.get(anchor) == Some(&1);
-    // The kind and the title do not change what the logs are.
-    let read = NoteWork::read(id, NoteKind::Plain, "", document);
-    let below = read.tasks.iter().filter_map(|task| {
-        let name = task.at.anchor.filter(alone)?;
-        Some(task.logs.iter().map(move |log| (Some(name), log)))
-    });
-    let loose = read.loose_logs.iter().map(|log| (None, log));
-    below
-        .flatten()
-        .chain(loose)
-        .filter_map(|(task, log)| {
-            let (anchor, by) = (log.at.anchor.filter(alone)?, log.by?);
-            let range = document.lines().get(log.at.line)?.range();
-            let line = document.text().get(range)?;
-            let line = line.trim_start_matches([' ', '\t']);
-            let line = line.strip_suffix('\n').unwrap_or(line);
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            let task = task.as_ref().map_or("", Anchor::as_str).as_bytes();
-            let length = [u8::try_from(task.len()).ok()?];
-            let parts: [&[u8]; 5] = [&id.0, &by.0, &length, task, line.as_bytes()];
-            let print = derived(b"fastnotes/v1/team-log", &parts).0;
-            Some(Vouch { anchor, by, print })
-        })
-        .collect()
 }

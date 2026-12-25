@@ -4,8 +4,8 @@
 use fastnotes_core::id::Id;
 use fastnotes_core::merge::compare;
 use fastnotes_core::syntax::Document;
-use fastnotes_note::library::{Older, SaveError};
-use fastnotes_note::{Note, Object};
+use fastnotes_note::library::{Change, Older, SaveError};
+use fastnotes_note::{Note, Object, Vouch};
 use fastnotes_vault::compact::thin;
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
@@ -24,6 +24,7 @@ pub struct Past {
     pub time_ms: u64,
     /// What it was.
     pub note: Note,
+    vouched: Vec<Vouch>,
 }
 
 /// Older states of notes, the newest first.
@@ -43,6 +44,7 @@ fn notes(older: Vec<Older>, home: Home) -> Vec<Past> {
             home,
             time_ms: older.time_ms,
             note: *note,
+            vouched: older.vouched,
         }),
         _ => None,
     });
@@ -139,7 +141,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if self.unsaved() {
             return Err(Error::new(ErrorKind::Cancelled).into());
         }
-        let object = Object::Note(Box::new(past.note.clone()));
-        self.step(past.home, past.id, object)
+        let older = Older {
+            id: past.id,
+            time_ms: past.time_ms,
+            object: Object::Note(Box::new(past.note.clone())),
+            vouched: past.vouched.clone(),
+        };
+        self.steps(past.home, vec![Change::Back(older)])
     }
 }

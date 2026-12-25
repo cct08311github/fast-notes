@@ -3,7 +3,7 @@
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::Document;
-use fastnotes_note::library::SaveError;
+use fastnotes_note::library::{Change, SaveError};
 use fastnotes_note::{Note, Object};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
@@ -98,15 +98,22 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             None => Note::new(self.now_ms()),
         };
         let goals = [&note.kind, &kind].map(|kind| matches!(kind, NoteKind::Goal { .. }));
+        let mut said = None;
         if goals == [true, true] {
             // What a goal was before has to be found again later.
             let me = self.vaults().me(home);
             let name = self.line_name()?;
             let log = input::write_reason(&self.words(&kind, day), day, me, name);
             note.text = with_log(&note, id, &log);
+            said = Some(name);
         }
         note.kind = kind;
-        self.step(home, id, Object::Note(Box::new(note)))?;
+        let note = Object::Note(Box::new(note));
+        let change = match said {
+            Some(name) => Change::Say(id, note, name),
+            None => Change::Put(id, note),
+        };
+        self.steps(home, vec![change])?;
         Ok(())
     }
 }
