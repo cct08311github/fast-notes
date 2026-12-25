@@ -1,4 +1,5 @@
-//! The notes: the list with its search at the left, the open note at the right.
+//! The notes: at the left the page of the day or the list with its search, at the right
+//! the open note.
 
 use std::time::Instant;
 
@@ -10,15 +11,19 @@ use fast_ui::theme::{CONTROL, GAP};
 use fast_ui::widgets::{
     next_focus, Button, ButtonKind, Field, FieldAction, Focus, Items, List, ListAction, Row, Toast,
 };
+use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
 use fastnotes_vault::env::{SystemClock, SystemRng};
 use fastnotes_vault::real_disk::RealDisk;
+use fastnotes_work::Source;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow, SWP_NOACTIVATE};
 use windows::Win32::UI::WindowsAndMessaging::{SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE};
 
+use super::day::{Day, Wish};
 use super::edits::Edit;
+use crate::day::{explain_day, DayError, Deed};
 use crate::desk::{explain, explain_store, Desk};
 use crate::paragraph::Names;
 use crate::place;
@@ -40,11 +45,30 @@ pub struct Panes {
     pub title: Edit,
     /// Text of the open note.
     pub note: HWND,
+    /// A new task, and words for one.
+    pub task: [Edit; 2],
+}
+
+/// What the left column shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// The page of the day.
+    Day,
+    /// The list of notes.
+    Notes,
 }
 
 /// What has the keyboard, in the order of Tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stop {
+    DayTab,
+    NotesTab,
+    Add,
+    Tasks,
+    Say,
+    Finish,
+    Wait,
+    Postpone,
     Search,
     New,
     List,
@@ -54,7 +78,15 @@ enum Stop {
     Note,
 }
 
-const STOPS: [Stop; 7] = [
+const STOPS: [Stop; 15] = [
+    Stop::DayTab,
+    Stop::NotesTab,
+    Stop::Add,
+    Stop::Tasks,
+    Stop::Say,
+    Stop::Finish,
+    Stop::Wait,
+    Stop::Postpone,
     Stop::Search,
     Stop::New,
     Stop::List,
@@ -132,6 +164,9 @@ pub struct Work {
     fixed: Option<&'static str>,
     /// What went wrong when saving last.
     trouble: Option<&'static str>,
+    side: Side,
+    tabs: [Button; 2],
+    day: Day,
     search: Field,
     list: List,
     new: Button,
@@ -144,6 +179,8 @@ pub struct Work {
     left: Rect,
     strip: Rect,
     page: Rect,
+    /// The day the page is of.
+    shown_on: Option<Date>,
     /// Messages.
     pub toast: Toast,
 }
@@ -161,6 +198,9 @@ impl Work {
             panes,
             fixed: Some("目前只能看，不能修改。"),
             trouble: None,
+            side: Side::Notes,
+            tabs: ["今天", "筆記"].map(|name| Button::new(name, ButtonKind::Normal)),
+            day: Day::new(panes.task[0], panes.task[1]),
             search,
             list,
             new: Button::icon_only(Icon::Plus, "新增筆記"),
@@ -172,6 +212,7 @@ impl Work {
             left: Rect::default(),
             strip: Rect::default(),
             page: Rect::default(),
+            shown_on: None,
             toast: Toast::default(),
         }
     }
@@ -194,13 +235,21 @@ impl Work {
         self.panes.search.set("");
         self.panes.title.lock(fixed);
         (self.new.disabled, self.delete.disabled) = (fixed, fixed);
+        self.day.fix(fixed);
         let hint = (!fixed).then_some("新增筆記");
         self.list.set_empty("還沒有任何筆記", hint);
         self.close_page();
-        if let Some(first) = self.desk.at(0) {
+        self.listed();
+        let first = self.day.selected().map(|item| item.at.note);
+        // The day is what counts, unless there is nothing to do.
+        self.turn(if first.is_some() {
+            Side::Day
+        } else {
+            Side::Notes
+        });
+        if let Some(first) = first.or(self.desk.at(0)) {
             self.open(first, now);
         }
-        self.listed();
         let lost = self.desk.library().unreadable().len();
         if lost > 0 {
             let words = format!("有 {lost} 筆內容無法讀取，檔案保留著沒有更動");
@@ -209,7 +258,130 @@ impl Work {
             let words = "最後一次修改沒有寫完，殘留的部分已另外保存";
             self.toast.show(words, None, now);
         }
-        self.focus(Stop::List);
+        self.focus(match self.side {
+            Side::Day => Stop::Tasks,
+            Side::Notes => Stop::List,
+        });
+    }
+
+    fn turn(&mut self, side: Side) {
+        self.side = side;
+        for (tab, at) in self.tabs.iter_mut().zip([Side::Day, Side::Notes]) {
+            tab.kind = if at == side {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Normal
+            };
+        }
+    }
+
+    /// Shows the page of the day or the notes.
+    pub fn turn_to(&mut self, side: Side) {
+        self.turn(side);
+        self.listed();
+        self.focus(match side {
+            Side::Day => Stop::Tasks,
+            Side::Notes => Stop::List,
+        });
+    }
+
+    /// Goes to where a task is written.
+    fn go(&mut self, at: Source, now: Instant) {
+        self.open(at.note, now);
+        if self.desk.open_note() == Some(at.note) {
+            window::go_to(at.line);
+        }
+    }
+
+    fn wish(&mut self, wish: Option<Wish>, now: Instant) {
+        match wish {
+            Some(Wish::Show(at)) => self.go(at, now),
+            Some(Wish::Open(at)) => {
+                self.go(at, now);
+                self.focus(Stop::Note);
+            }
+            Some(Wish::Add) => self.focus(Stop::Add),
+            Some(Wish::Say) => self.focus(Stop::Say),
+            Some(Wish::Finish) => self.act(Deed::Finish, now),
+            Some(Wish::Resume) => self.act(Deed::Resume, now),
+            None => {}
+        }
+    }
+
+    /// Does something to the selected task.
+    fn act(&mut self, deed: Deed, now: Instant) {
+        let Some(chosen) = self.day.task().map(|item| item.key) else {
+            return;
+        };
+        if !self.leave(now) {
+            return;
+        }
+        // Storing may have moved the lines, or taken the task away.
+        let task = self.day.task().filter(|item| item.key == chosen);
+        let Some(at) = task.map(|item| item.at) else {
+            return;
+        };
+        match self.desk.act(at, deed) {
+            Ok(()) => {
+                self.day.said();
+                self.changed(at);
+                let words = match deed {
+                    Deed::Finish => "已完成",
+                    Deed::Report(_) => "已記下進度",
+                    Deed::Wait(_) => "已記下在等回覆",
+                    Deed::Resume => "已記下可以繼續",
+                    Deed::Postpone(_) => "已改期",
+                };
+                self.toast.show(words, Some("復原"), now);
+                self.focus(Stop::Tasks);
+            }
+            Err(error) => match (&error, deed) {
+                (DayError::Save(_), _) | (_, Deed::Finish | Deed::Resume) => {
+                    self.toast.show(&explain_day(&error), None, now);
+                }
+                _ => self.day.refuse(explain_day(&error)),
+            },
+        }
+    }
+
+    /// Adds the task that was typed.
+    fn add(&mut self, now: Instant) {
+        let line = self.panes.task[0].text();
+        if line.trim().is_empty() || !self.leave(now) {
+            return;
+        }
+        match self.desk.add_task(&line) {
+            Ok(at) => {
+                self.panes.task[0].set("");
+                self.changed(at);
+                self.day.select(at);
+                self.toast.show("已新增工作", Some("復原"), now);
+            }
+            Err(error) => self.day.hint(explain_day(&error), true),
+        }
+    }
+
+    /// Shows a stored note again after something was done to it outside the editor.
+    fn changed(&mut self, at: Source) {
+        if self.desk.open_note() == Some(at.note) {
+            if let Some(note) = self.desk.library().note(at.note) {
+                let (title, text) = (note.title.clone(), note.text.clone());
+                self.show(title, text);
+                window::go_to(at.line);
+            }
+        }
+        self.listed();
+    }
+
+    /// Follows a character typed while the window itself has the keyboard: on a task
+    /// it begins the words for it. True if it was used.
+    pub fn typed(&mut self, unit: u16) -> bool {
+        let used = unit > 0x20 && self.stop() == Some(Stop::Tasks) && self.day.task().is_some();
+        if used {
+            self.focus(Stop::Say);
+            self.panes.task[1].type_unit(unit);
+        }
+        used
     }
 
     fn rows(&self) -> Rows<'_> {
@@ -232,6 +404,8 @@ impl Work {
             }
         }
         self.list = list;
+        self.day.show(self.desk.page());
+        self.shown_on = self.desk.today();
     }
 
     fn with_list<R>(&mut self, f: impl FnOnce(&mut List, &Rows<'_>) -> R) -> R {
@@ -259,6 +433,16 @@ impl Work {
             self.words = words.to_string();
             self.desk.look_for(&self.words);
             self.listed();
+        }
+        if let Some(line) = self.day.typed() {
+            let hint = match line.trim() {
+                "" => Ok(String::new()),
+                line => self.desk.preview(line),
+            };
+            match hint {
+                Ok(words) => self.day.hint(words, false),
+                Err(error) => self.day.hint(explain_day(&error), true),
+            }
         }
         if let Some(id) = asked {
             if self.desk.library().note(id).is_some() {
@@ -307,6 +491,9 @@ impl Work {
     /// Does what is due, and tells when to come back.
     pub fn tick(&mut self, now: Instant) {
         self.toast.tick(now);
+        if self.shown_on != self.desk.today() {
+            self.listed();
+        }
         if self.desk.due().is_some_and(|due| due <= now) {
             self.save(now);
         }
@@ -371,6 +558,7 @@ impl Work {
         }
         match self.desk.begin() {
             Ok(_) => {
+                self.turn(Side::Notes);
                 self.show(String::new(), String::new());
                 self.focus(Stop::Title);
             }
@@ -411,9 +599,22 @@ impl Work {
         if !self.leave(now) {
             return;
         }
-        match self.desk.undelete() {
+        match self.desk.undo() {
+            Ok(Some(id)) if self.desk.library().note(id).is_none() => {
+                if self.desk.open_note().is_none() {
+                    self.close_page();
+                }
+            }
+            Ok(Some(id)) if self.desk.open_note() == Some(id) => {
+                let line = window::with_view(|view| view.caret_line()).unwrap_or(0);
+                self.changed(Source {
+                    note: id,
+                    line,
+                    anchor: None,
+                });
+            }
             Ok(Some(id)) => self.open(id, now),
-            Ok(None) => {}
+            Ok(None) => self.toast.show("筆記後來又改過，不能復原這一步", None, now),
             Err(error) => self.toast.show(explain(&error), None, now),
         }
         self.listed();
@@ -438,8 +639,21 @@ impl Work {
         if self.panes.title.focused() {
             return Some(Stop::Title);
         }
+        if self.panes.task[0].focused() {
+            return Some(Stop::Add);
+        }
+        if self.panes.task[1].focused() {
+            return Some(Stop::Say);
+        }
         let on = |f: Focus| f != Focus::None;
+        let [day, notes] = &self.tabs;
         let parts = [
+            (on(day.focus), Stop::DayTab),
+            (on(notes.focus), Stop::NotesTab),
+            (on(self.day.list.focus), Stop::Tasks),
+            (on(self.day.finish.focus), Stop::Finish),
+            (on(self.day.wait.focus), Stop::Wait),
+            (on(self.day.postpone.focus), Stop::Postpone),
             (on(self.new.focus), Stop::New),
             (on(self.list.focus), Stop::List),
             (on(self.lock.focus), Stop::Lock),
@@ -454,6 +668,12 @@ impl Work {
 
     fn focus_as(&mut self, stop: Stop, how: Focus) {
         let of = |at: Stop| if at == stop { how } else { Focus::None };
+        let [day, notes] = &mut self.tabs;
+        (day.focus, notes.focus) = (of(Stop::DayTab), of(Stop::NotesTab));
+        self.day.list.focus = of(Stop::Tasks);
+        self.day.finish.focus = of(Stop::Finish);
+        self.day.wait.focus = of(Stop::Wait);
+        self.day.postpone.focus = of(Stop::Postpone);
         self.new.focus = of(Stop::New);
         self.list.focus = of(Stop::List);
         self.lock.focus = of(Stop::Lock);
@@ -461,7 +681,9 @@ impl Work {
         match stop {
             Stop::Search => self.panes.search.focus(),
             Stop::Title => self.panes.title.focus(),
-            Stop::Note | Stop::New | Stop::List | Stop::Lock | Stop::Delete => {
+            Stop::Add => self.panes.task[0].focus(),
+            Stop::Say => self.panes.task[1].focus(),
+            _ => {
                 let to = match stop {
                     Stop::Note => self.panes.note,
                     _ => self.panes.main,
@@ -473,11 +695,19 @@ impl Work {
     }
 
     fn usable(&self, stop: Stop) -> bool {
+        let (day, notes) = (self.side == Side::Day, self.side == Side::Notes);
         match stop {
-            Stop::New => !self.new.disabled,
+            Stop::DayTab | Stop::NotesTab => true,
+            Stop::Add => day && self.day.adds(),
+            Stop::Tasks => day,
+            Stop::Say | Stop::Finish | Stop::Wait | Stop::Postpone => {
+                day && self.day.task().is_some()
+            }
+            Stop::New => notes && !self.new.disabled,
             Stop::Delete => !self.delete.disabled && self.desk.open_note().is_some(),
             Stop::Title | Stop::Note => self.desk.open_note().is_some(),
-            Stop::Search | Stop::List | Stop::Lock => true,
+            Stop::Search | Stop::List => notes,
+            Stop::Lock => true,
         }
     }
 
@@ -486,15 +716,21 @@ impl Work {
         let wide = (bounds.w * 0.32).clamp(200.0, 320.0).min(bounds.w).floor();
         let pad = 2.0 * GAP;
         self.left = Rect::new(0.0, 0.0, wide, bounds.h);
+        let half = ((wide - 3.0 * pad) / 2.0).floor().max(1.0);
+        for (tab, x) in self.tabs.iter_mut().zip([pad, half + 2.0 * pad]) {
+            tab.rect = Rect::new(x, pad, half, CONTROL);
+        }
+        let under = CONTROL + 2.0 * pad;
         let room = (wide - CONTROL - 3.0 * pad).max(1.0);
         self.search.focused = self.panes.search.focused();
         self.search.filled = !self.words.is_empty();
-        self.search.place(pad, pad, room, m);
-        self.new.rect = Rect::new(room + 2.0 * pad, pad, CONTROL, CONTROL);
+        self.search.place(pad, under, room, m);
+        self.new.rect = Rect::new(room + 2.0 * pad, under, CONTROL, CONTROL);
         let foot = bounds.h - CONTROL - pad;
         let w = self.lock.width(m);
         self.lock.rect = Rect::new(wide - w - pad, foot, w, CONTROL);
-        let top = CONTROL + 2.0 * pad;
+        let page = Rect::new(0.0, under, wide, (foot - pad - under).max(0.0));
+        let top = under + CONTROL + pad;
         let list = Rect::new(0.0, top, wide - 1.0, (foot - pad - top).max(0.0));
         self.list.set_rect(list);
         self.toast
@@ -516,8 +752,13 @@ impl Work {
         self.page = Rect::new(wide, under, self.strip.w, (bounds.h - under).max(0.0));
 
         let open = self.desk.open_note().is_some();
-        let search = self.search.editing().then(|| self.search.edit_rect());
+        let search = self.side == Side::Notes && self.search.editing();
+        let search = search.then(|| self.search.edit_rect());
         self.panes.search.place(search, scale);
+        match self.side {
+            Side::Day => self.day.layout(page, scale, m),
+            Side::Notes => self.day.hide(),
+        }
         self.panes.title.place(open.then_some(title), scale);
         let px = |v: f32| (v * scale).round() as i32;
         let r = self.page;
@@ -542,10 +783,18 @@ impl Work {
     /// Draws all but the note.
     pub fn paint(&mut self, p: &mut Painter) {
         let t = p.theme;
-        self.search.paint(p);
-        self.new.paint(p);
-        self.with_list(|list, rows| list.paint(p, rows));
+        for tab in &self.tabs {
+            tab.paint(p);
+        }
+        if self.side == Side::Day {
+            self.day.paint(p);
+        } else {
+            self.search.paint(p);
+            self.new.paint(p);
+            self.with_list(|list, rows| list.paint(p, rows));
+        }
         let count = match (self.words.trim().is_empty(), self.desk.total()) {
+            _ if self.side == Side::Day => self.day.count(),
             (true, n) => format!("共 {n} 則"),
             (false, n) if n > self.desk.listed() => {
                 format!("找到 {n} 則，列出 {}", self.desk.listed())
@@ -610,19 +859,42 @@ impl Work {
             if self.toast.is_open() && self.toast.rect().contains(x, y) {
                 return false;
             }
-            if self.list.rect().contains(x, y) {
-                self.focus_as(Stop::List, Focus::Pointer);
+            match self.side {
+                Side::Day if self.day.list.rect().contains(x, y) => {
+                    self.focus_as(Stop::Tasks, Focus::Pointer);
+                }
+                Side::Notes if self.list.rect().contains(x, y) => {
+                    self.focus_as(Stop::List, Focus::Pointer);
+                }
+                _ => {}
             }
         }
-        match self.search.event(event) {
-            Some(FieldAction::Focus) => self.focus(Stop::Search),
-            Some(FieldAction::Button) => self.panes.search.set(""),
-            Some(_) | None => {}
+        let [day, notes] = &mut self.tabs;
+        let turned = [
+            day.event(event).then_some(Side::Day),
+            notes.event(event).then_some(Side::Notes),
+        ];
+        if let Some(side) = turned.into_iter().flatten().next() {
+            self.turn_to(side);
+            return false;
         }
-        let action = self.with_list(|list, rows| list.event(event, rows));
-        self.acted(action, now);
-        if self.new.event(event) {
-            self.begin(now);
+        match self.side {
+            Side::Day => {
+                let wish = self.day.event(event);
+                self.wish(wish, now);
+            }
+            Side::Notes => {
+                match self.search.event(event) {
+                    Some(FieldAction::Focus) => self.focus(Stop::Search),
+                    Some(FieldAction::Button) => self.panes.search.set(""),
+                    Some(_) | None => {}
+                }
+                let action = self.with_list(|list, rows| list.event(event, rows));
+                self.acted(action, now);
+                if self.new.event(event) {
+                    self.begin(now);
+                }
+            }
         }
         if self.desk.open_note().is_some() && self.delete.event(event) {
             self.remove(now);
@@ -632,19 +904,36 @@ impl Work {
 
     /// The wheel over a point.
     pub fn wheel(&mut self, x: f32, y: f32, notches: f32) {
-        if self.list.rect().contains(x, y) {
-            self.with_list(|list, rows| list.event(&Event::Wheel(notches), rows));
+        let event = Event::Wheel(notches);
+        match self.side {
+            Side::Day if self.day.list.rect().contains(x, y) => {
+                self.day.tasks(&event);
+            }
+            Side::Notes if self.list.rect().contains(x, y) => {
+                self.with_list(|list, rows| list.event(&event, rows));
+            }
+            _ => {}
         }
     }
 
     /// Follows new settings of the system.
     pub fn settings(&mut self) {
         self.list.wheel = wheel_step();
+        self.day.list.wheel = wheel_step();
     }
 
     /// Goes to the search.
     pub fn look(&mut self) {
+        self.turn(Side::Notes);
         self.focus(Stop::Search);
+    }
+
+    /// Goes to the line that adds tasks.
+    pub fn plan(&mut self) {
+        self.turn(Side::Day);
+        if self.usable(Stop::Add) {
+            self.focus(Stop::Add);
+        }
     }
 
     /// Stores at once, when asked to.
@@ -657,9 +946,10 @@ impl Work {
     /// Moves between the list and the note.
     pub fn switch(&mut self) {
         let to = match self.stop() {
+            Some(Stop::Note | Stop::Title) if self.side == Side::Day => Stop::Tasks,
             Some(Stop::Note | Stop::Title) => Stop::List,
             _ if self.usable(Stop::Note) => Stop::Note,
-            _ => Stop::List,
+            _ => return,
         };
         self.focus(to);
     }
@@ -676,7 +966,13 @@ impl Work {
     /// Brings back what was deleted, while the message offers it and no text has
     /// the keyboard. True if the key was used.
     pub fn undo_key(&mut self, now: Instant) -> bool {
-        let text = matches!(self.stop(), Some(Stop::Note | Stop::Title | Stop::Search));
+        let text = match self.stop() {
+            Some(Stop::Note | Stop::Title | Stop::Search) => true,
+            // An empty line has nothing of its own to take back.
+            Some(Stop::Add) => !self.panes.task[0].text().is_empty(),
+            Some(Stop::Say) => !self.panes.task[1].text().is_empty(),
+            _ => false,
+        };
         let used = !text && self.toast.take_action();
         if used {
             self.restore(now);
@@ -718,9 +1014,58 @@ impl Work {
                 self.focus(Stop::Note);
                 (true, false)
             }
-            (_, Some(Stop::Search | Stop::Title)) | (_, None) => (false, false),
+            (Key::Enter, Some(Stop::Add)) => {
+                self.add(now);
+                (true, false)
+            }
+            (Key::Enter, Some(Stop::Say)) => {
+                let words = self.panes.task[1].text();
+                let deed = self.day.deed(&words);
+                self.act(deed, now);
+                (true, false)
+            }
+            (Key::Escape, Some(Stop::Add)) => {
+                self.panes.task[0].set("");
+                self.focus(Stop::Tasks);
+                (true, false)
+            }
+            (Key::Escape, Some(Stop::Say)) => {
+                self.day.said();
+                self.focus(Stop::Tasks);
+                (true, false)
+            }
+            (Key::Down, Some(Stop::Add)) => {
+                self.focus(Stop::Tasks);
+                (true, false)
+            }
+            (_, Some(Stop::Search | Stop::Title | Stop::Add | Stop::Say)) | (_, None) => {
+                (false, false)
+            }
             (Key::Escape, _) => {
                 self.toast.hide();
+                (true, false)
+            }
+            (Key::Space, Some(Stop::Tasks)) => {
+                self.act(Deed::Finish, now);
+                (true, false)
+            }
+            (_, Some(Stop::Tasks)) => {
+                let wish = self.day.tasks(&Event::Key(key));
+                self.wish(wish, now);
+                (true, false)
+            }
+            (_, Some(Stop::Finish | Stop::Wait | Stop::Postpone)) => {
+                let wish = self.day.event(&Event::Key(key));
+                self.wish(wish, now);
+                (true, false)
+            }
+            (_, Some(Stop::DayTab | Stop::NotesTab)) => {
+                let [day, notes] = &mut self.tabs;
+                if day.event(&Event::Key(key)) {
+                    self.turn_to(Side::Day);
+                } else if notes.event(&Event::Key(key)) {
+                    self.turn_to(Side::Notes);
+                }
                 (true, false)
             }
             (_, Some(Stop::List)) => {
@@ -747,6 +1092,7 @@ impl Work {
     /// Takes everything of the notes off the screen, before they are dropped.
     pub fn wipe(&mut self) {
         self.close_page();
+        self.day.wipe();
         self.panes.search.set("");
         self.panes.search.place(None, 1.0);
         self.panes.title.place(None, 1.0);

@@ -588,6 +588,11 @@ impl View {
         }
     }
 
+    /// The line the caret is in.
+    pub fn caret_line(&self) -> usize {
+        self.head().0
+    }
+
     /// Puts the caret at the start of a line.
     pub fn set_caret(&mut self, line: usize) {
         let start = self.start_of(line);

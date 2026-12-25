@@ -1,55 +1,18 @@
 //! Listing, opening and saving notes, and making and unlocking a vault.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::cell::Cell;
+mod common;
+
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use common::{desk, write, HOUR, NOW};
 use fastnotes_app::desk::{Desk, Row};
 use fastnotes_app::place::{Place, Secret};
-use fastnotes_core::id::Id;
-use fastnotes_note::library::{Library, SaveError};
-use fastnotes_vault::disk::MemDisk;
-use fastnotes_vault::env::{Clock, CountingRng, SystemRng};
-use fastnotes_vault::header::new_team;
-use fastnotes_vault::open::{create, Layout};
+use fastnotes_note::library::SaveError;
+use fastnotes_vault::env::SystemRng;
 use fastnotes_vault::ErrorKind;
 use zeroize::Zeroizing;
-
-/// 2026-01-01 00:00 UTC.
-const NOW: u64 = 1_767_225_600_000;
-const HOUR: u64 = 3_600_000;
-const TAIPEI: i64 = 8 * HOUR as i64;
-
-#[derive(Clone)]
-struct Hands(Rc<Cell<u64>>);
-impl Clock for Hands {
-    fn now_ms(&self) -> u64 {
-        self.0.get()
-    }
-}
-
-fn desk() -> (Desk<MemDisk, Hands, SystemRng>, Hands) {
-    let mut disk = MemDisk::default();
-    let unlocked = new_team(&mut CountingRng(0)).unwrap();
-    let vault = unlocked.header.vault();
-    let layout = Layout::new(Path::new("v"), Path::new("a"), &vault);
-    create(&mut disk, &layout, &unlocked, NOW, &mut SystemRng).unwrap();
-    let library = Library::open(disk, (), layout, unlocked, Id([9; 16])).unwrap();
-    let hands = Hands(Rc::new(Cell::new(NOW)));
-    let mut desk = Desk::new(library, hands.clone(), SystemRng, TAIPEI);
-    desk.start_writing(false).unwrap();
-    (desk, hands)
-}
-
-fn write(desk: &mut Desk<MemDisk, Hands, SystemRng>, title: &str, text: &str) -> Id {
-    let id = desk.begin().unwrap();
-    let now = Instant::now();
-    desk.touched(now);
-    desk.save(title, text, now).unwrap();
-    id
-}
 
 #[test]
 fn a_note_is_saved_a_moment_after_typing_stops() {
@@ -141,9 +104,9 @@ fn a_deleted_note_comes_back() {
     desk.delete(id).unwrap();
     assert_eq!((desk.open_note(), desk.listed()), (None, 0));
     assert!(!desk.names().contains_key(&id));
-    assert_eq!(desk.undelete().unwrap(), Some(id));
+    assert_eq!(desk.undo().unwrap(), Some(id));
     assert_eq!(desk.library().note(id).unwrap().text, "內容");
-    assert_eq!(desk.undelete().unwrap(), None);
+    assert_eq!(desk.undo().unwrap(), None);
 }
 
 fn folder(name: &str) -> PathBuf {

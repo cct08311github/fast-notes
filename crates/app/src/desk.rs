@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
 use fastnotes_core::search::{byte_ranges, Hit, Query};
-use fastnotes_core::syntax::Document;
+use fastnotes_core::syntax::{Anchor, Document};
 use fastnotes_note::library::{new_id, Change, Library, SaveError};
 use fastnotes_note::{Note, Object};
 use fastnotes_vault::disk::Disk;
@@ -55,6 +55,13 @@ pub struct Row {
     pub when: String,
 }
 
+/// An object before and after it was deleted or a task in it was acted on.
+struct Step {
+    id: Id,
+    before: Option<Object>,
+    after: Option<Object>,
+}
+
 /// The notes as one window uses them.
 pub struct Desk<D: Disk, C, R> {
     library: Library<D>,
@@ -66,8 +73,8 @@ pub struct Desk<D: Disk, C, R> {
     hits: Vec<Hit>,
     total: usize,
     page: Option<Page>,
-    /// The last note deleted, to bring it back.
-    deleted: Option<(Id, Object)>,
+    /// The last step that can be taken back.
+    last: Option<Step>,
     names: Names,
     marked: Option<Instant>,
 }
@@ -84,7 +91,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             hits: Vec::new(),
             total: 0,
             page: None,
-            deleted: None,
+            last: None,
             names: Names::default(),
             marked: None,
         };
@@ -93,6 +100,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 desk.names.insert(id, name);
             }
         }
+        desk.names.insert(desk.library.work().owner(), "我".into());
         desk.list();
         desk
     }
@@ -174,8 +182,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     fn when(&self, ms: u64) -> String {
         let (day, minute) = local(ms, self.zone_ms);
         let (today, _) = local(self.clock.now_ms(), self.zone_ms);
-        let date = |day: i64| Date::new(1970, 1, 1)?.add_days(i32::try_from(day).ok()?);
-        match (date(day), date(today)) {
+        match (date_of(day), date_of(today)) {
             _ if day == today => format!("{:02}:{:02}", minute / 60, minute % 60),
             (Some(day), Some(today)) if day.year() == today.year() => {
                 format!("{}/{}", day.month(), day.day())
@@ -287,7 +294,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if let Some(object) = self.library.object(id).cloned() {
             self.library
                 .save(vec![Change::Delete(id)], &self.clock, &mut self.rng)?;
-            self.deleted = Some((id, object));
+            self.last = Some(Step {
+                id,
+                before: Some(object),
+                after: None,
+            });
             self.names.remove(&id);
             self.list();
         }
@@ -297,14 +308,62 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         Ok(())
     }
 
-    /// Brings back the note deleted last, as it was stored.
-    pub fn undelete(&mut self) -> Result<Option<Id>, SaveError> {
-        let Some((id, object)) = self.deleted.clone() else {
+    /// Stores an object in a way that [`Desk::undo`] can take back.
+    pub(crate) fn step(&mut self, id: Id, object: Object) -> Result<(), SaveError> {
+        let before = self.library.object(id).cloned();
+        self.store(id, object.clone())?;
+        self.last = Some(Step {
+            id,
+            before,
+            after: Some(object),
+        });
+        Ok(())
+    }
+
+    /// Takes back the last deletion or action on a task, unless the note was changed
+    /// since. The note it was, if anything was done.
+    pub fn undo(&mut self) -> Result<Option<Id>, SaveError> {
+        let Some(Step { id, before, after }) = self.last.take() else {
             return Ok(None);
         };
-        self.store(id, object)?;
-        self.deleted = None;
-        Ok(Some(id))
+        if self.library.object(id) != after.as_ref() {
+            return Ok(None);
+        }
+        let done = match before.clone() {
+            Some(object) => self.store(id, object),
+            None => self.delete(id),
+        };
+        // Deleting is a step of its own, but taking back is not to be taken back.
+        self.last = done.is_err().then_some(Step { id, before, after });
+        done.map(|()| Some(id))
+    }
+
+    /// The time in UTC milliseconds.
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    /// The local day of a time.
+    pub(crate) fn day_of(&self, ms: u64) -> Option<Date> {
+        date_of(local(ms, self.zone_ms).0)
+    }
+
+    /// A name for a line, which no other line has in all likelihood.
+    pub(crate) fn line_name(&mut self) -> Result<Anchor, Error> {
+        let mut bytes = [0; 10];
+        self.rng.fill(&mut bytes)?;
+        let digits = b"abcdefghijklmnopqrstuvwxyz234567";
+        let name: String = bytes
+            .iter()
+            .filter_map(|b| digits.get(usize::from(b % 32)))
+            .map(|&b| char::from(b))
+            .collect();
+        Anchor::parse(&name).ok_or(ErrorKind::Overflow.into())
+    }
+
+    /// An id for a new note.
+    pub(crate) fn note_id(&mut self) -> Result<Id, Error> {
+        new_id(&mut self.rng)
     }
 
     /// When [`Desk::mark`] is next due; only once something was written.
@@ -326,6 +385,10 @@ fn local(ms: u64, zone_ms: i64) -> (i64, i64) {
         .saturating_add(zone_ms);
     let day = 86_400_000;
     (ms.div_euclid(day), ms.rem_euclid(day) / 60_000)
+}
+
+fn date_of(day: i64) -> Option<Date> {
+    Date::new(1970, 1, 1)?.add_days(i32::try_from(day).ok()?)
 }
 
 /// Lines as a reader sees them, from the start of a text and without empty ones.

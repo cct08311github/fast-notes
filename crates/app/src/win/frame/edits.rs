@@ -108,6 +108,11 @@ impl Edit {
         self.send(EM_EMPTYUNDOBUFFER, 0, 0);
     }
 
+    /// Types one UTF-16 unit.
+    pub fn type_unit(&self, unit: u16) {
+        self.send(WM_CHAR, usize::from(unit), 0);
+    }
+
     /// Shows a secret as dots or as it is.
     pub fn hide_text(&self, hide: bool) {
         self.send(EM_SETPASSWORDCHAR, if hide { 0x25CF } else { 0 }, 0);

@@ -4,6 +4,7 @@
 //! [`Work::sync`] looks at the controls, so a notice that arrives while the state is
 //! busy is not missed. And slow work is done by a thread that posts a message.
 
+mod day;
 mod edits;
 mod gate;
 mod work;
@@ -39,7 +40,7 @@ use zeroize::Zeroizing;
 
 use self::edits::Edit;
 use self::gate::{Answer, Ask, Gate, Notice, Then};
-use self::work::{Panes, Work};
+use self::work::{Panes, Side, Work};
 use super::{current_theme, window};
 use crate::desk::explain_store;
 use crate::paragraph::Names;
@@ -169,7 +170,7 @@ impl App {
             title: style(Font::Title),
             title_edit: self.panes.title,
         };
-        for edit in self.secrets {
+        for edit in self.secrets.into_iter().chain(self.panes.task) {
             styles.body.apply(edit.0, "");
         }
         styles.body.apply(self.panes.search.0, "搜尋筆記");
@@ -422,6 +423,18 @@ impl App {
                         work.save_now(now);
                         true
                     }
+                    (true, VK_T) => {
+                        work.plan();
+                        true
+                    }
+                    (true, VK_1) => {
+                        work.turn_to(Side::Day);
+                        true
+                    }
+                    (true, VK_2) => {
+                        work.turn_to(Side::Notes);
+                        true
+                    }
                     (true, VK_L) => {
                         self.lock();
                         true
@@ -645,6 +658,12 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             let notches = f32::from((wparam.0 >> 16) as u16 as i16) / 120.0;
             update(|app| app.wheel(lparam, notches));
         }
+        WM_CHAR => {
+            update(|app| match &mut app.screen {
+                Screen::Work(work) => work.typed(wparam.0 as u16),
+                _ => false,
+            });
+        }
         WM_TIMER => drop(update(App::tick)),
         ARRIVED => drop(update(App::arrived)),
         // Something was typed, or the keyboard went elsewhere: refreshing sees to it.
@@ -746,6 +765,7 @@ pub fn create(root: &Path) -> Result<HWND> {
         main: hwnd,
         search: edit(false)?,
         title: edit(false)?,
+        task: [edit(false)?, edit(false)?],
         note: window::create_in(Some(hwnd), String::new(), Names::default(), None)?,
     };
     window::with_view(|view| (view.links, view.locked) = (true, true));
@@ -844,18 +864,20 @@ pub fn showing() -> &'static str {
     with(name).unwrap_or("nothing")
 }
 
-/// The controls of the window for tests: two for secrets, search, title and note.
+/// The controls of the window for tests: two for secrets, search, title, note, a new
+/// task and words for one.
 #[cfg(feature = "test-hooks")]
-pub fn controls() -> Option<[HWND; 5]> {
+pub fn controls() -> Option<[HWND; 7]> {
     with(|app| {
         let [first, again] = app.secrets;
         let Panes {
             search,
             title,
             note,
+            task: [add, say],
             ..
         } = app.panes;
-        [first.0, again.0, search.0, title.0, note]
+        [first.0, again.0, search.0, title.0, note, add.0, say.0]
     })
 }
 

@@ -255,6 +255,63 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
 }
 
 #[test]
+fn the_day_from_a_typed_line_to_a_finished_task() {
+    let root = folder("frame-day");
+    let frame = begun(&root);
+    let text = || with_view(|v| v.editor.text().to_string()).unwrap();
+    // The line that adds tasks, and what it does.
+    frame.key(VK_T, true);
+    frame.write(5, "看不懂的日期 2/30");
+    frame.picture("9-refused");
+    for line in ["寄報告給內控單位 今天", "整理提案", "準備會議資料 明天"] {
+        frame.write(5, line);
+        frame.key(VK_RETURN, false);
+        assert_eq!(frame.read(5), "", "{line}");
+    }
+    assert_eq!(stored(), Some(1));
+    frame.key(VK_DOWN, false);
+    frame.key(VK_HOME, false);
+    assert!(text().contains("寄報告給內控單位"));
+    frame.picture("10-day");
+
+    // Typing on a task begins the words for it.
+    // SAFETY: a window of this thread, and no pointers.
+    unsafe {
+        SendMessageW(
+            frame.0,
+            WM_CHAR,
+            Some(WPARAM(usize::from(b'4'))),
+            Some(LPARAM(0)),
+        )
+    };
+    frame.run();
+    assert_eq!(frame.read(6), "4");
+    frame.write(6, "寫到 40%");
+    frame.picture("11-report");
+    frame.key(VK_RETURN, false);
+    assert!(text().contains("pct:40"), "{}", text());
+
+    frame.key(VK_SPACE, false);
+    assert_eq!(text().matches("- [x]").count(), 1);
+    frame.picture("12-finished");
+    frame.key(VK_Z, true);
+    assert_eq!(text().matches("- [x]").count(), 0);
+
+    // After unlocking the day is what is shown first.
+    frame.key(VK_L, true);
+    for control in 5..7 {
+        assert_eq!(frame.read(control), "");
+    }
+    frame.write(0, PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    frame.picture("13-again");
+    frame.key(VK_2, true);
+    frame.picture("14-notes");
+}
+
+#[test]
 fn a_note_is_stored_by_itself() {
     let root = folder("frame-saves");
     let frame = begun(&root);

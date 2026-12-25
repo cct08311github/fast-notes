@@ -1,0 +1,49 @@
+//! A desk over a vault in memory, with a clock that is set by hand.
+#![allow(dead_code)]
+
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::Instant;
+
+use fastnotes_app::desk::Desk;
+use fastnotes_core::id::Id;
+use fastnotes_note::library::Library;
+use fastnotes_vault::disk::MemDisk;
+use fastnotes_vault::env::{Clock, CountingRng, SystemRng};
+use fastnotes_vault::header::new_team;
+use fastnotes_vault::open::{create, Layout};
+
+/// 2026-01-01 00:00 UTC.
+pub const NOW: u64 = 1_767_225_600_000;
+pub const HOUR: u64 = 3_600_000;
+pub const TAIPEI: i64 = 8 * HOUR as i64;
+
+#[derive(Clone)]
+pub struct Hands(pub Rc<Cell<u64>>);
+impl Clock for Hands {
+    fn now_ms(&self) -> u64 {
+        self.0.get()
+    }
+}
+
+pub fn desk() -> (Desk<MemDisk, Hands, SystemRng>, Hands) {
+    let mut disk = MemDisk::default();
+    let unlocked = new_team(&mut CountingRng(0)).unwrap();
+    let vault = unlocked.header.vault();
+    let layout = Layout::new(Path::new("v"), Path::new("a"), &vault);
+    create(&mut disk, &layout, &unlocked, NOW, &mut SystemRng).unwrap();
+    let library = Library::open(disk, (), layout, unlocked, Id([9; 16])).unwrap();
+    let hands = Hands(Rc::new(Cell::new(NOW)));
+    let mut desk = Desk::new(library, hands.clone(), SystemRng, TAIPEI);
+    desk.start_writing(false).unwrap();
+    (desk, hands)
+}
+
+pub fn write(desk: &mut Desk<MemDisk, Hands, SystemRng>, title: &str, text: &str) -> Id {
+    let id = desk.begin().unwrap();
+    let now = Instant::now();
+    desk.touched(now);
+    desk.save(title, text, now).unwrap();
+    id
+}

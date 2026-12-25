@@ -184,6 +184,17 @@ fn task(line: &str, today: Date, me: Id, members: &[Member]) -> Result<NewTask, 
     })
 }
 
+/// Reads a deadline typed alone, in the forms a task may end with.
+pub fn deadline(text: &str, today: Date) -> Result<Due, InputError> {
+    let written = text.trim();
+    match date::split(&format!("x {written}"), today)? {
+        (title, Some(due)) if title.trim() == "x" => Ok(due),
+        _ => Err(InputError::NoSuchDate {
+            written: written.to_string(),
+        }),
+    }
+}
+
 /// The percentage a progress text reports: the only one in it, a whole number
 /// up to 100. Anything less clear reports none.
 pub fn progress(text: &str) -> Option<Percent> {
@@ -202,6 +213,18 @@ pub fn progress(text: &str) -> Option<Percent> {
         found = Some(digits.parse().ok().and_then(Percent::new)?);
     }
     found
+}
+
+/// The line of a task in the personal vault, where everything is its owner's, so that
+/// nobody is named.
+pub fn write_own(title: &str, due: Option<Due>, anchor: Anchor) -> String {
+    let fields = Fields {
+        due,
+        anchor: Some(anchor),
+        ..Fields::default()
+    };
+    let marker = "- [ ] ";
+    format!("{marker}{} {fields}", escape(marker, title))
 }
 
 /// The line of a note that `parse` reads back as `entry`, named `anchor` and

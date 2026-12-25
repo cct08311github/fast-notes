@@ -595,6 +595,14 @@ pub fn replace(text: String, names: Names, locked: bool) -> bool {
     .unwrap_or(false)
 }
 
+/// Goes to a line of the text, as far as there is one.
+pub fn go_to(line: usize) {
+    with(|app| {
+        app.view.set_caret(line);
+        app.repaint();
+    });
+}
+
 /// Follows a new size of a pixel; for a part of another window.
 pub fn rescale(scale: f32) {
     with(|app| {
