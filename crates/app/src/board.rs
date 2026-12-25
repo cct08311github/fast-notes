@@ -152,7 +152,8 @@ pub fn overview_page(team: &TeamSnapshot, today: Date) -> Vec<Part> {
     page(parts)
 }
 
-fn light(light: Light) -> &'static str {
+/// The name of a light.
+pub fn light(light: Light) -> &'static str {
     match light {
         Light::Green => "綠燈",
         Light::Yellow => "黃燈",

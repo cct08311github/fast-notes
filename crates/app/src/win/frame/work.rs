@@ -1,6 +1,7 @@
 //! The notes: at the left the page of the day, the list with its search, or the pages of
 //! the team; at the right the open note.
 
+use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
@@ -118,7 +119,7 @@ enum Stop {
     Note,
 }
 
-const STOPS: [Stop; 28] = [
+const STOPS: [Stop; 30] = [
     Stop::Tab(0),
     Stop::Tab(1),
     Stop::Tab(2),
@@ -137,6 +138,8 @@ const STOPS: [Stop; 28] = [
     Stop::Draft(1),
     Stop::Draft(2),
     Stop::Draft(3),
+    Stop::Draft(4),
+    Stop::Draft(5),
     Stop::Table,
     Stop::Search,
     Stop::List,
@@ -243,7 +246,7 @@ pub struct Work {
     board: Board,
     boards: [Button; 4],
     /// Write a report as a note.
-    drafts: [Button; 4],
+    drafts: [Button; 6],
     drafts_at: Rect,
     table: Button,
     day: Day,
@@ -1126,13 +1129,31 @@ impl Work {
         }
     }
 
+    /// The drafts that the shown page offers, by their places in [`Draft::ALL`].
+    fn offered(&self) -> Range<usize> {
+        let team = self.side == Side::Team && !self.founds() && self.fixed.is_none();
+        match self.board {
+            Board::Week if team => 0..4,
+            Board::Plan if team && self.desk.in_team() => 4..6,
+            _ => 0..0,
+        }
+    }
+
+    /// Which draft was asked for.
+    fn drafted(&mut self, event: &Event) -> Option<usize> {
+        let offered = self.offered();
+        let first = offered.start;
+        let buttons = self.drafts.get_mut(offered)?;
+        pressed(buttons, event).map(|at| first + at)
+    }
+
     fn usable(&self, stop: Stop) -> bool {
         let (day, notes) = (self.side != Side::Notes, self.side == Side::Notes);
         let team = self.side == Side::Team && !self.founds();
         match stop {
             Stop::Tab(_) => true,
             Stop::Board(_) => team,
-            Stop::Draft(_) => team && self.board == Board::Week && self.fixed.is_none(),
+            Stop::Draft(at) => self.offered().contains(&at),
             Stop::Table => match self.side {
                 Side::Day => true,
                 Side::Team => team && self.board == Board::Overview && self.desk.in_team(),
@@ -1224,15 +1245,16 @@ impl Work {
                 let top = if self.side == Side::Day { page.y } else { top };
                 let mut end = page.bottom();
                 // What is at the end keeps its distance from the line below.
-                if self.usable(Stop::Draft(0)) || self.usable(Stop::Table) {
+                let offered = self.offered();
+                if !offered.is_empty() || self.usable(Stop::Table) {
                     end = foot - pad;
                 }
-                if self.usable(Stop::Draft(0)) {
+                if let Some(buttons) = self.drafts.get_mut(offered).filter(|b| !b.is_empty()) {
                     let at = end - CONTROL;
                     let words = m.measure(DRAFTS, Font::Body, None).0.ceil();
                     self.drafts_at = Rect::new(pad, at, words, CONTROL);
                     let x = words + 2.0 * pad;
-                    row(&mut self.drafts, x, at, wide - pad - x);
+                    row(buttons, x, at, wide - pad - x);
                     end = at - pad;
                 }
                 if self.usable(Stop::Table) {
@@ -1291,9 +1313,10 @@ impl Work {
         if self.usable(Stop::Table) {
             self.table.paint(p);
         }
-        if self.usable(Stop::Draft(0)) {
+        let offered = self.drafts.get(self.offered()).unwrap_or_default();
+        if !offered.is_empty() {
             p.text(Text::new(self.drafts_at, DRAFTS, Font::Body, t.text));
-            for button in &self.drafts {
+            for button in offered {
                 button.paint(p);
             }
         }
@@ -1401,11 +1424,9 @@ impl Work {
             self.ask_table(now);
             return false;
         }
-        if self.usable(Stop::Draft(0)) {
-            if let Some(at) = pressed(&mut self.drafts, event) {
-                self.draft(at, now);
-                return false;
-            }
+        if let Some(at) = self.drafted(event) {
+            self.draft(at, now);
+            return false;
         }
         match self.side {
             Side::Day | Side::Team => {
@@ -1632,7 +1653,7 @@ impl Work {
                 (true, false)
             }
             (_, Some(Stop::Draft(_))) => {
-                if let Some(at) = pressed(&mut self.drafts, &Event::Key(key)) {
+                if let Some(at) = self.drafted(&Event::Key(key)) {
                     self.draft(at, now);
                 }
                 (true, false)

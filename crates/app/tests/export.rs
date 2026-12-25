@@ -155,6 +155,34 @@ fn a_draft_is_a_private_note_that_is_not_written_twice() {
 }
 
 #[test]
+fn the_report_of_a_year_goes_by_its_goals() {
+    let mut desk = team_desk();
+    desk.add_person("王主任").unwrap();
+    for (title, kind) in [
+        ("降低*成本*", "目標 2024-2026 黃燈 廠商延後"),
+        ("沒有動靜", "目標 2025"),
+        ("明年的事", "目標 2026"),
+    ] {
+        write_in(&mut desk, Home::Team, title, "");
+        desk.set_kind(kind).unwrap();
+    }
+    write_in(
+        &mut desk,
+        Home::Team,
+        "雜項",
+        "- [x] 換鎖 done:2025-05-02\n",
+    );
+    let (id, _) = desk.draft(Draft::LastYear).unwrap();
+    let note = desk.vaults().note(id).unwrap();
+    assert_eq!(note.title, "年終報告 2025 年");
+    assert_eq!(
+        note.text,
+        "## 降低\\*成本\\*\n黃燈：廠商延後\n沒有記錄到工作\n\n## 沒有動靜\n沒有記錄到工作\n\n\
+         ## 其他工作\n\n### 全年完成\n- 換鎖，已完成\n"
+    );
+}
+
+#[test]
 fn the_days_of_a_draft() {
     let day = Date::parse("2027-03-01").unwrap();
     let days = |draft: Draft| {
@@ -165,4 +193,5 @@ fn the_days_of_a_draft() {
     assert_eq!(days(Draft::ThisWeek), of("2027-03-01", "2027-03-07"));
     assert_eq!(days(Draft::LastWeek), of("2027-02-22", "2027-02-28"));
     assert_eq!(days(Draft::LastMonth), of("2027-02-01", "2027-02-28"));
+    assert_eq!(days(Draft::LastYear), of("2026-01-01", "2026-12-31"));
 }
