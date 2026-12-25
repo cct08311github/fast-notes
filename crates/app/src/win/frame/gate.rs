@@ -302,10 +302,10 @@ impl Notice {
     }
 
     /// Asks whether to go on with an older vault.
-    pub fn older(work: Box<Work>) -> Notice {
+    pub fn older(which: &str, work: Box<Work>) -> Notice {
         let card = Card::new(
             CardKind::Warning,
-            "這份筆記庫比上次開啟時舊，或內容不同",
+            &format!("{which}比上次開啟時舊，或內容不同"),
             "可能是還原了備份，也可能是檔案被換掉。最近的修改也許不在裡面。",
             "如果剛還原過備份，可以繼續使用。不確定時請先只看，不會更動任何檔案。",
             vec![

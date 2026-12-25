@@ -28,7 +28,7 @@ pub struct Vaults<D: Disk> {
     /// That of the team space, if there is one.
     pub team: Option<Library<D, Team>>,
     /// What the user should hear about the team space.
-    pub trouble: Option<&'static str>,
+    pub trouble: Option<String>,
 }
 
 impl<D: Disk> Vaults<D> {
@@ -39,6 +39,17 @@ impl<D: Disk> Vaults<D> {
             team: None,
             trouble: None,
         }
+    }
+
+    /// Whether there is a team space that could not be opened.
+    pub fn shut(&self) -> bool {
+        self.team.is_none() && self.mine.spaces().next().is_some()
+    }
+
+    /// How many records could not be read. They are kept as they are.
+    pub fn unreadable(&self) -> usize {
+        let team = self.team.as_ref().map_or(0, |team| team.unreadable().len());
+        self.mine.unreadable().len() + team
     }
 
     /// Where an object is.

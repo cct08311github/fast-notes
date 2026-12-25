@@ -1,41 +1,51 @@
 //! The notes: at the left the page of the day, the list with its search, or the pages of
 //! the team; at the right the open note.
 
+use std::path::Path;
 use std::time::Instant;
 
 use fast_ui::d2d::{wheel_step, Renderer};
 use fast_ui::icons::Icon;
 use fast_ui::input::{Event, Key};
-use fast_ui::paint::{Font, Painter, Rect, Text};
+use fast_ui::paint::{Font, Measure, Painter, Rect, Text};
 use fast_ui::theme::{CONTROL, GAP};
 use fast_ui::widgets::{
     next_focus, Button, ButtonKind, Field, FieldAction, Focus, Items, List, ListAction, Row, Toast,
 };
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
+use fastnotes_note::library::new_id;
 use fastnotes_note::library::SaveError;
 use fastnotes_vault::env::{SystemClock, SystemRng};
 use fastnotes_vault::header::Header;
 use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::ErrorKind;
 use fastnotes_work::Source;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow, SWP_NOACTIVATE};
-use windows::Win32::UI::WindowsAndMessaging::{SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE};
 
 use super::day::{Day, Wish};
 use super::edits::Edit;
 use super::kind::{Ask, Kind};
+use super::save::{simplified, Choice};
 use crate::board::Part;
 use crate::day::{explain_day, DayError, Deed};
-use crate::desk::{explain, explain_store, Desk};
+use crate::desk::{explain, explain_store, title_of, Desk};
+use crate::draft::Draft;
+use crate::export::{export, file_name, store, Manner};
 use crate::kind::explain_kind;
 use crate::paragraph::Names;
 use crate::place::{self, Place};
 use crate::team::{person_line, Board};
 use crate::vaults::Home;
 use crate::win::window;
+
+/// Before the buttons that write reports.
+const DRAFTS: &str = "產生草稿";
 
 type Notes = Desk<RealDisk, SystemClock, SystemRng>;
 
@@ -83,6 +93,8 @@ enum Stop {
     Tab(usize),
     /// By its place in [`Board::ALL`].
     Board(usize),
+    /// By its place in [`Draft::ALL`].
+    Draft(usize),
     New,
     Add,
     Tasks,
@@ -96,11 +108,12 @@ enum Stop {
     Title,
     Kind,
     KindLine,
+    Export,
     Delete,
     Note,
 }
 
-const STOPS: [Stop; 22] = [
+const STOPS: [Stop; 27] = [
     Stop::Tab(0),
     Stop::Tab(1),
     Stop::Tab(2),
@@ -115,12 +128,17 @@ const STOPS: [Stop; 22] = [
     Stop::Finish,
     Stop::Wait,
     Stop::Postpone,
+    Stop::Draft(0),
+    Stop::Draft(1),
+    Stop::Draft(2),
+    Stop::Draft(3),
     Stop::Search,
     Stop::List,
     Stop::Lock,
     Stop::Title,
     Stop::Kind,
     Stop::KindLine,
+    Stop::Export,
     Stop::Delete,
     Stop::Note,
 ];
@@ -218,11 +236,15 @@ pub struct Work {
     /// Which page of the team is shown.
     board: Board,
     boards: [Button; 4],
+    /// Write a report as a note.
+    drafts: [Button; 4],
+    drafts_at: Rect,
     day: Day,
     search: Field,
     list: List,
     new: Button,
     lock: Button,
+    export: Button,
     delete: Button,
     kind: Kind,
     /// The last of the title, the words and the text that was taken note of.
@@ -258,11 +280,14 @@ impl Work {
             tabs: SIDES.map(|(_, name)| Button::new(name, ButtonKind::Normal)),
             board: Board::Overview,
             boards: Board::ALL.map(|(_, name)| Button::new(name, ButtonKind::Normal)),
+            drafts: Draft::ALL.map(|(_, name)| Button::new(name, ButtonKind::Normal)),
+            drafts_at: Rect::default(),
             day: Day::new(panes.task[0], panes.task[1]),
             search,
             list,
             new: Button::icon_only(Icon::Plus, "新增筆記"),
             lock: Button::new("鎖定", ButtonKind::Normal),
+            export: Button::new("匯出", ButtonKind::Normal),
             delete: Button::icon_only(Icon::Trash, "刪除筆記"),
             kind: Kind::new(panes.kind),
             title: String::new(),
@@ -277,21 +302,21 @@ impl Work {
         }
     }
 
-    /// Whether the user has to accept the vault first.
-    pub fn needs_confirmation(&self) -> bool {
-        self.desk.library().needs_confirmation()
+    /// Which vaults the user has to accept first.
+    pub fn doubted(&self) -> Option<&'static str> {
+        self.desk.doubted()
     }
 
     /// Shows the notes. `write` says whether they may be changed, and `confirmed`
     /// that the user accepted an older vault.
     pub fn start(&mut self, write: bool, confirmed: bool, now: Instant) {
-        self.warning = self.desk.warning();
         if write {
             match self.desk.start_writing(confirmed) {
                 Ok(()) => self.fixed = None,
                 Err(error) => self.fixed = Some(explain_store(error.kind)),
             }
         }
+        self.warning = self.desk.warning();
         let fixed = self.fixed.is_some();
         self.panes.search.set("");
         self.panes.title.lock(fixed);
@@ -311,7 +336,7 @@ impl Work {
         if let Some(first) = first.or(self.desk.at(0)) {
             self.open(first, now);
         }
-        let lost = self.desk.library().unreadable().len();
+        let lost = self.desk.vaults().unreadable();
         if lost > 0 {
             let words = format!("有 {lost} 筆內容無法讀取，檔案保留著沒有更動");
             self.toast.show(&words, None, now);
@@ -380,7 +405,8 @@ impl Work {
 
     /// Whether the team space still has to be made, or its manager to be named.
     fn founds(&self) -> bool {
-        self.side == Side::Team && self.desk.vaults().members().is_empty()
+        let vaults = self.desk.vaults();
+        self.side == Side::Team && !vaults.shut() && !self.desk.in_team()
     }
 
     /// Shows the page of the day or of the team.
@@ -400,6 +426,11 @@ impl Work {
             let words = "最近沒有要做的工作";
             self.day.explain("新增工作，例如：寄報告 週五", words);
             return self.day.show(vec![part], foot);
+        }
+        if self.desk.vaults().shut() {
+            let words = "團隊空間沒有開啟";
+            self.day.explain(words, words);
+            return self.day.show(Vec::new(), String::new());
         }
         if self.founds() {
             let words = "您的個人筆記不會放進團隊空間";
@@ -808,10 +839,77 @@ impl Work {
         }
     }
 
+    /// Writes a report of the team as a note of one's own and opens it.
+    fn draft(&mut self, index: usize, now: Instant) {
+        let Some(&(draft, _)) = Draft::ALL.get(index).filter(|_| self.leave(now)) else {
+            return;
+        };
+        match self.desk.draft(draft) {
+            Ok((id, new)) => {
+                self.open(id, now);
+                self.listed();
+                let words = match new {
+                    true => "草稿放在您的個人筆記，改好後可以匯出",
+                    false => "這份草稿已經有了；要重新產生，請先刪除它",
+                };
+                self.toast.show(words, None, now);
+                self.focus(Stop::Note);
+            }
+            Err(error) => self.toast.show(explain(&error), None, now),
+        }
+    }
+
+    /// Stores the open note and has the window ask where to put it as a file.
+    pub fn ask_export(&mut self, now: Instant) {
+        if self.to_export().is_some() && self.leave(now) {
+            let (main, none) = (Some(self.panes.main), (WPARAM(0), LPARAM(0)));
+            // SAFETY: a window of this thread, and no pointers.
+            let _ = unsafe { PostMessageW(main, super::EXPORT, none.0, none.1) };
+        }
+    }
+
+    /// The open note, if it is stored, with a name for its file.
+    pub fn to_export(&self) -> Option<(Id, String)> {
+        let id = self.desk.open_note()?;
+        let note = self.desk.vaults().note(id)?;
+        Some((id, file_name(&title_of(note))))
+    }
+
+    /// Writes a note to a file.
+    pub fn export(&mut self, id: Id, path: &Path, choice: Choice, now: Instant) {
+        if choice.simplified && simplified("國") != "国" {
+            let words = "這台電腦無法轉成簡體字，沒有匯出";
+            return self.toast.show(words, None, now);
+        }
+        let manner = Manner {
+            format: choice.format,
+            words: match choice.simplified {
+                true => &simplified,
+                false => &str::to_string,
+            },
+            simplified: choice.simplified,
+        };
+        let note = self.desk.vaults().note(id);
+        let content = note.and_then(|note| export(note, self.desk.names(), manner));
+        let name = new_id(&mut SystemRng);
+        let stored = content
+            .zip(name.ok())
+            .map(|(c, name)| store(path, &c, name));
+        let words = match stored {
+            Some(Ok(())) => "已匯出，檔案沒有加密",
+            _ => "沒有匯出。請換一個資料夾，或先關閉同名的檔案",
+        };
+        self.toast.show(words, None, now);
+    }
+
     fn remove(&mut self, now: Instant) {
         let Some(id) = self.desk.open_note().filter(|_| self.fixed.is_none()) else {
             return;
         };
+        if self.desk.keeps(id) {
+            let words = "同事的筆記不能刪除，工作與紀錄都靠它認人";
+            return self.toast.show(words, None, now);
+        }
         // Stored first, so that bringing it back brings back all of it. A note that
         // cannot be stored can still be deleted.
         let _ = self.leave(now);
@@ -893,7 +991,9 @@ impl Work {
         let on = |f: Focus| f != Focus::None;
         let tab = self.tabs.iter().position(|tab| on(tab.focus));
         let board = self.boards.iter().position(|tab| on(tab.focus));
-        if let Some(stop) = tab.map(Stop::Tab).or(board.map(Stop::Board)) {
+        let draft = self.drafts.iter().position(|tab| on(tab.focus));
+        let tabs = tab.map(Stop::Tab).or(board.map(Stop::Board));
+        if let Some(stop) = tabs.or(draft.map(Stop::Draft)) {
             return Some(stop);
         }
         let parts = [
@@ -905,6 +1005,7 @@ impl Work {
             (on(self.list.focus), Stop::List),
             (on(self.lock.focus), Stop::Lock),
             (on(self.kind.button.focus), Stop::Kind),
+            (on(self.export.focus), Stop::Export),
             (on(self.delete.focus), Stop::Delete),
         ];
         parts.iter().find(|part| part.0).map(|part| part.1)
@@ -922,6 +1023,9 @@ impl Work {
         for (at, tab) in self.boards.iter_mut().enumerate() {
             tab.focus = of(Stop::Board(at));
         }
+        for (at, tab) in self.drafts.iter_mut().enumerate() {
+            tab.focus = of(Stop::Draft(at));
+        }
         self.day.list.focus = of(Stop::Tasks);
         self.day.finish.focus = of(Stop::Finish);
         self.day.wait.focus = of(Stop::Wait);
@@ -929,6 +1033,7 @@ impl Work {
         self.new.focus = of(Stop::New);
         self.list.focus = of(Stop::List);
         self.lock.focus = of(Stop::Lock);
+        self.export.focus = of(Stop::Export);
         self.delete.focus = of(Stop::Delete);
         self.kind.button.focus = of(Stop::Kind);
         match stop {
@@ -954,6 +1059,8 @@ impl Work {
         match stop {
             Stop::Tab(_) => true,
             Stop::Board(_) => team,
+            Stop::Draft(_) => team && self.board == Board::Week && self.fixed.is_none(),
+            Stop::Export => self.desk.open_note().is_some(),
             Stop::Add => day && self.day.adds(),
             Stop::Tasks => day,
             Stop::Say | Stop::Finish | Stop::Wait | Stop::Postpone => {
@@ -996,6 +1103,9 @@ impl Work {
         self.strip = Rect::new(wide, 0.0, (bounds.w - wide).max(0.0), STRIP);
         let side = self.strip.right() - CONTROL - pad;
         self.delete.rect = Rect::new(side, (STRIP - CONTROL) / 2.0, CONTROL, CONTROL);
+        let w = self.export.width(m);
+        let side = side - pad - w;
+        self.export.rect = Rect::new(side, self.delete.rect.y, w, CONTROL);
         let line = Font::Title.line();
         let left = wide + 6.0 * GAP;
         let most = (self.strip.w * 0.45).max(1.0);
@@ -1023,7 +1133,16 @@ impl Work {
             Side::Team if self.founds() => self.day.layout(page, scale, m),
             // Under the row with its pages.
             Side::Team => {
-                let high = (foot - pad - top).max(0.0);
+                let mut end = foot - pad;
+                if self.usable(Stop::Draft(0)) {
+                    let at = end - CONTROL;
+                    let words = m.measure(DRAFTS, Font::Body, None).0.ceil();
+                    self.drafts_at = Rect::new(pad, at, words, CONTROL);
+                    let x = words + 2.0 * pad;
+                    row(&mut self.drafts, x, at, wide - pad - x);
+                    end = at - pad;
+                }
+                let high = (end - top).max(0.0);
                 self.day.layout(Rect::new(0.0, top, wide, high), scale, m);
             }
             Side::Notes => self.day.hide(),
@@ -1071,6 +1190,12 @@ impl Work {
             }
             self.new.paint(p);
         }
+        if self.usable(Stop::Draft(0)) {
+            p.text(Text::new(self.drafts_at, DRAFTS, Font::Body, t.text));
+            for button in &self.drafts {
+                button.paint(p);
+            }
+        }
         if self.side == Side::Notes {
             self.search.paint(p);
             self.new.paint(p);
@@ -1098,6 +1223,7 @@ impl Work {
         if self.desk.open_note().is_some() {
             p.fill(self.strip, 0.0, t.control);
             p.hairline(self.strip.x, self.strip.bottom(), self.strip.w);
+            self.export.paint(p);
             self.delete.paint(p);
             self.kind.paint(p);
             if let Some((words, bad)) = self.said() {
@@ -1170,6 +1296,12 @@ impl Work {
                 return false;
             }
         }
+        if self.usable(Stop::Draft(0)) {
+            if let Some(at) = pressed(&mut self.drafts, event) {
+                self.draft(at, now);
+                return false;
+            }
+        }
         match self.side {
             Side::Day | Side::Team => {
                 let wish = self.day.event(event);
@@ -1193,6 +1325,9 @@ impl Work {
                 Some(Ask::Turn) => self.turn_kind(),
                 Some(Ask::Type) => self.focus(Stop::KindLine),
                 None => {}
+            }
+            if self.export.event(event) {
+                self.ask_export(now);
             }
             if self.delete.event(event) {
                 self.remove(now);
@@ -1388,6 +1523,18 @@ impl Work {
             (_, Some(Stop::New)) => {
                 if self.new.event(&Event::Key(key)) {
                     self.begin(now);
+                }
+                (true, false)
+            }
+            (_, Some(Stop::Draft(_))) => {
+                if let Some(at) = pressed(&mut self.drafts, &Event::Key(key)) {
+                    self.draft(at, now);
+                }
+                (true, false)
+            }
+            (_, Some(Stop::Export)) => {
+                if self.export.event(&Event::Key(key)) {
+                    self.ask_export(now);
                 }
                 (true, false)
             }

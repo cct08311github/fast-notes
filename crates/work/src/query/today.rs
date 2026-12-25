@@ -157,7 +157,7 @@ impl Today {
     }
 }
 
-/// The page of the day for `me`. `read` holds the notices already seen, by note
+/// The page of the day for `me`, as the team calls the user. `read` holds the notices already seen, by note
 /// and line name.
 pub fn today(
     team: Option<&TeamSnapshot>,
@@ -185,6 +185,7 @@ pub fn today(
     }
     for note in personal.notes() {
         // What is in the vault is mine unless it names someone else.
+        let me = personal.owner();
         let mine = |t: &&Task| !t.done && t.assignee.is_none_or(|who| who == me);
         for task in note.tasks.iter().filter(mine) {
             let view = || personal.view(note, task, today);

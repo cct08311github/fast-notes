@@ -53,6 +53,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         self.vaults().team.is_some()
     }
 
+    /// Whether the user is in the team by name; until then the space is not ready.
+    pub fn in_team(&self) -> bool {
+        self.has_team() && self.vaults().note(self.vaults().me(Home::Team)).is_some()
+    }
+
     /// A page of the team space; empty if there is none.
     pub fn board(&self, board: Board) -> Vec<Part> {
         let team = self.vaults().team.as_ref().map(Library::<D, Team>::work);
@@ -97,10 +102,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if name.is_empty() || members.iter().any(|member| member.name == name) {
             return Err(Error::new(ErrorKind::Exists).into());
         }
-        let me = self.vaults().me(Home::Team);
-        let id = match members.iter().any(|member| member.id == me) {
+        let id = match self.in_team() {
             true => self.note_id()?,
-            false => me,
+            false => self.vaults().me(Home::Team),
         };
         let mut note = Note::new(self.now_ms());
         note.title = name.into();

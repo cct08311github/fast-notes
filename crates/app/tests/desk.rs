@@ -217,6 +217,11 @@ fn a_team_space_is_made_and_opens_with_the_personal_notes() {
     std::fs::rename(&space, root.join("spaces/other")).unwrap();
     let opened = place.unlock(&secret).unwrap();
     assert!(opened.team.is_none());
-    assert!(opened.trouble.unwrap().contains("無法開啟"));
+    assert!(opened.trouble.as_ref().unwrap().contains("無法開啟"));
+    // Nor is another made for a user who has one.
+    assert!(opened.shut());
+    let mut desk = Desk::new(opened, fastnotes_vault::env::SystemClock, SystemRng, 0);
+    desk.start_writing(true).unwrap();
+    assert!(desk.found(&place).is_err() && desk.vaults().shut());
     assert!(!space.join("vault.hdr").exists());
 }

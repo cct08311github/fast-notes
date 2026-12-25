@@ -19,7 +19,7 @@ use fastnotes_vault::recovery::RecoveryKey;
 use fastnotes_vault::{Error, ErrorKind};
 use zeroize::Zeroizing;
 
-use crate::desk::Desk;
+use crate::desk::{explain_store, Desk};
 use crate::vaults::Vaults;
 
 /// The folders of the program.
@@ -109,17 +109,23 @@ impl Place {
         let mut vaults = Vaults::alone(mine);
         let known: Vec<Space> = vaults.mine.spaces().cloned().collect();
         // One that does not open keeps nobody from the personal notes.
+        let mut said = Vec::new();
         for space in &known {
             match self.open_space(space) {
                 Ok(team) if vaults.team.is_none() => vaults.team = Some(team),
-                Ok(_) => {}
-                Err(_) => vaults.trouble = Some("團隊空間無法開啟，檔案沒有更動，請從備份還原"),
+                Ok(_) => said.push("還有另一個團隊空間，沒有顯示，檔案都保留著".into()),
+                Err(error) => {
+                    let why = explain_store(error.kind);
+                    let why = why.trim_end_matches('。');
+                    said.push(format!("團隊空間無法開啟：{why}"));
+                }
             }
         }
         if self.unknown_space(&known) {
             let words = "有一個團隊空間的資料夾找不到金鑰，裡面可能有還沒送出的修改，請不要刪除";
-            vaults.trouble = vaults.trouble.or(Some(words));
+            said.push(words.into());
         }
+        vaults.trouble = (!said.is_empty()).then(|| said.join("；"));
         Ok(vaults)
     }
 
@@ -160,6 +166,10 @@ impl Place {
         // A space whose key could not be kept is of no use.
         if !mine.writes() {
             return Err(Error::new(ErrorKind::ReadOnly).into());
+        }
+        // One that does not open today still is the space of this user.
+        if mine.spaces().next().is_some() {
+            return Err(Error::new(ErrorKind::Exists).into());
         }
         let unlocked = new_team(&mut SystemRng)?;
         let space = Space {

@@ -8,6 +8,7 @@ mod day;
 mod edits;
 mod gate;
 mod kind;
+mod save;
 mod work;
 
 use std::cell::RefCell;
@@ -19,6 +20,7 @@ use fast_ui::d2d::{notification_time, EditStyle, Renderer};
 use fast_ui::input::{Event, Key};
 use fast_ui::paint::{Font, Painter, Rect, Text};
 use fast_ui::theme::Theme;
+use fastnotes_core::id::Id;
 use fastnotes_vault::{Error, ErrorKind};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::*;
@@ -41,6 +43,7 @@ use zeroize::Zeroizing;
 
 use self::edits::Edit;
 use self::gate::{Answer, Ask, Gate, Notice, Then};
+use self::save::Choice;
 use self::work::{Panes, Side, Work};
 use super::{current_theme, window};
 use crate::desk::explain_store;
@@ -52,6 +55,9 @@ const TIMER: usize = 1;
 const DAYLIGHT: u32 = 2;
 /// Posted by the thread that made or unlocked the vault.
 const ARRIVED: u32 = WM_APP + 2;
+/// Posted to ask where to put the open note as a file, which cannot be done while the
+/// state is busy.
+const EXPORT: u32 = WM_APP + 3;
 /// Locks after so long without keyboard and mouse.
 const IDLE: Duration = Duration::from_secs(10 * 60);
 /// Looks at least so often whether that time has come.
@@ -323,8 +329,8 @@ impl App {
             }
             Ok(Done::Unlocked(library)) => {
                 let work = new(library);
-                if work.needs_confirmation() {
-                    self.screen = Screen::Notice(Notice::older(work));
+                if let Some(which) = work.doubted() {
+                    self.screen = Screen::Notice(Notice::older(which, work));
                 } else {
                     self.work(work, true, false);
                 }
@@ -473,6 +479,10 @@ impl App {
                     }
                     (true, VK_K) => {
                         work.turn_kind();
+                        true
+                    }
+                    (true, VK_E) => {
+                        work.ask_export(now);
                         true
                     }
                     (true, VK_1) => {
@@ -674,6 +684,34 @@ fn close(hwnd: HWND) {
     }
 }
 
+/// Asks where the open note is to go as a file, and writes it. If the notes were locked
+/// meanwhile, nothing is written.
+fn export(hwnd: HWND) {
+    // Asked a second time while the dialog is up.
+    // SAFETY: a window of this thread.
+    if !unsafe { IsWindowEnabled(hwnd) }.as_bool() {
+        return;
+    }
+    let open = with(|app| match &app.screen {
+        Screen::Work(work) => work.to_export(),
+        _ => None,
+    });
+    let Some((id, name)) = open.flatten() else {
+        return;
+    };
+    if let Some((path, choice)) = save::ask(hwnd, &name) {
+        export_to(id, &path, choice);
+    }
+}
+
+fn export_to(id: Id, path: &Path, choice: Choice) {
+    update(|app| {
+        if let Screen::Work(work) = &mut app.screen {
+            work.export(id, path, choice, Instant::now());
+        }
+    });
+}
+
 extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let mouse = |make: fn(f32, f32) -> Event| {
         let close = update(|app| {
@@ -736,6 +774,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         WM_TIMER => drop(update(App::tick)),
         ARRIVED => drop(update(App::arrived)),
+        EXPORT => export(hwnd),
         // Something was typed, or the keyboard went elsewhere: refreshing sees to it.
         window::NEWS | WM_COMMAND => drop(update(|_| ())),
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
@@ -954,6 +993,18 @@ pub fn controls() -> Option<[HWND; 8]> {
             first.0, again.0, search.0, title.0, note, add.0, say.0, kind.0,
         ]
     })
+}
+
+/// Writes the open note to a file, for tests, without the dialog.
+#[cfg(feature = "test-hooks")]
+pub fn export_open(path: &Path, format: crate::export::Format, simplified: bool) {
+    let open = with(|app| match &app.screen {
+        Screen::Work(work) => work.to_export(),
+        _ => None,
+    });
+    if let Some((id, _)) = open.flatten() {
+        export_to(id, path, Choice { format, simplified });
+    }
 }
 
 /// How many notes are stored, for tests.

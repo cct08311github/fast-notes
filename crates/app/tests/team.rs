@@ -127,3 +127,27 @@ fn a_line_that_adds_a_person() {
     assert_eq!(person_line("人員"), None);
     assert_eq!(person_line("人員名單整理"), None);
 }
+
+#[test]
+fn a_person_stays_who_it_is() {
+    let mut desk = team_desk();
+    assert!(!desk.in_team());
+    desk.add_person("王主任").unwrap();
+    assert!(desk.in_team());
+    // Without this note the next person would become the manager.
+    assert!(desk.keeps(BOSS) && desk.delete(BOSS).is_err());
+    desk.add_person("張三").unwrap();
+    let members = desk.vaults().members();
+    let new = members.iter().find(|m| m.name == "張三").unwrap();
+    assert!(new.id != BOSS && !new.manager);
+}
+
+#[test]
+fn a_private_task_with_my_own_name_stays_mine_in_a_team() {
+    let mut desk = team_desk();
+    desk.add_person("王主任").unwrap();
+    let me = desk.vaults().me(Home::Mine);
+    write(&mut desk, "甲", &format!("- [ ] 看合約 @[n:{me}]\n"));
+    let page = desk.page();
+    assert_eq!((page.items.len(), page.later), (1, 0));
+}

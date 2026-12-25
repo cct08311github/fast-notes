@@ -136,8 +136,21 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             let team = trouble(team.findings(), team.copies());
             said.extend(team.map(|words| format!("團隊空間：{words}")));
         }
-        said.extend(self.vaults.trouble.map(String::from));
+        said.extend(self.vaults.trouble.clone());
         (!said.is_empty()).then(|| said.join("；") + "。")
+    }
+
+    /// Which vaults look older than when they were last open, or like others, so that the
+    /// user has to accept them before anything is written.
+    pub fn doubted(&self) -> Option<&'static str> {
+        let team = self.vaults.team.as_ref();
+        let team = team.is_some_and(Library::needs_confirmation);
+        match (self.vaults.mine.needs_confirmation(), team) {
+            (true, true) => Some("個人筆記與團隊空間都"),
+            (true, false) => Some("個人筆記庫"),
+            (false, true) => Some("團隊空間"),
+            (false, false) => None,
+        }
     }
 
     /// Prepares for saving; see [`Library::start_writing`]. A team space that cannot be
@@ -148,7 +161,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if let Some(team) = &mut self.vaults.team {
             let started = team.start_writing(confirmed, &self.clock);
             if started.is_err() {
-                self.vaults.trouble = Some("團隊空間目前只能閱讀");
+                self.vaults.trouble = Some("團隊空間目前只能閱讀".into());
             }
         }
         Ok(())
@@ -356,6 +369,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// Deletes a note, whether stored or only begun.
     pub fn delete(&mut self, id: Id) -> Result<(), SaveError> {
+        if self.keeps(id) {
+            return Err(Error::new(ErrorKind::ReadOnly).into());
+        }
         let found = self.vaults.home(id).zip(self.vaults.object(id).cloned());
         if let Some((home, object)) = found {
             let change = Change::Delete(id);
@@ -373,6 +389,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             self.page = None;
         }
         Ok(())
+    }
+
+    /// Whether a note cannot be deleted: tasks and logs say with the id of a person whose
+    /// they are.
+    pub fn keeps(&self, id: Id) -> bool {
+        let note = self.vaults.note(id);
+        note.is_some_and(|note| matches!(note.kind, NoteKind::Person { .. }))
     }
 
     /// Takes in the team space that was made or opened just now.

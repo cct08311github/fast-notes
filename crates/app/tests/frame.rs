@@ -6,7 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use fastnotes_app::win::frame::{controls, create, dispatch, end, showing, stored};
+use fastnotes_app::export::Format;
+use fastnotes_app::win::frame::{controls, create, dispatch, end, export_open, showing, stored};
 use fastnotes_app::win::window::with_view;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
@@ -137,6 +138,29 @@ impl Drop for Frame {
 }
 
 /// The window as it is on the screen, as a BMP file.
+/// Waits on another thread for a dialog, which holds up this one, and dismisses it.
+fn close_dialog(title: &'static str) -> std::thread::JoinHandle<bool> {
+    std::thread::spawn(move || {
+        let units: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        for _ in 0..300 {
+            std::thread::sleep(Duration::from_millis(100));
+            // SAFETY: the text ends with a zero and outlives the call.
+            if let Ok(dialog) = unsafe { FindWindowW(None, PCWSTR(units.as_ptr())) } {
+                let cancel = WPARAM(IDCANCEL.0 as usize);
+                // SAFETY: no pointers.
+                let _ = unsafe { PostMessageW(Some(dialog), WM_COMMAND, cancel, LPARAM(0)) };
+                // It may not have been ready; once it is gone it is not found again.
+                std::thread::sleep(Duration::from_millis(500));
+                // SAFETY: as above.
+                if unsafe { FindWindowW(None, PCWSTR(units.as_ptr())) }.is_err() {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
 fn bitmap(hwnd: HWND) -> Vec<u8> {
     let mut r = RECT::default();
     // SAFETY: every handle is released, and every pointer is to a value that outlives
@@ -383,6 +407,31 @@ fn the_team_from_its_first_name_to_its_report() {
         frame.key(VK_3, true);
         frame.picture(name);
     }
+
+    // A draft of the week is a private note, and goes to a file.
+    let near = |back: usize| (0..back).for_each(|_| frame.key(VK_TAB, false));
+    frame.key(VK_HOME, false);
+    near(1);
+    frame.key(VK_RETURN, false);
+    assert!(frame.read(3).starts_with("週報 "), "{}", frame.read(3));
+    assert!(text().contains("系統更換：訂測試日期"), "{}", text());
+    assert_eq!(stored(), Some(1));
+    frame.picture("25a-draft");
+    let file = root.join("out.txt");
+    export_open(&file, Format::Plain, false);
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("- 系統更換："), "{written}");
+    // Wine cannot do this, and then nothing is written.
+    let file = root.join("simple.txt");
+    export_open(&file, Format::Plain, true);
+    match std::fs::read_to_string(&file) {
+        Ok(written) => assert!(written.contains("- 系统更换："), "{written}"),
+        Err(_) => assert!(std::env::var_os("WINEPREFIX").is_some()),
+    }
+
+    let asked = close_dialog("匯出筆記（匯出的檔案不加密）");
+    frame.key(VK_E, true);
+    assert!(asked.join().unwrap());
 
     frame.key(VK_1, true);
     assert_eq!(frame.read(5), "私人的事");
