@@ -46,6 +46,15 @@ impl Element {
         })
     }
 
+    /// The text right in it.
+    pub fn own_text(&self) -> String {
+        let texts = self.children.iter().filter_map(|node| match node {
+            Node::Text(text) => Some(&**text),
+            Node::Element(_) => None,
+        });
+        texts.collect()
+    }
+
     /// Calls this for it and every element below, in the order of the text.
     pub fn each(&self, visit: &mut impl FnMut(&Element)) {
         visit(self);

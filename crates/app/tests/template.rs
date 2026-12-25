@@ -174,63 +174,15 @@ fn a_template_that_does_something_is_refused() {
                   .main+xml\"/></Types>";
     refused("", &[("[Content_Types].xml", macros)]);
 
-    let field = |parts: &[&str]| -> String {
-        let parts = parts.iter().map(|part| match *part {
-            "begin" | "separate" | "end" => format!("<w:fldChar w:fldCharType=\"{part}\"/>"),
-            said => format!("<w:instrText>{said}</w:instrText>"),
-        });
-        format!("<w:p>{}</w:p>", parts.collect::<String>())
-    };
     refused("<w:altChunk/>", &[]);
     refused("<x:object xmlns:x=\"y\"/>", &[]);
-    refused("<w:fldSimple w:instr=\" DDEAUTO c:\\a \"/>", &[]);
-    refused(&field(&["begin", " DDE", "AUTO a b ", "end"]), &[]);
-    refused(
-        &field(&["begin", " INCLUDEPICTURE \"http://a\" ", "separate", "end"]),
-        &[],
-    );
-    // A field that another one puts together.
-    refused(
-        &field(&["begin", "begin", " QUOTE 68 ", "end", " x", "end"]),
-        &[],
-    );
-    refused(
-        &field(&["begin", "TIME", "begin", " PAGE ", "end", "end"]),
-        &[],
-    );
-    refused(&field(&["begin", " PAGE "]), &[]);
-    refused(&field(&[" PAGE ", "end"]), &[]);
-    refused(
-        &field(&["begin", " HYPERLINK \"\\\\\\\\server\\a\" ", "end"]),
-        &[],
-    );
-
-    // What Word leaves out must not hide the rest from the check.
-    let picture = "<w:instrText>INCLUDEPICTURE \"http://a\"</w:instrText>";
-    for decoy in [
-        "<mc:AlternateContent><mc:Choice Requires=\"z\"><w:r><w:instrText> DATE </w:instrText>\
-         </w:r></mc:Choice><mc:Fallback/></mc:AlternateContent>",
-        "<x:y><w:instrText> DATE </w:instrText></x:y>",
-        "<x:instrText> DATE </x:instrText>",
-        "<w:delInstrText> DATE </w:delInstrText>",
-        "<w:del><w:r><w:instrText> DATE </w:instrText></w:r></w:del>",
-    ] {
-        let begin = "<w:fldChar w:fldCharType=\"begin\"/>";
-        let end = "<w:fldChar w:fldCharType=\"end\"/>";
-        refused(&format!("<w:p>{begin}{decoy}{picture}{end}</w:p>"), &[]);
-    }
-    refused(
-        "<w:fldSimple x:instr=\" PAGE \" w:instr=\" INCLUDEPICTURE a \"/>",
-        &[],
-    );
-    refused(
-        "<w:fldChar x:fldCharType=\"end\" w:fldCharType=\"begin\"/>",
-        &[],
-    );
     refused(
         "<w:p xmlns:w=\"urn:x\"><w:fldSimple w:instr=\"PAGE\"/></w:p>",
         &[],
     );
+    let alias = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    refused(&format!("<w:p xmlns:x=\"{alias}\"/>"), &[]);
+    refused(&format!("<p xmlns=\"{alias}\"/>"), &[]);
     refused("<x:webVideoPr embeddedHtml=\"a\"/>", &[]);
     refused("<x:imagedata src=\"http://a/b.png\"/>", &[]);
     for decoy in [
@@ -245,17 +197,189 @@ fn a_template_that_does_something_is_refused() {
     let hidden = "<Types><Default Extension=\"png\" ContentType=\"application/vnd.openxmlformats-\
                   officedocument.wordprocessingml.header+xml\"/></Types>";
     refused("", &[("[Content_Types].xml", hidden)]);
+    let hidden = "<Types><Override Extension=\"xml\" PartName=\"/word/a.png\" ContentType=\"\
+                  application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>\
+                  </Types>";
+    refused("", &[("[Content_Types].xml", hidden)]);
+    for (kind, target) in [("header", "media/a.png"), ("image", " //server/a.png")] {
+        let relation = relation(kind, target, "");
+        refused("", &[("word/_rels/document.xml.rels", &relation)]);
+    }
 
     let links = relation("hyperlink", "https://example.com/", outside);
-    let numbers = field(&["begin", " PAGE ", "separate", "end"]);
-    // A box with a field of its own, in both of its forms.
-    let boxed = format!(
-        "<w:p><mc:AlternateContent><mc:Choice Requires=\"wps\">{numbers}</mc:Choice>\
-         <mc:Fallback>{numbers}</mc:Fallback></mc:AlternateContent></w:p>"
-    );
-    let body = format!("{}{numbers}{boxed}", p("{{標題}}"));
     let more = [("word/_rels/document.xml.rels", &*links)];
+    // As a picture it would be fetched.
+    refused("<a:blip r:link=\"r\"/>", &more);
+    let body = format!("{}<w:hyperlink r:id=\"r\"/>", p("{{標題}}"));
     assert!(filled(&template(&body, &more), &note()).is_ok());
+}
+
+const BEGIN: &str = "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>";
+const SEPARATE: &str = "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>";
+const END: &str = "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>";
+
+fn says(said: &str) -> String {
+    format!("<w:r><w:instrText xml:space=\"preserve\">{said}</w:instrText></w:r>")
+}
+
+fn shows(text: &str) -> String {
+    format!("<w:r><w:t>{text}</w:t></w:r>")
+}
+
+/// What becomes of this when a template has it.
+fn settled(body: &str) -> String {
+    let body = format!("{}{body}", p("{{標題}}"));
+    let all = filled(&template(&body, &[]), &note()).unwrap();
+    let from = all.find("</w:p>").unwrap() + "</w:p>".len();
+    all[from..].replace("</w:body></w:document>", "")
+}
+
+#[test]
+fn only_plain_fields_stay() {
+    let page = says(" PAGE ");
+    let number = format!("{BEGIN}{page}{SEPARATE}{}{END}", shows("1"));
+    let evil = says(" INCLUDEPICTURE \"http://a\" ");
+    let (one, two) = (shows("一"), shows("二"));
+    let same = |body: &str| assert_eq!(settled(body), body);
+    same(&format!("<w:p>{one}{number}{two}</w:p>"));
+    same("<w:p><w:fldSimple w:instr=\" NUMPAGES \"><w:r><w:t>3</w:t></w:r></w:fldSimple></w:p>");
+    same(&format!(
+        "<w:p><mc:AlternateContent><mc:Choice Requires=\"wps\">{number}</mc:Choice>\
+         <mc:Fallback>{number}</mc:Fallback></mc:AlternateContent></w:p>"
+    ));
+    let boxed = format!("<w:r><w:pict><w:p>{number}</w:p></w:pict></w:r>");
+    same(&format!(
+        "<w:p>{BEGIN}{page}{SEPARATE}{boxed}{END}{boxed}</w:p>"
+    ));
+
+    // The pieces may be in one run and cut anywhere, and keep the looks.
+    let run = "<w:r><w:rPr><w:b/></w:rPr><w:t>一</w:t><w:fldChar w:fldCharType=\"begin\">\
+               <w:ffData/></w:fldChar><w:instrText> PA</w:instrText><w:instrText>GE </w:instrText>\
+               <w:fldChar w:fldCharType=\"separate\"/><w:t>1</w:t>\
+               <w:fldChar w:fldCharType=\"end\"/></w:r>";
+    let bold = |text: &str| text.replace("<w:r>", "<w:r><w:rPr><w:b/></w:rPr>");
+    assert_eq!(settled(run), bold(&format!("{one}{number}")));
+
+    // Of all others only the text stays that they showed.
+    let becomes = |body: &str, text: &str| assert_eq!(settled(body), text, "{body}");
+    let field = |said: &str| format!("{one}{BEGIN}{said}{SEPARATE}{two}{END}");
+    let text = format!("{one}{two}");
+    becomes(&field(&evil), &text);
+    becomes(
+        &field(&format!("{}{}", says(" DDE"), says("AUTO a b "))),
+        &text,
+    );
+    becomes(&field(&says(" HYPERLINK \"ms-word:a\" ")), &text);
+    becomes(&field(&says(" =SUM(ABOVE) ")), &text);
+    becomes(&field(&page).replace(END, ""), &text);
+    becomes(&format!("{one}{page}{END}{SEPARATE}{two}"), &text);
+    becomes(
+        &format!("{one}<w:fldSimple w:instr=\" DDEAUTO c \">{two}</w:fldSimple>"),
+        &text,
+    );
+    becomes(
+        &format!("{one}<w:fldSimple x:instr=\"PAGE\" w:instr=\"DDE a\">{two}</w:fldSimple>"),
+        &text,
+    );
+    // Those that others put together, in whatever they are put.
+    let picture = shows("INCLUDEPICTURE \"http://a\"");
+    let inner = format!("{BEGIN}{page}{SEPARATE}{picture}{END}");
+    becomes(&field(&format!("{inner}{page}")), &text);
+    becomes(&field(&format!("{picture}{page}")), &text);
+    for around in ["w:ins", "w:del", "w:sdt", "x:y"] {
+        let inner = format!("<{around}>{inner}</{around}>");
+        becomes(
+            &field(&format!("{inner}{page}")),
+            &format!("{one}<{around}/>{two}"),
+        );
+    }
+    // What Word may read where this does not look.
+    for decoy in [
+        "<x:instrText> DATE </x:instrText>",
+        "<w:delInstrText> DATE </w:delInstrText>",
+        "<w:rPr><w:instrText> DATE </w:instrText></w:rPr>",
+        "<w:t> DATE </w:t>",
+    ] {
+        becomes(&field(&format!("<w:r>{decoy}</w:r>{evil}")), &text);
+    }
+    let looks = "<w:r><w:rPr><w:instrText>DDE a</w:instrText></w:rPr>";
+    let odd = number.replace("<w:r>", looks);
+    assert_eq!(settled(&odd), number.replace("<w:r>", "<w:r><w:rPr/>"));
+
+    // A table of contents over several paragraphs becomes text; the numbers in it stay.
+    let link = format!("<w:hyperlink w:anchor=\"a\">{one}{number}</w:hyperlink>");
+    becomes(
+        &format!(
+            "<w:p>{BEGIN}{}{SEPARATE}{link}</w:p><w:p>{link}</w:p><w:p>{END}</w:p>",
+            says(" TOC \\o ")
+        ),
+        &format!("<w:p>{link}</w:p><w:p>{link}</w:p><w:p/>"),
+    );
+}
+
+/// However the pieces are mixed, those that stay are as this program writes them.
+#[test]
+fn mixed_pieces_of_fields_never_stay() {
+    let rounds = std::env::var("FASTNOTES_ROUNDS").map_or(300, |n| n.parse().unwrap());
+    let pieces = [
+        BEGIN.to_string(),
+        SEPARATE.to_string(),
+        END.to_string(),
+        says(" PAGE "),
+        says(" EVIL "),
+        shows("一"),
+        "<w:proofErr/>".into(),
+        "<w:r><w:instrText> EVIL </w:instrText><w:fldChar w:fldCharType=\"begin\"/></w:r>".into(),
+        "<w:r><w:rPr><w:instrText> EVIL </w:instrText></w:rPr></w:r>".into(),
+        "<x:instrText> EVIL </x:instrText>".into(),
+        "<w:p>".into(),
+        "<w:ins>".into(),
+        "<w:r>".into(),
+        "<w:fldSimple w:instr=\" PAGE \">".into(),
+        "<w:fldSimple w:instr=\" EVIL \">".into(),
+    ];
+    let mut state = 7_u64;
+    let mut next = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state >> 33).unwrap() % below
+    };
+    for _ in 0..rounds {
+        let mut body = String::new();
+        let mut open: Vec<&str> = Vec::new();
+        for _ in 0..next(40) {
+            let piece = &pieces[next(pieces.len())];
+            body.push_str(piece);
+            if !piece.contains("</") && !piece.ends_with("/>") {
+                open.push(piece[1..].split([' ', '>']).next().unwrap());
+            }
+            if next(4) == 0 {
+                body.extend(open.pop().map(|name| format!("</{name}>")));
+            }
+        }
+        body.extend(open.iter().rev().map(|name| format!("</{name}>")));
+        let out = settled(&body);
+        // Take out each field that is as it should be, and nothing of any may be left.
+        let start = format!("{BEGIN}<w:r><w:instrText xml:space=\"preserve\">");
+        let mut rest = String::new();
+        for (at, part) in out.split(&start).enumerate() {
+            let after = part.split_once(&format!("</w:instrText></w:r>{SEPARATE}"));
+            match (at, after) {
+                (0, _) => rest.push_str(part),
+                (_, Some((said, after))) if said.trim_start().starts_with("PAGE") => {
+                    let end = after.find(END).expect("an end");
+                    rest.push_str(&after[..end]);
+                    rest.push_str(&after[end + END.len()..]);
+                }
+                _ => panic!("{body}\n{out}"),
+            }
+        }
+        let left = ["EVIL", "instrText", "fldChar"]
+            .iter()
+            .any(|bad| rest.contains(bad));
+        assert!(!left, "{body}\n{out}");
+    }
 }
 
 #[test]

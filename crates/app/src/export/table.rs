@@ -3,6 +3,8 @@
 
 use fastnotes_core::date::Date;
 
+use crate::paragraph::clean;
+
 use super::word::text;
 use super::xml::HEAD;
 use super::zip;
@@ -55,10 +57,15 @@ pub struct Table {
 }
 
 /// The table as the content of a file.
-pub fn write(table: &Table, format: TableFormat) -> Vec<u8> {
+pub fn write(mut table: Table, format: TableFormat) -> Vec<u8> {
+    for cell in table.rows.iter_mut().flatten() {
+        if let Cell::Text(words) = cell {
+            *words = clean(words);
+        }
+    }
     match format {
-        TableFormat::Excel => excel(table),
-        TableFormat::Csv => csv(table).into_bytes(),
+        TableFormat::Excel => excel(&table),
+        TableFormat::Csv => csv(&table).into_bytes(),
     }
 }
 

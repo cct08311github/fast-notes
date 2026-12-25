@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use super::xml::{self, local, Element, Node};
-use super::{word, zip, Manner, Page};
+use super::{fields, word, zip, Manner, Page};
 use crate::paragraph::{Kind, Sign};
 
 /// Largest template.
@@ -73,26 +73,6 @@ const REFUSED: [&str; 10] = [
     "webVideoPr",
     "saveThroughXslt",
 ];
-/// Fields that only show something of the file itself.
-const FIELDS: [&str; 16] = [
-    "PAGE",
-    "NUMPAGES",
-    "SECTION",
-    "SECTIONPAGES",
-    "PAGEREF",
-    "REF",
-    "NOTEREF",
-    "STYLEREF",
-    "SEQ",
-    "TOC",
-    "TC",
-    "HYPERLINK",
-    "DATE",
-    "TIME",
-    "SAVEDATE",
-    "PRINTDATE",
-];
-
 /// Why a template cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TemplateError {
@@ -119,7 +99,7 @@ pub fn explain(error: &TemplateError) -> String {
     match error {
         TemplateError::Unreadable => "範本無法讀取，請用 Word 另存成 .docx".into(),
         TemplateError::Refused => {
-            "範本含有巨集、內嵌物件或外部連結，不能使用。請移除後另存成 .docx".into()
+            "範本含有巨集、內嵌物件、外部圖片或圖示（SVG），不能使用。請移除後另存成 .docx".into()
         }
         TemplateError::NoMarks => "範本裡沒有記號，例如 {{標題}} 或 {{內文}}".into(),
         TemplateError::Unknown(name) => format!("範本裡有不認得的記號：{{{{{name}}}}}"),
@@ -208,6 +188,7 @@ fn checked(parts: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Part)>, Templat
     let mut trees = Vec::new();
     let mut main = false;
     let mut left = PARTS;
+    let mut outside: HashMap<String, Vec<String>> = HashMap::new();
     for (name, content) in parts {
         if name.ends_with('/') || name.starts_with("docProps/") || name == "word/people.xml" {
             continue;
@@ -223,13 +204,21 @@ fn checked(parts: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Part)>, Templat
         let mut root = xml::read(&content, &mut left).ok_or(TemplateError::Unreadable)?;
         // What a part is comes from its name; what it calls itself proves nothing.
         if end == "rels" {
-            relations(&mut root)?;
+            // `word/_rels/document.xml.rels` is about `word/document.xml`.
+            let about = name.to_ascii_lowercase().replace("_rels/", "");
+            let about = about.trim_end_matches(".rels").to_string();
+            outside.insert(about, relations(&mut root)?);
         } else if name.eq_ignore_ascii_case("[Content_Types].xml") {
             main = types(&mut root)?;
-        } else {
-            harmless(&mut root)?;
         }
         trees.push((name, Part::Tree(root)));
+    }
+    for (name, part) in &mut trees {
+        let own = end(name) == "xml" && !name.eq_ignore_ascii_case("[Content_Types].xml");
+        if let (true, Part::Tree(root)) = (own, part) {
+            let outside = outside.get(&name.to_ascii_lowercase());
+            harmless(root, outside.map(Vec::as_slice).unwrap_or_default())?;
+        }
     }
     let has = |wanted: &str| trees.iter().any(|(name, _)| name == wanted);
     match main && has("word/document.xml") && has("_rels/.rels") {
@@ -267,11 +256,13 @@ fn plain(
     }
 }
 
-/// Leaves out what tells who made it, and refuses what is not in the file itself.
-fn relations(root: &mut Element) -> Result<(), TemplateError> {
+/// Leaves out what tells who made it, and refuses what is not in the file itself. Gives
+/// the ids of links to other places.
+fn relations(root: &mut Element) -> Result<Vec<String>, TemplateError> {
     let keys = ["Id", "Type", "Target", "TargetMode"];
     plain(root, "Relationships", &["Relationship"], &keys)?;
     let mut refused = false;
+    let mut away = Vec::new();
     root.children.retain(|node| {
         let Node::Element(relation) = node else {
             return false;
@@ -282,20 +273,31 @@ fn relations(root: &mut Element) -> Result<(), TemplateError> {
             return false;
         }
         let target = relation.attribute("Target").unwrap_or_default();
-        let target = target.to_lowercase();
-        let outside = match relation.attribute("TargetMode") {
-            None | Some("Internal") => target.contains(':') || target.starts_with("//"),
-            Some(_) => {
-                let safe = ["https://", "http://", "mailto:"];
-                kind != "hyperlink" || !safe.iter().any(|start| target.starts_with(start))
+        let fine = match (relation.attribute("TargetMode"), kind) {
+            (_, "hyperlink") => {
+                let id = relation.attribute("Id").unwrap_or_default();
+                away.push(id.trim().to_string());
+                let target = target.to_ascii_lowercase();
+                let safe = ["https://", "http://", "mailto:", "#"];
+                safe.iter().any(|start| target.starts_with(start))
             }
+            (None | Some("Internal"), _) => {
+                let sign = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
+                let known = match kind {
+                    "image" | "font" => true,
+                    // What Word reads as such a part has to be looked into.
+                    _ => end(target) == "xml",
+                };
+                known && target.chars().all(sign) && !target.starts_with("//")
+            }
+            _ => false,
         };
-        refused |= outside || target.contains('\\') || !RELATIONS.contains(&kind);
+        refused |= !fine || !RELATIONS.contains(&kind);
         true
     });
     match refused {
         true => Err(TemplateError::Refused),
-        false => Ok(()),
+        false => Ok(away),
     }
 }
 
@@ -309,8 +311,18 @@ fn types(root: &mut Element) -> Result<bool, TemplateError> {
         let Node::Element(kind) = node else {
             return false;
         };
-        let part = kind.attribute("PartName").unwrap_or_default();
-        let end = end(kind.attribute("Extension").unwrap_or(part));
+        let (part, end) = match (
+            &*kind.name,
+            kind.attribute("PartName"),
+            kind.attribute("Extension"),
+        ) {
+            ("Override", Some(part), None) => (part, end(part)),
+            ("Default", None, Some(end)) => ("", end.to_ascii_lowercase()),
+            _ => {
+                refused = true;
+                return true;
+            }
+        };
         let named = kind.attribute("ContentType").unwrap_or_default();
         let named = named.to_lowercase();
         let odd = ["macro", "vba", "oleobject", "activex"];
@@ -330,81 +342,39 @@ fn types(root: &mut Element) -> Result<bool, TemplateError> {
     }
 }
 
-/// Follows the fields through the elements in the order of the text. Of each open one
-/// there is what it says, unless its result is being shown. False if one of them, or
-/// an element, could do something.
-fn quiet(element: &Element, fields: &mut Vec<Option<String>>) -> bool {
-    let name = local(&element.name);
-    let fine = element.attributes.iter().all(|(key, value)| match &**key {
+/// Whether an element neither runs nor fetches something, by itself.
+fn quiet(element: &Element) -> bool {
+    let attributes = element.attributes.iter().all(|(key, value)| match &**key {
+        // Under another name its elements would not be known here.
         "xmlns:w" => WORDS.contains(&&**value),
+        key if key == "xmlns" || key.starts_with("xmlns:") => !WORDS.contains(&&**value),
         // Pictures by address, as old Word files have them.
-        key if matches!(local(key), "src" | "href" | "althref") => {
-            !value.contains([':', '\\']) && !value.starts_with("//")
+        key if matches!(local(key), "src" | "href" | "althref" | "manifestLocation") => {
+            !value.contains([':', '\\']) && !value.trim_start().starts_with("//")
         }
         _ => true,
     });
-    if !fine || REFUSED.contains(&name) {
-        return false;
-    }
-    let field = matches!(name, "fldSimple" | "fldChar" | "instrText" | "delInstrText");
-    if field && !element.name.starts_with("w:") {
-        return false;
-    }
-    match &*element.name {
-        "w:fldSimple" if !allowed(element.attribute("w:instr").unwrap_or_default()) => {
-            return false;
-        }
-        "w:fldChar" => match element.attribute("w:fldCharType") {
-            Some("begin") => {
-                // What a field says must not be put together by another one.
-                if let Some(Some(said)) = fields.last() {
-                    if !allowed(said) || !said.ends_with([' ', '"']) {
-                        return false;
-                    }
-                }
-                fields.push(Some(String::new()));
-            }
-            Some("separate") => {
-                let said = fields.last_mut().and_then(Option::take);
-                if !said.is_some_and(|said| allowed(&said)) {
-                    return false;
-                }
-            }
-            Some("end") => match fields.pop() {
-                Some(said) if said.as_deref().is_none_or(allowed) => {}
-                _ => return false,
-            },
-            _ => return false,
-        },
-        "w:instrText" => match fields.last_mut() {
-            Some(Some(said)) => said.push_str(&own_text(element)),
-            _ if own_text(element).trim().is_empty() => {}
-            _ => return false,
-        },
-        "w:delInstrText" => return false,
-        // Text where a field says what it does could be read as part of that.
-        "w:t" if matches!(fields.last(), Some(Some(_))) && !own_text(element).trim().is_empty() => {
-            return false;
-        }
-        _ => {}
-    }
-    // Word may leave out what is in these, so a field must not be partly in one.
-    let apart = !element.name.starts_with("w:")
-        || matches!(
-            &*element.name,
-            "w:del" | "w:ins" | "w:moveFrom" | "w:moveTo"
-        );
-    let mut own = Vec::new();
-    let inside = if apart { &mut own } else { fields };
-    element.elements().all(|child| quiet(child, inside)) && own.is_empty()
+    attributes && !REFUSED.contains(&local(&element.name))
 }
 
-/// Refuses elements and fields that do something, and takes out who wrote it.
-fn harmless(root: &mut Element) -> Result<(), TemplateError> {
-    let mut fields = Vec::new();
-    if !quiet(root, &mut fields) || !fields.is_empty() {
+/// Refuses elements that do something, and takes out fields that could and who wrote it.
+/// Only links lead to the addresses with these `outside` ids; as a picture they would be
+/// fetched.
+fn harmless(root: &mut Element, outside: &[String]) -> Result<(), TemplateError> {
+    let mut fine = true;
+    root.each(&mut |element| {
+        fine &= quiet(element);
+        let link = matches!(
+            &*element.name,
+            "w:hyperlink" | "a:hlinkClick" | "a:hlinkHover"
+        );
+        let names = |(_, value): &(String, String)| outside.iter().any(|id| id == value.trim());
+        fine &= link || !element.attributes.iter().any(names);
+    });
+    if !fine {
         return Err(TemplateError::Refused);
     }
+    fields::settle(root);
     root.each_mut(&mut |element| {
         element.children.retain(
             |node| !matches!(node, Node::Element(e) if local(&e.name) == "attachedTemplate"),
@@ -416,21 +386,6 @@ fn harmless(root: &mut Element) -> Result<(), TemplateError> {
         }
     });
     Ok(())
-}
-
-fn allowed(field: &str) -> bool {
-    let word = field.split_whitespace().next().unwrap_or_default();
-    // Links lead where those of relations may, not to files of other computers.
-    let away = field.contains("\\\\") || field.to_ascii_lowercase().contains("file:");
-    FIELDS.contains(&&*word.to_ascii_uppercase()) && !away
-}
-
-fn own_text(element: &Element) -> String {
-    let texts = element.children.iter().filter_map(|node| match node {
-        Node::Text(text) => Some(&**text),
-        Node::Element(_) => None,
-    });
-    texts.collect()
 }
 
 /// The styles of the template by the names that are the same in every language.
@@ -633,7 +588,7 @@ impl Filling<'_> {
         // The marks that end before this piece are done with.
         let mut done = 0;
         each_text(paragraph, &mut |text| {
-            let old = own_text(text);
+            let old = text.own_text();
             let here = at..at + old.len();
             at = here.end;
             let mut new = String::new();
@@ -695,7 +650,7 @@ fn mark(element: &Element) -> Option<Mark> {
             let mut text = String::new();
             element.each(&mut |e| {
                 if e.name == "w:t" {
-                    text.push_str(&own_text(e));
+                    text.push_str(&e.own_text());
                 }
             });
             text
@@ -734,7 +689,7 @@ fn text_of(paragraph: &Element) -> String {
     fn collect(element: &Element, out: &mut String) {
         for child in element.elements().filter(|child| child.name != "w:p") {
             match &*child.name {
-                "w:t" => out.push_str(&own_text(child)),
+                "w:t" => out.push_str(&child.own_text()),
                 _ => collect(child, out),
             }
         }

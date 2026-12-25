@@ -6,7 +6,7 @@ mod common;
 use std::path::Path;
 
 use common::{team_desk, write_in};
-use fastnotes_app::export::{risky, unpack, write_table, ArchiveFormat, Cell, TableFormat};
+use fastnotes_app::export::{risky, unpack, write_table, ArchiveFormat, Cell, Table, TableFormat};
 use fastnotes_app::vaults::Home;
 use fastnotes_core::date::Date;
 
@@ -35,12 +35,12 @@ fn the_tasks_of_the_team_become_a_table() {
     assert_eq!((words(1, 4), words(2, 4)), ("進行中".into(), "完成".into()));
     assert_eq!(desk.task_table(Home::Mine).unwrap().rows.len(), 1);
 
-    let csv = String::from_utf8(write_table(&table, TableFormat::Csv)).unwrap();
+    let csv = String::from_utf8(write_table(table.clone(), TableFormat::Csv)).unwrap();
     assert!(csv.starts_with("\u{feff}\"項目\",\"負責人\""));
     assert!(csv.contains("\"寄報告\",\"李美玲\",2026/1/2,"));
     assert!(csv.contains("\r\n\"'=HYPERLINK(\"\"http://a\"\")\","));
 
-    let excel = write_table(&table, TableFormat::Excel);
+    let excel = write_table(table.clone(), TableFormat::Excel);
     let parts = unpack(&excel).unwrap();
     let sheet = parts.iter().find(|p| p.0 == "xl/worksheets/sheet1.xml");
     let sheet = std::str::from_utf8(&sheet.unwrap().1).unwrap();
@@ -58,6 +58,15 @@ fn words_that_look_like_a_formula_are_known() {
         assert!(risky(words), "{words}");
     }
     assert!(!risky("甲=乙") && !risky(""));
+
+    // Nothing hides or turns other characters around, and so no formula either.
+    let words = "\u{feff}=1\u{202e}2\u{0}";
+    let table = Table {
+        columns: vec![("甲", 9)],
+        rows: vec![vec![Cell::Text(words.into())]],
+    };
+    let csv = String::from_utf8(write_table(table, TableFormat::Csv)).unwrap();
+    assert_eq!(csv, "\u{feff}\"甲\"\r\n\"‹FEFF›=1‹202E›2‹0000›\"\r\n");
 }
 
 #[test]

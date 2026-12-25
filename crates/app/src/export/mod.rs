@@ -2,6 +2,7 @@
 //! in place of ids, and characters that would hide or reorder others as visible marks.
 
 mod archive;
+mod fields;
 mod html;
 mod markdown;
 mod plain;

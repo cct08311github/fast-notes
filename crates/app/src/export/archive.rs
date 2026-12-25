@@ -124,6 +124,10 @@ fn markdown(notes: &[Kept], names: &Names) -> Option<Vec<u8>> {
         }
         files.push((format!("{}.md", stems.get(&kept.id)?), out));
     }
+    // Names in place of ids can make it longer.
+    if files.iter().map(|(_, text)| text.len()).sum::<usize>() > 2 * LARGEST {
+        return None;
+    }
     let files: Vec<(&str, &[u8])> = files.iter().map(|(n, c)| (&**n, c.as_bytes())).collect();
     Some(zip::pack(&files))
 }

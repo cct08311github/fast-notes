@@ -903,7 +903,7 @@ impl Work {
             let risky = |cell: &Cell| matches!(cell, Cell::Text(words) if risky(words));
             format == TableFormat::Csv && cells.any(risky)
         });
-        let content = table.map(|table| write_table(&table, format));
+        let content = table.map(|table| write_table(table, format));
         if self.put(path, content, now) && marked {
             let words = "已匯出，沒有加密。像公式的文字前面加了單引號";
             self.toast.show(words, None, now);
