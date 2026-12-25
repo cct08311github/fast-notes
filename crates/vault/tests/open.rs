@@ -640,6 +640,26 @@ fn never() -> bool {
 }
 
 #[test]
+fn one_damaged_file_of_the_history_leaves_the_others() {
+    let (mut disk, u, l, _) = sample();
+    tidy(&mut disk, &l, &u, Task::default(), &never).unwrap();
+    session(&mut disk, &l, &u, 130, &[(1, b"five"), (1, b"six")]);
+    tidy(&mut disk, &l, &u, Task::default(), &never).unwrap();
+    let files = disk.list(&l.hist).unwrap();
+    let (all, whole) = read_older(&mut disk, &l, &u).unwrap();
+    assert!(whole && files.len() > 1, "{}", files.len());
+    for file in files {
+        let bytes = disk.bytes(&file).unwrap().to_vec();
+        let mut bad = bytes.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        disk.put(&file, bad);
+        let (some, whole) = read_older(&mut disk, &l, &u).unwrap();
+        assert!(!whole && !some.is_empty() && some.len() < all.len());
+        disk.put(&file, bytes);
+    }
+}
+
+#[test]
 fn compacting_keeps_the_content_and_the_history() {
     let (mut disk, u, l, mut model) = sample();
     session(&mut disk, &l, &u, 120, &[(7, &[7; 100_000]), (1, b"four")]);

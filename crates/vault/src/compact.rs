@@ -106,29 +106,39 @@ pub fn read_history<D: Disk>(
 ) -> Result<Vec<Record>> {
     let mut out = Vec::new();
     for listed in &checkpoint.history {
-        let path = layout.hist.join(file_name(&listed.segment));
-        let content = read_segment(
-            disk,
-            &path,
-            &unlocked.key,
-            &unlocked.header.vault(),
-            0,
-            Some(listed.len),
-        )?;
-        if content.tail != Tail::Clean
-            || content.chain != listed.chain
-            || content.header.segment != listed.segment
-            || content.header.kind != SegmentKind::History
-        {
-            return Err(ErrorKind::Damaged.into());
-        }
-        out.extend(content.transactions.into_iter().flat_map(|t| t.records));
+        out.append(&mut read_listed(disk, layout, unlocked, listed)?);
     }
     Ok(out)
 }
 
+fn read_listed<D: Disk>(
+    disk: &mut D,
+    layout: &Layout,
+    unlocked: &Unlocked,
+    listed: &Listed,
+) -> Result<Vec<Record>> {
+    let path = layout.hist.join(file_name(&listed.segment));
+    let content = read_segment(
+        disk,
+        &path,
+        &unlocked.key,
+        &unlocked.header.vault(),
+        0,
+        Some(listed.len),
+    )?;
+    if content.tail != Tail::Clean
+        || content.chain != listed.chain
+        || content.header.segment != listed.segment
+        || content.header.kind != SegmentKind::History
+    {
+        return Err(ErrorKind::Damaged.into());
+    }
+    let transactions = content.transactions.into_iter();
+    Ok(transactions.flat_map(|t| t.records).collect())
+}
+
 /// Every state that is not the present one, the oldest first within each object, and
-/// whether that is all: damage in `hist/` leaves out what is there.
+/// whether that is all: a damaged file in `hist/` leaves out what is in it.
 pub fn read_older<D: Disk>(
     disk: &mut D,
     layout: &Layout,
@@ -136,9 +146,14 @@ pub fn read_older<D: Disk>(
 ) -> Result<(Vec<Record>, bool)> {
     let mut replaced = Vec::new();
     let opened = read(disk, layout, unlocked, Some(&mut replaced))?;
-    let history = read_history(disk, layout, unlocked, &opened.checkpoint);
-    let whole = history.is_ok();
-    let mut all = history.unwrap_or_default();
+    let mut all = Vec::new();
+    let mut whole = true;
+    for listed in &opened.checkpoint.history {
+        match read_listed(disk, layout, unlocked, listed) {
+            Ok(mut records) => all.append(&mut records),
+            Err(_) => whole = false,
+        }
+    }
     all.append(&mut replaced);
     Ok((all, whole))
 }

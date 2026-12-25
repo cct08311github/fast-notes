@@ -335,7 +335,7 @@ pub(crate) fn task_item(task: TaskView, place: Option<String>, today: Date) -> I
         parts.push(format!("{}%", progress.get()));
     }
     if task.reworded {
-        parts.push("上次回報後，工作內容被改過".into());
+        parts.push("工作內容在回報後改過".into());
     }
     if let Some(due) = task.original_due.filter(|due| Some(*due) != task.due) {
         parts.push(format!("原定 {}", day_words(due, today)));

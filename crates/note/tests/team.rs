@@ -165,11 +165,19 @@ fn what_i_said_stays_mine_when_it_is_brought_back() {
     save(&mut library, NOTE, &with);
     assert_eq!(states(&library, NOTE), [LogState::Unverified]);
     library.save(gone(), &SystemClock, &mut SystemRng).unwrap();
-    let (older, _) = library.older(NOTE).unwrap();
-    let old = older.into_iter().find(|old| !old.vouched.is_empty());
-    let back = vec![Change::Back(old.unwrap())];
-    library.save(back, &SystemClock, &mut SystemRng).unwrap();
-    assert_eq!(states(&library, NOTE), [LogState::Used]);
+    // But not as long as it was just seen as nobody's.
+    let back = |library: &mut Library<Shared, Team>| {
+        library.start_writing(false, &SystemClock).unwrap();
+        let (older, _) = library.older(NOTE).unwrap();
+        let old = older.into_iter().find(|old| !old.vouched.is_empty());
+        let back = vec![Change::Back(old.unwrap())];
+        library.save(back, &SystemClock, &mut SystemRng).unwrap();
+        states(library, NOTE)
+    };
+    assert_eq!(back(&mut library), [LogState::Unverified]);
+    library.save(gone(), &SystemClock, &mut SystemRng).unwrap();
+    drop(library);
+    assert_eq!(back(&mut kept.open()), [LogState::Used]);
 }
 
 #[test]

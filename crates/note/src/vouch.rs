@@ -98,57 +98,50 @@ fn words(text: &str) -> Print {
 pub(crate) struct Mine {
     /// What is vouched for.
     pub vouched: Vec<Vouch>,
-    /// Their logs in the note as it was last shown to them.
-    seen: BTreeMap<Print, Print>,
+    /// Their logs in the note as it was last shown to them, also once it is deleted: what
+    /// was there without being vouched for must not be so by bringing the note back.
+    seen: BTreeSet<Print>,
     /// Everything vouched for since the vault was opened, so that a line taken out and
-    /// put back again by the user is still theirs.
-    known: BTreeSet<Print>,
+    /// put back again by the user is still theirs, about the words it was written for.
+    known: BTreeMap<Print, Print>,
 }
 
 impl Mine {
     /// Takes note of what is shown now.
     pub fn show(&mut self, logs: &[Written], me: Id, vouched: &[Vouch]) {
         let mine = logs.iter().filter(|log| log.by == me);
-        self.seen = mine.map(|log| (log.vouch.log, log.vouch.words)).collect();
-        self.known.extend(vouched.iter().map(|vouch| vouch.log));
+        self.seen = mine.map(|log| log.vouch.log).collect();
+        let vouches = vouched.iter().map(|vouch| (vouch.log, vouch.words));
+        self.known.extend(vouches);
         self.vouched = vouched.to_vec();
-    }
-
-    /// The note is gone, which takes back nothing that was said in it.
-    pub fn remove(&mut self) {
-        self.seen.clear();
-        self.vouched.clear();
     }
 
     /// What is vouched for when the user makes the note into one with these logs.
     ///
     /// Only what the user did counts, which is how it differs from what was shown to
     /// them. What someone else took out or changed in it stays vouched for as it was.
+    /// The words a log was written about never change, whoever changes the task.
     pub fn next(&self, logs: &[Written], me: Id, cause: Cause) -> Vec<Vouch> {
-        let now: BTreeMap<Print, &Written> = logs
-            .iter()
-            .filter(|log| log.by == me)
-            .map(|log| (log.vouch.log, log))
-            .collect();
-        let mut next: BTreeMap<Print, Print> = BTreeMap::new();
-        for vouch in &self.vouched {
-            let words = match (self.seen.get(&vouch.log), now.get(&vouch.log)) {
-                (Some(_), None) => continue,
-                // They saw the words it was about, and changed them.
-                (Some(seen), Some(now)) if *seen == vouch.words => now.vouch.words,
-                _ => vouch.words,
-            };
-            next.insert(vouch.log, words);
-        }
+        let mine = logs.iter().filter(|log| log.by == me);
+        let now: BTreeMap<Print, &Written> = mine.map(|log| (log.vouch.log, log)).collect();
+        let kept = self.vouched.iter();
+        // What they saw and is not there any more they took out.
+        let kept = kept.filter(|v| !self.seen.contains(&v.log) || now.contains_key(&v.log));
+        let mut next: BTreeMap<Print, Print> = kept.map(|v| (v.log, v.words)).collect();
         for (print, log) in now {
-            let said = match cause {
-                Cause::Said(anchor) => log.alone && log.anchor == anchor,
-                Cause::Older(vouched) => vouched.iter().any(|vouch| vouch.log == print),
-                Cause::Written => false,
+            if self.seen.contains(&print) {
+                continue;
+            }
+            let words = match cause {
+                Cause::Said(name) if log.anchor == name => Some(log.vouch.words),
+                Cause::Older(vouched) => {
+                    let vouch = vouched.iter().find(|vouch| vouch.log == print);
+                    vouch.map(|vouch| vouch.words)
+                }
+                _ => None,
             };
-            let put_back = said || self.known.contains(&print);
-            if put_back && !self.seen.contains_key(&print) {
-                next.entry(print).or_insert(log.vouch.words);
+            if let Some(words) = words.or_else(|| self.known.get(&print).copied()) {
+                next.entry(print).or_insert(words);
             }
         }
         let next = next.into_iter();
@@ -249,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn other_words_above_my_log_are_told_unless_they_are_mine() {
+    fn other_words_above_my_log_are_told() {
         let (mut mine, text) = said();
         let others = text.replace("選廠商", "不選廠商");
         let next = edit(&mut mine, &others, &format!("{others}我\n"), Cause::Written);
@@ -258,12 +251,75 @@ mod tests {
         let due = text.replace("選廠商 ", "選廠商 due:2027-01-05 ");
         assert_eq!(valid(&due, &next), [("a".into(), false)]);
 
+        // Nor does it stay the same if it is I who change them.
         let better = text.replace("選廠商", "選新的廠商");
         let next = edit(&mut mine, &text, &better, Cause::Written);
-        assert_eq!(valid(&better, &next), [("a".into(), false)]);
+        assert_eq!(valid(&better, &next), [("a".into(), true)]);
+        assert_eq!(valid(&text, &next), [("a".into(), false)]);
         // What others made of it does not become what I said by my changing that.
         let last = others.replace("不選", "都不選");
         let next = edit(&mut mine, &others, &last, Cause::Written);
         assert_eq!(valid(&last, &next), [("a".into(), true)]);
+    }
+    /// Deletes the note and brings it back, in one way or the other.
+    fn back(mine: &mut Mine, text: &str, restarted: bool) -> Vec<(String, bool)> {
+        let last = mine.vouched.clone();
+        let mut new = Mine::default();
+        let (mine, cause) = match restarted {
+            true => (&mut new, Cause::Older(&last)),
+            false => (mine, Cause::Written),
+        };
+        let next = mine.next(&logs(text), ME, cause);
+        mine.show(&logs(text), ME, &next);
+        valid(text, &next)
+    }
+
+    #[test]
+    fn deleting_and_bringing_back_says_nothing_new() {
+        for restarted in [false, true] {
+            // Under words that others put there.
+            let (mut mine, text) = said();
+            let others = text.replace("選廠商", "不選廠商");
+            let vouched = mine.vouched.clone();
+            mine.show(&logs(&others), ME, &vouched);
+            assert_eq!(back(&mut mine, &others, restarted), [("a".into(), true)]);
+
+            // A log that I took out, and that others put back.
+            let (mut mine, text) = said();
+            let next = edit(&mut mine, &text, "- [ ] 選廠商 ^t\n", Cause::Written);
+            mine.show(&logs(&text), ME, &next);
+            assert_eq!(back(&mut mine, &text, restarted), []);
+        }
+        // One that others took out is not lost.
+        let (mut mine, text) = said();
+        let without = "- [ ] 選廠商 ^t\n";
+        let vouched = mine.vouched.clone();
+        mine.show(&logs(without), ME, &vouched);
+        back(&mut mine, without, false);
+        assert_eq!(valid(&text, &mine.vouched), [("a".into(), false)]);
+    }
+
+    #[test]
+    fn a_copy_under_other_words_does_not_take_my_log() {
+        let (mut mine, text) = said();
+        let others = text.replace("選廠商", "不選廠商");
+        let vouched = mine.vouched.clone();
+        for twice in [format!("{others}{text}"), format!("{text}{others}")] {
+            mine.show(&logs(&twice), ME, &vouched);
+            let next = mine.next(&logs(&others), ME, Cause::Written);
+            assert_eq!(valid(&others, &next), [("a".into(), true)]);
+        }
+    }
+
+    #[test]
+    fn a_name_that_others_use_does_not_keep_my_log_out() {
+        let mut mine = Mine::default();
+        let shown = "- [ ] 甲 ^t\n";
+        let to = format!("- [ ] 甲 ^t\n  - [!log] 好 k:note by:[n:{ME}] ^a\n- 別的 ^t\n");
+        let name = Cause::Said(Anchor::parse("a").unwrap());
+        let next = edit(&mut mine, shown, &to, name);
+        assert_eq!(valid(&to, &next), []);
+        let alone = to.replace("- 別的 ^t\n", "");
+        assert_eq!(valid(&alone, &next), [("a".into(), false)]);
     }
 }

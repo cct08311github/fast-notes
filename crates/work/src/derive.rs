@@ -53,7 +53,7 @@ pub struct TaskState {
     pub overdue: bool,
     /// The last percentage reported.
     pub progress: Option<Percent>,
-    /// Someone else changed the words of the task after the last log that counts.
+    /// One of the logs that decide all this was written about other words.
     pub reworded: bool,
 }
 
@@ -111,7 +111,7 @@ pub(crate) fn state(task: &Task, today: Date, manager: Option<Id>, author: &Auth
         logs: states.collect(),
         waiting,
         waiting_log,
-        manager_replied: open && replied(task, manager, author),
+        manager_replied: open && replied(task, manager, author).is_some(),
         original_due: original_due(task, author),
         overdue: open && task.due.and_then(last_day).is_some_and(|day| day < today),
         progress: progress(task, |_| true, author),
@@ -138,20 +138,22 @@ fn waiting(task: &Task, author: &Author) -> (Waiting, Option<usize>) {
     (Waiting::No, None)
 }
 
-/// A reply of the manager after the last `help`, with no note from the
+/// The last reply of the manager after the last `help`, with no note from the
 /// assignee after it.
-fn replied(task: &Task, manager: Option<Id>, author: &Author) -> bool {
-    let mut answered = false;
+fn replied<'a>(task: &'a Task, manager: Option<Id>, author: &'a Author) -> Option<&'a Log> {
+    let mut answered = None;
     for (log, by) in used(task, author).rev() {
         match log.kind {
             Some(LogKind::Help) => return answered,
-            Some(LogKind::Reply) if Some(by) == manager => answered = true,
+            Some(LogKind::Reply) if Some(by) == manager => {
+                answered = answered.or(Some(log));
+            }
             // Seen before any reply, so it came after all of them.
-            Some(LogKind::Note) if Some(by) == task.assignee && !answered => return false,
+            Some(LogKind::Note) if Some(by) == task.assignee && answered.is_none() => return None,
             _ => {}
         }
     }
-    false
+    None
 }
 
 fn original_due(task: &Task, author: &Author) -> Option<Due> {
@@ -163,12 +165,37 @@ fn original_due(task: &Task, author: &Author) -> Option<Due> {
     first.or(task.due)
 }
 
+/// The logs that decide what is shown of a task: the last one, and those behind what it
+/// waits for, the answer to that and the progress. Not the first deadline, which nobody
+/// can say again.
+pub(crate) fn deciding<'a>(
+    task: &'a Task,
+    state: &TaskState,
+    manager: Option<Id>,
+    author: &'a Author,
+) -> impl Iterator<Item = &'a Log> {
+    let last = used(task, author).next_back().map(|(log, _)| log);
+    let waits = state.waiting_log.and_then(|at| task.logs.get(at));
+    let reply = replied(task, manager, author).filter(|_| state.manager_replied);
+    let reported = reported(task, |_| true, author);
+    [last, waits, reply, reported].into_iter().flatten()
+}
+
 /// The last percentage of the logs whose day `counts`.
 pub(crate) fn progress(
     task: &Task,
     counts: impl Fn(Option<Date>) -> bool,
     author: &Author,
 ) -> Option<Percent> {
-    let mut logs = used(task, author).rev();
-    logs.find_map(|(log, _)| log.progress.filter(|_| counts(log.on)))
+    reported(task, counts, author)?.progress
+}
+
+/// The log with that percentage.
+fn reported<'a>(
+    task: &'a Task,
+    counts: impl Fn(Option<Date>) -> bool,
+    author: &'a Author,
+) -> Option<&'a Log> {
+    let mut logs = used(task, author).rev().map(|(log, _)| log);
+    logs.find(|log| log.progress.is_some() && counts(log.on))
 }

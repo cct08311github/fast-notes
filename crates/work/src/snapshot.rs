@@ -172,13 +172,10 @@ impl TeamSnapshot {
     fn derive(&self, note: Id, task: &Task, today: Date) -> TaskState {
         let author = |log: &Log| self.author(note, log);
         let mut state = derive::state(task, today, Some(self.manager), &author);
-        let last = task.logs.iter().zip(&state.logs).rev();
-        let last = last.map(|(log, state)| (log.at.anchor, state));
-        let last = last
-            .into_iter()
-            .find(|(_, state)| **state == LogState::Used);
-        let signed = last.and_then(|(name, _)| self.authors.get(&note)?.get(&name?));
-        state.reworded = signed.is_some_and(|signed| signed.reworded);
+        let signed = |log: &Log| self.authors.get(&note)?.get(&log.at.anchor?);
+        let reworded = |log: &Log| signed(log).is_some_and(|signed| signed.reworded);
+        let mut deciding = derive::deciding(task, &state, Some(self.manager), &author);
+        state.reworded = deciding.any(reworded);
         state
     }
 

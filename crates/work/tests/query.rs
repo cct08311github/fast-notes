@@ -13,7 +13,7 @@ use fastnotes_work::query::{
     meeting, overview, plan, plan_month, project, today as page, EventKind, NoticeKind, Origin,
     TaskView,
 };
-use fastnotes_work::{Light, NoteKind, NoteWork, PersonalSnapshot, TeamSnapshot};
+use fastnotes_work::{Light, NoteKind, NoteWork, PersonalSnapshot, Signed, TeamSnapshot};
 
 fn id(n: u8) -> Id {
     Id([n; 16])
@@ -104,6 +104,35 @@ fn my_day_splits_by_deadline_across_both_vaults() {
     // Without a team only the vault is left.
     let alone = page(None, &vault, ANN, today(), &HashSet::new());
     assert_eq!((alone.due.len(), alone.notices.len()), (1, 0));
+}
+
+#[test]
+fn what_was_said_of_other_words_is_told_whatever_comes_after() {
+    let ann = person(ANN);
+    let boss = person(BOSS);
+    let text = format!(
+        "- [ ] order nothing ^t\n  - [!log] half k:note by:{ann} pct:40 ^a1\n  \
+         - [!log] ask k:help by:{ann} ^a2\n  - [!log] yes k:reply by:{boss} ^m1\n  \
+         - [!log] seen k:note by:{boss} ^m2\n"
+    );
+    let read = note(1, NoteKind::Work, "w", &text);
+    let told = |reworded: &[&str]| {
+        let logs = read.tasks[0].logs.iter().map(|log| {
+            let name = log.at.anchor.unwrap();
+            let by = log.by.unwrap();
+            let reworded = reworded.contains(&name.as_str());
+            (name, Signed { by, reworded })
+        });
+        let mut team = TeamSnapshot::new(BOSS);
+        team.replace(read.clone(), logs.collect());
+        let state = team.state(read.id, 0, today()).unwrap();
+        assert!(state.manager_replied && state.progress.is_some());
+        state.reworded
+    };
+    assert!(!told(&[]));
+    for name in ["a1", "a2", "m1", "m2"] {
+        assert!(told(&[name]), "{name}");
+    }
 }
 
 #[test]

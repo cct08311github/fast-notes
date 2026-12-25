@@ -207,11 +207,9 @@ impl Shelf for Team {
         self.work.replace(note, signed(&logs, vouched));
     }
 
+    /// What was vouched for in it stays, as deleting takes back nothing that was said.
     fn remove(&mut self, id: Id) {
         self.work.remove(id);
-        if let Some(mine) = self.mine.get_mut(&id) {
-            mine.remove();
-        }
     }
 
     fn notes(&self) -> impl Iterator<Item = &NoteWork> {
