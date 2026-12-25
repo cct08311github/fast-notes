@@ -219,6 +219,8 @@ pub struct Transaction {
     pub number: u64,
     /// Its records, without the Commit.
     pub records: Vec<Record>,
+    /// When it was committed, in UTC milliseconds.
+    pub time_ms: u64,
     /// The offset after its Commit.
     pub end: u64,
     /// The chain value there.
@@ -252,6 +254,15 @@ pub struct SegmentContent {
     pub last_transaction: u64,
     /// What comes after.
     pub tail: Tail,
+}
+
+impl Record {
+    /// The bytes it takes in a file.
+    pub fn stored_len(&self) -> u64 {
+        let version = if self.version.is_some() { 28 } else { 0 };
+        let plain = PLAIN_FIXED + version + 16 * self.attachments.len() + self.content.len();
+        (PREFIX + plain + TAG) as u64
+    }
 }
 
 // ---- writing ----
@@ -850,6 +861,7 @@ pub fn read_segment<D: Disk>(
             content.transactions.push(Transaction {
                 number,
                 records: std::mem::take(&mut pending),
+                time_ms: opened.parsed.record.time_ms,
                 end: opened.next,
                 chain,
             });

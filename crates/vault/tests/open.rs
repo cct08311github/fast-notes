@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use fastnotes_vault::checkpoint::{Checkpoint, Listed};
+use fastnotes_vault::compact::{self, read_history, thin, Task};
 use fastnotes_vault::disk::{Disk, Fault, MemDisk};
 use fastnotes_vault::env::{Clock, CountingRng, Rng, SystemRng};
 use fastnotes_vault::header::{new_team, Unlocked};
@@ -620,6 +621,151 @@ fn checkpoint_lists_are_read_strictly() {
         history: vec![item(1)],
     };
     assert!(Checkpoint::from_record(&twice.to_record(NOW).unwrap()).is_err());
+}
+
+fn tidy(
+    disk: &mut MemDisk,
+    l: &Layout,
+    u: &Unlocked,
+    task: Task,
+    cancel: &dyn Fn() -> bool,
+) -> fastnotes_vault::Result<compact::Compacted> {
+    let at = open(disk, l, u)?.position;
+    let mut rng = Seeded(1000 + at.transaction);
+    compact::compact(disk, l, u, &at, task, NOW, &mut rng, cancel)
+}
+
+fn never() -> bool {
+    false
+}
+
+#[test]
+fn compacting_keeps_the_content_and_the_history() {
+    let (mut disk, u, l, mut model) = sample();
+    session(&mut disk, &l, &u, 120, &[(7, &[7; 100_000]), (1, b"four")]);
+    model = {
+        model.insert(7, vec![7; 100_000]);
+        model.insert(1, b"four".to_vec());
+        model
+    };
+    let done = tidy(&mut disk, &l, &u, Task::default(), &never).unwrap();
+    assert_eq!(contents(&done.opened), model);
+    // All versions are of the same moment, so the last older one stays.
+    let old = read_history(&mut disk, &l, &u, &done.opened.checkpoint).unwrap();
+    assert_eq!(old.len(), 1);
+    assert_eq!(*old[0].content, b"three");
+    // The generation before stays until the vault is opened anew.
+    let mut opened = done.opened;
+    let count = live(&mut disk, &l).len();
+    let mut w = opened.start_writing(&mut disk, &l, &u, false, NOW).unwrap();
+    w.commit(
+        &mut disk,
+        &u.key,
+        &[put(1, b"five")],
+        &Fixed,
+        &mut Seeded(210),
+    )
+    .unwrap();
+    model.insert(1, b"five".to_vec());
+    assert_eq!(live(&mut disk, &l).len(), count + 1);
+    session(&mut disk, &l, &u, 220, &[(2, b"six")]);
+    model.insert(2, b"six".to_vec());
+    assert_eq!(live(&mut disk, &l).len(), 4);
+
+    // Again, on top of the first: older history is carried along.
+    let done = tidy(&mut disk, &l, &u, Task::default(), &never).unwrap();
+    assert_eq!(done.opened.checkpoint.history.len(), 2);
+    let all = Task {
+        all_history: true,
+        ..Task::default()
+    };
+    let done = tidy(&mut disk, &l, &u, all, &never).unwrap();
+    assert_eq!(done.opened.checkpoint.history.len(), 1);
+    assert_eq!(contents(&done.opened), model);
+}
+
+#[test]
+fn a_purged_object_is_nowhere() {
+    let (mut disk, u, l, _) = sample();
+    tidy(&mut disk, &l, &u, Task::default(), &never).unwrap();
+    session(&mut disk, &l, &u, 130, &[(1, b"more"), (2, b"two again")]);
+    disk.put(&l.recovered.join("old"), vec![1; 9]);
+    let task = Task {
+        purge: &[[1; 16]],
+        all_history: false,
+    };
+    let done = tidy(&mut disk, &l, &u, task, &never).unwrap();
+    assert_eq!(done.left_behind, 0);
+    assert_eq!(
+        contents(&done.opened),
+        Model::from([(2, b"two again".to_vec())])
+    );
+    let old = read_history(&mut disk, &l, &u, &done.opened.checkpoint).unwrap();
+    assert!(!old.is_empty() && old.iter().all(|r| r.object != [1; 16]));
+    // Only what the new Checkpoint names is left.
+    assert_eq!(live(&mut disk, &l).len(), 2);
+    assert_eq!(disk.list(&l.hist).unwrap().len(), 1);
+    assert!(disk.list(&l.recovered).unwrap().is_empty());
+}
+
+#[test]
+fn compacting_stopped_failing_or_cancelled_anywhere() {
+    for task in [
+        Task::default(),
+        Task {
+            purge: &[[9; 16]],
+            all_history: true,
+        },
+    ] {
+        for fault in [Fault::Once, Fault::Stop] {
+            for n in 0.. {
+                let (mut disk, u, l, mut model) = sample();
+                let at = open(&mut disk, &l, &u).unwrap().position;
+                disk.fail_at(n, fault);
+                let done =
+                    compact::compact(&mut disk, &l, &u, &at, task, NOW, &mut Seeded(200), &never);
+                let finished = disk.operations() <= n;
+                disk.heal();
+                check(&mut disk, &l, &u, &mut model, &mut Vec::new());
+                if done.is_ok() {
+                    assert_eq!(open(&mut disk, &l, &u).unwrap().position.transaction, 5);
+                }
+                // Whichever generation it is, it can be written to and tidied.
+                session(&mut disk, &l, &u, 140, &[(3, b"on")]);
+                model.insert(3, b"on".to_vec());
+                check(&mut disk, &l, &u, &mut model, &mut Vec::new());
+                let again = tidy(&mut disk, &l, &u, Task::default(), &never).unwrap();
+                assert_eq!(contents(&again.opened), model);
+                if finished {
+                    break;
+                }
+            }
+        }
+    }
+    let (mut disk, u, l, model) = sample();
+    let before = live(&mut disk, &l);
+    let e = tidy(&mut disk, &l, &u, Task::default(), &|| true).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert_eq!(live(&mut disk, &l), before);
+    assert_eq!(contents(&open(&mut disk, &l, &u).unwrap()), model);
+}
+
+#[test]
+fn versions_thin_out_with_age() {
+    const HOUR: u64 = 3_600_000;
+    let now = 1000 * 24 * HOUR;
+    let kept = |ages: &[u64]| {
+        let times: Vec<u64> = ages.iter().map(|a| now - a).collect();
+        thin(&times, now)
+    };
+    // Within one 5 minutes, one hour, one day, one week: the later stays.
+    assert_eq!(kept(&[60_001, 60_000]), [false, true]);
+    assert_eq!(kept(&[600_000, 60_000]), [true, true]);
+    assert_eq!(kept(&[48 * HOUR - 1, 48 * HOUR - 2]), [false, true]);
+    assert_eq!(kept(&[50 * HOUR, 48 * HOUR]), [true, true]);
+    assert_eq!(kept(&[241 * HOUR, 240 * HOUR + 1]), [false, true]);
+    assert_eq!(kept(&[(7 * 100 + 9) * 24 * HOUR; 3]), [false, false, true]);
+    assert!(kept(&[]).is_empty());
 }
 
 /// The same on the computer's own disk, and the lock.

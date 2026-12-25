@@ -35,6 +35,8 @@ pub enum ErrorKind {
     Unconfirmed,
     /// Another program has the vault open.
     Locked,
+    /// The caller asked to stop; nothing was changed.
+    Cancelled,
     /// A counter cannot grow any further.
     Overflow,
 }

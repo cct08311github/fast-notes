@@ -2,7 +2,7 @@
 //! live segments from its Checkpoint, and what must be tidied before writing
 //! (§4, §14, §15). Opening changes no file.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::checkpoint::{Checkpoint, Listed};
@@ -24,6 +24,10 @@ pub type Objects = BTreeMap<Id, Record>;
 
 /// The most files kept in `recovered/`.
 const RECOVERED: usize = 10;
+/// How many Commit times are compared with the clock.
+const RECENT: usize = 100;
+/// How far the clock may be from them, in milliseconds: 30 days.
+const CLOCK_SLACK: u64 = 30 * 24 * 3600 * 1000;
 
 /// Where the parts of one vault are (§2).
 #[derive(Clone, Debug)]
@@ -154,9 +158,15 @@ pub struct Opened {
     pub position: Position,
     /// The current list of base and history segments.
     pub checkpoint: Checkpoint,
-    generation: u64,
+    pub(crate) generation: u64,
+    /// The highest generation of any file in `live/`.
+    pub(crate) newest: u64,
     attempt: u32,
-    tidy: Tidy,
+    /// When the last transactions were committed.
+    times: Vec<u64>,
+    pub(crate) tidy: Tidy,
+    /// Leave the previous generation until the vault is next opened.
+    pub(crate) keep_older: bool,
 }
 
 impl std::fmt::Debug for Opened {
@@ -169,16 +179,16 @@ impl std::fmt::Debug for Opened {
 
 /// What has to happen before the first write.
 #[derive(Default)]
-struct Tidy {
+pub(crate) struct Tidy {
     adopted: Vec<PathBuf>,
     /// The last segment, when bytes follow its last Commit.
     torn: Option<PathBuf>,
     /// Without any record.
     empty: Vec<PathBuf>,
     /// Goes to `recovered/`.
-    stray: Vec<PathBuf>,
+    pub(crate) stray: Vec<PathBuf>,
     /// Of older generations.
-    older: Vec<PathBuf>,
+    pub(crate) older: Vec<PathBuf>,
 }
 
 /// A live file whose header holds.
@@ -220,12 +230,16 @@ struct Start {
     list: Checkpoint,
 }
 
-/// Applies a transaction to the objects.
-fn apply(objects: &mut Objects, transaction: Transaction) {
+/// Applies a transaction to the objects, keeping what it replaces if asked.
+fn apply(objects: &mut Objects, transaction: Transaction, replaced: Option<&mut Vec<Record>>) {
+    let mut old = Vec::new();
     for record in transaction.records {
         if record.kind != RecordKind::Checkpoint {
-            objects.insert(record.object, record);
+            old.extend(objects.insert(record.object, record));
         }
+    }
+    if let Some(replaced) = replaced {
+        replaced.append(&mut old);
     }
 }
 
@@ -349,7 +363,7 @@ impl<D: Disk> Opening<'_, D> {
                 return Ok(None);
             }
             for transaction in content.transactions {
-                apply(&mut objects, transaction);
+                apply(&mut objects, transaction, None);
             }
             used.push(index);
         }
@@ -405,6 +419,17 @@ impl<D: Disk> Opening<'_, D> {
 
 /// Opens a vault whose header has been opened. Reads only.
 pub fn open<D: Disk>(disk: &mut D, layout: &Layout, unlocked: &Unlocked) -> Result<Opened> {
+    read(disk, layout, unlocked, None)
+}
+
+/// As [`open`], also collecting the versions that later ones of this
+/// generation replaced, oldest first.
+pub(crate) fn read<D: Disk>(
+    disk: &mut D,
+    layout: &Layout,
+    unlocked: &Unlocked,
+    mut replaced: Option<&mut Vec<Record>>,
+) -> Result<Opened> {
     let vault = unlocked.header.vault();
     let mut o = Opening {
         disk,
@@ -443,6 +468,7 @@ pub fn open<D: Disk>(disk: &mut D, layout: &Layout, unlocked: &Unlocked) -> Resu
     let first = start.content.last_transaction;
     let before = start.content.header.previous_chain;
     let mut chains: BTreeMap<u64, Chain> = BTreeMap::new();
+    let mut times = VecDeque::new();
     if let Some(number) = first.checked_sub(1) {
         chains.insert(number, before);
     }
@@ -525,7 +551,11 @@ pub fn open<D: Disk>(disk: &mut D, layout: &Layout, unlocked: &Unlocked) -> Resu
             last.transaction = transaction.number;
             last.chain = transaction.chain;
             chains.insert(transaction.number, transaction.chain);
-            apply(&mut objects, transaction);
+            times.push_back(transaction.time_ms);
+            if times.len() > RECENT {
+                times.pop_front();
+            }
+            apply(&mut objects, transaction, replaced.as_deref_mut());
         }
         let path = o.file(at)?.path.clone();
         o.tidy.adopted.push(path.clone());
@@ -615,12 +645,25 @@ pub fn open<D: Disk>(disk: &mut D, layout: &Layout, unlocked: &Unlocked) -> Resu
         position,
         checkpoint: start.list,
         generation,
+        newest: generations.last().copied().unwrap_or(generation),
         attempt,
+        times: times.into(),
         tidy: o.tidy,
+        keep_older: false,
     })
 }
 
 impl Opened {
+    /// Whether the clock agrees with the last hundred Commits to within thirty
+    /// days. When it does not, nothing may be thrown away for its age (§4).
+    pub fn clock_agrees(&self, now_ms: u64) -> bool {
+        let mut times = self.times.clone();
+        times.sort_unstable();
+        times
+            .get(times.len() / 2)
+            .is_none_or(|middle| middle.abs_diff(now_ms) <= CLOCK_SLACK)
+    }
+
     /// Whether the user has to accept an older or replaced vault first (§5).
     pub fn needs_confirmation(&self, unlocked: &Unlocked) -> bool {
         matches!(self.findings.mark, MarkCheck::Older | MarkCheck::Replaced)
@@ -669,7 +712,7 @@ impl Opened {
         disk.sync_dir(&layout.live)?;
 
         // From here on nothing depends on success: what stays is found again.
-        if !self.findings.history_incomplete {
+        if !self.findings.history_incomplete && !self.keep_older {
             for path in self.tidy.older.drain(..) {
                 let _ = disk.remove(&path);
             }

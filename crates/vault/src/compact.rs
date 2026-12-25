@@ -1,0 +1,392 @@
+//! Compaction: the current versions into new base segments, older ones thinned
+//! into history segments, then a Checkpoint that takes over (§4, §15.6).
+//!
+//! The caller stops committing while it runs.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use zeroize::Zeroizing;
+
+use crate::checkpoint::{Checkpoint, Listed};
+use crate::disk::Disk;
+use crate::env::Rng;
+use crate::header::Unlocked;
+use crate::open::{read, Layout, Objects, Opened};
+use crate::segment::{
+    chain_start, file_name, read_segment, Record, Segment, SegmentHeader, SegmentKind, Tail,
+};
+use crate::writer::{Position, SEGMENT_LIMIT};
+use crate::{Error, ErrorKind, Id, Result};
+
+/// Records are written in transactions of about this many bytes.
+const BATCH: u64 = 4 << 20;
+/// Below this many bytes `live/` is never worth compacting.
+const SMALL: u64 = 4 << 20;
+
+const MINUTE: u64 = 60 * 1000;
+const HOUR: u64 = 60 * MINUTE;
+const DAY: u64 = 24 * HOUR;
+
+/// What a compaction is to do besides tidying.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Task<'a> {
+    /// Objects to remove for good, with their history.
+    pub purge: &'a [Id],
+    /// Also read and thin the history written by earlier compactions. Always
+    /// done when something is purged.
+    pub all_history: bool,
+}
+
+/// What a compaction did.
+#[derive(Debug)]
+pub struct Compacted {
+    /// The vault as opened again from what was written.
+    pub opened: Opened,
+    /// Files that a purge should have removed but could not.
+    pub left_behind: usize,
+}
+
+/// Whether compacting is worth it: more than half of `live/` is out of date,
+/// or when closing, more than three quarters.
+pub fn worthwhile<D: Disk>(
+    disk: &mut D,
+    layout: &Layout,
+    objects: &Objects,
+    closing: bool,
+) -> Result<bool> {
+    let mut live = 0u64;
+    for path in disk.list(&layout.live)? {
+        let file = disk.open(&path)?;
+        live = live.saturating_add(disk.len(&file)?);
+    }
+    let current: u64 = objects.values().map(Record::stored_len).sum();
+    let times = if closing { 4 } else { 2 };
+    Ok(live > SMALL && live > current.saturating_mul(times))
+}
+
+/// Which of one object's versions are kept, given their times: the last of
+/// every 5 minutes for a day, hour for a week, day for 90 days, then week.
+pub fn thin(times: &[u64], now_ms: u64) -> Vec<bool> {
+    let bucket = |time: u64| {
+        let age = now_ms.saturating_sub(time);
+        let width = match age {
+            a if a < DAY => 5 * MINUTE,
+            a if a < 7 * DAY => HOUR,
+            a if a < 90 * DAY => DAY,
+            _ => 7 * DAY,
+        };
+        (width, time / width)
+    };
+    let mut last: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+    for (index, time) in times.iter().enumerate() {
+        let best = last.entry(bucket(*time)).or_insert(index);
+        if times.get(*best).is_some_and(|b| b <= time) {
+            *best = index;
+        }
+    }
+    let kept: BTreeSet<usize> = last.into_values().collect();
+    (0..times.len()).map(|i| kept.contains(&i)).collect()
+}
+
+/// Every older version in `hist/`, oldest file first. Any damage is an error.
+pub fn read_history<D: Disk>(
+    disk: &mut D,
+    layout: &Layout,
+    unlocked: &Unlocked,
+    checkpoint: &Checkpoint,
+) -> Result<Vec<Record>> {
+    let mut out = Vec::new();
+    for listed in &checkpoint.history {
+        let path = layout.hist.join(file_name(&listed.segment));
+        let content = read_segment(
+            disk,
+            &path,
+            &unlocked.key,
+            &unlocked.header.vault(),
+            0,
+            Some(listed.len),
+        )?;
+        if content.tail != Tail::Clean
+            || content.chain != listed.chain
+            || content.header.segment != listed.segment
+            || content.header.kind != SegmentKind::History
+        {
+            return Err(ErrorKind::Damaged.into());
+        }
+        out.extend(content.transactions.into_iter().flat_map(|t| t.records));
+    }
+    Ok(out)
+}
+
+struct Job<'a, D: Disk, R: Rng> {
+    disk: &'a mut D,
+    layout: &'a Layout,
+    unlocked: &'a Unlocked,
+    generation: u64,
+    now_ms: u64,
+    rng: &'a mut R,
+    cancel: &'a dyn Fn() -> bool,
+    made: Vec<PathBuf>,
+}
+
+impl<D: Disk, R: Rng> Job<'_, D, R> {
+    fn header(&mut self, kind: SegmentKind) -> Result<SegmentHeader> {
+        let mut segment = Id::default();
+        self.rng.fill(&mut segment)?;
+        let vault = self.unlocked.header.vault();
+        Ok(SegmentHeader {
+            kind,
+            vault,
+            segment,
+            generation: self.generation,
+            attempt: 0,
+            previous: Id::default(),
+            previous_len: 0,
+            previous_chain: chain_start(&vault),
+        })
+    }
+
+    /// Creates a segment of the new generation, remembering it for removal.
+    fn create(
+        &mut self,
+        dir: &Path,
+        header: SegmentHeader,
+        last_transaction: u64,
+    ) -> Result<Segment<D::File>> {
+        let made = Segment::create(self.disk, dir, &self.unlocked.key, header, last_transaction);
+        // A file that was there already is not this compaction's to remove.
+        if !matches!(&made, Err(e) if e.kind == ErrorKind::Exists) {
+            self.made.push(dir.join(file_name(&header.segment)));
+        }
+        made
+    }
+
+    /// Writes records into as many segments as they need and reads each back.
+    fn write(&mut self, kind: SegmentKind, dir: &Path, records: &[Record]) -> Result<Vec<Listed>> {
+        let mut out = Vec::new();
+        let mut rest = records;
+        while !rest.is_empty() {
+            let header = self.header(kind)?;
+            let mut segment = self.create(dir, header, 0)?;
+            while !rest.is_empty() && segment.committed_len() <= SEGMENT_LIMIT {
+                if (self.cancel)() {
+                    return Err(ErrorKind::Cancelled.into());
+                }
+                let mut bytes = 0u64;
+                let count = rest
+                    .iter()
+                    .take_while(|r| {
+                        let fits = bytes < BATCH;
+                        bytes = bytes.saturating_add(r.stored_len());
+                        fits
+                    })
+                    .count();
+                let (batch, later) = rest.split_at(count);
+                segment.append(self.disk, batch, self.now_ms, self.rng)?;
+                rest = later;
+            }
+            let listed = Listed {
+                segment: header.segment,
+                len: segment.committed_len(),
+                chain: segment.chain(),
+            };
+            let path = segment.path().to_path_buf();
+            drop(segment);
+            let back = read_segment(
+                self.disk,
+                &path,
+                &self.unlocked.key,
+                &header.vault,
+                0,
+                Some(listed.len),
+            )?;
+            if back.tail != Tail::Clean || back.chain != listed.chain {
+                return Err(ErrorKind::Damaged.into());
+            }
+            out.push(listed);
+        }
+        Ok(out)
+    }
+
+    /// Everything up to and including the empty Checkpoint segment.
+    fn prepare(
+        &mut self,
+        current: &[Record],
+        older: &[Record],
+        kept: &[Listed],
+        at: &Position,
+    ) -> Result<(Segment<D::File>, Record)> {
+        let layout = self.layout;
+        let base = self.write(SegmentKind::Base, &layout.live, current)?;
+        let mut history = kept.to_vec();
+        history.extend(self.write(SegmentKind::History, &layout.hist, older)?);
+        let record = Checkpoint { base, history }.to_record(self.now_ms)?;
+        let mut header = self.header(SegmentKind::Live)?;
+        header.previous_chain = at.chain;
+        let segment = self.create(&layout.live, header, at.transaction)?;
+        Ok((segment, record))
+    }
+}
+
+/// Drops versions by age, and every version of a purged object.
+fn thinned(versions: Vec<Record>, purge: &[Id], now_ms: Option<u64>) -> Vec<Record> {
+    let mut by_object: BTreeMap<Id, Vec<Record>> = BTreeMap::new();
+    for record in versions {
+        if !purge.contains(&record.object) {
+            by_object.entry(record.object).or_default().push(record);
+        }
+    }
+    by_object
+        .into_values()
+        .flat_map(|versions| {
+            let times: Vec<u64> = versions.iter().map(|r| r.time_ms).collect();
+            let keep = match now_ms {
+                Some(now) => thin(&times, now),
+                None => vec![true; times.len()],
+            };
+            versions
+                .into_iter()
+                .zip(keep)
+                .filter_map(|(record, keep)| keep.then_some(record))
+        })
+        .collect()
+}
+
+fn same(a: &Objects, b: &Objects) -> bool {
+    let equal = |x: &Record, y: &Record| {
+        x.kind == y.kind
+            && x.object == y.object
+            && x.object_generation == y.object_generation
+            && x.time_ms == y.time_ms
+            && x.version == y.version
+            && x.attachments == y.attachments
+            && *x.content == *y.content
+    };
+    a.len() == b.len() && a.values().zip(b.values()).all(|(x, y)| equal(x, y))
+}
+
+/// Compacts the vault, which must stand at `at` with no writer in use.
+///
+/// `Cancelled`, and any failure before the Checkpoint, leave the vault as it
+/// was, and writing may go on. [`ErrorKind::Unusable`] means the outcome is
+/// not known: write nothing more and open the vault again (§4).
+#[allow(clippy::too_many_arguments)]
+pub fn compact<D: Disk>(
+    disk: &mut D,
+    layout: &Layout,
+    unlocked: &Unlocked,
+    at: &Position,
+    task: Task<'_>,
+    now_ms: u64,
+    rng: &mut impl Rng,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Compacted> {
+    let mut replaced = Vec::new();
+    let before = read(disk, layout, unlocked, Some(&mut replaced))?;
+    if !before.findings.read_only.is_empty() || before.position != *at {
+        return Err(ErrorKind::ReadOnly.into());
+    }
+    if before.findings.history_incomplete {
+        return Err(ErrorKind::Damaged.into());
+    }
+    let clock = before.clock_agrees(now_ms).then_some(now_ms);
+    let mut kept = before.checkpoint.history.clone();
+    if task.all_history || !task.purge.is_empty() {
+        let mut all = read_history(disk, layout, unlocked, &before.checkpoint)?;
+        all.append(&mut replaced);
+        replaced = all;
+        kept.clear();
+    }
+    let older = thinned(replaced, task.purge, clock);
+    let generation = before
+        .newest
+        .checked_add(1)
+        .ok_or(Error::new(ErrorKind::Overflow))?;
+    let mut current = before.objects;
+    current.retain(|id, _| !task.purge.contains(id));
+    let records: Vec<Record> = current.into_values().collect();
+
+    disk.create_dir(&layout.hist)?;
+    let mut job = Job {
+        disk,
+        layout,
+        unlocked,
+        generation,
+        now_ms,
+        rng,
+        cancel,
+        made: Vec::new(),
+    };
+    let prepared = job.prepare(&records, &older, &kept, at);
+    let made = std::mem::take(&mut job.made);
+    let (mut segment, record) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            // The Checkpoint segment is the last one made and holds no record
+            // yet, so whatever cannot be removed is put aside at next opening.
+            for path in made.iter().rev() {
+                let _ = disk.remove(path);
+            }
+            return Err(error);
+        }
+    };
+    let unknown = |_| Error::new(ErrorKind::Unusable);
+    segment
+        .append(disk, &[record], now_ms, rng)
+        .map_err(unknown)?;
+    drop(segment);
+
+    // Opened again by the code that opens any vault.
+    let mut opened = read(disk, layout, unlocked, None).map_err(unknown)?;
+    let current: Objects = records.into_iter().map(|r| (r.object, r)).collect();
+    if opened.generation != generation
+        || !opened.findings.read_only.is_empty()
+        || opened.findings.history_incomplete
+        || Some(opened.position.transaction) != at.transaction.checked_add(1)
+        || !same(&opened.objects, &current)
+    {
+        return Err(ErrorKind::Unusable.into());
+    }
+    let mut left_behind = 0;
+    if task.purge.is_empty() {
+        opened.keep_older = true;
+    } else {
+        let mut gone = std::mem::take(&mut opened.tidy.older);
+        gone.append(&mut opened.tidy.stray);
+        let listed: Vec<PathBuf> = opened
+            .checkpoint
+            .history
+            .iter()
+            .map(|l| layout.hist.join(file_name(&l.segment)))
+            .collect();
+        gone.extend(
+            disk.list(&layout.hist)?
+                .into_iter()
+                .filter(|p| !listed.contains(p)),
+        );
+        gone.extend(disk.list(&layout.recovered)?);
+        for path in gone {
+            left_behind += usize::from(disk.remove(&path).is_err());
+        }
+    }
+    Ok(Compacted {
+        opened,
+        left_behind,
+    })
+}
+
+/// A copy of a record, for writing an old version anew.
+impl Clone for Record {
+    fn clone(&self) -> Self {
+        Record {
+            kind: self.kind,
+            object: self.object,
+            object_generation: self.object_generation,
+            time_ms: self.time_ms,
+            version: self.version,
+            attachments: self.attachments.clone(),
+            content: Zeroizing::new(self.content.to_vec()),
+        }
+    }
+}

@@ -15,6 +15,7 @@
 compile_error!("test-hooks hands out keys and must not be in a release build");
 
 pub mod checkpoint;
+pub mod compact;
 pub mod disk;
 pub mod env;
 mod error;
