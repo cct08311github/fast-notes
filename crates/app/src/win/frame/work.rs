@@ -32,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow, SWP_NOAC
 use super::day::{Day, Wish};
 use super::edits::Edit;
 use super::kind::{Ask, Kind};
+use super::relate::{self, Relate};
 use super::save::{simplified, Choice};
 use crate::board::Part;
 use crate::day::{explain_day, DayError, Deed};
@@ -44,6 +45,7 @@ use crate::export::{
 use crate::kind::explain_kind;
 use crate::paragraph::Names;
 use crate::place::{self, Place};
+use crate::relate::{explain_merge, Related};
 use crate::team::{person_line, Board};
 use crate::vaults::Home;
 use crate::win::window;
@@ -71,6 +73,8 @@ pub struct Panes {
     pub task: [Edit; 2],
     /// What the open note is.
     pub kind: Edit,
+    /// A tag, or words of another note.
+    pub relate: Edit,
 }
 
 /// What the left column shows.
@@ -112,6 +116,10 @@ enum Stop {
     List,
     Lock,
     Title,
+    Relate,
+    RelateLine,
+    Merge,
+    Related,
     Kind,
     KindLine,
     Export,
@@ -119,7 +127,7 @@ enum Stop {
     Note,
 }
 
-const STOPS: [Stop; 30] = [
+const STOPS: [Stop; 34] = [
     Stop::Tab(0),
     Stop::Tab(1),
     Stop::Tab(2),
@@ -145,6 +153,10 @@ const STOPS: [Stop; 30] = [
     Stop::List,
     Stop::Lock,
     Stop::Title,
+    Stop::Relate,
+    Stop::RelateLine,
+    Stop::Merge,
+    Stop::Related,
     Stop::Kind,
     Stop::KindLine,
     Stop::Export,
@@ -257,13 +269,14 @@ pub struct Work {
     export: Button,
     delete: Button,
     kind: Kind,
+    relate: Relate,
     /// The last of the title, the words and the text that was taken note of.
     title: String,
     words: String,
     version: u64,
     left: Rect,
     strip: Rect,
-    /// Height of the line that says what the note is.
+    /// Height of what is between the title and the note.
     kind_high: f32,
     page: Rect,
     /// The day the page is of.
@@ -301,6 +314,7 @@ impl Work {
             export: Button::new("匯出", ButtonKind::Normal),
             delete: Button::icon_only(Icon::Trash, "刪除筆記"),
             kind: Kind::new(panes.kind),
+            relate: Relate::new(panes.relate),
             title: String::new(),
             words: String::new(),
             version: 0,
@@ -561,8 +575,115 @@ impl Work {
             self.kind.close();
             self.focus(Stop::Note);
         } else if self.usable(Stop::Kind) {
+            self.relate.close();
             self.kind.open();
             self.focus(Stop::KindLine);
+        }
+    }
+
+    /// Shows what the note belongs together with, or takes that away.
+    pub fn turn_relate(&mut self, now: Instant) {
+        if self.relate.is_open() {
+            self.relate.close();
+            self.focus(Stop::Note);
+        } else if self.usable(Stop::Relate) {
+            // Links just typed are found once they are kept.
+            if self.fixed.is_none() {
+                self.leave(now);
+            }
+            self.open_relate(false);
+        }
+    }
+
+    fn open_relate(&mut self, merging: bool) {
+        self.kind.close();
+        self.relate.open(merging);
+        self.show_related();
+        self.focus(Stop::RelateLine);
+    }
+
+    /// Fills the rows for what is typed now.
+    fn show_related(&mut self) {
+        if !self.relate.is_open() {
+            return;
+        }
+        let line = self.relate.line();
+        let merging = self.relate.merging();
+        let mut rows = match line.trim().is_empty() && !merging {
+            true => self.desk.related(),
+            false => self.desk.suggest(line),
+        };
+        if merging {
+            rows.retain(|row| matches!(row, Related::Other(_)));
+        }
+        let told = rows.iter().map(|row| match row {
+            Related::Other(id) if merging => self.desk.tell_merge(*id),
+            row => self.desk.tell(row),
+        });
+        let told = told.collect();
+        self.relate.show(rows, told);
+    }
+
+    fn relate(&mut self, ask: relate::Ask, now: Instant) {
+        use relate::Ask;
+        match ask {
+            Ask::Turn => self.turn_relate(now),
+            Ask::Type => self.focus(Stop::RelateLine),
+            Ask::Rows => self.focus(Stop::Related),
+            Ask::Merge => self.open_relate(!self.relate.merging()),
+            Ask::Pick(Related::Other(id)) if self.relate.merging() => self.merge(id, now),
+            Ask::Pick(Related::Other(id)) => {
+                let name = self.desk.names().get(&id).cloned().unwrap_or_default();
+                window::finish(self.panes.note);
+                if window::link(id, name) {
+                    self.relate.close();
+                    self.focus(Stop::Note);
+                } else {
+                    let words = "這裡是程式碼或保護的位置，不能放連結";
+                    self.toast.show(words, None, now);
+                }
+            }
+            Ask::Pick(Related::From(id) | Related::To(id)) => {
+                self.open(id, now);
+                self.focus(Stop::Note);
+            }
+            Ask::Pick(row) => {
+                if self.fixed.is_some() || !self.leave(now) {
+                    return;
+                }
+                match self.desk.relate(&row) {
+                    Ok(()) => {
+                        let words = match row {
+                            Related::Tag(_) => "已拿掉標籤",
+                            Related::Sensitive(true) => "已取消敏感標記",
+                            Related::Sensitive(false) => "已標為敏感",
+                            _ => "已加上標籤",
+                        };
+                        self.toast.show(words, Some("復原"), now);
+                        self.panes.relate.set("");
+                        self.sync(now);
+                        self.listed();
+                        self.focus(Stop::RelateLine);
+                    }
+                    Err(error) => self.toast.show(explain(&error), None, now),
+                }
+            }
+        }
+    }
+
+    /// Takes another note into the open one.
+    fn merge(&mut self, other: Id, now: Instant) {
+        if !self.leave(now) {
+            return;
+        }
+        match self.desk.merge(other) {
+            Ok(()) => {
+                self.relate.close();
+                self.reload();
+                self.toast.show("已併入這則筆記的最後", Some("復原"), now);
+                self.focus(Stop::Note);
+            }
+            Err(error) => self.toast.show(explain_merge(&error), None, now),
         }
     }
 
@@ -658,6 +779,7 @@ impl Work {
         let shared = self.desk.home() == Some(Home::Team);
         self.kind.tell(self.desk.kind_line(), shared);
         self.show_tasks();
+        self.show_related();
         self.shown_on = self.desk.today();
     }
 
@@ -675,6 +797,10 @@ impl Work {
         if version != self.version {
             self.version = version;
             self.desk.touched(now);
+            let begins = window::with_view(|view| !view.composing() && view.begins_link());
+            if begins == Some(true) && !self.relate.is_open() && self.stop() == Some(Stop::Note) {
+                self.open_relate(false);
+            }
         }
         let title = self.panes.title.text();
         if *title != self.title {
@@ -708,7 +834,10 @@ impl Work {
                 Err(error) => self.kind.hint(explain_kind(&error), true),
             }
         }
-        if let Some(id) = asked {
+        if self.relate.typed().is_some() {
+            self.show_related();
+        }
+        if let Some(id) = asked.map(|id| self.desk.vaults().follow(id)) {
             if self.desk.vaults().note(id).is_some() {
                 self.open(id, now);
             } else {
@@ -815,6 +944,7 @@ impl Work {
         }
         self.panes.title.set(&title);
         self.kind.close();
+        self.relate.close();
         // As the control has it, which may shorten it, so that this is no change.
         self.title = self.panes.title.text().to_string();
         self.version = window::with_view(|view| view.version).unwrap_or_default();
@@ -826,6 +956,7 @@ impl Work {
         window::replace(String::new(), Names::default(), true);
         self.panes.title.set("");
         self.kind.close();
+        self.relate.close();
         self.title.clear();
         self.version = window::with_view(|view| view.version).unwrap_or_default();
         self.trouble = None;
@@ -1062,6 +1193,9 @@ impl Work {
         if self.panes.kind.focused() {
             return Some(Stop::KindLine);
         }
+        if self.panes.relate.focused() {
+            return Some(Stop::RelateLine);
+        }
         let on = |f: Focus| f != Focus::None;
         let tab = self.tabs.iter().position(|tab| on(tab.focus));
         let board = self.boards.iter().position(|tab| on(tab.focus));
@@ -1079,6 +1213,9 @@ impl Work {
             (on(self.list.focus), Stop::List),
             (on(self.lock.focus), Stop::Lock),
             (on(self.kind.button.focus), Stop::Kind),
+            (on(self.relate.button.focus), Stop::Relate),
+            (on(self.relate.merge.focus), Stop::Merge),
+            (on(self.relate.list.focus), Stop::Related),
             (on(self.table.focus), Stop::Table),
             (on(self.export.focus), Stop::Export),
             (on(self.delete.focus), Stop::Delete),
@@ -1112,12 +1249,16 @@ impl Work {
         self.export.focus = of(Stop::Export);
         self.delete.focus = of(Stop::Delete);
         self.kind.button.focus = of(Stop::Kind);
+        self.relate.button.focus = of(Stop::Relate);
+        self.relate.merge.focus = of(Stop::Merge);
+        self.relate.list.focus = of(Stop::Related);
         match stop {
             Stop::Search => self.panes.search.focus(),
             Stop::Title => self.panes.title.focus(),
             Stop::Add => self.panes.task[0].focus(),
             Stop::Say => self.panes.task[1].focus(),
             Stop::KindLine => self.panes.kind.focus(),
+            Stop::RelateLine => self.panes.relate.focus(),
             _ => {
                 let to = match stop {
                     Stop::Note => self.panes.note,
@@ -1169,7 +1310,8 @@ impl Work {
             Stop::Delete => !self.delete.disabled && self.desk.open_note().is_some(),
             Stop::Kind => !self.kind.button.disabled && self.desk.open_note().is_some(),
             Stop::KindLine => self.kind.is_open(),
-            Stop::Title | Stop::Note => self.desk.open_note().is_some(),
+            Stop::RelateLine | Stop::Merge | Stop::Related => self.relate.is_open(),
+            Stop::Title | Stop::Note | Stop::Relate => self.desk.open_note().is_some(),
             Stop::Search | Stop::List => notes,
             Stop::Lock => true,
         }
@@ -1222,6 +1364,7 @@ impl Work {
         let start = self
             .kind
             .place_button(side - pad, self.delete.rect.y, most, m);
+        let start = self.relate.place_button(start - pad, self.delete.rect.y, m);
         let title = Rect::new(
             left,
             (STRIP - line) / 2.0,
@@ -1230,7 +1373,8 @@ impl Work {
         );
         let told = if self.said().is_some() { CONTROL } else { 0.0 };
         let w = (self.strip.right() - left - pad).max(1.0);
-        self.kind_high = self.kind.place(left, STRIP + 1.0, w, scale, m);
+        self.kind_high = self.kind.place(left, STRIP + 1.0, w, scale, m)
+            + self.relate.place(left, STRIP + 1.0, w, scale, m);
         let under = STRIP + 1.0 + self.kind_high + told;
         self.page = Rect::new(wide, under, self.strip.w, (bounds.h - under).max(0.0));
 
@@ -1350,6 +1494,7 @@ impl Work {
             self.export.paint(p);
             self.delete.paint(p);
             self.kind.paint(p);
+            self.relate.paint(p);
             if let Some((words, bad)) = self.said() {
                 let left = self.strip.x + 6.0 * GAP;
                 let w = (self.strip.right() - left - 2.0 * GAP).max(1.0);
@@ -1452,6 +1597,10 @@ impl Work {
                 Some(Ask::Type) => self.focus(Stop::KindLine),
                 None => {}
             }
+            if let Some(ask) = self.relate.event(event) {
+                self.relate(ask, now);
+                return false;
+            }
             if self.export.event(event) {
                 self.ask_export(now);
             }
@@ -1472,6 +1621,9 @@ impl Work {
             Side::Notes if self.list.rect().contains(x, y) => {
                 self.with_list(|list, rows| list.event(&event, rows));
             }
+            _ if self.relate.is_open() && self.relate.list.rect().contains(x, y) => {
+                self.relate.rows_key(&event);
+            }
             _ => {}
         }
     }
@@ -1480,6 +1632,7 @@ impl Work {
     pub fn settings(&mut self) {
         self.list.wheel = wheel_step();
         self.day.list.wheel = wheel_step();
+        self.relate.list.wheel = wheel_step();
     }
 
     /// Goes to the search.
@@ -1533,7 +1686,7 @@ impl Work {
             // An empty line has nothing of its own to take back.
             Some(Stop::Add) => !self.panes.task[0].text().is_empty(),
             Some(Stop::Say) => !self.panes.task[1].text().is_empty(),
-            Some(Stop::KindLine) => true,
+            Some(Stop::KindLine | Stop::RelateLine) => true,
             _ => false,
         };
         let used = !text && self.toast.take_action();
@@ -1595,6 +1748,27 @@ impl Work {
                 self.turn_kind();
                 (true, false)
             }
+            // With nothing typed, Enter must not at once take off the first tag.
+            (Key::Enter | Key::Down, Some(Stop::RelateLine))
+                if self.relate.line().trim().is_empty() =>
+            {
+                self.focus(Stop::Related);
+                (true, false)
+            }
+            (Key::Enter, Some(Stop::RelateLine)) => {
+                if let Some(ask) = self.relate.picked() {
+                    self.relate(ask, now);
+                }
+                (true, false)
+            }
+            (Key::Escape, Some(Stop::RelateLine | Stop::Merge | Stop::Related)) => {
+                self.turn_relate(now);
+                (true, false)
+            }
+            (Key::Down | Key::Up, Some(Stop::RelateLine)) => {
+                self.relate.rows_key(&Event::Key(key));
+                (true, false)
+            }
             (Key::Escape, Some(Stop::Add)) => {
                 self.panes.task[0].set("");
                 self.focus(Stop::Tasks);
@@ -1609,7 +1783,17 @@ impl Work {
                 self.focus(Stop::Tasks);
                 (true, false)
             }
-            (_, Some(Stop::Search | Stop::Title | Stop::Add | Stop::Say | Stop::KindLine))
+            (
+                _,
+                Some(
+                    Stop::Search
+                    | Stop::Title
+                    | Stop::Add
+                    | Stop::Say
+                    | Stop::KindLine
+                    | Stop::RelateLine,
+                ),
+            )
             | (_, None) => (false, false),
             (Key::Escape, _) => {
                 self.toast.hide();
@@ -1676,6 +1860,24 @@ impl Work {
                 }
                 (true, false)
             }
+            (_, Some(Stop::Related)) => {
+                if let Some(ask) = self.relate.rows_key(&Event::Key(key)) {
+                    self.relate(ask, now);
+                }
+                (true, false)
+            }
+            (_, Some(Stop::Relate)) => {
+                if self.relate.button.event(&Event::Key(key)) {
+                    self.turn_relate(now);
+                }
+                (true, false)
+            }
+            (_, Some(Stop::Merge)) => {
+                if self.relate.merge.event(&Event::Key(key)) {
+                    self.relate(relate::Ask::Merge, now);
+                }
+                (true, false)
+            }
             (_, Some(Stop::Delete)) => {
                 if self.delete.event(&Event::Key(key)) {
                     self.remove(now);
@@ -1709,6 +1911,7 @@ impl Work {
     pub fn veil(&mut self) {
         self.day.hide();
         self.kind.hide();
+        self.relate.hide();
         self.panes.search.place(None, 1.0);
         self.panes.title.place(None, 1.0);
         self.toast.hide();

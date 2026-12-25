@@ -18,7 +18,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 - 量測：`cargo run --release -p fastnotes-core --example syntax_speed`、`-p fastnotes-edit --example edit_speed`、`-p fastnotes-work --example query_speed`；筆記庫另需 `cargo run --release --config profile.release.debug-assertions=true -p fastnotes-note --example library_speed`。
 - `cargo deny check` 在 2026-12-25 用 0.19.4 跑過並通過；只能經代理連線時，要在 `deny.toml` 的副本加 `git-fetch-with-cli = true`。CI 還沒有這一項。
 
-先讀的文件：[計畫](docs/plan.md)；工作分支上的 `docs/work.md`（工作管理規則）、`docs/note-syntax.md`（文字語法）、`docs/format.md`（加密格式）、`docs/team.md`（團隊共用）、`docs/exports.md`（匯出）、`docs/screen-trial.md`（畫面試作）。`docs/storage-tests.md` 是測試設計，不是結果。
+先讀的文件：[計畫](docs/plan.md)；工作分支上的 `docs/work.md`（工作管理規則）、`docs/note-syntax.md`（文字語法）、`docs/format.md`（加密格式）、`docs/team.md`（團隊共用）、`docs/team-format.md`（同步檔案格式，未審）、`docs/exports.md`（匯出）、`docs/screen-trial.md`（畫面試作）。`docs/storage-tests.md` 是測試設計，不是結果。
 
 ## 這個儲存庫要注意的事
 

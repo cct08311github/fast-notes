@@ -419,6 +419,12 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         found
     }
 
+    /// The notes that this one links to, by id, whether there are such notes or not.
+    pub fn links_of(&self, id: Id) -> Vec<Id> {
+        let note = self.shelf.notes().find(|note| note.id == id);
+        note.map(|note| note.links.clone()).unwrap_or_default()
+    }
+
     /// The notes with this title or alias, whatever the case, width or
     /// traditional and simplified form.
     pub fn titled(&self, title: &str) -> Vec<Id> {

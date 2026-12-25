@@ -1,13 +1,14 @@
 //! What the user works on: the list of notes that match, the note that is open,
 //! and saving it by itself a moment after typing stops.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
 use fastnotes_core::search::{byte_ranges, Hit, Query};
-use fastnotes_core::syntax::{Anchor, Document};
+use fastnotes_core::syntax::{Anchor, Document, Inline, InlineKind, VisibleText};
 use fastnotes_note::library::{new_id, Change, Library, SaveError};
 use fastnotes_note::{Note, Object, Team};
 use fastnotes_vault::disk::Disk;
@@ -60,10 +61,16 @@ pub struct Row {
     pub when: String,
 }
 
-/// An object before and after it was deleted or a task in it was acted on.
+/// Objects before and after something was done to them at once. The first one is what the
+/// user did it to.
 struct Step {
-    id: Id,
     home: Home,
+    parts: Vec<Part>,
+}
+
+/// One object of a [`Step`].
+struct Part {
+    id: Id,
     before: Option<Object>,
     after: Option<Object>,
 }
@@ -101,11 +108,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             names: Names::default(),
             marked: None,
         };
-        for (id, object) in desk.vaults.objects() {
-            if let Some(name) = name_of(object) {
-                desk.names.insert(id, name);
-            }
-        }
+        desk.name_all();
         desk.names
             .insert(desk.vaults.mine.work().owner(), "我".into());
         desk.list();
@@ -228,8 +231,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             byte_ranges(&title, &found.map(|f| f.title).unwrap_or_default())
         };
         let detail = match hit.body_at.filter(|_| hit.title_terms == 0) {
-            Some(at) => around(&note.text, at),
-            None => lines(&note.text).find(|line| *line != title),
+            Some(at) => around(&note.text, at, &self.names),
+            None => lines(&note.text, &self.names).find(|line| *line != title),
         };
         let changed = self.vaults.changed_ms(hit.id).unwrap_or_default();
         let detail = detail.unwrap_or_default();
@@ -367,12 +370,36 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         self.page = None;
     }
 
-    fn store(&mut self, home: Home, id: Id, object: Object) -> Result<(), SaveError> {
-        let name = name_of(&object);
-        let change = Change::Put(id, object);
-        self.vaults.save(home, change, &self.clock, &mut self.rng)?;
-        if let Some(name) = name {
-            self.names.insert(id, name);
+    pub(crate) fn store(&mut self, home: Home, id: Id, object: Object) -> Result<(), SaveError> {
+        self.change(home, vec![Change::Put(id, object)])
+    }
+
+    /// What a mark with this id shows: for a note that was taken into another one, the
+    /// name of that.
+    fn name(&self, id: Id) -> Option<String> {
+        name_of(self.vaults.object(self.vaults.follow(id))?)
+    }
+
+    fn name_all(&mut self) {
+        let ids = self.vaults.objects().map(|(id, _)| id);
+        let names = ids.filter_map(|id| Some((id, self.name(id)?)));
+        let names: Vec<(Id, String)> = names.collect();
+        self.names.extend(names);
+    }
+
+    /// Stores all of these or none.
+    fn change(&mut self, home: Home, changes: Vec<Change>) -> Result<(), SaveError> {
+        let changed = changes.iter().map(|change| match change {
+            Change::Put(id, _) | Change::Delete(id) => *id,
+        });
+        let changed: Vec<Id> = changed.collect();
+        self.vaults
+            .save(home, changes, &self.clock, &mut self.rng)?;
+        for id in changed {
+            match self.name(id) {
+                Some(name) => self.names.insert(id, name),
+                None => self.names.remove(&id),
+            };
         }
         self.list();
         Ok(())
@@ -383,18 +410,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if self.keeps(id) {
             return Err(Error::new(ErrorKind::ReadOnly).into());
         }
-        let found = self.vaults.home(id).zip(self.vaults.object(id).cloned());
-        if let Some((home, object)) = found {
-            let change = Change::Delete(id);
-            self.vaults.save(home, change, &self.clock, &mut self.rng)?;
-            self.last = Some(Step {
-                id,
-                home,
-                before: Some(object),
-                after: None,
-            });
-            self.names.remove(&id);
-            self.list();
+        if let Some(home) = self.vaults.home(id) {
+            self.steps(home, vec![Change::Delete(id)])?;
         }
         if self.open_note() == Some(id) {
             self.page = None;
@@ -411,25 +428,29 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// Takes in the team space that was made or opened just now.
     pub fn join(&mut self, team: Library<D, Team>) {
-        for (id, object, _) in team.objects() {
-            if let Some(name) = name_of(object) {
-                self.names.insert(id, name);
-            }
-        }
         self.vaults.team = Some(team);
+        self.name_all();
         self.list();
     }
 
     /// Stores an object in a way that [`Desk::undo`] can take back.
     pub(crate) fn step(&mut self, home: Home, id: Id, object: Object) -> Result<(), SaveError> {
-        let before = self.vaults.object(id).cloned();
-        self.store(home, id, object.clone())?;
-        self.last = Some(Step {
-            id,
-            home,
-            before,
-            after: Some(object),
+        self.steps(home, vec![Change::Put(id, object)])
+    }
+
+    /// The same for several objects at once.
+    pub(crate) fn steps(&mut self, home: Home, changes: Vec<Change>) -> Result<(), SaveError> {
+        let parts = changes.iter().map(|change| {
+            let (id, after) = match change {
+                Change::Put(id, object) => (*id, Some(object.clone())),
+                Change::Delete(id) => (*id, None),
+            };
+            let before = self.vaults.object(id).cloned();
+            Part { id, before, after }
         });
+        let parts = parts.collect();
+        self.change(home, changes)?;
+        self.last = Some(Step { home, parts });
         Ok(())
     }
 
@@ -439,17 +460,23 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let Some(step) = self.last.take() else {
             return Ok(None);
         };
-        let (id, home) = (step.id, step.home);
-        if self.vaults.object(id) != step.after.as_ref() {
+        let same = |part: &Part| self.vaults.object(part.id) == part.after.as_ref();
+        if !step.parts.iter().all(same) {
             return Ok(None);
         }
-        let done = match step.before.clone() {
-            Some(object) => self.store(home, id, object),
-            None => self.delete(id),
-        };
-        // Deleting is a step of its own, but taking back is not to be taken back.
-        self.last = done.is_err().then_some(step);
-        done.map(|()| Some(id))
+        let back = step.parts.iter().map(|part| match part.before.clone() {
+            Some(object) => Change::Put(part.id, object),
+            None => Change::Delete(part.id),
+        });
+        if let Err(error) = self.change(step.home, back.collect()) {
+            self.last = Some(step);
+            return Err(error);
+        }
+        let gone = |part: &&Part| part.before.is_none() && self.open_note() == Some(part.id);
+        if step.parts.iter().any(|part| gone(&part)) {
+            self.page = None;
+        }
+        Ok(step.parts.first().map(|part| part.id))
     }
 
     /// The time in UTC milliseconds.
@@ -508,13 +535,16 @@ fn date_of(day: i64) -> Option<Date> {
 }
 
 /// Lines as a reader sees them, from the start of a text and without empty ones.
-fn lines(text: &str) -> impl Iterator<Item = String> {
+fn lines(text: &str, names: &Names) -> impl Iterator<Item = String> {
     let mut end = text.len().min(HEAD);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
     let head = text.get(..end).unwrap_or_default().to_string();
-    let shown = Document::parse(head).map(|d| d.visible_text().text);
+    let shown = Document::parse(head).map(|document| {
+        let shown = document.visible_text();
+        named(&document, &shown, 0..shown.text.len(), names)
+    });
     let lines: Vec<String> = shown
         .unwrap_or_default()
         .lines()
@@ -524,10 +554,39 @@ fn lines(text: &str) -> impl Iterator<Item = String> {
     lines.into_iter()
 }
 
+/// A part of the shown text with links by the name of what they lead to.
+fn named(document: &Document, all: &VisibleText, part: Range<usize>, names: &Names) -> String {
+    let links = document.lines().iter().flat_map(|line| {
+        let id = |kind: &InlineKind| match kind {
+            InlineKind::Note { id, .. } | InlineKind::Tag(id) | InlineKind::Person(id) => Some(*id),
+            _ => None,
+        };
+        let at = |inline: &Inline| line.start + inline.range.start as usize;
+        let all = line.inlines.iter();
+        all.filter_map(move |inline| Some((at(inline), id(&inline.kind)?)))
+    });
+    let links: BTreeMap<usize, Id> = links.collect();
+    let (from, words) = (part.start, all.text.get(part).unwrap_or_default());
+    let mut out = String::new();
+    let mut done = 0;
+    for (at, object) in words.match_indices('\u{fffc}') {
+        let source = all.source_range(from + at..from + at + object.len());
+        if let Some(id) = source.and_then(|source| links.get(&source.start)) {
+            out.push_str(words.get(done..at).unwrap_or_default());
+            out.push_str(names.get(id).map_or("", String::as_str));
+            done = at + object.len();
+        }
+    }
+    out.push_str(words.get(done..).unwrap_or_default());
+    out
+}
+
 /// The words around a place in the shown text, given in UTF-16 units.
-fn around(text: &str, at: usize) -> Option<String> {
-    let shown = Document::parse(text.to_string()).ok()?.visible_text().text;
-    let at = byte_ranges(&shown, std::slice::from_ref(&(at..at + 1)))
+fn around(text: &str, at: usize, names: &Names) -> Option<String> {
+    let document = Document::parse(text.to_string()).ok()?;
+    let all = document.visible_text();
+    let shown = &all.text;
+    let at = byte_ranges(shown, std::slice::from_ref(&(at..at + 1)))
         .first()?
         .start;
     let start = shown.get(..at)?.rfind('\n').map_or(0, |n| n + 1);
@@ -538,7 +597,8 @@ fn around(text: &str, at: usize) -> Option<String> {
     }
     let cut = if from > start { "…" } else { "" };
     // The list itself shortens what is too long at the end.
-    let rest: String = shown.get(from..end)?.chars().take(200).collect();
+    let rest = named(&document, &all, from..end, names);
+    let rest: String = rest.chars().take(200).collect();
     Some(format!("{cut}{}", rest.trim()))
 }
 
@@ -546,7 +606,7 @@ fn around(text: &str, at: usize) -> Option<String> {
 pub fn title_of(note: &Note) -> String {
     let title = note.title.trim();
     if title.is_empty() {
-        lines(&note.text)
+        lines(&note.text, &Names::new())
             .next()
             .unwrap_or_else(|| UNNAMED.to_string())
     } else {

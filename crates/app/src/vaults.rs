@@ -4,12 +4,14 @@
 use fastnotes_core::id::Id;
 use fastnotes_core::search::{Highlights, Hit, Query, Results};
 use fastnotes_note::library::{Change, Library, SaveError};
-use fastnotes_note::{Note, Object, Team};
+use fastnotes_note::{Note, Object, Shelf, Team};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::{Error, ErrorKind};
 use fastnotes_work::input::Member;
 use fastnotes_work::NoteKind;
+
+use crate::relate::tag_in;
 
 /// Which vault a note is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,9 +93,9 @@ impl<D: Disk> Vaults<D> {
 
     /// The notes of both that match, best first.
     pub fn search(&self, query: &Query, limit: usize) -> Results {
-        let mut found = self.mine.search(query, limit);
+        let mut found = self.mine.search(&tagged(&self.mine, query), limit);
         if let Some(team) = &self.team {
-            let more = team.search(query, limit);
+            let more = team.search(&tagged(team, query), limit);
             found.total += more.total;
             found.hits.extend(more.hits);
             // The order each of the two lists is in already.
@@ -108,21 +110,73 @@ impl<D: Disk> Vaults<D> {
 
     /// Where the words of a query are in one note.
     pub fn highlights(&self, id: Id, query: &Query, limit: usize) -> Option<Highlights> {
-        let team = || self.team.as_ref()?.highlights(id, query, limit);
-        self.mine.highlights(id, query, limit).or_else(team)
+        let team = || {
+            let team = self.team.as_ref()?;
+            team.highlights(id, &tagged(team, query), limit)
+        };
+        let mine = tagged(&self.mine, query);
+        self.mine.highlights(id, &mine, limit).or_else(team)
     }
 
-    /// Saves one change.
+    /// The notes of both that link to this one, or to one that was taken into it.
+    pub fn linked_from(&self, id: Id) -> Vec<Id> {
+        let taken = self.objects().filter_map(|(other, object)| {
+            let merged = matches!(object, Object::Merged { .. });
+            (merged && self.follow(other) == id).then_some(other)
+        });
+        let names = std::iter::once(id).chain(taken);
+        let mut found: Vec<Id> = names
+            .flat_map(|id| {
+                let team = self.team.iter().flat_map(move |team| team.linked_from(id));
+                self.mine.linked_from(id).into_iter().chain(team)
+            })
+            .filter(|other| *other != id)
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    /// The notes that a note of this vault links to.
+    pub fn links_of(&self, home: Home, id: Id) -> Vec<Id> {
+        match (home, &self.team) {
+            (Home::Team, Some(team)) => team.links_of(id),
+            _ => self.mine.links_of(id),
+        }
+    }
+
+    /// The tag of this name in this vault.
+    pub fn tag(&self, home: Home, name: &str) -> Option<Id> {
+        match (home, &self.team) {
+            (Home::Team, Some(team)) => team.tag(name),
+            _ => self.mine.tag(name),
+        }
+    }
+
+    /// The note this one was taken into, or itself if it was not.
+    pub fn follow(&self, id: Id) -> Id {
+        let mut at = id;
+        // A few at most; a circle could only come from a damaged vault.
+        for _ in 0..64 {
+            match self.object(at) {
+                Some(Object::Merged { into }) => at = *into,
+                _ => return at,
+            }
+        }
+        id
+    }
+
+    /// Saves these changes, all or none.
     pub fn save(
         &mut self,
         home: Home,
-        change: Change,
+        changes: Vec<Change>,
         clock: &impl Clock,
         rng: &mut impl Rng,
     ) -> Result<(), SaveError> {
         match (home, &mut self.team) {
-            (Home::Mine, _) => self.mine.save(vec![change], clock, rng),
-            (Home::Team, Some(team)) => team.save(vec![change], clock, rng),
+            (Home::Mine, _) => self.mine.save(changes, clock, rng),
+            (Home::Team, Some(team)) => team.save(changes, clock, rng),
             (Home::Team, None) => Err(Error::new(ErrorKind::ReadOnly).into()),
         }
     }
@@ -151,4 +205,19 @@ impl<D: Disk> Vaults<D> {
         });
         people.collect()
     }
+}
+
+/// The query with words such as `#採購` as tags, where the vault has a tag of that name.
+fn tagged<D: Disk, S: Shelf>(library: &Library<D, S>, query: &Query) -> Query {
+    let mut query = query.clone();
+    if query.text.contains(['#', '＃']) {
+        let text = std::mem::take(&mut query.text);
+        for word in text.split_whitespace() {
+            match tag_in(word).and_then(|name| library.tag(name)) {
+                Some(tag) => query.tags.push(tag),
+                None => query.text.extend([word, " "]),
+            }
+        }
+    }
+    query
 }

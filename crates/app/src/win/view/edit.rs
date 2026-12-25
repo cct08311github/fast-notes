@@ -377,6 +377,41 @@ impl View {
         self.done(result);
     }
 
+    /// Whether two brackets were just typed, which begin a link.
+    pub fn begins_link(&self) -> bool {
+        let selection = self.editor.selection();
+        let before = self.editor.text().get(..selection.head);
+        selection.range().is_empty() && before.is_some_and(|text| text.ends_with("[["))
+    }
+
+    /// Puts a link to a note at the caret, in place of brackets typed for it. False if
+    /// it would be plain words there, as in code; then nothing changes.
+    pub fn link(&mut self, id: Id, name: String) -> bool {
+        if self.locked || self.composing {
+            return false;
+        }
+        let head = self.editor.selection().head;
+        let begun = if self.begins_link() { 2 } else { 0 };
+        let links = |view: &View| {
+            let lines = view.editor.document().lines().iter();
+            let all = lines.flat_map(|line| &line.inlines);
+            all.filter(|i| matches!(i.kind, InlineKind::Note { id: to, .. } if to == id))
+                .count()
+        };
+        let before = links(self);
+        let text = format!("[[n:{id}]]");
+        let result = self.editor.apply(head - begun..head, &text);
+        if result.is_ok() && links(self) == before {
+            let _ = self.editor.undo();
+            return false;
+        }
+        let done = result.is_ok();
+        self.names.insert(id, name);
+        (self.upstream, self.wanted) = (false, None);
+        self.done(result);
+        done
+    }
+
     /// Text from the clipboard.
     pub fn paste(&mut self, text: &str) {
         if self.locked {

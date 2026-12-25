@@ -27,6 +27,7 @@ use super::times;
 use super::view::{Held, View};
 use crate::paragraph::Names;
 use crate::sample;
+use fastnotes_core::id::Id;
 
 const TIMER: usize = 1;
 const BLINK: usize = 2;
@@ -591,6 +592,16 @@ pub fn replace(text: String, names: Names, locked: bool) -> bool {
         app.high = None;
         app.repaint();
         shown
+    })
+    .unwrap_or(false)
+}
+
+/// Puts a link to a note at the caret; see [`View::link`].
+pub fn link(id: Id, name: String) -> bool {
+    with(|app| {
+        let done = app.view.link(id, name);
+        app.repaint();
+        done
     })
     .unwrap_or(false)
 }

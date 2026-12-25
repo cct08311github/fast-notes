@@ -308,7 +308,54 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     frame.key(VK_RETURN, false);
     assert_eq!(frame.read(7), "");
     frame.picture("19-meeting");
+
+    // A tag, a link after two brackets, and what links here.
+    let text = || with_view(|v| v.editor.text().to_string()).unwrap();
+    frame.key(VK_R, true);
+    frame.write(8, "#專案A");
+    frame.picture("30-new-tag");
+    frame.key(VK_RETURN, false);
+    assert_eq!((frame.read(8), stored()), (String::new(), Some(3)));
+    frame.key(VK_ESCAPE, false);
+    frame.key(VK_END, true);
+    frame.type_note(" [[");
+    frame.write(8, "採購");
+    frame.key(VK_RETURN, false);
+    assert!(text().starts_with("討論新版時程 [[n:") && text().ends_with("]]"));
+    frame.key(VK_R, true);
+    frame.key(VK_RETURN, false);
+    frame.key(VK_DOWN, false);
+    frame.picture("31-related");
+    frame.key(VK_RETURN, false);
+    assert_eq!(frame.read(3), "採購清單");
+    frame.key(VK_R, true);
+    frame.key(VK_DOWN, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(frame.read(3), "週會紀錄");
+    // Brackets are left alone when it is dismissed.
+    frame.key(VK_END, true);
+    frame.type_note("[[");
+    frame.key(VK_ESCAPE, false);
+    assert!(text().ends_with("]][["));
+    frame.key(VK_BACK, false);
+    frame.key(VK_BACK, false);
+
+    // Taking the other note in, and taking that back.
+    frame.key(VK_R, true);
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    frame.write(8, "採購");
+    frame.picture("32-merge");
+    frame.key(VK_RETURN, false);
+    assert!(text().ends_with("\n## 採購清單\n螢幕兩台"), "{}", text());
+    frame.picture("33-merged");
     frame.key(VK_F6, false);
+    frame.key(VK_Z, true);
+    assert!(text().ends_with("]]"));
+    frame.key(VK_F, true);
+    frame.write(2, "時程");
+    frame.key(VK_RETURN, false);
+    frame.key(VK_DOWN, false);
 
     // Deleting it from the list, and bringing it back.
     frame.key(VK_DELETE, false);
