@@ -4,7 +4,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 
 > 這是私人儲存庫，內容不可轉貼到公開的 fast-pdf、fast-common、fast-files、fast-edit。
 
-離線筆記與部門工作管理，Windows 專用。Rust：`crates/core`（文字語法）、`crates/edit`（編輯模型，不含畫面）、`crates/work`（工作管理）、`crates/vault`（加密筆記庫）、`crates/note`（存進筆記庫的物件內容，以及畫面使用的個人庫 `Library`）、`crates/app`（Windows 畫面）。核心禁用 `unsafe`。
+離線筆記與部門工作管理，Windows 專用。Rust：`crates/core`（文字語法）、`crates/edit`（編輯模型，不含畫面）、`crates/work`（工作管理）、`crates/vault`（加密筆記庫）、`crates/note`（存進筆記庫的物件內容，以及畫面使用的個人庫 `Library`）、`crates/team`（團隊同步的檔案與接收判斷，不碰磁碟）、`crates/app`（Windows 畫面）。核心禁用 `unsafe`。
 
 **工作分支：** claude/project-thread-rg87sw（草稿 PR 1，目標 main）
 
@@ -18,7 +18,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 - 量測：`cargo run --release -p fastnotes-core --example syntax_speed`、`-p fastnotes-edit --example edit_speed`、`-p fastnotes-work --example query_speed`；筆記庫另需 `cargo run --release --config profile.release.debug-assertions=true -p fastnotes-note --example library_speed`。
 - `cargo deny check` 在 2026-12-25 用 0.19.4 跑過並通過；只能經代理連線時，要在 `deny.toml` 的副本加 `git-fetch-with-cli = true`。CI 還沒有這一項。
 
-先讀的文件：[計畫](docs/plan.md)；工作分支上的 `docs/work.md`（工作管理規則）、`docs/note-syntax.md`（文字語法）、`docs/format.md`（加密格式）、`docs/team.md`（團隊共用）、`docs/team-format.md`（同步檔案格式，未審）、`docs/exports.md`（匯出）、`docs/screen-trial.md`（畫面試作）。`docs/storage-tests.md` 是測試設計，不是結果。
+先讀的文件：[計畫](docs/plan.md)；工作分支上的 `docs/work.md`（工作管理規則）、`docs/note-syntax.md`（文字語法）、`docs/format.md`（加密格式）、`docs/team.md`（團隊共用）、`docs/team-format.md`（同步檔案格式）、`docs/exports.md`（匯出）、`docs/screen-trial.md`（畫面試作）。`docs/storage-tests.md` 是測試設計，不是結果。
 
 ## 這個儲存庫要注意的事
 

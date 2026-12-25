@@ -8,13 +8,13 @@
 
 #![forbid(unsafe_code)]
 
-mod cbor;
+pub mod cbor;
 pub mod library;
 mod shelf;
 mod vouch;
 
 pub use shelf::{Personal, Shelf, Team};
-pub use vouch::{Cause, Vouch};
+pub use vouch::{read_vouched, vouched_bytes, Cause, Vouch};
 
 use fastnotes_core::date::{Date, Month};
 use fastnotes_core::id::Id;
@@ -30,6 +30,9 @@ pub const MAX_NAME: usize = 1024;
 pub const MAX_TEXT: usize = 16 * 1024;
 /// The most tags, attachments or aliases of one note.
 pub const MAX_ITEMS: usize = 10_000;
+
+/// The most logs one person can vouch for in one object.
+pub const MAX_VOUCHED: usize = 65_536;
 
 /// The most bytes of one object, so that it always fits in one record. Only names and
 /// files by the thousand come near it.
@@ -290,27 +293,27 @@ impl Object {
         let object = match input.uint()? {
             NOTE => Object::Note(Box::new(Note::read(&mut input, pairs)?)),
             TAG => Object::Tag {
-                name: key(&mut input, 1)?.text(MAX_NAME)?.to_string(),
+                name: input.key(1)?.text(MAX_NAME)?.to_string(),
             },
             TEMPLATE => Object::Template {
-                name: key(&mut input, 1)?.text(MAX_NAME)?.to_string(),
-                text: key(&mut input, 2)?.text(MAX_BYTES)?.to_string(),
+                name: input.key(1)?.text(MAX_NAME)?.to_string(),
+                text: input.key(2)?.text(MAX_BYTES)?.to_string(),
             },
             MERGED => Object::Merged {
-                into: id(key(&mut input, 1)?)?,
+                into: id(input.key(1)?)?,
             },
             SPACE => Object::Space(Space {
-                vault: id(key(&mut input, 1)?)?.0,
+                vault: id(input.key(1)?)?.0,
                 key: {
                     let mut own = Zeroizing::new([0; 32]);
-                    let bytes = key(&mut input, 2)?.bytes()?;
+                    let bytes = input.key(2)?.bytes()?;
                     if bytes.len() != own.len() {
                         return Err(Damaged);
                     }
                     own.copy_from_slice(bytes);
                     own
                 },
-                me: id(key(&mut input, 3)?)?,
+                me: id(input.key(3)?)?,
             }),
             _ => return Err(Damaged),
         };
@@ -323,13 +326,6 @@ impl Object {
 
 fn text_fits(text: &str) -> bool {
     text.len() <= MAX_BYTES && text.bytes().filter(|b| *b == b'\n').count() < MAX_LINES
-}
-
-fn key<'i, 'a>(input: &'i mut In<'a>, expected: u64) -> Result<&'i mut In<'a>, Damaged> {
-    if input.uint()? != expected {
-        return Err(Damaged);
-    }
-    Ok(input)
 }
 
 fn id(input: &mut In<'_>) -> Result<Id, Damaged> {
@@ -438,9 +434,9 @@ impl Note {
 
     fn read(input: &mut In<'_>, pairs: usize) -> Result<Note, Damaged> {
         let mut note = Note::new(0);
-        note.title = key(input, 1)?.text(MAX_NAME)?.to_string();
-        note.text = key(input, 2)?.text(MAX_BYTES)?.to_string();
-        note.created_ms = key(input, 3)?.uint()?;
+        note.title = input.key(1)?.text(MAX_NAME)?.to_string();
+        note.text = input.key(2)?.text(MAX_BYTES)?.to_string();
+        note.created_ms = input.key(3)?.uint()?;
         for _ in 4..pairs {
             match input.uint()? {
                 4 => note.kind = read_kind(input)?,

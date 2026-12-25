@@ -9,11 +9,9 @@ use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, Signed, TeamSnapshot}
 use zeroize::Zeroizing;
 
 use crate::cbor::{In, Out};
-use crate::vouch::{written, Cause, Mine, Vouch, Written};
-use crate::{derived, id, key, Damaged, Object, TooLong, MAX_OBJECT};
+use crate::vouch::{read_vouched, vouched_bytes, written, Cause, Mine, Vouch, Written};
+use crate::{derived, id, Damaged, Object, TooLong, MAX_OBJECT, MAX_VOUCHED};
 
-/// The most logs one person can vouch for in one object.
-const MAX_VOUCHED: usize = 65_536;
 /// A version that has not been sent to the others.
 const PENDING: u64 = 17;
 
@@ -168,29 +166,18 @@ impl Shelf for Team {
         }
         let mut input = In(bytes);
         let pairs = input.map(4)?;
-        if key(&mut input, 0)?.uint()? != PENDING {
+        if input.key(0)?.uint()? != PENDING {
             return Err(Damaged);
         }
-        let object = id(key(&mut input, 1)?)?;
+        let object = id(input.key(1)?)?;
         let mut vouched = Vec::new();
         if pairs == 4 {
-            let bytes = key(&mut input, 4)?.bytes()?;
-            let vouch = |bytes: &[u8]| {
-                let (log, words) = bytes.split_at_checked(16)?;
-                Some(Vouch {
-                    log: log.try_into().ok()?,
-                    words: words.try_into().ok()?,
-                })
-            };
-            let all = bytes.chunks(32).map(vouch);
-            vouched = all.collect::<Option<_>>().ok_or(Damaged)?;
+            let bytes = input.key(4)?.bytes()?;
+            vouched = read_vouched(bytes)?;
         }
-        let inner = key(&mut input, 5)?.bytes()?;
-        let ordered = vouched
-            .windows(2)
-            .all(|two| matches!(two, [a, b] if a.log < b.log));
+        let inner = input.key(5)?.bytes()?;
         let same = **pending(object, &vouched, inner) == *bytes;
-        if !ordered || vouched.len() > MAX_VOUCHED || !same || self.record(object) != record {
+        if vouched.len() > MAX_VOUCHED || !same || self.record(object) != record {
             return Err(Damaged);
         }
         match Object::from_bytes(inner)? {
@@ -244,8 +231,7 @@ fn pending(id: Id, vouched: &[Vouch], object: &[u8]) -> Zeroizing<Vec<u8>> {
     out.bytes(&id.0);
     if !vouched.is_empty() {
         out.uint(4);
-        let parts = vouched.iter().flat_map(|vouch| [vouch.log, vouch.words]);
-        out.bytes(parts.collect::<Vec<_>>().as_flattened());
+        out.bytes(&vouched_bytes(vouched));
     }
     out.uint(5);
     out.bytes(object);

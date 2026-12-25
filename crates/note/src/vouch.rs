@@ -7,7 +7,7 @@ use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Anchor, Document};
 use fastnotes_work::{NoteKind, NoteWork};
 
-use crate::derived;
+use crate::{derived, Damaged};
 
 /// Stands for one log, exactly as it is written, below one task, by one person.
 pub(crate) type Print = [u8; 16];
@@ -19,6 +19,29 @@ pub struct Vouch {
     pub(crate) log: Print,
     /// The words of the task when it was written, or the title if it is below none.
     pub(crate) words: Print,
+}
+
+/// A list of these as it is stored and sent.
+pub fn vouched_bytes(vouched: &[Vouch]) -> Vec<u8> {
+    let parts = vouched.iter().flat_map(|vouch| [vouch.log, vouch.words]);
+    parts.collect::<Vec<_>>().into_flattened()
+}
+
+/// Reads what [`vouched_bytes`] gave, which is in order and names no log twice.
+pub fn read_vouched(bytes: &[u8]) -> Result<Vec<Vouch>, Damaged> {
+    let vouch = |bytes: &[u8]| {
+        let (log, words) = bytes.split_at_checked(16)?;
+        Some(Vouch {
+            log: log.try_into().ok()?,
+            words: words.try_into().ok()?,
+        })
+    };
+    let vouched: Option<Vec<_>> = bytes.chunks(32).map(vouch).collect();
+    let vouched = vouched.ok_or(Damaged)?;
+    let ordered = vouched
+        .windows(2)
+        .all(|two| matches!(two, [a, b] if a.log < b.log));
+    ordered.then_some(vouched).ok_or(Damaged)
 }
 
 /// How a state of a note came to be, as far as it matters for the logs in it.

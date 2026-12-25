@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/app", "crates/core", "crates/edit", "crates/note", "crates/vault", "crates/work"]
+members = ["crates/app", "crates/core", "crates/edit", "crates/note", "crates/team", "crates/vault", "crates/work"]
 resolver = "2"
 
 [workspace.package]
@@ -23,6 +23,8 @@ opt-level = 3
 [profile.dev.package.blake3]
 opt-level = 3
 [profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
