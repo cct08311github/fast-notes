@@ -5,5 +5,6 @@
 pub mod date;
 pub mod fold;
 pub mod id;
+pub mod merge;
 pub mod search;
 pub mod syntax;
