@@ -269,6 +269,11 @@ impl<D: Disk> Library<D> {
         }
     }
 
+    /// When an object was last saved, in UTC milliseconds.
+    pub fn changed_ms(&self, id: Id) -> Option<u64> {
+        self.held.get(&id).map(|held| held.time_ms)
+    }
+
     /// Every object with the time it was last saved, by id.
     pub fn objects(&self) -> impl Iterator<Item = (Id, &Object, u64)> {
         self.held

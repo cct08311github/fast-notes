@@ -12,7 +12,11 @@ path = "src/main.rs"
 [dependencies]
 fastnotes-core = { path = "../core" }
 fastnotes-edit = { path = "../edit" }
+fastnotes-note = { path = "../note" }
+fastnotes-vault = { path = "../vault" }
+fastnotes-work = { path = "../work" }
 unicode-segmentation = "1"
+zeroize = "=1.8.2"
 
 # What only tests may do; the tests ask for it through the line below.
 [features]
@@ -20,6 +24,7 @@ test-hooks = []
 
 [dev-dependencies]
 fastnotes-app = { path = ".", features = ["test-hooks"] }
+fastnotes-vault = { path = "../vault", features = ["test-hooks"] }
 
 [lints.rust]
 missing_docs = "warn"

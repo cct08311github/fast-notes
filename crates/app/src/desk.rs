@@ -1,0 +1,415 @@
+//! What the user works on: the list of notes that match, the note that is open,
+//! and saving it by itself a moment after typing stops.
+
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+use fastnotes_core::date::Date;
+use fastnotes_core::id::Id;
+use fastnotes_core::search::{byte_ranges, Hit, Query};
+use fastnotes_core::syntax::Document;
+use fastnotes_note::library::{new_id, Change, Library, SaveError};
+use fastnotes_note::{Note, Object};
+use fastnotes_vault::disk::Disk;
+use fastnotes_vault::env::{Clock, Rng};
+use fastnotes_vault::{Error, ErrorKind};
+
+use crate::paragraph::Names;
+
+/// Most notes listed; the search still counts the rest.
+const LISTED: usize = 500;
+/// Saved so long after the last change.
+const QUIET: Duration = Duration::from_millis(1_000);
+/// And at the latest so long after the first one that is not saved.
+const LONGEST: Duration = Duration::from_secs(10);
+/// Tried again so long after a failure.
+const AGAIN: Duration = Duration::from_secs(5);
+/// How often the store's mark is brought up to date.
+const MARK: Duration = Duration::from_secs(60);
+/// Bytes at the start of a note that the list shows a line from.
+const HEAD: usize = 600;
+/// Bytes around a found word that the list shows.
+const AROUND: usize = 30;
+/// Name of a note without title or text.
+const UNNAMED: &str = "未命名的筆記";
+
+/// The note that is open.
+struct Page {
+    id: Id,
+    /// Changes that are not stored: when the first and the last were made.
+    dirty: Option<(Instant, Instant)>,
+    /// Not before this, after a failure.
+    after: Option<Instant>,
+}
+
+/// What a note in the list looks like.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    /// Title, or the start of the text.
+    pub title: String,
+    /// Where the words are in the title, in bytes.
+    pub marked: Vec<Range<usize>>,
+    /// Some of the text.
+    pub detail: String,
+    /// When it was last changed: a time today, otherwise a date.
+    pub when: String,
+}
+
+/// The notes as one window uses them.
+pub struct Desk<D: Disk, C, R> {
+    library: Library<D>,
+    clock: C,
+    rng: R,
+    /// Local time less UTC, in milliseconds.
+    zone_ms: i64,
+    query: Query,
+    hits: Vec<Hit>,
+    total: usize,
+    page: Option<Page>,
+    /// The last note deleted, to bring it back.
+    deleted: Option<(Id, Object)>,
+    names: Names,
+    marked: Option<Instant>,
+}
+
+impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
+    /// The desk of an opened vault, with every note listed.
+    pub fn new(library: Library<D>, clock: C, rng: R, zone_ms: i64) -> Self {
+        let mut desk = Desk {
+            library,
+            clock,
+            rng,
+            zone_ms,
+            query: Query::default(),
+            hits: Vec::new(),
+            total: 0,
+            page: None,
+            deleted: None,
+            names: Names::default(),
+            marked: None,
+        };
+        for (id, object, _) in desk.library.objects() {
+            if let Some(name) = name_of(object) {
+                desk.names.insert(id, name);
+            }
+        }
+        desk.list();
+        desk
+    }
+
+    /// The notes underneath.
+    pub fn library(&self) -> &Library<D> {
+        &self.library
+    }
+
+    /// Prepares for saving; see [`Library::start_writing`].
+    pub fn start_writing(&mut self, confirmed: bool) -> Result<(), Error> {
+        self.library.start_writing(confirmed, &self.clock)?;
+        self.marked = Some(Instant::now());
+        Ok(())
+    }
+
+    /// The names that marks in a text stand for.
+    pub fn names(&self) -> &Names {
+        &self.names
+    }
+
+    /// Lists the notes with these words.
+    pub fn look_for(&mut self, words: &str) {
+        self.query.text = words.to_string();
+        self.list();
+    }
+
+    fn list(&mut self) {
+        let results = self.library.search(&self.query, LISTED);
+        self.hits = results.hits;
+        self.total = results.total;
+    }
+
+    /// How many notes are listed.
+    pub fn listed(&self) -> usize {
+        self.hits.len()
+    }
+
+    /// How many match, listed or not.
+    pub fn total(&self) -> usize {
+        self.total
+    }
+
+    /// The note at a place of the list.
+    pub fn at(&self, index: usize) -> Option<Id> {
+        self.hits.get(index).map(|hit| hit.id)
+    }
+
+    /// Where a note is in the list.
+    pub fn position(&self, id: Id) -> Option<usize> {
+        self.hits.iter().position(|hit| hit.id == id)
+    }
+
+    /// How the note at a place of the list looks.
+    pub fn row(&self, index: usize) -> Option<Row> {
+        let hit = self.hits.get(index)?;
+        let note = self.library.note(hit.id)?;
+        let title = title_of(note);
+        // The places are only right for a title the note really has.
+        let marked = if note.title.trim().is_empty() || self.query.text.trim().is_empty() {
+            Vec::new()
+        } else {
+            let found = self.library.highlights(hit.id, &self.query, 20);
+            byte_ranges(&title, &found.map(|f| f.title).unwrap_or_default())
+        };
+        let detail = match hit.body_at.filter(|_| hit.title_terms == 0) {
+            Some(at) => around(&note.text, at),
+            None => lines(&note.text).find(|line| *line != title),
+        };
+        let changed = self.library.changed_ms(hit.id).unwrap_or_default();
+        Some(Row {
+            title,
+            marked,
+            detail: detail.unwrap_or_default(),
+            when: self.when(changed),
+        })
+    }
+
+    fn when(&self, ms: u64) -> String {
+        let (day, minute) = local(ms, self.zone_ms);
+        let (today, _) = local(self.clock.now_ms(), self.zone_ms);
+        let date = |day: i64| Date::new(1970, 1, 1)?.add_days(i32::try_from(day).ok()?);
+        match (date(day), date(today)) {
+            _ if day == today => format!("{:02}:{:02}", minute / 60, minute % 60),
+            (Some(day), Some(today)) if day.year() == today.year() => {
+                format!("{}/{}", day.month(), day.day())
+            }
+            (Some(day), _) => format!("{}/{}/{}", day.year(), day.month(), day.day()),
+            _ => String::new(),
+        }
+    }
+
+    /// The note that is open.
+    pub fn open_note(&self) -> Option<Id> {
+        self.page.as_ref().map(|page| page.id)
+    }
+
+    /// Opens a note. Whatever is open has to be saved first, as
+    /// [`Desk::unsaved`] tells.
+    pub fn open(&mut self, id: Id) -> Option<&Note> {
+        debug_assert!(!self.unsaved(), "a note was left without saving it");
+        self.library.note(id)?;
+        self.page = Some(Page {
+            id,
+            dirty: None,
+            after: None,
+        });
+        self.library.note(id)
+    }
+
+    /// Opens a new note. It is stored once something is written in it.
+    pub fn begin(&mut self) -> Result<Id, Error> {
+        debug_assert!(!self.unsaved(), "a note was left without saving it");
+        let id = new_id(&mut self.rng)?;
+        self.page = Some(Page {
+            id,
+            dirty: None,
+            after: None,
+        });
+        Ok(id)
+    }
+
+    /// Something in the open note was changed.
+    pub fn touched(&mut self, now: Instant) {
+        if let Some(page) = &mut self.page {
+            let first = page.dirty.map_or(now, |(first, _)| first);
+            page.dirty = Some((first, now));
+        }
+    }
+
+    /// Whether the open note has changes that are not stored.
+    pub fn unsaved(&self) -> bool {
+        self.page.as_ref().is_some_and(|page| page.dirty.is_some())
+    }
+
+    /// When [`Desk::save`] is next due.
+    pub fn due(&self) -> Option<Instant> {
+        let page = self.page.as_ref()?;
+        let (first, last) = page.dirty?;
+        let due = (last + QUIET).min(first + LONGEST);
+        Some(page.after.map_or(due, |after| due.max(after)))
+    }
+
+    /// Stores the open note as it is on the screen, if it was changed.
+    pub fn save(&mut self, title: &str, text: &str, now: Instant) -> Result<(), SaveError> {
+        let Some(page) = self.page.as_mut().filter(|page| page.dirty.is_some()) else {
+            return Ok(());
+        };
+        let id = page.id;
+        let mut note = match self.library.note(id) {
+            Some(note) if note.title == title && note.text == text => {
+                page.dirty = None;
+                return Ok(());
+            }
+            Some(note) => note.clone(),
+            None if title.trim().is_empty() && text.trim().is_empty() => {
+                page.dirty = None;
+                return Ok(());
+            }
+            None => Note::new(self.clock.now_ms()),
+        };
+        note.title = title.to_string();
+        note.text = text.to_string();
+        page.after = Some(now + AGAIN);
+        self.store(id, Object::Note(Box::new(note)))?;
+        if let Some(page) = &mut self.page {
+            (page.dirty, page.after) = (None, None);
+        }
+        Ok(())
+    }
+
+    /// Leaves the open note without storing its last changes, which the user
+    /// has to have agreed to.
+    pub fn abandon(&mut self) {
+        self.page = None;
+    }
+
+    fn store(&mut self, id: Id, object: Object) -> Result<(), SaveError> {
+        let name = name_of(&object);
+        let change = Change::Put(id, object);
+        self.library
+            .save(vec![change], &self.clock, &mut self.rng)?;
+        if let Some(name) = name {
+            self.names.insert(id, name);
+        }
+        self.list();
+        Ok(())
+    }
+
+    /// Deletes a note, whether stored or only begun.
+    pub fn delete(&mut self, id: Id) -> Result<(), SaveError> {
+        if let Some(object) = self.library.object(id).cloned() {
+            self.library
+                .save(vec![Change::Delete(id)], &self.clock, &mut self.rng)?;
+            self.deleted = Some((id, object));
+            self.names.remove(&id);
+            self.list();
+        }
+        if self.open_note() == Some(id) {
+            self.page = None;
+        }
+        Ok(())
+    }
+
+    /// Brings back the note deleted last, as it was stored.
+    pub fn undelete(&mut self) -> Result<Option<Id>, SaveError> {
+        let Some((id, object)) = self.deleted.clone() else {
+            return Ok(None);
+        };
+        self.store(id, object)?;
+        self.deleted = None;
+        Ok(Some(id))
+    }
+
+    /// When [`Desk::mark`] is next due; only once something was written.
+    pub fn mark_due(&self) -> Option<Instant> {
+        self.marked.map(|at| at + MARK)
+    }
+
+    /// Brings the store's mark up to date: every minute, and before locking.
+    pub fn mark(&mut self, now: Instant) -> Result<(), Error> {
+        self.marked = Some(now);
+        self.library.save_mark()
+    }
+}
+
+/// Days since 1970 and minutes of that day, both local.
+fn local(ms: u64, zone_ms: i64) -> (i64, i64) {
+    let ms = i64::try_from(ms)
+        .unwrap_or(i64::MAX)
+        .saturating_add(zone_ms);
+    let day = 86_400_000;
+    (ms.div_euclid(day), ms.rem_euclid(day) / 60_000)
+}
+
+/// Lines as a reader sees them, from the start of a text and without empty ones.
+fn lines(text: &str) -> impl Iterator<Item = String> {
+    let mut end = text.len().min(HEAD);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = text.get(..end).unwrap_or_default().to_string();
+    let shown = Document::parse(head).map(|d| d.visible_text().text);
+    let lines: Vec<String> = shown
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    lines.into_iter()
+}
+
+/// The words around a place in the shown text, given in UTF-16 units.
+fn around(text: &str, at: usize) -> Option<String> {
+    let shown = Document::parse(text.to_string()).ok()?.visible_text().text;
+    let at = byte_ranges(&shown, std::slice::from_ref(&(at..at + 1)))
+        .first()?
+        .start;
+    let start = shown.get(..at)?.rfind('\n').map_or(0, |n| n + 1);
+    let end = shown.get(at..)?.find('\n').map_or(shown.len(), |n| at + n);
+    let mut from = start.max(at.saturating_sub(AROUND));
+    while !shown.is_char_boundary(from) {
+        from += 1;
+    }
+    let cut = if from > start { "…" } else { "" };
+    // The list itself shortens what is too long at the end.
+    let rest: String = shown.get(from..end)?.chars().take(200).collect();
+    Some(format!("{cut}{}", rest.trim()))
+}
+
+/// The title of a note, or what stands for it.
+pub fn title_of(note: &Note) -> String {
+    let title = note.title.trim();
+    if title.is_empty() {
+        lines(&note.text)
+            .next()
+            .unwrap_or_else(|| UNNAMED.to_string())
+    } else {
+        title.to_string()
+    }
+}
+
+fn name_of(object: &Object) -> Option<String> {
+    match object {
+        Object::Note(note) => Some(match &note.kind {
+            fastnotes_work::NoteKind::Person { name, .. } => name.clone(),
+            _ => title_of(note),
+        }),
+        Object::Tag { name } => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// What went wrong and what to do, for the user.
+pub fn explain(error: &SaveError) -> &'static str {
+    match error {
+        SaveError::TooLong => "標題太長，這則筆記還沒存檔。請縮短標題。",
+        SaveError::Syntax(_) => "內容超過一則筆記的上限，還沒存檔。請拆成兩則。",
+        SaveError::Store(error) => explain_store(error.kind),
+    }
+}
+
+/// The same for the store.
+pub fn explain_store(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::WrongSecretOrDamaged => "密碼不對，或筆記庫的開頭已損壞。",
+        ErrorKind::BadRecoveryKey => "復原金鑰不完整或打錯字。",
+        ErrorKind::PasswordTooShort => "主密碼至少要 12 個字。",
+        ErrorKind::Locked => "筆記庫已在另一個視窗開啟。",
+        ErrorKind::ReadOnly => "筆記庫目前只能看，不能修改。",
+        ErrorKind::NewerVersion => "筆記庫是較新的版本寫的，請先更新程式。",
+        ErrorKind::OutOfMemory => "記憶體不足，請先關閉其他程式。",
+        ErrorKind::Unusable | ErrorKind::Damaged => {
+            "筆記庫損壞，無法開啟。檔案都保留著，請從備份還原。"
+        }
+        ErrorKind::Exists => "這裡已經有筆記庫的檔案，沒有更動。",
+        ErrorKind::Io | ErrorKind::NotFound => "讀寫磁碟失敗，請確認磁碟空間與權限。",
+        _ => "發生問題，沒有更動任何筆記。",
+    }
+}

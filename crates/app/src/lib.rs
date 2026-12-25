@@ -1,8 +1,11 @@
 //! The screen of a note: what a line shows ([`paragraph`]) and where it is ([`flow`]).
-//! Neither knows about Windows; the `win` module draws them.
+//! The notes behind it are found and saved by [`desk`], in the vault of [`place`].
+//! None of these knows about Windows; the `win` module draws them.
 
+pub mod desk;
 pub mod flow;
 pub mod paragraph;
+pub mod place;
 pub mod sample;
 pub mod text;
 #[cfg(windows)]

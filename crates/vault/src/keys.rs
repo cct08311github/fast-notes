@@ -163,6 +163,43 @@ impl Argon2Params {
         lanes: 1,
     };
 
+    /// Settings that take about 0.7 seconds here: more memory first, and more
+    /// passes once memory is at its limit.
+    pub fn calibrated(physical_memory_bytes: u64) -> Result<Self> {
+        let started = std::time::Instant::now();
+        password_kek(
+            &Password::new("calibration"),
+            &[0; 16],
+            Self::MINIMUM,
+            physical_memory_bytes,
+        )?;
+        Ok(Self::scaled(
+            started.elapsed().as_millis().max(1),
+            physical_memory_bytes,
+        ))
+    }
+
+    /// The settings to use where the smallest ones take so many milliseconds.
+    fn scaled(least_ms: u128, physical_memory_bytes: u64) -> Self {
+        const TARGET_MS: u128 = 700;
+        const STEP_KIB: u128 = 8 * 1024;
+        let least = u128::from(MEMORY_KIB.0);
+        let largest = u128::from(MEMORY_KIB.1)
+            .min(u128::from(physical_memory_bytes / 2 / 1024))
+            .max(least);
+        let least_ms = least_ms.max(1);
+        let memory = (least * TARGET_MS / least_ms).clamp(least, largest) / STEP_KIB * STEP_KIB;
+        let one_pass_ms = (least_ms * memory / least / u128::from(PASSES.0)).max(1);
+        let passes = TARGET_MS / one_pass_ms;
+        Argon2Params {
+            memory_kib: u32::try_from(memory).unwrap_or(MEMORY_KIB.0),
+            passes: u32::try_from(passes)
+                .unwrap_or(PASSES.1)
+                .clamp(PASSES.0, PASSES.1),
+            lanes: 1,
+        }
+    }
+
     /// Refuses anything outside 64 MiB to min(1 GiB, half of physical memory),
     /// 3 to 16 passes and one lane. Nothing is allocated before this passes.
     pub fn check(&self, physical_memory_bytes: u64) -> Result<()> {
@@ -237,4 +274,28 @@ pub(crate) fn unwrap(
         )
         .map_err(|_| ErrorKind::WrongSecretOrDamaged)?;
     Ok(MasterKey(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calibration_stays_within_what_is_accepted() {
+        const GIB: u64 = 1 << 30;
+        for memory in [GIB / 4, GIB, 4 * GIB, 32 * GIB] {
+            for ms in [0, 1, 30, 120, 700, 60_000] {
+                let params = Argon2Params::scaled(ms, memory);
+                assert!(
+                    params.check(memory).is_ok(),
+                    "{ms} ms, {memory}: {params:?}"
+                );
+            }
+        }
+        let slow = Argon2Params::scaled(5_000, 32 * GIB);
+        assert_eq!(slow, Argon2Params::MINIMUM);
+        // A quarter of a second for the least: about three times the memory.
+        let usual = Argon2Params::scaled(250, 32 * GIB);
+        assert_eq!((usual.memory_kib / 1024, usual.passes), (176, 3));
+    }
 }

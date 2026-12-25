@@ -195,10 +195,14 @@ dependencies = [
  "fastnotes-app",
  "fastnotes-core",
  "fastnotes-edit",
+ "fastnotes-note",
+ "fastnotes-vault",
+ "fastnotes-work",
  "unicode-segmentation",
  "windows",
  "windows-core",
  "windows-numerics",
+ "zeroize",
 ]
 
 [[package]]
