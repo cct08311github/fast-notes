@@ -1,11 +1,11 @@
 use fastnotes_core::id::Id;
 use fastnotes_note::cbor::Out;
-use fastnotes_note::{read_vouched, Note, Object};
+use fastnotes_note::{read_vouched, Note, Object, VersionId};
 use fastnotes_vault::env::{CountingRng, SystemRng};
 use zeroize::Zeroizing;
 
 use super::{cbor, mark, space, spoiled, Space};
-use crate::change::{Attached, Change, Copied, Head, Placed, Version, VersionId};
+use crate::change::{Attached, Change, Copied, Head, Placed, Version};
 use crate::roster::Seen;
 use crate::seat::encrypt;
 use crate::{Refused, Use};

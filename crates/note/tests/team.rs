@@ -5,12 +5,13 @@ mod common;
 
 use std::path::Path;
 
+use common::space::{kept, ANN, ME, NOTE};
 use common::Shared;
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::Anchor;
 use fastnotes_note::library::{Change, Library, SaveError};
-use fastnotes_note::{Cause, Note, Object, Personal, Shelf, Space, Team};
+use fastnotes_note::{Cause, Made, Note, Object, Personal, Shelf, Stored, Team};
 use fastnotes_vault::disk::MemDisk;
 use fastnotes_vault::env::{SystemClock, SystemRng};
 use fastnotes_vault::header::{new_team, open_team, write_new, HeaderPaths};
@@ -18,50 +19,11 @@ use fastnotes_vault::keys::MasterKey;
 use fastnotes_vault::open::{create, Layout};
 use fastnotes_work::{LogState, NoteKind, Waiting};
 
-const ME: Id = Id([9; 16]);
-const ANN: Id = Id([2; 16]);
-const NOTE: Id = Id([1; 16]);
-
 fn note(text: &str) -> Object {
     let mut note = Note::new(1);
     note.kind = NoteKind::Work;
     note.text = text.into();
     Object::Note(Box::new(note))
-}
-
-/// A vault that opens again with the key kept in `Space`.
-struct Kept {
-    disk: Shared,
-    layout: Layout,
-    space: Space,
-}
-
-fn kept() -> Kept {
-    let mut disk = Shared::new(MemDisk::default());
-    let unlocked = new_team(&mut SystemRng).unwrap();
-    let vault = unlocked.header.vault();
-    let layout = Layout::new(Path::new("team"), Path::new("out"), &vault);
-    create(&mut disk, &layout, &unlocked, 1, &mut SystemRng).unwrap();
-    let space = Space {
-        vault,
-        key: unlocked.key.stored(),
-        me: ME,
-    };
-    Kept {
-        disk,
-        layout,
-        space,
-    }
-}
-
-impl Kept {
-    fn open(&self) -> Library<Shared, Team> {
-        let mut disk = self.disk.clone();
-        let key = MasterKey::from_stored(self.space.key.clone());
-        let unlocked = open_team(&mut disk, &self.layout.header, key).unwrap();
-        let shelf = Team::new(ME, self.space.me);
-        Library::open(disk, (), self.layout.clone(), unlocked, shelf).unwrap()
-    }
 }
 
 fn save<S: Shelf>(library: &mut Library<Shared, S>, id: Id, text: &str) {
@@ -201,15 +163,23 @@ fn a_record_is_read_only_as_what_was_written_for_it() {
     let team = Team::new(ME, ME);
     let text = format!("- [ ] 甲 ^t\n{}", log(ME, "a"));
     let document = fastnotes_core::syntax::Document::parse(text.clone()).unwrap();
-    let said = Cause::Said(Anchor::parse("a").unwrap());
-    let written = team.write(NOTE, &note(&text), Some(&document), said);
-    let (bytes, vouched) = written.unwrap();
-    assert_eq!(vouched.len(), 1);
-    let at = team.record(NOTE);
-    assert_eq!(team.read(at, &bytes).unwrap(), (NOTE, note(&text), vouched));
+    let object = note(&text);
+    let made = Made {
+        id: NOTE,
+        object: Some(&object),
+        document: Some(&document),
+        cause: Cause::Said(Anchor::parse("a").unwrap()),
+    };
+    let written = team.write(&made).unwrap().remove(0);
+    let (at, bytes) = (written.record, written.content.unwrap());
+    let Stored::Pending(NOTE, pending) = &written.stored else {
+        panic!("{:?}", written.stored);
+    };
+    assert_eq!((pending.vouched.len(), &pending.object), (1, &Some(object)));
+    assert_eq!(team.read(at, &bytes), Ok(written.stored));
     // Not in the place of another object, nor cut short, nor with any byte changed
     // before what is vouched for.
-    assert!(team.read(team.record(ANN), &bytes).is_err());
+    assert!(team.read(ANN, &bytes).is_err());
     assert!(team.read(at, &bytes[..bytes.len() - 1]).is_err());
     for changed in 0..23 {
         let mut other = bytes.to_vec();

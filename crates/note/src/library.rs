@@ -2,7 +2,7 @@
 //! read for work management. What is saved is written to
 //! the store first and shown only once it is durable.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 
 use fastnotes_core::fold::fold_unit;
@@ -21,8 +21,12 @@ use fastnotes_vault::{Error, ErrorKind};
 use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, TeamSnapshot};
 use zeroize::Zeroizing;
 
+use crate::merge::Joined;
 use crate::vouch::{Cause, Vouch};
-use crate::{File, Note, Object, Personal, Shelf, Space, Team};
+use crate::{
+    Arrived, File, Made, Member, Note, Object, Pending, Personal, Shelf, Space, Stored as Part,
+    Taken, Team, VersionId, Write,
+};
 
 /// Why nothing was saved. What is shown stays as it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +66,8 @@ pub enum Change {
     Say(Id, Object, Anchor),
     /// The object becomes again what it was once.
     Back(Older),
+    /// What the user chose of several versions; see [`Library::joined`].
+    Choose(Id, Object),
     /// The object goes; its older versions stay in the history.
     Delete(Id),
 }
@@ -70,7 +76,10 @@ impl Change {
     /// The object it is about.
     pub fn id(&self) -> Id {
         match self {
-            Change::Put(id, _) | Change::Say(id, ..) | Change::Delete(id) => *id,
+            Change::Put(id, _)
+            | Change::Say(id, ..)
+            | Change::Choose(id, _)
+            | Change::Delete(id) => *id,
             Change::Back(older) => older.id,
         }
     }
@@ -78,7 +87,9 @@ impl Change {
     /// What the object becomes, unless it goes.
     pub fn object(&self) -> Option<&Object> {
         match self {
-            Change::Put(_, object) | Change::Say(_, object, _) => Some(object),
+            Change::Put(_, object) | Change::Say(_, object, _) | Change::Choose(_, object) => {
+                Some(object)
+            }
             Change::Back(older) => Some(&older.object),
             Change::Delete(_) => None,
         }
@@ -100,14 +111,19 @@ pub struct Older {
 }
 
 /// What is remembered of a record.
-struct Held {
-    /// The object in it.
-    id: Id,
+#[derive(Clone, Copy)]
+struct Place {
     /// How often it has been written.
     generation: u64,
-    /// When last.
+    /// When it was deleted, if it is.
+    gone_ms: Option<u64>,
+}
+
+/// An object as it is shown.
+struct Held {
+    /// When it was last stored.
     time_ms: u64,
-    /// None if it was deleted or cannot be read.
+    /// None if it was deleted.
     object: Option<Object>,
 }
 
@@ -121,6 +137,8 @@ pub struct Library<D: Disk, S = Personal> {
     opened: Opened,
     writer: Option<Writer<D::File>>,
     /// By record, which only in the personal vault is named like the object in it.
+    places: BTreeMap<Id, Place>,
+    /// By object.
     held: BTreeMap<Id, Held>,
     unreadable: Vec<Id>,
     index: Index,
@@ -189,7 +207,7 @@ impl<D: Disk> Library<D> {
         clock: &impl Clock,
         rng: &mut impl Rng,
     ) -> Result<(), SaveError> {
-        if self.held.contains_key(&space.id()) {
+        if self.places.contains_key(&space.id()) {
             return Err(Error::new(ErrorKind::Exists).into());
         }
         self.commit(
@@ -210,6 +228,71 @@ impl<D: Disk> Library<D, Team> {
     /// stored yet, and who is in the team.
     pub fn work_with(&self, note: NoteWork, document: &Document) -> TeamSnapshot {
         self.shelf.with(note, document)
+    }
+
+    /// Says which seat this computer has, and who has the others. Shows again what
+    /// depends on that.
+    pub fn seat(&mut self, seat: Id, members: HashMap<Id, Member>) {
+        self.shelf.seat(seat, members);
+        let ids: Vec<Id> = self.held.keys().copied().collect();
+        ids.into_iter().for_each(|id| self.refresh(id));
+    }
+
+    /// The records about the exchange with the others, by id.
+    pub fn exchange(&self) -> &BTreeMap<Id, Zeroizing<Vec<u8>>> {
+        self.shelf.others()
+    }
+
+    /// The versions that were not sent.
+    pub fn pending(&self) -> impl Iterator<Item = (Id, &Pending)> {
+        self.shelf.pending()
+    }
+
+    /// The objects of which someone has to choose between versions.
+    pub fn open_choices(&self) -> &BTreeSet<Id> {
+        self.shelf.open()
+    }
+
+    /// The versions of an object that stand next to each other; `None` for the name of the
+    /// one that was not sent, which is the last.
+    pub fn states(&self, id: Id) -> Vec<(Option<VersionId>, Option<&Object>)> {
+        self.shelf.states(id)
+    }
+
+    /// What they come to, with what is left to choose.
+    pub fn joined(&self, id: Id) -> Joined {
+        self.shelf.joined(id)
+    }
+
+    /// The objects with two versions, and what each of the two is or was made from.
+    /// [`Library::base`] wants to know what both came from.
+    pub fn pairs(&self) -> Vec<(Id, [Vec<VersionId>; 2])> {
+        self.shelf.pairs()
+    }
+
+    /// Says what the two versions of an object were both made from, if there is one such
+    /// state, and shows what they come to.
+    pub fn base(&mut self, id: Id, base: Option<Object>) {
+        self.shelf.base(id, base);
+        self.refresh(id);
+    }
+
+    /// Takes in versions that were sent and checked, together with these records about
+    /// the exchange, in one transaction. The files are those that a record needs.
+    /// Everything the user has open must have been saved before, as it changes.
+    pub fn receive(
+        &mut self,
+        versions: Vec<Arrived>,
+        others: Vec<Write<Part>>,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeSet<Id>, SaveError> {
+        let versions = self.shelf.arrive(versions);
+        let mut writes = versions.map_err(|_| SaveError::TooLong)?;
+        writes.extend(others);
+        let changed = self.store(writes, clock.now_ms(), clock, rng)?;
+        changed.iter().for_each(|id| self.refresh(*id));
+        Ok(changed)
     }
 
     /// Who the user is in the team.
@@ -238,67 +321,90 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             unlocked,
             opened,
             writer: None,
+            places: BTreeMap::new(),
             held: BTreeMap::new(),
             unreadable: Vec::new(),
             index: Index::new(),
             shelf,
         };
+        let mut parts = BTreeSet::new();
         for (id, record) in records {
-            library.load(Id(id), &record);
+            parts.extend(library.load(Id(id), &record));
+        }
+        for id in parts {
+            library.refresh(id);
         }
         Ok(library)
     }
 
-    fn load(&mut self, at: Id, record: &Record) {
-        let mut held = Held {
-            id: at,
+    /// Takes in a record. Gives the object that has to be put together from its parts
+    /// once all of them are there.
+    fn load(&mut self, at: Id, record: &Record) -> Option<Id> {
+        let gone = record.kind != RecordKind::Put;
+        let place = Place {
             generation: record.object_generation,
-            time_ms: record.time_ms,
-            object: None,
+            gone_ms: gone.then_some(record.time_ms),
         };
-        let mut document = None;
-        let mut vouched = Vec::new();
-        if record.kind == RecordKind::Put {
-            let read = self.shelf.read(at, &record.content).ok();
-            let read = read.and_then(|(id, object, vouched)| {
-                let document = parsed(&object).ok()?;
-                Some((id, object, vouched, document))
-            });
-            match read {
-                Some((id, object, prints, parsed)) => {
-                    (held.id, held.object) = (id, Some(object));
-                    (document, vouched) = (parsed, prints);
+        self.places.insert(at, place);
+        if gone {
+            return None;
+        }
+        let Ok(stored) = self.shelf.read(at, &record.content) else {
+            self.unreadable.push(at);
+            return None;
+        };
+        match self.shelf.take(stored, record.time_ms) {
+            Taken::Object(id, object) => {
+                match object.as_ref().map(parsed).transpose() {
+                    Ok(document) => {
+                        self.show(id, record.time_ms, object, document.flatten(), false)
+                    }
+                    Err(_) => self.unreadable.push(at),
                 }
-                None => self.unreadable.push(at),
+                None
+            }
+            Taken::Part(id) => Some(id),
+            Taken::Aside => None,
+        }
+    }
+
+    /// Shows what the parts of an object come to now.
+    fn refresh(&mut self, id: Id) {
+        match self.shelf.state(id) {
+            Some((object, time_ms)) => {
+                // Each part was read before, and what is put together is made to fit.
+                let document = object.as_ref().and_then(|object| parsed(object).ok());
+                self.show(id, time_ms, object, document.flatten(), false);
+            }
+            None => {
+                self.show(id, 0, None, None, false);
+                self.held.remove(&id);
             }
         }
-        self.show(at, held, document.as_ref(), &vouched, false);
     }
 
     /// Puts a state into everything that is searched; `own` if the user has just made it.
     fn show(
         &mut self,
-        at: Id,
-        held: Held,
-        document: Option<&Document>,
-        vouched: &[Vouch],
+        id: Id,
+        time_ms: u64,
+        object: Option<Object>,
+        document: Option<Document>,
         own: bool,
     ) {
-        let id = held.id;
-        match (&held.object, document) {
+        match (&object, document) {
             (Some(Object::Note(note)), Some(document)) => {
                 let text = document.visible_text().text;
-                self.index
-                    .put(entry(id, note, document, &text, held.time_ms));
-                let note = NoteWork::read(id, note.kind.clone(), &note.title, document);
-                self.shelf.show(note, document, vouched, own);
+                self.index.put(entry(id, note, &document, &text, time_ms));
+                let note = NoteWork::read(id, note.kind.clone(), &note.title, &document);
+                self.shelf.show(note, &document, own);
             }
             _ => {
                 self.index.remove(id);
                 self.shelf.remove(id);
             }
         }
-        self.held.insert(at, held);
+        self.held.insert(id, Held { time_ms, object });
     }
 
     /// What the user must hear about the vault.
@@ -357,7 +463,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         rng: &mut impl Rng,
     ) -> Result<(), SaveError> {
         for change in &changes {
-            let held = self.held.get(&self.shelf.record(change.id()));
+            let held = self.held.get(&change.id());
             let is_space = |object: &Object| matches!(object, Object::Space(_));
             let put = change.object().is_some_and(is_space);
             if put || held.and_then(|h| h.object.as_ref()).is_some_and(is_space) {
@@ -373,75 +479,98 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         clock: &impl Clock,
         rng: &mut impl Rng,
     ) -> Result<(), SaveError> {
-        if changes.is_empty() {
-            return Ok(());
-        }
-        let writer = self
-            .writer
-            .as_mut()
-            .ok_or(Error::new(ErrorKind::ReadOnly))?;
-        let time_ms = clock.now_ms();
-        let mut records = Vec::with_capacity(changes.len());
-        let mut shown: BTreeMap<Id, (Held, Option<Document>, Vec<Vouch>)> = BTreeMap::new();
+        let mut writes = Vec::with_capacity(changes.len());
+        let mut shown = BTreeMap::new();
         for change in changes {
             let id = change.id();
             let vouched;
             let (object, cause) = match change {
                 Change::Put(_, object) => (Some(object), Cause::Written),
                 Change::Say(_, object, name) => (Some(object), Cause::Said(name)),
+                Change::Choose(_, object) => (Some(object), Cause::Chosen),
                 Change::Back(older) => {
                     vouched = older.vouched;
                     (Some(older.object), Cause::Older(&vouched))
                 }
                 Change::Delete(_) => (None, Cause::Written),
             };
-            let at = self.shelf.record(id);
-            if self.unreadable.contains(&at) {
-                return Err(Error::new(ErrorKind::ReadOnly).into());
-            }
-            let last = shown.get(&at).map(|(held, ..)| held);
-            let generation = last
-                .or(self.held.get(&at))
-                .map_or(0, |held| held.generation)
-                .checked_add(1)
-                .ok_or(Error::new(ErrorKind::Overflow))?;
             let document = match &object {
                 Some(object) => parsed(object).map_err(SaveError::Syntax)?,
                 None => None,
             };
-            let (content, vouched) = match &object {
-                Some(object) => {
-                    let written = self.shelf.write(id, object, document.as_ref(), cause);
-                    written.map_err(|_| SaveError::TooLong)?
-                }
-                None => (Zeroizing::default(), Vec::new()),
+            let made = Made {
+                id,
+                object: object.as_ref(),
+                document: document.as_ref(),
+                cause,
             };
+            let written = self.shelf.write(&made).map_err(|_| SaveError::TooLong)?;
+            writes.extend(written);
+            shown.insert(id, (object, document));
+        }
+        let time_ms = clock.now_ms();
+        self.store(writes, time_ms, clock, rng)?;
+        for (id, (object, document)) in shown {
+            self.show(id, time_ms, object, document, true);
+        }
+        Ok(())
+    }
+
+    /// Writes records in one transaction and takes them in.
+    /// Gives the objects they are part of.
+    fn store(
+        &mut self,
+        writes: Vec<Write<S::Stored>>,
+        time_ms: u64,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeSet<Id>, SaveError> {
+        if writes.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let read_only = || Error::new(ErrorKind::ReadOnly);
+        let writer = self.writer.as_mut().ok_or_else(read_only)?;
+        let mut places: BTreeMap<Id, Place> = BTreeMap::new();
+        let mut records = Vec::with_capacity(writes.len());
+        let mut stored = Vec::with_capacity(writes.len());
+        for write in writes {
+            let at = write.record;
+            if self.unreadable.contains(&at) {
+                return Err(read_only().into());
+            }
+            let last = places.get(&at).or(self.places.get(&at));
+            let generation = last.map_or(0, |place| place.generation).checked_add(1);
+            let generation = generation.ok_or(Error::new(ErrorKind::Overflow))?;
+            let gone = write.content.is_none();
+            let place = Place {
+                generation,
+                gone_ms: gone.then_some(time_ms),
+            };
+            places.insert(at, place);
             records.push(Record {
-                kind: if object.is_some() {
-                    RecordKind::Put
-                } else {
-                    RecordKind::Delete
+                kind: match gone {
+                    false => RecordKind::Put,
+                    true => RecordKind::Delete,
                 },
                 object: at.0,
                 object_generation: generation,
                 time_ms,
                 version: None,
-                attachments: attachments(object.as_ref(), document.as_ref()),
-                content,
+                attachments: write.files.iter().map(|id| id.0).collect(),
+                content: write.content.unwrap_or_default(),
             });
-            let held = Held {
-                id,
-                generation,
-                time_ms,
-                object,
-            };
-            shown.insert(at, (held, document, vouched));
+            stored.push(write.stored);
         }
         writer.commit(&mut self.disk, &self.unlocked.key, &records, clock, rng)?;
-        for (at, (held, document, vouched)) in shown {
-            self.show(at, held, document.as_ref(), &vouched, true);
-        }
-        Ok(())
+        self.places.append(&mut places);
+        let taken = stored
+            .into_iter()
+            .map(|part| self.shelf.take(part, time_ms));
+        let parts = taken.filter_map(|taken| match taken {
+            Taken::Part(id) => Some(id),
+            _ => None,
+        });
+        Ok(parts.collect())
     }
 
     /// Records how far the vault has got; called every minute and before
@@ -456,8 +585,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
 
     /// An object, unless it was deleted, cannot be read or is the key of a space.
     pub fn object(&self, id: Id) -> Option<&Object> {
-        let held = self.held.get(&self.shelf.record(id))?;
-        held.object.as_ref().filter(shown)
+        self.held.get(&id)?.object.as_ref().filter(shown)
     }
 
     /// A note.
@@ -470,61 +598,83 @@ impl<D: Disk, S: Shelf> Library<D, S> {
 
     /// When an object was last saved, in UTC milliseconds.
     pub fn changed_ms(&self, id: Id) -> Option<u64> {
-        self.held
-            .get(&self.shelf.record(id))
-            .map(|held| held.time_ms)
+        self.held.get(&id).map(|held| held.time_ms)
     }
 
     /// Every object but the keys of spaces, with the time it was last saved.
     pub fn objects(&self) -> impl Iterator<Item = (Id, &Object, u64)> {
-        self.held.values().filter_map(|held| {
+        self.held.iter().filter_map(|(id, held)| {
             let object = held.object.as_ref().filter(shown)?;
-            Some((held.id, object, held.time_ms))
+            Some((*id, object, held.time_ms))
         })
     }
 
     /// What an object was before, the newest first, and whether that is all: false if a
     /// part of the history is damaged. Reads the whole vault.
     pub fn older(&mut self, id: Id) -> Result<(Vec<Older>, bool), Error> {
-        let at = self.shelf.record(id);
-        self.read_older(|record| (record == at).then_some(None))
+        let (mut older, whole) = self.read_older(|at, _| S::PARTS || at == id)?;
+        older.retain(|(_, older)| older.id == id);
+        Ok((older.into_iter().map(|(_, older)| older).collect(), whole))
     }
 
     /// The last state of every object that was deleted, with the time of that; see
     /// [`Library::older`].
     pub fn deleted(&mut self) -> Result<(Vec<Older>, bool), Error> {
-        let gone = self.held.iter().filter(|(at, held)| {
-            // What cannot be read is not known to be gone.
-            held.object.is_none() && !self.unreadable.contains(at)
+        // What cannot be read is not known to be gone.
+        let gone = |place: &Place| S::PARTS || place.gone_ms.is_some();
+        let places = std::mem::take(&mut self.places);
+        let read = self.read_older(|at, unreadable| {
+            places.get(&at).is_some_and(gone) && !unreadable.contains(&at)
         });
-        let gone: BTreeMap<Id, u64> = gone.map(|(at, held)| (*at, held.time_ms)).collect();
-        let (mut older, whole) = self.read_older(|at| gone.get(&at).map(|time| Some(*time)))?;
+        self.places = places;
+        let (mut older, whole) = read?;
         let mut seen = BTreeSet::new();
-        older.retain(|older| seen.insert(older.id));
-        Ok((older, whole))
+        older.retain(|(_, older)| self.object(older.id).is_none() && seen.insert(older.id));
+        let older = older.into_iter().map(|(at, mut older)| {
+            // Either there is a version that says so, or the only record has gone.
+            let held = self.held.get(&older.id).map(|held| held.time_ms);
+            let place = || self.places.get(&at)?.gone_ms;
+            older.time_ms = held.or_else(place).unwrap_or(older.time_ms);
+            older
+        });
+        Ok((older.collect(), whole))
     }
 
-    /// States of the wanted records, the newest of each first; a time given for one takes
-    /// the place of its own.
+    /// States from the wanted records with the ids of those, the newest of each object
+    /// first.
     fn read_older(
         &mut self,
-        wanted: impl Fn(Id) -> Option<Option<u64>>,
-    ) -> Result<(Vec<Older>, bool), Error> {
+        wanted: impl Fn(Id, &[Id]) -> bool,
+    ) -> Result<(Vec<(Id, Older)>, bool), Error> {
         let (mut records, whole) = read_older(&mut self.disk, &self.layout, &self.unlocked)?;
-        records.retain(|r| r.kind == RecordKind::Put);
+        records.retain(|r| r.kind == RecordKind::Put && wanted(Id(r.object), &self.unreadable));
         records.sort_by_key(|r| std::cmp::Reverse((r.object, r.object_generation)));
         let read = records.iter().filter_map(|record| {
             let at = Id(record.object);
-            let time = wanted(at)?;
-            let (id, object, vouched) = self.shelf.read(at, &record.content).ok()?;
-            shown(&&object).then_some(Older {
+            let stored = self.shelf.read(at, &record.content).ok()?;
+            let (id, object, vouched) = S::past(stored)?;
+            let older = Older {
                 id,
-                time_ms: time.unwrap_or(record.time_ms),
+                time_ms: record.time_ms,
                 object,
                 vouched,
-            })
+            };
+            shown(&&older.object).then_some((at, older))
         });
-        Ok((read.collect(), whole))
+        let mut read: Vec<(Id, Older)> = read.collect();
+        if S::PARTS {
+            // The parts of an object change by turns.
+            read.sort_by_key(|(_, older)| (older.id, std::cmp::Reverse(older.time_ms)));
+            // A version is there twice, before it was sent and after it.
+            read.dedup_by(|(_, older), (_, newer)| {
+                let same = older.id == newer.id && older.object == newer.object;
+                if same && newer.vouched.is_empty() {
+                    std::mem::swap(older, newer);
+                }
+                same
+            });
+        }
+        Ok((read, whole))
     }
 
     /// The notes that match, best first.
@@ -606,13 +756,13 @@ fn parsed(object: &Object) -> Result<Option<Document>, SyntaxError> {
 
 /// The files of the note and any its text names, so that a file in use is
 /// never taken for waste.
-fn attachments(object: Option<&Object>, document: Option<&Document>) -> Vec<[u8; 16]> {
+pub(crate) fn attachments(object: Option<&Object>, document: Option<&Document>) -> Vec<Id> {
     let named = inlines(document).filter_map(|kind| match kind {
-        InlineKind::Attachment { id, .. } => Some(id.0),
+        InlineKind::Attachment { id, .. } => Some(*id),
         _ => None,
     });
     let own = object.map(Object::attachments).unwrap_or_default();
-    let mut ids: Vec<[u8; 16]> = own.into_iter().map(|id| id.0).chain(named).collect();
+    let mut ids: Vec<Id> = own.into_iter().chain(named).collect();
     ids.sort_unstable();
     ids.dedup();
     ids

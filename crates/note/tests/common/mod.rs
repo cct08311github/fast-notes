@@ -6,6 +6,9 @@ use std::rc::Rc;
 
 use fastnotes_vault::disk::{Disk, MemDisk};
 
+#[allow(dead_code)]
+pub mod space;
+
 /// A disk two owners can look at.
 #[derive(Clone)]
 pub struct Shared(pub Rc<RefCell<MemDisk>>);

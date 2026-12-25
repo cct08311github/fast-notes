@@ -2,13 +2,13 @@
 //! The answer about what a member did wrong depends on nothing but the file, the list
 //! and the files it names, so that every computer comes to the same one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use fastnotes_core::id::Id;
-use fastnotes_note::{Damaged, Object};
+use fastnotes_note::{Damaged, Member, Object, VersionId};
 use fastnotes_work::NoteKind;
 
-use crate::change::{Change, Head, Placed, Version, VersionId};
+use crate::change::{Change, Head, Placed, Version};
 use crate::roster::{Role, Roster, Seen};
 use crate::seat::SpaceKey;
 use crate::{Hash, Refused};
@@ -109,8 +109,33 @@ pub struct Kept {
     pub roster: u32,
     /// What its writer had seen of the others.
     pub seen: Vec<Seen>,
-    /// The object of each version in it.
-    pub objects: Vec<Id>,
+    /// The versions in it.
+    pub versions: Vec<Made>,
+}
+
+/// What is kept of a version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Made {
+    /// Of which object.
+    pub object: Id,
+    /// From which others.
+    pub parents: Vec<VersionId>,
+    /// Whether it says who someone is.
+    pub person: bool,
+}
+
+impl Made {
+    fn of(version: &Version) -> Self {
+        let person = |object: &Object| match object {
+            Object::Note(note) => matches!(note.kind, NoteKind::Person { .. }),
+            _ => false,
+        };
+        Made {
+            object: version.object,
+            parents: version.parents.clone(),
+            person: version.content.as_ref().is_some_and(person),
+        }
+    }
 }
 
 /// The list of members and the files of each.
@@ -157,12 +182,33 @@ impl Received {
         self.seats.get(&seat)?.get(at)
     }
 
-    /// The object of a version that was taken in.
-    pub fn object(&self, version: VersionId) -> Option<Id> {
-        let file = self.file(version.seat, version.number)?;
-        file.objects
-            .get(usize::try_from(version.index).ok()?)
-            .copied()
+    /// A version that was taken in.
+    pub fn version(&self, id: VersionId) -> Option<&Made> {
+        let file = self.file(id.seat, id.number)?;
+        file.versions.get(usize::try_from(id.index).ok()?)
+    }
+
+    /// The version that all of these and all of those were made from, or are, and from
+    /// which nothing else is that both have; `None` if there is not one such.
+    pub fn base(&self, these: &[VersionId], those: &[VersionId]) -> Option<VersionId> {
+        let [these, those] = [these, those].map(|from| self.behind(from.to_vec()));
+        let both: Vec<VersionId> = these.intersection(&those).copied().collect();
+        let parents = both.iter().filter_map(|id| self.version(*id));
+        let older = self.behind(parents.flat_map(|made| made.parents.clone()).collect());
+        let mut last = both.into_iter().filter(|id| !older.contains(id));
+        last.next().filter(|_| last.next().is_none())
+    }
+
+    /// These versions and all that they were made from.
+    fn behind(&self, mut from: Vec<VersionId>) -> HashSet<VersionId> {
+        let mut found = HashSet::new();
+        while let Some(id) = from.pop() {
+            if found.insert(id) {
+                let made = self.version(id);
+                from.extend(made.iter().flat_map(|made| &made.parents));
+            }
+        }
+        found
     }
 
     /// The last file of every seat but this, as its own next one has to name them.
@@ -241,10 +287,14 @@ impl Received {
             hash: file.hash(),
             roster: head.roster,
             seen: head.seen,
-            objects: change.versions.iter().map(|v| v.object).collect(),
+            versions: change.versions.iter().map(Made::of).collect(),
         };
-        for (index, version) in change.versions.iter().enumerate() {
+        for (index, version) in kept.versions.iter().enumerate() {
             self.check_version(&kept, index, version, member.role)?;
+        }
+        let copied = change.versions.iter().any(|v| v.copied.is_some());
+        if copied && !self.is_copy(seat, number) {
+            return Err(Stop::Copied.into());
         }
         Ok((kept, change))
     }
@@ -276,37 +326,43 @@ impl Received {
         &self,
         file: &Kept,
         index: usize,
-        version: &Version,
+        version: &Made,
         role: Role,
     ) -> Result<(), Stop> {
-        let object = version.object;
-        let of_object = |parent: &VersionId| {
-            let there = if parent.seat != file.seat {
-                let seen = file.seen.iter().find(|seen| seen.seat == parent.seat);
-                let seen = seen.is_some_and(|seen| parent.number <= seen.number);
-                seen.then(|| self.object(*parent)).flatten()
+        let find = |parent: &VersionId| {
+            if parent.seat != file.seat {
+                let seen = file.seen.iter().find(|seen| seen.seat == parent.seat)?;
+                let there = parent.number <= seen.number;
+                there.then(|| self.version(*parent)).flatten()
             } else if parent.number == file.number {
-                let at = usize::try_from(parent.index).ok();
-                at.and_then(|at| file.objects.get(..index)?.get(at).copied())
+                let at = usize::try_from(parent.index).ok()?;
+                file.versions.get(..index)?.get(at)
             } else {
-                self.object(*parent)
-            };
-            there == Some(object)
+                self.version(*parent)
+            }
         };
-        if !version.parents.iter().all(of_object) {
-            return Err(Stop::Parents);
+        let mut person = version.person || self.is_person(version.object, file.roster);
+        for parent in &version.parents {
+            let made = find(parent).filter(|made| made.object == version.object);
+            // Nor does anyone else put something in place of what says who someone is.
+            person |= made.ok_or(Stop::Parents)?.person;
         }
-        let person = matches!(
-            &version.content,
-            Some(Object::Note(note)) if matches!(note.kind, NoteKind::Person { .. })
-        );
-        if role != Role::Owner && (person || self.is_person(object, file.roster)) {
+        if role != Role::Owner && person {
             return Err(Stop::Person);
         }
-        if version.copied.is_some() && !self.is_copy(file.seat, file.number) {
-            return Err(Stop::Copied);
-        }
         Ok(())
+    }
+
+    /// Whose the seats are.
+    pub fn members(&self) -> HashMap<Id, Member> {
+        let seats = self.roster.seats.iter().map(|seat| {
+            let member = Member {
+                person: seat.person,
+                owner: seat.role == Role::Owner,
+            };
+            (seat.id, member)
+        });
+        seats.collect()
     }
 
     /// Whether this is the id of someone who is in the list up to this entry.
@@ -320,14 +376,6 @@ impl Received {
         let builder = self.roster.builder().map(|seat| seat.id);
         let done = self.roster.done.as_ref();
         builder == Some(seat) && done.is_some_and(|done| number <= done.last)
-    }
-
-    /// Whether a version counts: what someone wrote under the id of a person before that
-    /// one came never does, unless the owner did.
-    pub fn counts(&self, version: VersionId, object: Id) -> bool {
-        let seat = self.roster.seat(version.seat);
-        seat.is_some_and(|seat| seat.role == Role::Owner)
-            || !self.is_person(object, self.roster.len())
     }
 
     /// Adds a file that was checked, or was there before the program started. Only the

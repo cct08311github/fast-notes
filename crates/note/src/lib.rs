@@ -10,10 +10,13 @@
 
 pub mod cbor;
 pub mod library;
+pub mod merge;
 mod shelf;
+mod team;
 mod vouch;
 
-pub use shelf::{Personal, Shelf, Team};
+pub use shelf::{Made, Personal, Shelf, Taken, Write};
+pub use team::{Arrived, Member, Pending, Stored, Team, VersionId, MAX_PARENTS};
 pub use vouch::{read_vouched, vouched_bytes, Cause, Vouch};
 
 use fastnotes_core::date::{Date, Month};

@@ -1,41 +1,78 @@
-//! How the personal vault and that of a team space differ: how an object is kept, and
-//! what is known of who wrote the logs in it (`docs/format.md` 15.9, 15.10).
-
-use std::collections::HashMap;
+//! What a vault is kept for: how objects are put into records and what is known of who
+//! wrote the logs in them (`docs/format.md` 15.9, 15.10).
 
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{Anchor, Document};
-use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, Signed, TeamSnapshot};
+use fastnotes_core::syntax::Document;
+use fastnotes_work::{NoteWork, PersonalSnapshot};
 use zeroize::Zeroizing;
 
-use crate::cbor::{In, Out};
-use crate::vouch::{read_vouched, vouched_bytes, written, Cause, Mine, Vouch, Written};
-use crate::{derived, id, Damaged, Object, TooLong, MAX_OBJECT, MAX_VOUCHED};
+use crate::library::attachments;
+use crate::vouch::{Cause, Vouch};
+use crate::{Damaged, Object, TooLong};
 
-/// A version that has not been sent to the others.
-const PENDING: u64 = 17;
+/// A record to write.
+#[derive(Debug)]
+pub struct Write<T> {
+    /// Its id.
+    pub record: Id,
+    /// Its bytes, or `None` to delete it.
+    pub content: Option<Zeroizing<Vec<u8>>>,
+    /// The files in the vault that are needed as long as it is there.
+    pub files: Vec<Id>,
+    /// The same as it is read.
+    pub stored: T,
+}
+
+/// What a record that was taken in means for what is shown.
+#[derive(Debug)]
+pub enum Taken {
+    /// This is the object now; `None` if it is deleted.
+    Object(Id, Option<Object>),
+    /// The state of this object has to be asked for once all records are there.
+    Part(Id),
+    /// Nothing.
+    Aside,
+}
+
+/// Something the user does with an object.
+#[derive(Clone, Copy, Debug)]
+pub struct Made<'a> {
+    /// The object.
+    pub id: Id,
+    /// What it becomes; `None` to delete it.
+    pub object: Option<&'a Object>,
+    /// Its text, if it is a note.
+    pub document: Option<&'a Document>,
+    /// How that came to be.
+    pub cause: Cause<'a>,
+}
 
 /// What a vault holds and is read for. Only the two kinds of vault have it.
 pub trait Shelf: sealed::Sealed {
-    /// The record an object is kept in.
-    fn record(&self, object: Id) -> Id;
+    /// What is in a record.
+    type Stored;
 
-    /// What to store of an object in place of the one that is shown, and what is vouched
-    /// for with it.
-    fn write(
-        &self,
-        id: Id,
-        object: &Object,
-        document: Option<&Document>,
-        cause: Cause,
-    ) -> Result<(Zeroizing<Vec<u8>>, Vec<Vouch>), TooLong>;
+    /// Whether an object may be in more than one record.
+    const PARTS: bool;
 
-    /// Reads what [`Shelf::write`] gave for this record.
-    fn read(&self, record: Id, bytes: &[u8]) -> Result<(Id, Object, Vec<Vouch>), Damaged>;
+    /// Reads a record.
+    fn read(&self, record: Id, bytes: &[u8]) -> Result<Self::Stored, Damaged>;
+
+    /// The object as it was in a record, and what the user vouched for in it.
+    fn past(stored: Self::Stored) -> Option<(Id, Object, Vec<Vouch>)>;
+
+    /// Takes in what is in a record from now on.
+    fn take(&mut self, stored: Self::Stored, time_ms: u64) -> Taken;
+
+    /// What is to be shown of an object that is in parts, and since when, if there are any.
+    fn state(&mut self, id: Id) -> Option<(Option<Object>, u64)>;
+
+    /// The records that an act of the user changes.
+    fn write(&self, made: &Made) -> Result<Vec<Write<Self::Stored>>, TooLong>;
 
     /// Puts in a note in place of what was read from it before; `own` if the user has
     /// just made it so.
-    fn show(&mut self, note: NoteWork, document: &Document, vouched: &[Vouch], own: bool);
+    fn show(&mut self, note: NoteWork, document: &Document, own: bool);
 
     /// Takes out a note.
     fn remove(&mut self, id: Id);
@@ -44,10 +81,9 @@ pub trait Shelf: sealed::Sealed {
     fn notes(&self) -> impl Iterator<Item = &NoteWork>;
 }
 
-mod sealed {
+pub(crate) mod sealed {
     pub trait Sealed {}
     impl Sealed for super::Personal {}
-    impl Sealed for super::Team {}
 }
 
 /// The personal vault: an object is a record, and everything is its owner's.
@@ -62,29 +98,39 @@ impl Personal {
 }
 
 impl Shelf for Personal {
-    fn record(&self, object: Id) -> Id {
-        object
-    }
+    type Stored = (Id, Option<Object>);
+    const PARTS: bool = false;
 
-    fn write(
-        &self,
-        id: Id,
-        object: &Object,
-        _: Option<&Document>,
-        _: Cause,
-    ) -> Result<(Zeroizing<Vec<u8>>, Vec<Vouch>), TooLong> {
-        debug_assert!(!matches!(object, Object::Space(space) if space.id() != id));
-        Ok((object.to_bytes()?, Vec::new()))
-    }
-
-    fn read(&self, record: Id, bytes: &[u8]) -> Result<(Id, Object, Vec<Vouch>), Damaged> {
+    fn read(&self, record: Id, bytes: &[u8]) -> Result<Self::Stored, Damaged> {
         match Object::from_bytes(bytes)? {
             Object::Space(space) if space.id() != record => Err(Damaged),
-            object => Ok((record, object, Vec::new())),
+            object => Ok((record, Some(object))),
         }
     }
 
-    fn show(&mut self, note: NoteWork, _: &Document, _: &[Vouch], _: bool) {
+    fn past((id, object): Self::Stored) -> Option<(Id, Object, Vec<Vouch>)> {
+        Some((id, object?, Vec::new()))
+    }
+
+    fn take(&mut self, (id, object): Self::Stored, _: u64) -> Taken {
+        Taken::Object(id, object)
+    }
+
+    fn state(&mut self, _: Id) -> Option<(Option<Object>, u64)> {
+        None
+    }
+
+    fn write(&self, made: &Made) -> Result<Vec<Write<Self::Stored>>, TooLong> {
+        debug_assert!(!matches!(made.object, Some(Object::Space(space)) if space.id() != made.id));
+        Ok(vec![Write {
+            record: made.id,
+            content: made.object.map(Object::to_bytes).transpose()?,
+            files: attachments(made.object, made.document),
+            stored: (made.id, made.object.cloned()),
+        }])
+    }
+
+    fn show(&mut self, note: NoteWork, _: &Document, _: bool) {
         self.0.replace(note);
     }
 
@@ -95,145 +141,4 @@ impl Shelf for Personal {
     fn notes(&self) -> impl Iterator<Item = &NoteWork> {
         self.0.notes()
     }
-}
-
-/// The vault of a team space. So far it holds only versions that were not sent yet: the
-/// exchange with the others is not there, and what it will add stays unread.
-#[derive(Debug)]
-pub struct Team {
-    pub(crate) work: TeamSnapshot,
-    pub(crate) me: Id,
-    mine: HashMap<Id, Mine>,
-}
-
-impl Team {
-    /// The space with this manager, as `me` sees it.
-    pub fn new(manager: Id, me: Id) -> Self {
-        Team {
-            work: TeamSnapshot::new(manager),
-            me,
-            mine: HashMap::new(),
-        }
-    }
-
-    /// Only the people and this note, with what I vouch for in it so far.
-    pub(crate) fn with(&self, note: NoteWork, document: &Document) -> TeamSnapshot {
-        let mut alone = Team::new(self.work.manager(), self.me);
-        let people = self.work.notes();
-        let people = people.filter(|note| matches!(note.kind, NoteKind::Person { .. }));
-        for person in people {
-            alone.work.replace(person.clone(), HashMap::new());
-        }
-        let mine = self.mine.get(&note.id);
-        let vouched = mine.map_or(&[][..], |mine| &mine.vouched);
-        alone.show(note, document, vouched, true);
-        alone.work
-    }
-}
-
-impl Shelf for Team {
-    fn record(&self, object: Id) -> Id {
-        derived(b"fastnotes/v1/team-pending", &[&object.0])
-    }
-
-    fn write(
-        &self,
-        id: Id,
-        object: &Object,
-        document: Option<&Document>,
-        cause: Cause,
-    ) -> Result<(Zeroizing<Vec<u8>>, Vec<Vouch>), TooLong> {
-        if matches!(object, Object::Space(_)) {
-            return Err(TooLong);
-        }
-        let logs = match (object, document) {
-            (Object::Note(note), Some(document)) => written(id, &note.title, document),
-            _ => Vec::new(),
-        };
-        let new = Mine::default();
-        let mine = self.mine.get(&id).unwrap_or(&new);
-        let mine = mine.next(&logs, self.me, cause);
-        if mine.len() > MAX_VOUCHED {
-            return Err(TooLong);
-        }
-        let inner = object.to_bytes()?;
-        Ok((pending(id, &mine, &inner), mine))
-    }
-
-    fn read(&self, record: Id, bytes: &[u8]) -> Result<(Id, Object, Vec<Vouch>), Damaged> {
-        if bytes.len() > MAX_OBJECT + MAX_VOUCHED * 32 + 64 {
-            return Err(Damaged);
-        }
-        let mut input = In(bytes);
-        let pairs = input.map(4)?;
-        if input.key(0)?.uint()? != PENDING {
-            return Err(Damaged);
-        }
-        let object = id(input.key(1)?)?;
-        let mut vouched = Vec::new();
-        if pairs == 4 {
-            let bytes = input.key(4)?.bytes()?;
-            vouched = read_vouched(bytes)?;
-        }
-        let inner = input.key(5)?.bytes()?;
-        let same = **pending(object, &vouched, inner) == *bytes;
-        if vouched.len() > MAX_VOUCHED || !same || self.record(object) != record {
-            return Err(Damaged);
-        }
-        match Object::from_bytes(inner)? {
-            Object::Space(_) => Err(Damaged),
-            read => Ok((object, read, vouched)),
-        }
-    }
-
-    fn show(&mut self, note: NoteWork, document: &Document, vouched: &[Vouch], own: bool) {
-        let logs = written(note.id, &note.title, document);
-        self.mine
-            .entry(note.id)
-            .or_default()
-            .show(&logs, document.text(), self.me, vouched, own);
-        self.work.replace(note, signed(&logs, vouched));
-    }
-
-    /// What was vouched for in it stays, as deleting takes back nothing that was said.
-    fn remove(&mut self, id: Id) {
-        self.work.remove(id);
-    }
-
-    fn notes(&self) -> impl Iterator<Item = &NoteWork> {
-        self.work.notes()
-    }
-}
-
-/// Who wrote each log, for those that are vouched for.
-fn signed(logs: &[Written], vouched: &[Vouch]) -> HashMap<Anchor, Signed> {
-    let vouched: HashMap<_, _> = vouched.iter().map(|v| (v.log, v.words)).collect();
-    let logs = logs.iter().filter(|log| log.alone);
-    let signed = logs.filter_map(|log| {
-        let words = vouched.get(&log.vouch.log)?;
-        let signed = Signed {
-            by: log.by,
-            reworded: *words != log.vouch.words,
-        };
-        Some((log.anchor, signed))
-    });
-    signed.collect()
-}
-
-fn pending(id: Id, vouched: &[Vouch], object: &[u8]) -> Zeroizing<Vec<u8>> {
-    let size = object.len() + 32 * vouched.len() + 64;
-    let mut bytes = Zeroizing::new(Vec::with_capacity(size));
-    let mut out = Out(&mut bytes);
-    out.map(if vouched.is_empty() { 3 } else { 4 });
-    out.uint(0);
-    out.uint(PENDING);
-    out.uint(1);
-    out.bytes(&id.0);
-    if !vouched.is_empty() {
-        out.uint(4);
-        out.bytes(&vouched_bytes(vouched));
-    }
-    out.uint(5);
-    out.bytes(object);
-    bytes
 }

@@ -1,11 +1,11 @@
 use fastnotes_core::id::Id;
-use fastnotes_note::{Note, Object};
+use fastnotes_note::{Note, Object, VersionId};
 use fastnotes_vault::env::SystemRng;
 use fastnotes_work::NoteKind;
 use zeroize::Zeroizing;
 
 use super::{admission, keys, space, Space, OTHER, OWNER};
-use crate::change::{Change, Copied, Head, Version, VersionId};
+use crate::change::{Change, Copied, Head, Version};
 use crate::receive::{Kept, Received, Refusal, Stop, Wait};
 use crate::roster::{Admission, Done, Origin, Role, Roster, Seen};
 use crate::seat::Signing;
@@ -106,8 +106,8 @@ fn files_follow_each_other() {
     send(&space, &mut to, 0, &more);
     assert_eq!((to.next(owner), to.next(other)), (3, 2));
     let last = VersionId { index: 2, ..inner };
-    assert_eq!(to.object(last), Some(OTHER_NOTE));
-    assert_eq!(to.object(VersionId { index: 3, ..inner }), None);
+    assert_eq!(to.version(last).unwrap().object, OTHER_NOTE);
+    assert_eq!(to.version(VersionId { index: 3, ..inner }), None);
     assert!(to.is_whole());
 
     // Only the next one fits.
@@ -275,26 +275,52 @@ fn nothing_is_made_from_what_was_not_seen() {
 }
 
 #[test]
-fn a_note_made_for_someone_to_come_does_not_count() {
+fn nobody_else_takes_the_place_of_a_person() {
     let mut space = space();
     let mut to = Received::new(space.roster.clone());
+    // The owner writes who someone is before they have a seat.
     let coming = Id([5; 16]);
-    let early = send(&space, &mut to, 1, &[version(coming, &[])]);
-    assert!(to.counts(early, coming));
+    let named = send(&space, &mut to, 0, &[person(coming)]);
+    let seat = space.seats[1].public().id();
+    let result = |to: &Received, version: Version| {
+        let bytes = file(&space, to, 1, &head(to, seat), &[version]);
+        check(&space, to, 1, &bytes).map(|_| ())
+    };
+    let stop = Err(Stop::Person.into());
+    assert_eq!(result(&to, version(coming, &[named])), stop);
+    // Something can stand next to it, but not once they are there.
+    assert_eq!(result(&to, version(coming, &[])), Ok(()));
     admit(&mut space, Role::Editor, coming);
-    to.enter(space.files.last().unwrap()).unwrap();
-    assert!(!to.counts(early, coming));
-    let owners = send(&space, &mut to, 0, &[person(coming)]);
-    assert!(to.counts(owners, coming));
-    assert!(to.counts(early, NOTE));
-    assert_eq!(
-        space
-            .roster
-            .name(&space.roster.seats[1], &space.key)
-            .unwrap()
-            .as_str(),
-        "陳"
-    );
+    let entry = space.files.last().unwrap();
+    to.enter(entry).unwrap();
+    let bytes = file(&space, &to, 1, &head(&to, seat), &[version(coming, &[])]);
+    assert_eq!(check(&space, &to, 1, &bytes).map(|_| ()), stop);
+    let members = to.members();
+    assert_eq!((members.len(), members[&seat].owner), (3, false));
+}
+
+#[test]
+fn what_two_versions_were_made_from_is_found() {
+    let space = space();
+    let mut to = Received::new(space.roster.clone());
+    let mut add = |by, parents: &[VersionId]| send(&space, &mut to, by, &[version(NOTE, parents)]);
+    let first = add(0, &[]);
+    let second = add(0, &[first]);
+    let [mine, hers] = [add(0, &[second]), add(1, &[second])];
+    let both = add(0, &[mine, hers]);
+    let more = add(1, &[mine]);
+    let alone = add(1, &[]);
+    // Two that each go on from the same two.
+    let [left, right] = [add(0, &[mine, hers]), add(1, &[mine, hers])];
+    let base = |a: &[VersionId], b: &[VersionId]| to.base(a, b);
+    assert_eq!(base(&[mine], &[hers]), Some(second));
+    assert_eq!(base(&[both], &[hers]), Some(hers));
+    assert_eq!(base(&[both], &[more]), Some(mine));
+    assert_eq!(base(&[mine, hers], &[more]), Some(mine));
+    assert_eq!(base(&[first], &[both]), Some(first));
+    assert_eq!(base(&[alone], &[both]), None);
+    assert_eq!(base(&[left], &[right]), None);
+    assert_eq!(base(&[], &[mine]), None);
 }
 
 #[test]

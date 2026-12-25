@@ -119,7 +119,7 @@ fn all_tasks(team: &TeamSnapshot) -> impl Iterator<Item = (&NoteWork, &Task)> {
 }
 
 /// Dated deadlines first, earliest first.
-fn by_deadline(due: Option<Due>) -> (bool, Option<Date>) {
+pub fn by_deadline(due: Option<Due>) -> (bool, Option<Date>) {
     let day = due.and_then(last_day);
     (day.is_none(), day)
 }

@@ -53,6 +53,8 @@ pub enum Cause<'a> {
     Said(Anchor),
     /// It is an older state of the note, for which this was vouched.
     Older(&'a [Vouch]),
+    /// The user chose between versions that others made at the same time.
+    Chosen,
 }
 
 /// A log that names who wrote it, as it stands in a note.
@@ -167,6 +169,14 @@ pub(crate) struct Mine {
 }
 
 impl Mine {
+    /// Someone who vouches for this, before they saw the note.
+    pub fn new(vouched: Vec<Vouch>) -> Self {
+        Mine {
+            vouched,
+            ..Mine::default()
+        }
+    }
+
     /// Takes note of what is shown now, which the user made if `own`.
     pub fn show(&mut self, logs: &[Written], text: &str, me: Id, vouched: &[Vouch], own: bool) {
         let mine: Vec<&Written> = logs.iter().filter(|log| log.by == me).collect();

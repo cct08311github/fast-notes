@@ -5,7 +5,8 @@ use fastnotes_core::id::Id;
 use fastnotes_core::syntax::Document;
 use fastnotes_note::cbor::{In, Out};
 use fastnotes_note::{
-    read_vouched, vouched_bytes, Damaged, Object, Vouch, MAX_OBJECT, MAX_VOUCHED,
+    read_vouched, vouched_bytes, Damaged, Object, VersionId, Vouch, MAX_OBJECT, MAX_PARENTS,
+    MAX_VOUCHED,
 };
 use fastnotes_vault::env::Rng;
 use fastnotes_vault::{Error, ErrorKind};
@@ -23,45 +24,8 @@ pub const MAX_FILE: usize = 16 << 20;
 pub const MAX_NUMBER: u64 = 9_999_999_999_999;
 /// The most versions, and the most new attachments, of one file.
 pub const MAX_PARTS: usize = 10_000;
-/// The most versions that one follows.
-pub const MAX_PARENTS: usize = 64;
 /// The longest attachment.
 pub const MAX_ATTACHMENT: u64 = 4 << 30;
-
-/// Names a version of an object: the file it is in and its place there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct VersionId {
-    /// Whose file.
-    pub seat: Id,
-    /// Which one.
-    pub number: u64,
-    /// Which version in it, from 0.
-    pub index: u32,
-}
-
-impl VersionId {
-    /// As it is stored and sent.
-    pub fn bytes(&self) -> [u8; 28] {
-        let mut bytes = [0; 28];
-        let number = self.number.to_le_bytes();
-        let parts = [&self.seat.0[..], &number, &self.index.to_le_bytes()];
-        for (to, from) in bytes.iter_mut().zip(parts.concat()) {
-            *to = from;
-        }
-        bytes
-    }
-
-    /// Reads what [`VersionId::bytes`] gave.
-    pub fn read(bytes: &[u8]) -> Result<Self, Damaged> {
-        let mut bytes = Bytes(bytes);
-        let id = VersionId {
-            seat: bytes.id()?,
-            number: bytes.u64()?,
-            index: bytes.u32()?,
-        };
-        bytes.0.is_empty().then_some(id).ok_or(Damaged)
-    }
-}
 
 /// One version of an object.
 #[derive(Clone, Debug, PartialEq, Eq)]
