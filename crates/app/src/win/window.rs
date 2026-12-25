@@ -504,7 +504,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);
     }
-    if msg == WM_DPICHANGED {
+    if msg == WM_DPICHANGED && lparam.0 != 0 && wparam.0 & 0xffff != 0 {
         let scale = (wparam.0 & 0xffff) as f32 / 96.0;
         APP.with(|app| {
             if let Ok(mut app) = app.try_borrow_mut() {

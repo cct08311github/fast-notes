@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
@@ -68,31 +69,47 @@ pub fn read(owner: HWND, limit: usize) -> Result<Option<String>, Fault> {
     }
 }
 
-/// Puts text on the clipboard.
-pub fn write(owner: HWND, text: &str) -> Result<(), Fault> {
-    // Other programs of Windows expect both bytes of a line break.
-    let units: Vec<u16> = text
-        .replace('\n', "\r\n")
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let _open = Open::new(owner)?;
-    // SAFETY: the block is as large as what is copied into it; the clipboard owns
-    // it once it took it, and it is freed here if it did not.
+/// Gives the clipboard one block, which it owns once it took it.
+fn give(format: u32, bytes: &[u8]) -> Result<(), Fault> {
+    // SAFETY: the block is as large as what is copied into it, and it is freed
+    // here if the clipboard did not take it.
     unsafe {
-        EmptyClipboard().map_err(|_| Fault::Busy)?;
-        let block = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2).map_err(|_| Fault::Busy)?;
-        let data = GlobalLock(block).cast::<u16>();
+        let block = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|_| Fault::Busy)?;
+        let data = GlobalLock(block).cast::<u8>();
         if data.is_null() {
             let _ = GlobalFree(Some(block));
             return Err(Fault::Busy);
         }
-        std::ptr::copy_nonoverlapping(units.as_ptr(), data, units.len());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
         let _ = GlobalUnlock(block);
-        if SetClipboardData(TEXT, Some(HANDLE(block.0))).is_err() {
+        if SetClipboardData(format, Some(HANDLE(block.0))).is_err() {
             let _ = GlobalFree(Some(block));
             return Err(Fault::Busy);
         }
     }
     Ok(())
+}
+
+/// Puts text on the clipboard of this computer. Windows is told not to send it
+/// to the user's other computers.
+pub fn write(owner: HWND, text: &str) -> Result<(), Fault> {
+    // Other programs of Windows expect both bytes of a line break.
+    let bytes: Vec<u8> = text
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_ne_bytes)
+        .collect();
+    let _open = Open::new(owner)?;
+    // SAFETY: it is open; the name is a static string.
+    let local_only = unsafe {
+        EmptyClipboard().map_err(|_| Fault::Busy)?;
+        RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"))
+    };
+    // Before the text, so that the text is never there without it.
+    if local_only == 0 {
+        return Err(Fault::Busy);
+    }
+    give(local_only, &0u32.to_ne_bytes())?;
+    give(TEXT, &bytes)
 }
