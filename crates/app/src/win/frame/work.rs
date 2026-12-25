@@ -24,8 +24,10 @@ use windows::Win32::UI::WindowsAndMessaging::{SWP_NOZORDER, SWP_SHOWWINDOW, SW_H
 
 use super::day::{Day, Wish};
 use super::edits::Edit;
+use super::kind::{Ask, Kind};
 use crate::day::{explain_day, DayError, Deed};
 use crate::desk::{explain, explain_store, Desk};
+use crate::kind::explain_kind;
 use crate::paragraph::Names;
 use crate::place;
 use crate::win::window;
@@ -48,6 +50,8 @@ pub struct Panes {
     pub note: HWND,
     /// A new task, and words for one.
     pub task: [Edit; 2],
+    /// What the open note is.
+    pub kind: Edit,
 }
 
 /// What the left column shows.
@@ -75,11 +79,13 @@ enum Stop {
     List,
     Lock,
     Title,
+    Kind,
+    KindLine,
     Delete,
     Note,
 }
 
-const STOPS: [Stop; 15] = [
+const STOPS: [Stop; 17] = [
     Stop::DayTab,
     Stop::NotesTab,
     Stop::Add,
@@ -93,6 +99,8 @@ const STOPS: [Stop; 15] = [
     Stop::List,
     Stop::Lock,
     Stop::Title,
+    Stop::Kind,
+    Stop::KindLine,
     Stop::Delete,
     Stop::Note,
 ];
@@ -175,12 +183,15 @@ pub struct Work {
     new: Button,
     lock: Button,
     delete: Button,
+    kind: Kind,
     /// The last of the title, the words and the text that was taken note of.
     title: String,
     words: String,
     version: u64,
     left: Rect,
     strip: Rect,
+    /// Height of the line that says what the note is.
+    kind_high: f32,
     page: Rect,
     /// The day the page is of.
     shown_on: Option<Date>,
@@ -209,11 +220,13 @@ impl Work {
             new: Button::icon_only(Icon::Plus, "新增筆記"),
             lock: Button::new("鎖定", ButtonKind::Normal),
             delete: Button::icon_only(Icon::Trash, "刪除筆記"),
+            kind: Kind::new(panes.kind),
             title: String::new(),
             words: String::new(),
             version: 0,
             left: Rect::default(),
             strip: Rect::default(),
+            kind_high: 0.0,
             page: Rect::default(),
             shown_on: None,
             toast: Toast::default(),
@@ -239,6 +252,7 @@ impl Work {
         self.panes.search.set("");
         self.panes.title.lock(fixed);
         (self.new.disabled, self.delete.disabled) = (fixed, fixed);
+        self.kind.button.disabled = fixed;
         self.day.fix(fixed);
         self.empties();
         self.close_page();
@@ -354,6 +368,34 @@ impl Work {
         }
     }
 
+    /// Shows the line that says what the note is, or takes it away.
+    pub fn turn_kind(&mut self) {
+        if self.kind.is_open() {
+            self.kind.close();
+            self.focus(Stop::Note);
+        } else if self.usable(Stop::Kind) {
+            self.kind.open();
+            self.focus(Stop::KindLine);
+        }
+    }
+
+    /// Makes the note what was typed.
+    fn set_kind(&mut self, now: Instant) {
+        let line = self.panes.kind.text();
+        if !self.leave(now) {
+            return;
+        }
+        match self.desk.set_kind(&line) {
+            Ok(()) => {
+                self.kind.close();
+                self.listed();
+                self.toast.show("已改變筆記種類", Some("復原"), now);
+                self.focus(Stop::Note);
+            }
+            Err(error) => self.kind.hint(explain_kind(&error), true),
+        }
+    }
+
     /// Adds the task that was typed.
     fn add(&mut self, now: Instant) {
         let line = self.panes.task[0].text();
@@ -414,6 +456,7 @@ impl Work {
             }
         }
         self.list = list;
+        self.kind.button.label = self.desk.kind_line();
         self.day.show(self.desk.page());
         self.shown_on = self.desk.today();
     }
@@ -453,6 +496,13 @@ impl Work {
             match hint {
                 Ok(words) => self.day.hint(words, false),
                 Err(error) => self.day.hint(explain_day(&error), true),
+            }
+        }
+        if let Some(line) = self.kind.typed() {
+            match self.desk.preview_kind(line) {
+                Ok(words) if words == line.trim() => self.kind.hint(String::new(), false),
+                Ok(words) => self.kind.hint(format!("Enter 設為：{words}"), false),
+                Err(error) => self.kind.hint(explain_kind(&error), true),
             }
         }
         if let Some(id) = asked {
@@ -561,6 +611,7 @@ impl Work {
             return self.listed();
         }
         self.panes.title.set(&title);
+        self.kind.close();
         // As the control has it, which may shorten it, so that this is no change.
         self.title = self.panes.title.text().to_string();
         self.version = window::with_view(|view| view.version).unwrap_or_default();
@@ -571,6 +622,7 @@ impl Work {
     fn close_page(&mut self) {
         window::replace(String::new(), Names::default(), true);
         self.panes.title.set("");
+        self.kind.close();
         self.title.clear();
         self.version = window::with_view(|view| view.version).unwrap_or_default();
         self.trouble = None;
@@ -670,6 +722,9 @@ impl Work {
         if self.panes.task[1].focused() {
             return Some(Stop::Say);
         }
+        if self.panes.kind.focused() {
+            return Some(Stop::KindLine);
+        }
         let on = |f: Focus| f != Focus::None;
         let [day, notes] = &self.tabs;
         let parts = [
@@ -682,6 +737,7 @@ impl Work {
             (on(self.new.focus), Stop::New),
             (on(self.list.focus), Stop::List),
             (on(self.lock.focus), Stop::Lock),
+            (on(self.kind.button.focus), Stop::Kind),
             (on(self.delete.focus), Stop::Delete),
         ];
         parts.iter().find(|part| part.0).map(|part| part.1)
@@ -703,11 +759,13 @@ impl Work {
         self.list.focus = of(Stop::List);
         self.lock.focus = of(Stop::Lock);
         self.delete.focus = of(Stop::Delete);
+        self.kind.button.focus = of(Stop::Kind);
         match stop {
             Stop::Search => self.panes.search.focus(),
             Stop::Title => self.panes.title.focus(),
             Stop::Add => self.panes.task[0].focus(),
             Stop::Say => self.panes.task[1].focus(),
+            Stop::KindLine => self.panes.kind.focus(),
             _ => {
                 let to = match stop {
                     Stop::Note => self.panes.note,
@@ -730,6 +788,8 @@ impl Work {
             }
             Stop::New => notes && !self.new.disabled,
             Stop::Delete => !self.delete.disabled && self.desk.open_note().is_some(),
+            Stop::Kind => !self.kind.button.disabled && self.desk.open_note().is_some(),
+            Stop::KindLine => self.kind.is_open(),
             Stop::Title | Stop::Note => self.desk.open_note().is_some(),
             Stop::Search | Stop::List => notes,
             Stop::Lock => true,
@@ -767,14 +827,20 @@ impl Work {
         self.delete.rect = Rect::new(side, (STRIP - CONTROL) / 2.0, CONTROL, CONTROL);
         let line = Font::Title.line();
         let left = wide + 6.0 * GAP;
+        let most = (self.strip.w * 0.45).max(1.0);
+        let start = self
+            .kind
+            .place_button(side - pad, self.delete.rect.y, most, m);
         let title = Rect::new(
             left,
             (STRIP - line) / 2.0,
-            (side - left - pad).max(1.0),
+            (start - left - pad).max(1.0),
             line,
         );
         let told = if self.said().is_some() { CONTROL } else { 0.0 };
-        let under = STRIP + 1.0 + told;
+        let w = (self.strip.right() - left - pad).max(1.0);
+        self.kind_high = self.kind.place(left, STRIP + 1.0, w, scale, m);
+        let under = STRIP + 1.0 + self.kind_high + told;
         self.page = Rect::new(wide, under, self.strip.w, (bounds.h - under).max(0.0));
 
         let open = self.desk.open_note().is_some();
@@ -850,10 +916,11 @@ impl Work {
             p.fill(self.strip, 0.0, t.control);
             p.hairline(self.strip.x, self.strip.bottom(), self.strip.w);
             self.delete.paint(p);
+            self.kind.paint(p);
             if let Some((words, bad)) = self.said() {
                 let left = self.strip.x + 6.0 * GAP;
                 let w = (self.strip.right() - left - 2.0 * GAP).max(1.0);
-                let place = Rect::new(left, self.strip.bottom() + 1.0, w, CONTROL);
+                let place = Rect::new(left, self.strip.bottom() + 1.0 + self.kind_high, w, CONTROL);
                 let color = if bad { t.error } else { t.text_dim };
                 p.text(Text::new(place, &words, Font::Body, color));
             }
@@ -933,8 +1000,15 @@ impl Work {
                 }
             }
         }
-        if self.desk.open_note().is_some() && self.delete.event(event) {
-            self.remove(now);
+        if self.desk.open_note().is_some() {
+            match self.kind.event(event) {
+                Some(Ask::Turn) => self.turn_kind(),
+                Some(Ask::Type) => self.focus(Stop::KindLine),
+                None => {}
+            }
+            if self.delete.event(event) {
+                self.remove(now);
+            }
         }
         self.lock.event(event)
     }
@@ -1008,6 +1082,7 @@ impl Work {
             // An empty line has nothing of its own to take back.
             Some(Stop::Add) => !self.panes.task[0].text().is_empty(),
             Some(Stop::Say) => !self.panes.task[1].text().is_empty(),
+            Some(Stop::KindLine) => true,
             _ => false,
         };
         let used = !text && self.toast.take_action();
@@ -1061,6 +1136,14 @@ impl Work {
                 self.act(deed, now);
                 (true, false)
             }
+            (Key::Enter, Some(Stop::KindLine)) => {
+                self.set_kind(now);
+                (true, false)
+            }
+            (Key::Escape, Some(Stop::KindLine)) => {
+                self.turn_kind();
+                (true, false)
+            }
             (Key::Escape, Some(Stop::Add)) => {
                 self.panes.task[0].set("");
                 self.focus(Stop::Tasks);
@@ -1075,9 +1158,8 @@ impl Work {
                 self.focus(Stop::Tasks);
                 (true, false)
             }
-            (_, Some(Stop::Search | Stop::Title | Stop::Add | Stop::Say)) | (_, None) => {
-                (false, false)
-            }
+            (_, Some(Stop::Search | Stop::Title | Stop::Add | Stop::Say | Stop::KindLine))
+            | (_, None) => (false, false),
             (Key::Escape, _) => {
                 self.toast.hide();
                 (true, false)
@@ -1116,6 +1198,12 @@ impl Work {
                 }
                 (true, false)
             }
+            (_, Some(Stop::Kind)) => {
+                if self.kind.event(&Event::Key(key)).is_some() {
+                    self.turn_kind();
+                }
+                (true, false)
+            }
             (_, Some(Stop::Delete)) => {
                 if self.delete.event(&Event::Key(key)) {
                     self.remove(now);
@@ -1148,6 +1236,7 @@ impl Work {
     /// Takes the notes off the screen, with what is not stored kept in memory.
     pub fn veil(&mut self) {
         self.day.hide();
+        self.kind.hide();
         self.panes.search.place(None, 1.0);
         self.panes.title.place(None, 1.0);
         self.toast.hide();

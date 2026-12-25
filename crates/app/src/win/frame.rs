@@ -7,6 +7,7 @@
 mod day;
 mod edits;
 mod gate;
+mod kind;
 mod work;
 
 use std::cell::RefCell;
@@ -185,6 +186,7 @@ impl App {
         for edit in self.secrets.into_iter().chain(self.panes.task) {
             styles.body.apply(edit.0, "");
         }
+        styles.body.apply(self.panes.kind.0, "");
         styles.body.apply(self.panes.search.0, "搜尋筆記");
         styles.title.apply(self.panes.title.0, "標題");
         // The controls have the new fonts by now, so the old ones can go.
@@ -467,6 +469,10 @@ impl App {
                     }
                     (true, VK_T) => {
                         work.plan();
+                        true
+                    }
+                    (true, VK_K) => {
+                        work.turn_kind();
                         true
                     }
                     (true, VK_1) => {
@@ -826,6 +832,7 @@ pub fn create(root: &Path) -> Result<HWND> {
         search: edit(false)?,
         title: edit(false)?,
         task: [edit(false)?, edit(false)?],
+        kind: edit(false)?,
         note: window::create_in(Some(hwnd), String::new(), Names::default(), None)?,
     };
     window::with_view(|view| (view.links, view.locked) = (true, true));
@@ -926,9 +933,9 @@ pub fn showing() -> &'static str {
 }
 
 /// The controls of the window for tests: two for secrets, search, title, note, a new
-/// task and words for one.
+/// task, words for one, and what the note is.
 #[cfg(feature = "test-hooks")]
-pub fn controls() -> Option<[HWND; 7]> {
+pub fn controls() -> Option<[HWND; 8]> {
     with(|app| {
         let [first, again] = app.secrets;
         let Panes {
@@ -936,9 +943,12 @@ pub fn controls() -> Option<[HWND; 7]> {
             title,
             note,
             task: [add, say],
+            kind,
             ..
         } = app.panes;
-        [first.0, again.0, search.0, title.0, note, add.0, say.0]
+        [
+            first.0, again.0, search.0, title.0, note, add.0, say.0, kind.0,
+        ]
     })
 }
 

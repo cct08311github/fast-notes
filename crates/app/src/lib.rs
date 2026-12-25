@@ -5,6 +5,7 @@
 pub mod day;
 pub mod desk;
 pub mod flow;
+pub mod kind;
 pub mod paragraph;
 pub mod place;
 pub mod sample;

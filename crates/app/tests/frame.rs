@@ -259,8 +259,21 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     assert_eq!(frame.read(3), "週會紀錄");
     frame.picture("6-search");
 
+    // Making a meeting of it.
+    frame.key(VK_K, true);
+    assert_eq!(frame.read(7), "一般筆記");
+    frame.write(7, "會議 2/30");
+    frame.picture("17-kind-refused");
+    frame.key(VK_RETURN, false);
+    assert_eq!(frame.read(7), "會議 2/30");
+    frame.write(7, "會議 今天 9:30 週會");
+    frame.picture("18-kind");
+    frame.key(VK_RETURN, false);
+    assert_eq!(frame.read(7), "");
+    frame.picture("19-meeting");
+    frame.key(VK_F6, false);
+
     // Deleting it from the list, and bringing it back.
-    frame.key(VK_DOWN, false);
     frame.key(VK_DELETE, false);
     assert_ne!(frame.read(3), "週會紀錄");
     frame.picture("7-deleted");

@@ -21,7 +21,7 @@ pub(super) fn split(line: &str, today: Date) -> Result<(&str, Option<Due>), Inpu
     })
 }
 
-fn read(word: &str, today: Date) -> Result<Option<Due>, InputError> {
+pub(super) fn read(word: &str, today: Date) -> Result<Option<Due>, InputError> {
     let missing = || InputError::NoSuchDate {
         written: word.to_string(),
     };
@@ -96,7 +96,7 @@ fn in_week(week: Week, day: i32, today: Date, word: &str) -> Result<Due, InputEr
 }
 
 /// A number of at most `width` digits.
-fn number(text: &str, width: usize) -> Option<u16> {
+pub(super) fn number(text: &str, width: usize) -> Option<u16> {
     let digits = (1..=width).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
     text.parse().ok().filter(|_| digits)
 }

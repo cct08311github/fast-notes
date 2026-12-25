@@ -2,9 +2,11 @@
 //! section 5, and the line of a note that it becomes.
 
 mod date;
+mod kind;
 mod name;
 mod old;
 
+pub use kind::{kind, kind_words, KindError};
 pub use old::{split_report, OldReport, OldTopic};
 
 use fastnotes_core::date::Date;
