@@ -56,14 +56,39 @@ pub fn merge(base: &str, first: &str, second: &str) -> Result<Merged, SyntaxErro
         let most = first.len().min(second.len()) - start;
         let end = ends.take_while(same).count().min(most);
         let (here, tail) = first.split_at(first.len() - end);
+        let (same, here) = here.split_at(start);
+        parts.extend(same.iter().map(|new| new.part.clone()));
         let own = second.get(start..second.len() - end).unwrap_or_default();
-        let own = own.iter().filter(|new| !new.twice);
-        parts.extend(
-            here.iter()
-                .chain(own)
-                .chain(tail)
-                .map(|new| new.part.clone()),
-        );
+        // Where both took out the line that was here, the n-th new line of each stands
+        // in place of the same one.
+        let gone = |side: &Side| at < base.text.len() && side.made(at).is_none();
+        let instead = sides.iter().all(gone);
+        let fresh = |news: &[New]| news.iter().filter(|new| new.fresh).count();
+        let both = if instead {
+            fresh(here).min(fresh(own))
+        } else {
+            0
+        };
+        let mut others = own.iter().filter(|new| new.fresh).take(both).peekable();
+        for new in here {
+            let other = others.next_if(|_| new.fresh);
+            parts.push(match (&new.part, other.map(|other| &other.part)) {
+                (Part::Line(first), Some(Part::Line(second))) => Part::Choice {
+                    first: Some(first.clone()),
+                    second: Some(second.clone()),
+                },
+                (part, _) => part.clone(),
+            });
+        }
+        let mut paired = both;
+        parts.extend(own.iter().filter_map(|new| {
+            if new.fresh && paired > 0 {
+                paired -= 1;
+                return None;
+            }
+            (!new.twice).then(|| new.part.clone())
+        }));
+        parts.extend(tail.iter().map(|new| new.part.clone()));
         let stays = |side: &Side| side.moved.get(at).is_some_and(Option::is_none);
         if at < base.text.len() && sides.iter().all(stays) {
             parts.extend(combined(&base, &sides, at));
@@ -165,6 +190,8 @@ impl Side {
 /// A piece that one side has where the base has none.
 struct New {
     part: Part,
+    /// Whether it was not moved here but written.
+    fresh: bool,
     /// Whether both moved it, and the first one said where to.
     twice: bool,
 }
@@ -178,10 +205,12 @@ fn added(base: &Lines, sides: &[Side; 2], which: usize, at: usize) -> Vec<New> {
     let news = news.filter_map(|new| match side.origin.get(new) {
         None => Some(New {
             part: Part::Line(side.lines.text.get(*new)?.clone()),
+            fresh: true,
             twice: false,
         }),
         Some(old) => Some(New {
             part: combined(base, sides, *old)?,
+            fresh: false,
             twice: which == 1 && first.moved.get(*old).is_some_and(Option::is_some),
         }),
     });

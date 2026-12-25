@@ -2,8 +2,9 @@
 //! into (`docs/exports.md` §3). Only what is known to hold words and pictures is let
 //! through: no macros, no embedded objects, nothing that is fetched from elsewhere.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use super::fields::Broken;
 use super::xml::{self, local, Element, Node};
 use super::{fields, word, zip, Manner, Page};
 use crate::paragraph::{Kind, Sign};
@@ -73,6 +74,23 @@ const REFUSED: [&str; 10] = [
     "webVideoPr",
     "saveThroughXslt",
 ];
+/// Elements that are taken out: they only name another file or a form of data.
+const LEFT_OUT: [&str; 6] = [
+    "attachedTemplate",
+    "attachedSchema",
+    "schemaLibrary",
+    "smartTagType",
+    "linkStyles",
+    "printerSettings",
+];
+/// Attributes with an address, in lower case.
+const ADDRESSES: [&str; 5] = [
+    "src",
+    "href",
+    "althref",
+    "manifestlocation",
+    "schemalocation",
+];
 /// Why a template cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TemplateError {
@@ -80,6 +98,8 @@ pub enum TemplateError {
     Unreadable,
     /// It holds something that a page of words does not need.
     Refused,
+    /// A field in it begins and does not end.
+    OpenField,
     /// There is not one mark in it.
     NoMarks,
     /// Nobody knows what this mark stands for.
@@ -100,6 +120,9 @@ pub fn explain(error: &TemplateError) -> String {
         TemplateError::Unreadable => "範本無法讀取，請用 Word 另存成 .docx".into(),
         TemplateError::Refused => {
             "範本含有巨集、內嵌物件、外部圖片或圖示（SVG），不能使用。請移除後另存成 .docx".into()
+        }
+        TemplateError::OpenField => {
+            "範本裡有不完整的功能變數（只有開頭沒有結尾），請在 Word 裡刪除或重新插入後另存".into()
         }
         TemplateError::NoMarks => "範本裡沒有記號，例如 {{標題}} 或 {{內文}}".into(),
         TemplateError::Unknown(name) => format!("範本裡有不認得的記號：{{{{{name}}}}}"),
@@ -188,10 +211,16 @@ fn checked(parts: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Part)>, Templat
     let mut trees = Vec::new();
     let mut main = false;
     let mut left = PARTS;
-    let mut outside: HashMap<String, Vec<String>> = HashMap::new();
+    let mut outside: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut gone: HashSet<String> = HashSet::new();
     for (name, content) in parts {
-        if name.ends_with('/') || name.starts_with("docProps/") || name == "word/people.xml" {
+        if name.ends_with('/') {
             continue;
+        }
+        // Another way to write a name that is there already, or one in this file.
+        let odd = |part: &str| part.is_empty() || part.ends_with('.');
+        if name.contains('%') || name.split('/').any(odd) {
+            return Err(TemplateError::Refused);
         }
         let end = end(&name);
         if !ENDS.contains(&&*end) {
@@ -204,20 +233,38 @@ fn checked(parts: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Part)>, Templat
         let mut root = xml::read(&content, &mut left).ok_or(TemplateError::Unreadable)?;
         // What a part is comes from its name; what it calls itself proves nothing.
         if end == "rels" {
-            // `word/_rels/document.xml.rels` is about `word/document.xml`.
-            let about = name.to_ascii_lowercase().replace("_rels/", "");
-            let about = about.trim_end_matches(".rels").to_string();
-            outside.insert(about, relations(&mut root)?);
+            let (folder, about) = about(&name).ok_or(TemplateError::Refused)?;
+            let (away, dropped) = relations(&mut root)?;
+            outside.insert(format!("{folder}{about}"), away);
+            gone.extend(dropped.iter().filter_map(|to| place(&folder, to)));
         } else if name.eq_ignore_ascii_case("[Content_Types].xml") {
             main = types(&mut root)?;
         }
         trees.push((name, Part::Tree(root)));
     }
+    // Parts that nothing leads to any more, and those that tell of people under any name.
+    let left_out = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        gone.contains(&name) || name.starts_with("docprops/") || name == "word/people.xml"
+    };
+    trees.retain(|(name, _)| !left_out(name));
+    for (name, part) in &mut trees {
+        if let (true, Part::Tree(root)) = (name.eq_ignore_ascii_case("[Content_Types].xml"), part) {
+            root.children.retain(|node| match node {
+                Node::Element(kind) => {
+                    let part = kind.attribute("PartName").unwrap_or_default();
+                    !left_out(part.trim_start_matches('/'))
+                }
+                Node::Text(_) => false,
+            });
+        }
+    }
+    let (none, mut room) = (HashSet::new(), MANY);
     for (name, part) in &mut trees {
         let own = end(name) == "xml" && !name.eq_ignore_ascii_case("[Content_Types].xml");
         if let (true, Part::Tree(root)) = (own, part) {
             let outside = outside.get(&name.to_ascii_lowercase());
-            harmless(root, outside.map(Vec::as_slice).unwrap_or_default())?;
+            harmless(root, outside.unwrap_or(&none), &mut room)?;
         }
     }
     let has = |wanted: &str| trees.iter().any(|(name, _)| name == wanted);
@@ -225,6 +272,39 @@ fn checked(parts: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Part)>, Templat
         true => Ok(trees),
         false => Err(TemplateError::Unreadable),
     }
+}
+
+/// The part that a part with relations is about, as its folder and its name, in lower
+/// case: `word/_rels/document.xml.rels` is about `word/document.xml`. There is one way
+/// only to write that, so that no part is taken for one without relations.
+fn about(name: &str) -> Option<(String, String)> {
+    let name = name.to_ascii_lowercase();
+    let (folder, file) = name.rsplit_once('/')?;
+    let folder = folder.strip_suffix("_rels")?;
+    let about = file.strip_suffix(".rels")?;
+    let whole = folder.is_empty() || folder.ends_with('/');
+    // That of the file itself has no name.
+    let named = about.is_empty() == folder.is_empty();
+    let own = !folder.contains("_rels/") && !about.ends_with(".rels");
+    (whole && named && own).then(|| (folder.to_string(), about.to_string()))
+}
+
+/// Where a relation of a part in this folder leads to, in lower case.
+fn place(folder: &str, target: &str) -> Option<String> {
+    let target = target.to_ascii_lowercase();
+    let whole = match target.strip_prefix('/') {
+        Some(whole) => whole.to_string(),
+        None => format!("{folder}{target}"),
+    };
+    let mut parts = Vec::new();
+    for part in whole.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()?),
+            part => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 fn end(name: &str) -> String {
@@ -257,26 +337,28 @@ fn plain(
 }
 
 /// Leaves out what tells who made it, and refuses what is not in the file itself. Gives
-/// the ids of links to other places.
-fn relations(root: &mut Element) -> Result<Vec<String>, TemplateError> {
+/// the ids of links to other places, and where that led to which is left out.
+fn relations(root: &mut Element) -> Result<(HashSet<String>, Vec<String>), TemplateError> {
     let keys = ["Id", "Type", "Target", "TargetMode"];
     plain(root, "Relationships", &["Relationship"], &keys)?;
     let mut refused = false;
-    let mut away = Vec::new();
+    let mut away = HashSet::new();
+    let mut dropped = Vec::new();
     root.children.retain(|node| {
         let Node::Element(relation) = node else {
             return false;
         };
         let kind = relation.attribute("Type").unwrap_or_default();
         let kind = kind.rsplit('/').next().unwrap_or_default();
+        let target = relation.attribute("Target").unwrap_or_default();
         if DROPPED.contains(&kind) {
+            dropped.push(target.to_string());
             return false;
         }
-        let target = relation.attribute("Target").unwrap_or_default();
         let fine = match (relation.attribute("TargetMode"), kind) {
             (_, "hyperlink") => {
                 let id = relation.attribute("Id").unwrap_or_default();
-                away.push(id.trim().to_string());
+                away.insert(id.trim().to_lowercase());
                 let target = target.to_ascii_lowercase();
                 let safe = ["https://", "http://", "mailto:", "#"];
                 safe.iter().any(|start| target.starts_with(start))
@@ -297,7 +379,7 @@ fn relations(root: &mut Element) -> Result<Vec<String>, TemplateError> {
     });
     match refused {
         true => Err(TemplateError::Refused),
-        false => Ok(away),
+        false => Ok((away, dropped)),
     }
 }
 
@@ -334,7 +416,7 @@ fn types(root: &mut Element) -> Result<bool, TemplateError> {
         refused |= known && end != "xml" && end != "rels" && !picture && !font;
         main |=
             part == "/word/document.xml" && named.ends_with("wordprocessingml.document.main+xml");
-        known && !part.starts_with("/docProps/") && part != "/word/people.xml"
+        known
     });
     match refused {
         true => Err(TemplateError::Refused),
@@ -349,8 +431,15 @@ fn quiet(element: &Element) -> bool {
         "xmlns:w" => WORDS.contains(&&**value),
         key if key == "xmlns" || key.starts_with("xmlns:") => !WORDS.contains(&&**value),
         // Pictures by address, as old Word files have them.
-        key if matches!(local(key), "src" | "href" | "althref" | "manifestLocation") => {
-            !value.contains([':', '\\']) && !value.trim_start().starts_with("//")
+        key if ADDRESSES.contains(&&*local(key).to_ascii_lowercase()) => {
+            // Without what a reader of addresses may skip.
+            let skipped = |c: &char| !c.is_whitespace() && !c.is_control();
+            let value: String = value.chars().filter(skipped).collect();
+            !value.contains([':', '\\', '%']) && !value.starts_with("//")
+        }
+        key if local(key).eq_ignore_ascii_case("style") => {
+            let value = value.to_ascii_lowercase();
+            !value.contains("url") && !value.contains('\\')
         }
         _ => true,
     });
@@ -360,7 +449,11 @@ fn quiet(element: &Element) -> bool {
 /// Refuses elements that do something, and takes out fields that could and who wrote it.
 /// Only links lead to the addresses with these `outside` ids; as a picture they would be
 /// fetched.
-fn harmless(root: &mut Element, outside: &[String]) -> Result<(), TemplateError> {
+fn harmless(
+    root: &mut Element,
+    outside: &HashSet<String>,
+    room: &mut usize,
+) -> Result<(), TemplateError> {
     let mut fine = true;
     root.each(&mut |element| {
         fine &= quiet(element);
@@ -368,17 +461,21 @@ fn harmless(root: &mut Element, outside: &[String]) -> Result<(), TemplateError>
             &*element.name,
             "w:hyperlink" | "a:hlinkClick" | "a:hlinkHover"
         );
-        let names = |(_, value): &(String, String)| outside.iter().any(|id| id == value.trim());
-        fine &= link || !element.attributes.iter().any(names);
+        let names = |(_, value): &(String, String)| outside.contains(&value.trim().to_lowercase());
+        fine &= link || outside.is_empty() || !element.attributes.iter().any(names);
     });
     if !fine {
         return Err(TemplateError::Refused);
     }
-    fields::settle(root);
+    fields::settle(root, room).map_err(|broken| match broken {
+        Broken::Open => TemplateError::OpenField,
+        Broken::TooLarge => TemplateError::TooLarge,
+    })?;
     root.each_mut(&mut |element| {
-        element.children.retain(
-            |node| !matches!(node, Node::Element(e) if local(&e.name) == "attachedTemplate"),
-        );
+        element.children.retain(|node| match node {
+            Node::Element(e) => !LEFT_OUT.contains(&local(&e.name)),
+            Node::Text(_) => true,
+        });
         for (key, value) in &mut element.attributes {
             if matches!(local(key), "author" | "initials") {
                 value.clear();
@@ -510,14 +607,14 @@ impl Filling<'_> {
                         }
                         block.push(next);
                     }
-                    self.marks += 1;
-                    let items = self.lists.get(&name).cloned().unwrap_or_default();
+                    self.make(1)?;
                     if empty {
-                        if items.is_empty() {
+                        if self.lists.get(&name).is_none_or(Vec::is_empty) {
                             out.extend(self.nodes(block, None)?);
                         }
                         continue;
                     }
+                    let items = self.lists.get(&name).cloned().unwrap_or_default();
                     let block = Element {
                         children: block,
                         ..Element::default()

@@ -41,6 +41,8 @@ fn filled(template: &[u8], note: &Note) -> Result<String, TemplateError> {
     Ok(String::from_utf8(main.unwrap().1).unwrap())
 }
 
+const WORDS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
 /// A small template with this in its body, and other parts besides.
 fn template(body: &str, more: &[(&str, &str)]) -> Vec<u8> {
     let main = format!(
@@ -228,10 +230,14 @@ fn shows(text: &str) -> String {
 
 /// What becomes of this when a template has it.
 fn settled(body: &str) -> String {
+    tried(body).unwrap()
+}
+
+fn tried(body: &str) -> Result<String, TemplateError> {
     let body = format!("{}{body}", p("{{標題}}"));
-    let all = filled(&template(&body, &[]), &note()).unwrap();
+    let all = filled(&template(&body, &[]), &note())?;
     let from = all.find("</w:p>").unwrap() + "</w:p>".len();
-    all[from..].replace("</w:body></w:document>", "")
+    Ok(all[from..].replace("</w:body></w:document>", ""))
 }
 
 #[test]
@@ -271,7 +277,6 @@ fn only_plain_fields_stay() {
     );
     becomes(&field(&says(" HYPERLINK \"ms-word:a\" ")), &text);
     becomes(&field(&says(" =SUM(ABOVE) ")), &text);
-    becomes(&field(&page).replace(END, ""), &text);
     becomes(&format!("{one}{page}{END}{SEPARATE}{two}"), &text);
     becomes(
         &format!("{one}<w:fldSimple w:instr=\" DDEAUTO c \">{two}</w:fldSimple>"),
@@ -345,6 +350,7 @@ fn mixed_pieces_of_fields_never_stay() {
         state ^= state << 17;
         usize::try_from(state >> 33).unwrap() % below
     };
+    let mut looked = 0;
     for _ in 0..rounds {
         let mut body = String::new();
         let mut open: Vec<&str> = Vec::new();
@@ -359,7 +365,16 @@ fn mixed_pieces_of_fields_never_stay() {
             }
         }
         body.extend(open.iter().rev().map(|name| format!("</{name}>")));
-        let out = settled(&body);
+        // Most have to end for the rest to be looked at.
+        body.push_str(&END.repeat(body.matches("\"begin\"").count()));
+        let out = match tried(&body) {
+            Ok(out) => out,
+            Err(error) => {
+                assert_eq!(error, TemplateError::OpenField);
+                continue;
+            }
+        };
+        looked += 1;
         // Take out each field that is as it should be, and nothing of any may be left.
         let start = format!("{BEGIN}<w:r><w:instrText xml:space=\"preserve\">");
         let mut rest = String::new();
@@ -380,6 +395,7 @@ fn mixed_pieces_of_fields_never_stay() {
             .any(|bad| rest.contains(bad));
         assert!(!left, "{body}\n{out}");
     }
+    assert!(looked * 2 > rounds, "{looked}");
 }
 
 #[test]
@@ -420,4 +436,156 @@ fn many_marks_in_one_paragraph_take_no_time() {
     assert!(filled(&template(&body, &[]), &note()).is_ok());
     // It took nine seconds when each piece looked at every mark.
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+fn relation(id: &str, kind: &str, target: &str) -> String {
+    let away = if kind == "hyperlink" {
+        " TargetMode=\"External\""
+    } else {
+        ""
+    };
+    format!("<Relationship Id=\"{id}\" Type=\"http://x/{kind}\" Target=\"{target}\"{away}/>")
+}
+
+fn relations(inside: &[String]) -> String {
+    format!("<Relationships>{}</Relationships>", inside.concat())
+}
+
+#[test]
+fn a_link_is_no_picture_however_the_parts_are_named() {
+    let refused = |body: &str, more: &[(&str, &str)]| {
+        let result = filled(
+            &template(&format!("{}{body}", p("{{標題}}")), more),
+            &note(),
+        );
+        assert_eq!(result.err(), Some(TemplateError::Refused), "{more:?}");
+    };
+    let link = relations(&[relation("r", "hyperlink", "http://203.0.113.9/a.png")]);
+    let picture = "<w:p><w:r><w:drawing><a:blip r:link=\"R\"/></w:drawing></w:r></w:p>";
+    let own = ("word/_rels/document.xml.rels", &*link);
+    let none = relations(&[]);
+    refused(picture, &[own]);
+    for other in [
+        "word/_rels/_rels/document.xml.rels",
+        "_rels/word/_rels/document.xml.rels",
+        "word/_rels/document.xml.rels.rels",
+        "word/document.xml.rels",
+        "word/_rels/.rels",
+        "word/%5Frels/document.xml.rels",
+        "word//_rels/document.xml.rels",
+        "word/./_rels/document.xml.rels",
+    ] {
+        refused(picture, &[own, (other, &none)]);
+        refused("", &[(other, &none)]);
+    }
+    let header = format!(
+        "<w:hdr xmlns:w=\"{WORDS}\"><w:p><w:r><w:pict><v:imagedata r:id=\"r\"/></w:pict></w:r></w:p></w:hdr>"
+    );
+    for folder in ["word/", "word/x_rels/", "word/_rels/", "word/deep/"] {
+        let (part, about) = (
+            format!("{folder}header1.xml"),
+            format!("{folder}_rels/header1.xml.rels"),
+        );
+        refused("", &[(&part, &header), (&about, &link)]);
+    }
+}
+
+#[test]
+fn a_small_template_cannot_take_all_the_room_or_time() {
+    let start = std::time::Instant::now();
+    let looks = "<w:b/>".repeat(16_000);
+    let pieces = "<w:fldChar/>".repeat(16_000);
+    let body = format!("<w:p><w:r><w:rPr>{looks}</w:rPr>{pieces}</w:r></w:p>");
+    let result = filled(&template(&body, &[]), &note());
+    assert_eq!(result.err(), Some(TemplateError::TooLarge));
+
+    let links: Vec<String> = (0..20_000)
+        .map(|n| relation(&format!("l{n}"), "hyperlink", "http://a.b"))
+        .collect();
+    let body = p("{{標題}}") + &"<w:p w:x=\"1\"/>".repeat(20_000);
+    let links = relations(&links);
+    filled(
+        &template(&body, &[("word/_rels/document.xml.rels", &links)]),
+        &note(),
+    )
+    .unwrap();
+
+    let mut long = note();
+    long.text = format!("# 甲\n{}", "- 項目\n".repeat(10_000));
+    let body = p("{{標題}}") + &(p("{{^甲}}") + &p("{{/甲}}")).repeat(10_000);
+    filled(&template(&body, &[]), &long).unwrap();
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_field_without_an_end_is_told_and_no_text_is_lost() {
+    let begin = "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>";
+    let body = format!("<w:p>{begin}</w:p>{}", p("{{內文}}"));
+    let result = filled(&template(&body, &[]), &note());
+    assert_eq!(result.err(), Some(TemplateError::OpenField));
+    // The start of a bookmark within a field stays with its end.
+    let mark = |kind: &str| format!("<w:r><w:fldChar w:fldCharType=\"{kind}\"/></w:r>");
+    let body = format!(
+        "{}<w:p>{}<w:bookmarkStart w:id=\"1\" w:name=\"here\"/><w:r><w:instrText>PAGE</w:instrText>\
+         </w:r>{}<w:r><w:t>1</w:t></w:r><w:bookmarkEnd w:id=\"1\"/>{}</w:p>",
+        p("{{標題}}"),
+        mark("begin"),
+        mark("separate"),
+        mark("end")
+    );
+    let xml = filled(&template(&body, &[]), &note()).unwrap();
+    let start = xml.find("bookmarkStart").unwrap();
+    assert!(start < xml.find("bookmarkEnd").unwrap() && xml.contains(">PAGE<"));
+}
+
+#[test]
+fn settings_name_no_other_place_and_nobody_is_named() {
+    let settings = format!(
+        "<w:settings xmlns:w=\"{WORDS}\"><w:attachedSchema w:val=\"\\\\203.0.113.9\\a\"/>\
+         <w:smartTagType w:url=\"\\\\203.0.113.9\\a\"/><w:linkStyles/><w:zoom w:percent=\"90\"/>\
+         </w:settings>"
+    );
+    let main = relations(&[
+        relation("s", "settings", "settings.xml"),
+        relation("p", "people", "Who.xml"),
+    ]);
+    let who = "<w:x>祕密</w:x>";
+    let file = template(
+        &p("{{標題}}"),
+        &[
+            ("word/_rels/document.xml.rels", &main),
+            ("word/settings.xml", &settings),
+            ("word/Who.xml", who),
+            ("word/People.xml", who),
+            ("DocProps/app.xml", who),
+        ],
+    );
+    let all = whole(&file);
+    assert!(all.contains("zoom") && !all.contains("祕密") && !all.contains("203.0.113.9"));
+    for bad in [
+        "o:href=\"/&#9;/203.0.113.9/a.png\"",
+        "src=\"/&#10;/203.0.113.9/a.png\"",
+        "src=\"%5C%5C203.0.113.9%5Ca.png\"",
+        "sl:schemaLocation=\"\\\\203.0.113.9\\a.xsd\"",
+        "style=\"background-image:url(//203.0.113.9/a.png)\"",
+    ] {
+        let body = format!("{}<w:p><v:imagedata {bad}/></w:p>", p("{{標題}}"));
+        let result = filled(&template(&body, &[]), &note());
+        assert_eq!(result.err(), Some(TemplateError::Refused), "{bad}");
+    }
+}
+
+/// Every part of what comes of a template, one after the other.
+fn whole(template: &[u8]) -> String {
+    let manner = Manner {
+        format: Format::Word,
+        words: &str::to_string,
+        simplified: false,
+    };
+    let today = Date::new(2026, 12, 25).unwrap();
+    let file = fill(&note(), &Names::new(), manner, template, today).unwrap();
+    let parts = unpack(&file).unwrap().into_iter();
+    parts
+        .map(|(name, content)| name + &String::from_utf8(content).unwrap())
+        .collect()
 }

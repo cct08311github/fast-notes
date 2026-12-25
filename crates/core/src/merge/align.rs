@@ -12,6 +12,9 @@ type Lines<'a> = (&'a [String], &'a [Option<Anchor>]);
 const TABLE: usize = 1_000_000;
 /// The same for lines that are alike but not the same, which takes longer.
 const ALIKE: usize = 10_000;
+/// Most lines looked at to find those that are the same. Ordinary texts take a few times
+/// their length; what is left over after that counts as different.
+const LOOKS: usize = 4_000_000;
 
 /// Pairs of an old and a new line that are the same paragraph, rising in both. A name
 /// settles it; without one the words do.
@@ -33,7 +36,7 @@ pub fn align(old: Lines, new: Lines) -> Vec<(usize, usize)> {
     };
     let (a, b) = (numbers(old, new), numbers(new, old));
     let mut same = Vec::new();
-    exact(&a, &b, (0, 0), &mut same);
+    exact(&a, &b, &mut same);
     // Between those the lines that were changed.
     let mut pairs = Vec::with_capacity(same.len());
     let mut from = (0, 0);
@@ -53,43 +56,54 @@ enum Key {
     Text(String),
 }
 
-/// Finds equal numbers that keep their order, as many as is feasible.
-fn exact(a: &[usize], b: &[usize], at: (usize, usize), out: &mut Vec<(usize, usize)>) {
-    let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    out.extend((0..start).map(|n| (at.0 + n, at.1 + n)));
-    let (a, b) = (
-        a.get(start..).unwrap_or_default(),
-        b.get(start..).unwrap_or_default(),
-    );
-    let at = (at.0 + start, at.1 + start);
-    let ends = a.iter().rev().zip(b.iter().rev());
-    let end = ends.take_while(|(x, y)| x == y).count();
-    let (rows, columns) = (a.len() - end, b.len() - end);
-    let inner = (
-        a.get(..rows).unwrap_or_default(),
-        b.get(..columns).unwrap_or_default(),
-    );
-    let once = once(inner.0, inner.1);
-    if once.is_empty() {
-        if rows.saturating_mul(columns) <= TABLE {
-            let equal = |i: usize, j: usize| u32::from(inner.0.get(i) == inner.1.get(j));
-            let pairs = best(rows, columns, equal).into_iter();
-            out.extend(pairs.map(|(i, j)| (at.0 + i, at.1 + j)));
+/// Finds equal numbers that keep their order, as many as is feasible. Texts can be made
+/// so that a part is within a part thousands of times over, so none of this may call
+/// itself.
+fn exact(a: &[usize], b: &[usize], out: &mut Vec<(usize, usize)>) {
+    let mut looks = LOOKS;
+    let mut parts = vec![(0..a.len(), 0..b.len())];
+    while let Some((rows, columns)) = parts.pop() {
+        let (x, y) = (a.get(rows.clone()), b.get(columns.clone()));
+        let (Some(x), Some(y)) = (x, y) else { continue };
+        if x.is_empty() || y.is_empty() {
+            continue;
         }
-    } else {
-        // Lines that each text has only once are sure; the rest is between them.
-        let mut from = (0, 0);
-        for (i, j) in once.into_iter().chain([(rows, columns)]) {
-            let part = (inner.0.get(from.0..i), inner.1.get(from.1..j));
-            let (Some(x), Some(y)) = part else { break };
-            exact(x, y, (at.0 + from.0, at.1 + from.1), out);
-            if i < rows {
-                out.push((at.0 + i, at.1 + j));
+        let Some(rest) = looks.checked_sub(x.len() + y.len()) else {
+            break;
+        };
+        looks = rest;
+        let start = x.iter().zip(y).take_while(|(x, y)| x == y).count();
+        let most = x.len().min(y.len()) - start;
+        let ends = x.iter().rev().zip(y.iter().rev());
+        let end = ends.take_while(|(x, y)| x == y).count().min(most);
+        out.extend((0..start).map(|n| (rows.start + n, columns.start + n)));
+        out.extend((1..=end).map(|n| (rows.end - n, columns.end - n)));
+        let (rows, columns) = (
+            rows.start + start..rows.end - end,
+            columns.start + start..columns.end - end,
+        );
+        let inner = (a.get(rows.clone()), b.get(columns.clone()));
+        let (Some(x), Some(y)) = inner else { continue };
+        let once = once(x, y);
+        if once.is_empty() {
+            if x.len().saturating_mul(y.len()) <= TABLE {
+                let equal = |i: usize, j: usize| u32::from(x.get(i) == y.get(j));
+                let pairs = best(x.len(), y.len(), equal).into_iter();
+                out.extend(pairs.map(|(i, j)| (rows.start + i, columns.start + j)));
             }
+            continue;
+        }
+        // Lines that each text has only once are sure; the rest is between them.
+        let mut from = (rows.start, columns.start);
+        for (i, j) in once {
+            let (i, j) = (rows.start + i, columns.start + j);
+            out.push((i, j));
+            parts.push((from.0..i, from.1..j));
             from = (i + 1, j + 1);
         }
+        parts.push((from.0..rows.end, from.1..columns.end));
     }
-    out.extend((0..end).map(|n| (at.0 + rows + n, at.1 + columns + n)));
+    out.sort_unstable();
 }
 
 /// The longest run in the same order of numbers that both have exactly once.

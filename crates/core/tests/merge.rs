@@ -167,8 +167,45 @@ fn what_must_hold_for_any_texts() {
         }
         // The other way round there is as much to choose.
         let back = merge(&base, &second, &first).unwrap();
-        assert_eq!(choices(&merged).len(), choices(&back).len());
+        assert_eq!(
+            choices(&merged).len(),
+            choices(&back).len(),
+            "{base:?} {first:?} {second:?}: {merged:?} {back:?}"
+        );
     });
+}
+
+#[test]
+fn what_both_wrote_in_place_of_a_line_is_to_be_chosen() {
+    let merged = merge(
+        "頭\n預算維持原案\n尾",
+        "頭\n甲：全部刪減\n尾",
+        "頭\n乙：加倍編列\n尾",
+    );
+    let merged = merged.unwrap();
+    assert_eq!(merged.text(), None);
+    let both = (Some("甲：全部刪減"), Some("乙：加倍編列"));
+    assert_eq!(choices(&merged), [both]);
+}
+
+/// Each line that is sure is so only once the one before it is.
+#[test]
+fn texts_in_which_parts_are_within_parts_are_done_in_little_room() {
+    let base: Vec<String> = (0..9_900)
+        .flat_map(|n| [format!("u{}", n + 1), format!("u{n}")])
+        .collect();
+    let first: Vec<String> = (0..9_900)
+        .flat_map(|n| [format!("p{n}"), format!("u{n}")])
+        .collect();
+    let (base, first) = (base.join("\n"), first.join("\n"));
+    let small = std::thread::Builder::new().stack_size(256 << 10);
+    let work = move || {
+        let start = std::time::Instant::now();
+        assert_eq!(text(&base, &first, &base), first);
+        compare(&base, &first).unwrap();
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    };
+    small.spawn(work).unwrap().join().unwrap();
 }
 
 #[test]
