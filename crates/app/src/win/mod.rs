@@ -1,6 +1,7 @@
 //! The thin layer over Windows: the only place with `unsafe`.
 
 pub mod clipboard;
+pub mod frame;
 pub mod layout;
 mod measure;
 mod png;
@@ -38,13 +39,17 @@ pub fn current_theme() -> Theme {
     }
 }
 
-/// Opens the window, or with `--png FILE` draws the sample to a file.
+/// Opens the notes. With `--trial yes` it opens the sample instead, and with
+/// `--png FILE` it draws the sample to a file.
 ///
 /// With `--measure FILE` it times the window on a long note and writes a table.
 ///
 /// Also `--theme light|dark|contrast`, `--scale S` `--caret LINE` (from 1) and
 /// `--select FIRST-LAST` (lines) and `--compose LINE` (a composition, for a picture).
 pub fn run(args: Vec<String>) -> Result<(), String> {
+    if args.is_empty() {
+        return frame::open();
+    }
     let mut args = args.into_iter();
     let (mut file, mut theme, mut scale, mut caret) = (None, None, 1.0f32, None);
     let (mut select, mut compose) = (None, None);
@@ -54,6 +59,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         match name.as_str() {
             "--measure" => return measure::run(&value),
             "--first-frame" => return measure::first_frame(&value),
+            "--trial" => {}
             "--png" => file = Some(value),
             "--theme" => {
                 theme = Some(match value.as_str() {

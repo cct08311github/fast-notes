@@ -1,0 +1,279 @@
+//! The main window from making a vault to unlocking it again, driven with messages.
+//! With `FASTNOTES_PICTURES` set to a folder it leaves a picture of every screen there.
+#![cfg(windows)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use fastnotes_app::win::frame::{controls, create, dispatch, end, showing, stored};
+use fastnotes_app::win::window::with_view;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const PASSWORD: &str = "correct horse battery";
+
+struct Frame(HWND);
+
+impl Frame {
+    fn new(root: &Path) -> Frame {
+        let hwnd = create(root).unwrap();
+        // SAFETY: a window of this thread.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        let frame = Frame(hwnd);
+        frame.run();
+        frame
+    }
+
+    /// Hands on every message there is.
+    fn run(&self) {
+        let mut message = MSG::default();
+        // SAFETY: the message outlives the call.
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            dispatch(&message);
+        }
+    }
+
+    fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "{what}: still {}",
+                showing()
+            );
+            self.run();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn until_shown(&self, screen: &str) {
+        self.until(screen, || showing() == screen);
+        self.run();
+    }
+
+    fn control(&self, index: usize) -> HWND {
+        controls().unwrap()[index]
+    }
+
+    fn write(&self, index: usize, text: &str) {
+        let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        // SAFETY: the text ends with a zero and outlives the call.
+        unsafe { SetWindowTextW(self.control(index), PCWSTR(units.as_ptr())).unwrap() };
+        self.run();
+    }
+
+    fn read(&self, index: usize) -> String {
+        let mut units = [0u16; 256];
+        // SAFETY: the length goes with the buffer.
+        let n = unsafe { GetWindowTextW(self.control(index), &mut units) };
+        String::from_utf16(&units[..n as usize]).unwrap()
+    }
+
+    /// A key for whichever window has the keyboard, by the way of the message loop.
+    fn key(&self, key: VIRTUAL_KEY, ctrl: bool) {
+        let mut keys = [0u8; 256];
+        keys[usize::from(VK_CONTROL.0)] = if ctrl { 0x80 } else { 0 };
+        // SAFETY: the arrays outlive the calls.
+        unsafe {
+            SetKeyboardState(&keys).unwrap();
+            let focus = GetFocus();
+            let hwnd = if focus.is_invalid() { self.0 } else { focus };
+            dispatch(&MSG {
+                hwnd,
+                message: WM_KEYDOWN,
+                wParam: WPARAM(usize::from(key.0)),
+                ..Default::default()
+            });
+            SetKeyboardState(&[0; 256]).unwrap();
+        }
+        self.run();
+    }
+
+    fn focus(&self, hwnd: HWND) {
+        // SAFETY: a window of this thread.
+        unsafe { SetFocus(Some(hwnd)).unwrap() };
+        self.run();
+    }
+
+    fn type_note(&self, text: &str) {
+        for unit in text.encode_utf16() {
+            // SAFETY: a window of this thread, and no pointers.
+            unsafe {
+                let to = (self.control(4), Some(WPARAM(usize::from(unit))));
+                SendMessageW(to.0, WM_CHAR, to.1, Some(LPARAM(0)));
+            }
+        }
+        self.run();
+    }
+
+    fn picture(&self, name: &str) {
+        let Some(folder) = std::env::var_os("FASTNOTES_PICTURES").filter(|f| !f.is_empty()) else {
+            return;
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        self.run();
+        let file = PathBuf::from(folder).join(format!("{name}.bmp"));
+        std::fs::write(file, bitmap(self.0)).unwrap();
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        // SAFETY: a window of this thread, or one that has gone.
+        let _ = unsafe { DestroyWindow(self.0) };
+        end();
+    }
+}
+
+/// The window as it is on the screen, as a BMP file.
+fn bitmap(hwnd: HWND) -> Vec<u8> {
+    let mut r = RECT::default();
+    // SAFETY: every handle is released, and every pointer is to a value that outlives
+    // its call.
+    unsafe {
+        GetWindowRect(hwnd, &mut r).unwrap();
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let screen = GetDC(None);
+        let (dc, picture) = (
+            CreateCompatibleDC(Some(screen)),
+            CreateCompatibleBitmap(screen, w, h),
+        );
+        let old = SelectObject(dc, picture.into());
+        // 2 is PW_RENDERFULLCONTENT: also what Direct2D draws.
+        let _ = PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(2));
+        SelectObject(dc, old);
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let to = Some(pixels.as_mut_ptr().cast());
+        GetDIBits(dc, picture, 0, h as u32, to, &mut info, DIB_RGB_COLORS);
+        let _ = DeleteObject(picture.into());
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        let mut file = b"BM".to_vec();
+        file.extend((54 + pixels.len() as u32).to_le_bytes());
+        file.extend([0; 4]);
+        file.extend(54u32.to_le_bytes());
+        file.extend(40u32.to_le_bytes());
+        file.extend(w.to_le_bytes());
+        file.extend((-h).to_le_bytes());
+        file.extend([1, 0, 32, 0]);
+        file.extend([0; 24]);
+        file.extend(pixels);
+        file
+    }
+}
+
+fn folder(name: &str) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&folder);
+    folder
+}
+
+/// Makes a vault and goes on to its notes.
+fn begun(root: &Path) -> Frame {
+    let frame = Frame::new(root);
+    assert_eq!(showing(), "new");
+    frame.picture("1-new");
+    frame.write(0, PASSWORD);
+    frame.write(1, PASSWORD);
+    frame.focus(frame.control(1));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("key");
+    frame.picture("2-key");
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    frame
+}
+
+#[test]
+fn from_a_new_vault_to_notes_and_back_after_locking() {
+    let root = folder("frame-round");
+    let frame = begun(&root);
+    frame.picture("3-empty");
+
+    frame.key(VK_N, true);
+    frame.write(3, "週會紀錄");
+    frame.type_note("討論新版時程");
+    frame.key(VK_S, true);
+    frame.key(VK_N, true);
+    frame.write(3, "採購清單");
+    frame.type_note("螢幕兩台");
+    frame.picture("4-notes");
+
+    // Locking stores what was typed a moment ago, and leaves nothing on the screen.
+    frame.key(VK_L, true);
+    assert_eq!(showing(), "password");
+    for control in 0..4 {
+        assert_eq!(frame.read(control), "", "control {control}");
+    }
+    assert_eq!(with_view(|v| v.editor.text().to_string()).unwrap(), "");
+
+    frame.write(0, "not the password");
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until("refused", || showing() == "password");
+    frame.picture("5-wrong");
+    frame.write(0, PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    assert_eq!(frame.read(3), "採購清單");
+    assert_eq!(
+        with_view(|v| v.editor.text().to_string()).unwrap(),
+        "螢幕兩台"
+    );
+
+    // Looking for words of the other note, and opening it from there.
+    frame.key(VK_F, true);
+    frame.write(2, "時程");
+    frame.key(VK_RETURN, false);
+    assert_eq!(frame.read(3), "週會紀錄");
+    frame.picture("6-search");
+
+    // Deleting it from the list, and bringing it back.
+    frame.key(VK_DOWN, false);
+    frame.key(VK_DELETE, false);
+    assert_ne!(frame.read(3), "週會紀錄");
+    frame.picture("7-deleted");
+    frame.key(VK_Z, true);
+    assert_eq!(frame.read(3), "週會紀錄");
+}
+
+#[test]
+fn a_note_is_stored_by_itself() {
+    let root = folder("frame-saves");
+    let frame = begun(&root);
+    frame.key(VK_N, true);
+    frame.type_note("只有內文");
+    frame.until("saving by itself", || stored() == Some(1));
+}
+
+#[test]
+fn a_new_password_is_checked_before_anything_is_made() {
+    let root = folder("frame-check");
+    let frame = Frame::new(&root);
+    for (first, again) in [("short", "short"), (PASSWORD, "correct horse battler")] {
+        frame.write(0, first);
+        frame.write(1, again);
+        frame.focus(frame.control(1));
+        frame.key(VK_RETURN, false);
+        assert_eq!(showing(), "new");
+    }
+    frame.picture("8-refused");
+    assert!(!root.join("vault").exists());
+}

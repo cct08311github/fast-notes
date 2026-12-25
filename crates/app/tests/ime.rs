@@ -382,11 +382,12 @@ fn composing_at_the_end_of_a_wrapped_row_stays_there() {
         w.compose("中");
         let typed = area();
         if room {
-            assert_eq!(typed.y, end.y);
+            // The caret is as high as the font, which is another one for 中.
+            assert!((typed.y - end.y).abs() < 4.0, "{end:?} {typed:?}");
             assert!(typed.x > end.x, "{end:?} {typed:?}");
         } else {
             // No room: the text is on the next row, and the caret behind it.
-            assert!(typed.y > end.y, "{end:?} {typed:?}");
+            assert!(typed.y > end.y + 4.0, "{end:?} {typed:?}");
         }
         w.event(Event::Cancelled);
         assert_eq!((area().x, area().y), (end.x, end.y), "cancelled: {room}");
