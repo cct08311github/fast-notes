@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
+use crate::attachment;
 use crate::checkpoint::{Checkpoint, Listed};
 use crate::disk::Disk;
 use crate::env::Rng;
@@ -43,6 +44,9 @@ pub struct Task<'a> {
 pub struct Compacted {
     /// The vault as opened again from what was written.
     pub opened: Opened,
+    /// Every attachment still referred to, when all history was read. What is
+    /// not in it, and not waiting to be referred to, is waste.
+    pub referenced: Option<BTreeSet<Id>>,
     /// Files that a purge should have removed but could not.
     pub left_behind: usize,
 }
@@ -298,6 +302,12 @@ pub fn compact<D: Disk>(
         replaced = all;
         kept.clear();
     }
+    let purged: BTreeSet<Id> = replaced
+        .iter()
+        .chain(before.objects.values())
+        .filter(|r| task.purge.contains(&r.object))
+        .flat_map(|r| r.attachments.iter().copied())
+        .collect();
     let older = thinned(replaced, task.purge, clock);
     let generation = before
         .newest
@@ -306,6 +316,14 @@ pub fn compact<D: Disk>(
     let mut current = before.objects;
     current.retain(|id, _| !task.purge.contains(id));
     let records: Vec<Record> = current.into_values().collect();
+
+    let referenced = kept.is_empty().then(|| {
+        records
+            .iter()
+            .chain(&older)
+            .flat_map(|r| r.attachments.iter().copied())
+            .collect::<BTreeSet<Id>>()
+    });
 
     disk.create_dir(&layout.hist)?;
     let mut job = Job {
@@ -366,12 +384,18 @@ pub fn compact<D: Disk>(
                 .filter(|p| !listed.contains(p)),
         );
         gone.extend(disk.list(&layout.recovered)?);
+        for id in purged {
+            if !referenced.as_ref().is_some_and(|r| r.contains(&id)) {
+                gone.extend(attachment::copies(disk, layout, &id)?);
+            }
+        }
         for path in gone {
             left_behind += usize::from(disk.remove(&path).is_err());
         }
     }
     Ok(Compacted {
         opened,
+        referenced,
         left_behind,
     })
 }

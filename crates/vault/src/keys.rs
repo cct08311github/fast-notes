@@ -61,6 +61,8 @@ pub enum Purpose {
     SegmentHeader,
     /// The records of a segment; the id is the segment's.
     Segment,
+    /// The chunks of an attachment; the id is the attachment's.
+    Attachment,
     /// The HMAC of the anti-rollback mark; the id is the vault's.
     Mark,
 }
@@ -71,6 +73,7 @@ impl Purpose {
             Purpose::Header => "header",
             Purpose::SegmentHeader => "segment-header",
             Purpose::Segment => "segment",
+            Purpose::Attachment => "attachment",
             Purpose::Mark => "anchor",
         }
     }

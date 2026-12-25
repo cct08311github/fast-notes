@@ -38,6 +38,8 @@ pub struct Layout {
     pub live: PathBuf,
     /// `hist/`.
     pub hist: PathBuf,
+    /// `att/`.
+    pub attachments: PathBuf,
     /// `recovered/`.
     pub recovered: PathBuf,
     /// `vault.lock`.
@@ -57,6 +59,7 @@ impl Layout {
             root: root.to_path_buf(),
             live: root.join("live"),
             hist: root.join("hist"),
+            attachments: root.join("att"),
             recovered: root.join("recovered"),
             lock: root.join("vault.lock"),
             header: HeaderPaths {
