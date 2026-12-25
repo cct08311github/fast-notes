@@ -39,6 +39,11 @@ pub fn table_kinds() -> Vec<Kind<TableFormat>> {
     kinds.into()
 }
 
+/// A file as it is, whatever is in it.
+pub fn any_kind() -> Vec<Kind<()>> {
+    vec![("原來的檔案".into(), "*", ())]
+}
+
 /// The kinds of files for many notes.
 pub fn archive_kinds() -> Vec<Kind<ArchiveFormat>> {
     let kinds = [
@@ -129,7 +134,9 @@ fn show<T>(owner: HWND, name: &str, mut kinds: Vec<Kind<T>>) -> Result<(PathBuf,
         dialog.SetTitle(w!("匯出（匯出的檔案不加密）"))?;
         dialog.SetFileTypes(&types)?;
         let end = wide(kinds.first().map_or("", |kind| kind.1));
-        dialog.SetDefaultExtension(PCWSTR(end.as_ptr()))?;
+        if end.first() != Some(&u16::from(b'*')) {
+            dialog.SetDefaultExtension(PCWSTR(end.as_ptr()))?;
+        }
         dialog.SetFileName(PCWSTR(name.as_ptr()))?;
         dialog.Show(Some(owner))?;
         let chosen = dialog.GetFileTypeIndex()?;

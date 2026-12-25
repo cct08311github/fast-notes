@@ -390,23 +390,38 @@ impl View {
         if self.locked || self.composing {
             return false;
         }
-        let head = self.editor.selection().head;
         let begun = if self.begins_link() { 2 } else { 0 };
-        let links = |view: &View| {
+        self.names.insert(id, name);
+        self.put_marks(begun, &format!("[[n:{id}]]"), 1)
+    }
+
+    /// Puts the marks of so many files at the caret; as [`View::link`].
+    pub fn files(&mut self, marks: &str, count: usize) -> bool {
+        !self.locked && !self.composing && self.put_marks(0, marks, count)
+    }
+
+    /// Puts marks at the caret in place of so many bytes before it. Nothing changes if
+    /// they would not all be marks there.
+    fn put_marks(&mut self, over: usize, marks: &str, count: usize) -> bool {
+        let head = self.editor.selection().head;
+        let marked = |view: &View| {
             let lines = view.editor.document().lines().iter();
             let all = lines.flat_map(|line| &line.inlines);
-            all.filter(|i| matches!(i.kind, InlineKind::Note { id: to, .. } if to == id))
-                .count()
+            let is_mark = |kind: &InlineKind| {
+                matches!(
+                    kind,
+                    InlineKind::Note { .. } | InlineKind::Attachment { .. }
+                )
+            };
+            all.filter(|inline| is_mark(&inline.kind)).count()
         };
-        let before = links(self);
-        let text = format!("[[n:{id}]]");
-        let result = self.editor.apply(head - begun..head, &text);
-        if result.is_ok() && links(self) == before {
+        let before = marked(self);
+        let result = self.editor.apply(head - over..head, marks);
+        if result.is_ok() && marked(self) != before + count {
             let _ = self.editor.undo();
             return false;
         }
         let done = result.is_ok();
-        self.names.insert(id, name);
         (self.upstream, self.wanted) = (false, None);
         self.done(result);
         done
@@ -474,13 +489,13 @@ impl View {
             }
         }
         let chip = line.chip_at(lx, ly);
-        if let Some((ChipKind::Note, range)) = &chip {
+        if let Some((ChipKind::Note | ChipKind::Attachment, range)) = &chip {
             let name = line.paragraph.text.get(range.clone()).unwrap_or_default();
             if self.links {
                 self.asked = self.link_at(number, line.paragraph.map.to_source(range.start));
                 return;
             }
-            self.tell(&format!("「{name}」：試作版不開啟其他筆記"));
+            self.tell(&format!("「{name}」：試作版不開啟"));
         }
         // The height of the row that was clicked.
         let (shown, upstream) = line.hit(lx, ly);
@@ -526,11 +541,13 @@ impl View {
         }
     }
 
-    /// The note a link in a line leads to, by a place in the source of the link.
+    /// The note or file a link in a line leads to, by a place in the source of the link.
     fn link_at(&self, number: usize, at: usize) -> Option<Id> {
         let line = self.editor.document().lines().get(number)?;
         line.inlines.iter().find_map(|inline| match inline.kind {
-            InlineKind::Note { id, .. } if inline.range.contains(&u32::try_from(at).ok()?) => {
+            InlineKind::Note { id, .. } | InlineKind::Attachment { id, .. }
+                if inline.range.contains(&u32::try_from(at).ok()?) =>
+            {
                 Some(id)
             }
             _ => None,

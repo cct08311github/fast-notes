@@ -606,6 +606,16 @@ pub fn link(id: Id, name: String) -> bool {
     .unwrap_or(false)
 }
 
+/// Puts the marks of so many files at the caret; see [`View::files`].
+pub fn files(marks: &str, count: usize) -> bool {
+    with(|app| {
+        let done = app.view.files(marks, count);
+        app.repaint();
+        done
+    })
+    .unwrap_or(false)
+}
+
 /// Goes to a line of the text, as far as there is one.
 pub fn go_to(line: usize) {
     with(|app| {

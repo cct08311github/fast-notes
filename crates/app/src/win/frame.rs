@@ -52,6 +52,7 @@ use self::work::{Panes, Side, Work};
 use super::{current_theme, window};
 use crate::desk::explain_store;
 use crate::export::{ArchiveFormat, TableFormat};
+use crate::files::{self, Picked};
 use crate::import;
 use crate::paragraph::Names;
 use crate::place::{Notes, Place, Secret};
@@ -83,6 +84,26 @@ enum Dialog {
     Notes,
     /// Notes that come from files.
     Import,
+    /// Files that are to belong to the open note.
+    Attach,
+    /// A file of the open note.
+    File,
+}
+
+/// What files are read for.
+#[derive(Clone, Copy)]
+enum For {
+    /// Notes are made of them.
+    Notes,
+    /// They are to belong to the open note.
+    Files,
+}
+
+/// Files that a thread has read.
+enum Taken {
+    Notes(Vec<import::Source>),
+    /// For the note with this id.
+    Files(Id, Vec<Picked>),
 }
 
 /// What the window shows.
@@ -104,7 +125,7 @@ enum Done {
 }
 
 type Arrived = std::result::Result<Done, Error>;
-type Gathered = (u64, Vec<import::Source>);
+type Gathered = (u64, Taken);
 
 struct App {
     hwnd: HWND,
@@ -347,9 +368,13 @@ impl App {
     /// The files to be brought in were read.
     fn gathered(&mut self) {
         while let Ok((count, files)) = self.gathering.1.try_recv() {
-            match &mut self.screen {
-                Screen::Work(work) if count == self.count => work.bring_in(files, Instant::now()),
-                _ => {}
+            let Screen::Work(work) = &mut self.screen else {
+                continue;
+            };
+            match files {
+                _ if count != self.count => {}
+                Taken::Notes(files) => work.bring_in(files, Instant::now()),
+                Taken::Files(note, files) => work.take_in(note, files, Instant::now()),
             }
         }
     }
@@ -797,14 +822,58 @@ fn notes_to(path: &Path, format: ArchiveFormat) {
 /// Asks for files with notes and brings them in.
 fn bring_in(hwnd: HWND) {
     match open::ask(hwnd) {
-        Ok(Some(paths)) => gather(paths),
+        Ok(Some(paths)) => gather(paths, For::Notes),
         Ok(None) => {}
         Err(error) => no_dialog(&error),
     }
 }
 
+/// Asks for files that are to belong to the open note.
+fn attach(hwnd: HWND) {
+    match open::ask_any(hwnd) {
+        Ok(Some(paths)) => gather(paths, For::Files),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
+    }
+}
+
+/// Asks where a file of the open note is to go, and writes it.
+fn give_out(hwnd: HWND) {
+    let wanted = with(|app| match &mut app.screen {
+        Screen::Work(work) => work.wanted_file(),
+        _ => None,
+    });
+    let Some((id, name)) = wanted.flatten() else {
+        return;
+    };
+    match save::ask(hwnd, &name, save::any_kind()) {
+        Ok(Some((path, ()))) => file_to(id, &path),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
+    }
+}
+
+fn file_to(id: Id, path: &Path) {
+    update(|app| {
+        if let Screen::Work(work) = &mut app.screen {
+            work.give_out(id, path, Instant::now());
+        }
+    });
+}
+
+/// Files dropped on the open note are to belong to it; others, and folders, are notes to
+/// be brought in.
+fn dropped(paths: Vec<PathBuf>, at: POINT) {
+    let on_note = with(|app| match &app.screen {
+        Screen::Work(work) => work.over_note(at.x as f32 / app.scale, at.y as f32 / app.scale),
+        _ => false,
+    });
+    let files = on_note == Some(true) && !paths.iter().any(|path| path.is_dir());
+    gather(paths, if files { For::Files } else { For::Notes });
+}
+
 /// Has a thread read the files, which may take a while.
-fn gather(paths: Vec<PathBuf>) {
+fn gather(paths: Vec<PathBuf>, what: For) {
     let (Some(first), more) = (paths.first().cloned(), paths.len() > 1) else {
         return;
     };
@@ -812,15 +881,27 @@ fn gather(paths: Vec<PathBuf>) {
         let Screen::Work(work) = &mut app.screen else {
             return None;
         };
-        let wanted = work.brings_in(&first, more, Instant::now());
+        let note = match what {
+            For::Notes => work.brings_in(&first, more, Instant::now()).then_some(None),
+            For::Files => work.takes_in(&first, more, Instant::now()).map(Some),
+        };
         // Handles are plain numbers to other threads; posting to one is allowed.
-        wanted.then(|| (app.count, app.gathering.0.clone(), app.hwnd.0 as isize))
+        Some((
+            note?,
+            app.count,
+            app.gathering.0.clone(),
+            app.hwnd.0 as isize,
+        ))
     });
-    let Some((count, sender, window)) = ready.flatten() else {
+    let Some((note, count, sender, window)) = ready.flatten() else {
         return;
     };
     std::thread::spawn(move || {
-        let _ = sender.send((count, import::gather(&paths)));
+        let read = match note {
+            None => Taken::Notes(import::gather(&paths)),
+            Some(note) => Taken::Files(note, files::read(&paths)),
+        };
+        let _ = sender.send((count, read));
         let window = Some(HWND(window as *mut _));
         // SAFETY: no pointers are passed; a window that has gone is an error.
         let _ = unsafe { PostMessageW(window, GATHERED, WPARAM(0), LPARAM(0)) };
@@ -915,9 +996,12 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         DIALOG if wparam.0 == Dialog::Table as usize => export_table(hwnd),
         DIALOG if wparam.0 == Dialog::Notes as usize => export_notes(hwnd),
         DIALOG if wparam.0 == Dialog::Import as usize => bring_in(hwnd),
+        DIALOG if wparam.0 == Dialog::Attach as usize => attach(hwnd),
+        DIALOG if wparam.0 == Dialog::File as usize => give_out(hwnd),
         GATHERED => drop(update(App::gathered)),
         WM_DROPFILES => {
-            gather(open::dropped(HDROP(wparam.0 as *mut _)));
+            let (paths, at) = open::dropped(HDROP(wparam.0 as *mut _));
+            dropped(paths, at);
             return LRESULT(0);
         }
         // Something was typed, or the keyboard went elsewhere: refreshing sees to it.
@@ -1178,7 +1262,23 @@ pub fn export_listed(path: &Path, format: ArchiveFormat) {
 /// Brings in files, for tests, without the dialog.
 #[cfg(feature = "test-hooks")]
 pub fn import_files(paths: Vec<PathBuf>) {
-    gather(paths);
+    gather(paths, For::Notes);
+}
+
+/// Drops files on the open note, for tests.
+#[cfg(feature = "test-hooks")]
+pub fn drop_files(paths: Vec<PathBuf>) {
+    let place = with(|app| match &app.screen {
+        Screen::Work(work) => work.note_place(app.scale),
+        _ => POINT::default(),
+    });
+    dropped(paths, place.unwrap_or_default());
+}
+
+/// Writes the file that is asked for, for tests, without the dialog.
+#[cfg(feature = "test-hooks")]
+pub fn export_file(id: Id, path: &Path) {
+    file_to(id, path);
 }
 
 /// How many notes are stored, for tests.

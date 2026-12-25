@@ -10,7 +10,7 @@ use fastnotes_core::id::Id;
 use fastnotes_core::search::{byte_ranges, Hit, Query};
 use fastnotes_core::syntax::{Anchor, Document, Inline, InlineKind, VisibleText};
 use fastnotes_note::library::{new_id, Change, Library, SaveError};
-use fastnotes_note::{Note, Object, Team};
+use fastnotes_note::{File, Note, Object, Team};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::header::Copies;
@@ -513,6 +513,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             .map(|&b| char::from(b))
             .collect();
         Anchor::parse(&name).ok_or(ErrorKind::Overflow.into())
+    }
+
+    /// Stores a file in the user's own vault.
+    pub(crate) fn keep_file(&mut self, name: &str, mut bytes: &[u8]) -> Result<File, Error> {
+        let mine = &mut self.vaults.mine;
+        mine.keep_file(name, &mut bytes, &mut self.rng)
     }
 
     /// An id for a new note.

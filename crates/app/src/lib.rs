@@ -10,6 +10,7 @@ pub mod day;
 pub mod desk;
 pub mod draft;
 pub mod export;
+pub mod files;
 pub mod flow;
 pub mod import;
 pub mod kind;

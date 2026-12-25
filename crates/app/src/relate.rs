@@ -32,6 +32,10 @@ pub enum Related {
     To(Id),
     /// A note that could be linked to or taken in.
     Other(Id),
+    /// A file it has.
+    File(Id),
+    /// Files to be taken in.
+    AddFile,
     /// Whether it is left out of exports of many notes.
     Sensitive(bool),
 }
@@ -74,8 +78,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// What the open note belongs together with now.
     pub fn related(&self) -> Vec<Related> {
+        let add = self.takes_files().then_some(Related::AddFile);
         let Some((id, home, note)) = self.here() else {
-            return Vec::new();
+            return add.into_iter().collect();
         };
         let named = |id: &&Id| self.names().contains_key(*id);
         let tags = note.tags.iter().filter(named).map(|id| Related::Tag(*id));
@@ -85,8 +90,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let to = to.into_iter().map(|to| self.vaults().follow(to));
         let to = to.filter(|to| self.vaults().note(*to).is_some());
         let to = to.take(MOST).map(Related::To);
-        let last = Related::Sensitive(note.sensitive);
-        tags.chain(from).chain(to).chain([last]).collect()
+        let files = note.files.iter().map(|file| Related::File(file.id));
+        let last = add.into_iter().chain([Related::Sensitive(note.sensitive)]);
+        let notes = from.chain(to);
+        tags.chain(files).chain(notes).chain(last).collect()
     }
 
     /// What was typed could mean: a tag after `#`, otherwise notes with these words. The
@@ -145,6 +152,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             Related::From(id) => (name(id), "連到這則筆記，Enter 開啟"),
             Related::To(id) => (name(id), "這則筆記連過去，Enter 開啟"),
             Related::Other(id) => (name(id), "Enter 在游標處插入連結"),
+            Related::File(id) => self.tell_file(*id),
+            Related::AddFile => ("加入檔案".into(), "加密存進筆記庫，也可以把檔案拖到內文"),
             Related::Sensitive(true) => ("已標為敏感".into(), "不會和其他筆記一起匯出，Enter 取消"),
             Related::Sensitive(false) => ("標為敏感".into(), "之後不會和其他筆記一起匯出"),
         }
@@ -156,7 +165,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         (name, "Enter 把這則併入目前的筆記")
     }
 
-    /// Gives the open note a tag, takes it away, or turns whether it is sensitive. Save
+    /// Gives the open note a tag, takes a tag or a file away, or turns whether it is
+    /// sensitive. Save
     /// it first.
     pub fn relate(&mut self, row: &Related) -> Result<(), SaveError> {
         let open = self.open_note().zip(self.home());
@@ -182,6 +192,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 }
             }
             Related::Sensitive(now) => note.sensitive = !now,
+            Related::File(file) => note.files.retain(|have| have.id != *file),
             _ => return Ok(()),
         }
         self.step(home, id, Object::Note(Box::new(note)))

@@ -43,6 +43,10 @@
 - **工作總表**：「今天」與團隊頁下方的「匯出工作總表」，存成 Excel 或 CSV（內容在 `crates/app/src/summary.rs`，檔案格式在 `export/table.rs`）。只用 openpyxl 與 LibreOffice 開過，**還沒用 Excel 開過**。
 - **一次匯出多則**：「筆記」頁清單下方的「匯出全部 N 則」，有搜尋字時是「匯出找到的 N 則」，存成 Markdown（ZIP）或 JSON（`export/archive.rs`、`summary.rs` 的 `archive`）。敏感筆記不含。附件與歷史還沒匯出。新增依賴 `serde_json`（原本只有測試用）。
 - **匯入**：「筆記」頁下方的「匯入」，或把檔案、資料夾拖進視窗。收 Logseq、Obsidian、一般 Markdown、純文字、本程式的 JSON 與 ZIP；規則見 `docs/exports.md` 第 4 節（`crates/app/src/import/`，選檔在 `win/frame/open.rs`）。檔案在另一個執行緒讀，存入在視窗執行緒（雲端主機、記憶體磁碟，2 萬則約 2.5 秒）。Linux 與 Wine 測過；拖放只寫了程式，還沒有實際拖過；未審。
+- **附件**：把檔案拖到開著的筆記，或「關聯」裡的「加入檔案」。加密存進個人庫的 `att/`，在游標處放一個記號；點記號或在「關聯」按 Enter 另存成檔案（沒有直接用其他程式開啟，避免留下未加密的暫存檔）。內文刪掉記號後，「關聯」裡才會出現「拿掉」。拖到左邊的清單仍是匯入。規則在 `crates/app/src/files.rs`，存取在 `Library::keep_file`、`read_file`。
+  - 一次最多 100 個、合計 200 MB（在另一個執行緒讀進記憶體，在視窗執行緒加密寫入；大檔會讓視窗停一下，還沒量）。
+  - 團隊筆記還不能加附件，因為團隊附件要用每檔金鑰（`team-format.md` 第 6 節），等同步時一起做。
+  - 還沒做：在內文直接顯示圖片（要先經隔離讀取程式解碼）、沒有用到的附件自動回收（`attachment::discard` 還沒有人呼叫）。
 - 加 `--trial yes` 才會開啟原本的試作筆記；`--png`、`--measure` 照舊。正式版前要拿掉或限制這些參數。
 - 量測（Linux 雲端主機 4 核心，1 萬則、每則約 40 行，一次執行）：開啟並建立索引 0.36 秒、存一則中位數 0.18 毫秒、搜尋 3 毫秒。這台主機的強制寫入很快，不能當成公司電腦的成績。
 - 測試：在 Linux 執行 `cargo test --locked --workspace`，398 項通過、0 項失敗；兩個目標的 clippy 都通過。

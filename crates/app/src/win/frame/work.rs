@@ -22,6 +22,8 @@ use fastnotes_vault::header::Header;
 use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::{Error, ErrorKind};
 use fastnotes_work::Source;
+#[cfg(feature = "test-hooks")]
+use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -45,6 +47,7 @@ use crate::export::{
     explain_template, export, file_name, fill, read_template, risky, store, write_table,
     ArchiveFormat, Cell, Manner, TableFormat,
 };
+use crate::files::{self, Picked};
 use crate::import;
 use crate::kind::explain_kind;
 use crate::paragraph::Names;
@@ -291,6 +294,8 @@ pub struct Work {
     delete: Button,
     kind: Kind,
     relate: Relate,
+    /// The file of the open note that is to be written somewhere.
+    wanted: Option<Id>,
     /// Shown in place of the open note; then none is open, so that nothing of it can
     /// be taken for a change.
     past: PastPane,
@@ -341,6 +346,7 @@ impl Work {
             delete: Button::icon_only(Icon::Trash, "刪除筆記"),
             kind: Kind::new(panes.kind),
             relate: Relate::new(panes.relate),
+            wanted: None,
             past: PastPane::new(),
             title: String::new(),
             words: String::new(),
@@ -688,14 +694,21 @@ impl Work {
                 self.open(id, now);
                 self.focus(Stop::Note);
             }
+            Ask::Pick(Related::AddFile) => self.ask_place(Dialog::Attach),
+            Ask::Pick(Related::File(id)) if self.desk.names_file(id) => self.ask_file(id),
             Ask::Pick(row) => {
                 if self.fixed.is_some() || !self.leave(now) {
                     return;
+                }
+                // What was typed meanwhile may name it.
+                if matches!(row, Related::File(id) if self.desk.names_file(id)) {
+                    return self.show_related();
                 }
                 match self.desk.relate(&row) {
                     Ok(()) => {
                         let words = match row {
                             Related::Tag(_) => "已拿掉標籤",
+                            Related::File(_) => "已拿掉附件",
                             Related::Sensitive(true) => "已取消敏感標記",
                             Related::Sensitive(false) => "已標為敏感",
                             _ => "已加上標籤",
@@ -991,10 +1004,13 @@ impl Work {
             self.show_related();
         }
         if let Some(id) = asked.map(|id| self.desk.vaults().follow(id)) {
-            if self.desk.vaults().note(id).is_some() {
+            if self.desk.file(id).is_some() {
+                self.ask_file(id);
+            } else if self.desk.vaults().note(id).is_some() {
                 self.open(id, now);
             } else {
-                self.toast.show("找不到這則筆記，可能已經刪除", None, now);
+                self.toast
+                    .show("找不到這則筆記或檔案，可能已經刪除", None, now);
             }
         }
     }
@@ -1224,6 +1240,95 @@ impl Work {
         let undo = (report.added > 0).then_some("復原");
         self.toast.show(&words, undo, now);
         self.focus(Stop::List);
+    }
+
+    /// Whether a place of the window is on the open note.
+    pub fn over_note(&self, x: f32, y: f32) -> bool {
+        self.desk.open_note().is_some() && !self.past.is_open() && self.page.contains(x, y)
+    }
+
+    /// A pixel on the open note, for tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn note_place(&self, scale: f32) -> POINT {
+        POINT {
+            x: ((self.page.x + self.page.w / 2.0) * scale) as i32,
+            y: ((self.page.y + self.page.h / 2.0) * scale) as i32,
+        }
+    }
+
+    /// Whether files can belong to the open note, which it tells; if so, says that they
+    /// are being read.
+    pub fn takes_in(&mut self, first: &Path, more: bool, now: Instant) -> Option<Id> {
+        let note = self.desk.open_note()?;
+        if self.fixed.is_none() && !self.desk.takes_files() {
+            let words = "團隊筆記還不能加入檔案，請先放在個人筆記";
+            self.toast.show(words, None, now);
+            return None;
+        }
+        self.brings_in(first, more, now).then_some(note)
+    }
+
+    /// Gives these files to the note with this id, and names them where the caret is.
+    pub fn take_in(&mut self, note: Id, read: Vec<Picked>, now: Instant) {
+        let here = self.desk.open_note() == Some(note) && self.fixed.is_none();
+        if !here || !self.leave(now) {
+            let words = "沒有加入檔案：那則筆記已經關閉，或還沒存檔";
+            return self.toast.show(words, None, now);
+        }
+        let (mut files, mut failed) = (Vec::new(), Vec::new());
+        for Picked { name, bytes } in read {
+            match bytes {
+                Ok(bytes) => files.push((name, bytes)),
+                Err(why) => failed.push(format!("「{name}」{why}")),
+            }
+        }
+        let new = match self.desk.attach(&files) {
+            Ok(new) => new,
+            Err(error) => return self.toast.show(explain(&error), None, now),
+        };
+        let marks: Vec<String> = new.iter().map(files::mark).collect();
+        let named = marks.is_empty() || window::files(&marks.join(" "), marks.len());
+        let mut words = match (new.len(), named) {
+            (0, _) => "沒有加入檔案".into(),
+            (n, true) => format!("加入了 {n} 個檔案，原檔還在原處"),
+            (n, false) => format!("加入了 {n} 個檔案，列在「關聯」裡"),
+        };
+        if let Some(first) = failed.first() {
+            words = match failed.len() {
+                1 => format!("沒有加入{first}"),
+                n => format!("{n} 個沒有加入，例如{first}"),
+            };
+        }
+        self.toast.show(&words, None, now);
+        self.sync(now);
+        self.listed();
+        self.focus(Stop::Note);
+    }
+
+    /// Has the window ask where a file of the open note is to go.
+    fn ask_file(&mut self, id: Id) {
+        self.wanted = Some(id);
+        self.ask_place(Dialog::File);
+    }
+
+    /// The file that was asked for last, with a name for it on a disk.
+    pub fn wanted_file(&mut self) -> Option<(Id, String)> {
+        let id = self.wanted.take()?;
+        Some((id, files::disk_name(self.desk.file(id)?)))
+    }
+
+    /// Writes a file of the open note somewhere.
+    pub fn give_out(&mut self, id: Id, path: &Path, now: Instant) {
+        let words = match self.desk.read_file(id) {
+            Ok(mut bytes) => {
+                self.put(path, Some(std::mem::take(&mut *bytes)), now);
+                return;
+            }
+            Err(error) if error.kind == ErrorKind::NotFound => "找不到這個檔案，可能要從備份還原",
+            Err(error) if error.kind == ErrorKind::Damaged => "這個檔案損壞了，請從備份還原",
+            Err(error) => explain_store(error.kind),
+        };
+        self.toast.show(words, None, now);
     }
 
     fn ask_place(&self, what: Dialog) {

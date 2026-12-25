@@ -3,11 +3,13 @@
 //! the store first and shown only once it is durable.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 
 use fastnotes_core::fold::fold_unit;
 use fastnotes_core::id::Id;
 use fastnotes_core::search::{Entry, Highlights, Index, Query, Results};
 use fastnotes_core::syntax::{Anchor, Document, InlineKind, SyntaxError};
+use fastnotes_vault::attachment::{self, Attachment, Stored};
 use fastnotes_vault::compact::read_older;
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
@@ -20,7 +22,7 @@ use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, TeamSnapshot};
 use zeroize::Zeroizing;
 
 use crate::vouch::{Cause, Vouch};
-use crate::{Note, Object, Personal, Shelf, Space, Team};
+use crate::{File, Note, Object, Personal, Shelf, Space, Team};
 
 /// Why nothing was saved. What is shown stays as it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +146,39 @@ impl<D: Disk> Library<D> {
             Object::Space(space) => Some(space),
             _ => None,
         })
+    }
+
+    /// Stores a file, for a note that is saved with it afterwards.
+    pub fn keep_file(
+        &mut self,
+        name: &str,
+        bytes: &mut dyn Read,
+        rng: &mut impl Rng,
+    ) -> Result<File, Error> {
+        if self.writer.is_none() {
+            return Err(ErrorKind::ReadOnly.into());
+        }
+        let Stored { id, len } =
+            attachment::add(&mut self.disk, &self.layout, &self.unlocked, bytes, rng)?;
+        Ok(File {
+            id: Id(id),
+            len,
+            name: name.into(),
+        })
+    }
+
+    /// What is in a file.
+    pub fn read_file(&mut self, file: &File) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let (id, len) = (file.id.0, file.len);
+        let stored = Stored { id, len };
+        let from = Attachment::open(&mut self.disk, &self.layout, &self.unlocked, &stored)?;
+        // The file is known by now to be as long as this.
+        let len = usize::try_from(len).map_err(|_| ErrorKind::TooLarge)?;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(len));
+        for at in 0..from.chunks() {
+            bytes.extend_from_slice(&from.chunk(&mut self.disk, at)?);
+        }
+        Ok(bytes)
     }
 
     /// Keeps the key of a team space whose vault has just been made. A key that is

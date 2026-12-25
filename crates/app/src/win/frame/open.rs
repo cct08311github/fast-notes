@@ -1,32 +1,40 @@
-//! Which files are to be brought in, from the dialog of the system or dropped on the
+//! Which files are to be brought in or to belong to a note, from the dialog of the system or dropped on the
 //! window, and text as older programs of this system wrote it.
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
-use windows::core::{w, Result};
-use windows::Win32::Foundation::HWND;
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MB_ERR_INVALID_CHARS};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT,
-    FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, HDROP, SIGDN_FILESYSPATH,
+    DragFinish, DragQueryFileW, DragQueryPoint, FileOpenDialog, IFileOpenDialog,
+    FOS_ALLOWMULTISELECT, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, HDROP,
+    SIGDN_FILESYSPATH,
 };
 
 use super::save::asked;
 
-/// Asks for files. The state must not be borrowed. `None` if the user thought better of it.
+/// Asks for files with notes. The state must not be borrowed. `None` if the user thought
+/// better of it.
 pub fn ask(owner: HWND) -> Result<Option<Vec<PathBuf>>> {
-    asked(|| show(owner))
-}
-
-fn show(owner: HWND) -> Result<Vec<PathBuf>> {
     let types = [COMDLG_FILTERSPEC {
         pszName: w!("筆記（Markdown、文字、JSON、ZIP）"),
         pszSpec: w!("*.md;*.markdown;*.txt;*.json;*.zip"),
     }];
+    let title = w!("匯入（整個資料夾請直接拖進視窗）");
+    asked(|| show(owner, title, &types))
+}
+
+/// The same for files of any kind that are to belong to a note.
+pub fn ask_any(owner: HWND) -> Result<Option<Vec<PathBuf>>> {
+    asked(|| show(owner, w!("加入檔案（加密存進筆記庫，原檔不動）"), &[]))
+}
+
+fn show(owner: HWND, title: PCWSTR, types: &[COMDLG_FILTERSPEC]) -> Result<Vec<PathBuf>> {
     // SAFETY: the texts live as long as the program; each path is freed once.
     unsafe {
         let dialog: IFileOpenDialog =
@@ -34,8 +42,10 @@ fn show(owner: HWND) -> Result<Vec<PathBuf>> {
         dialog.SetOptions(
             FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT,
         )?;
-        dialog.SetTitle(w!("匯入（整個資料夾請直接拖進視窗）"))?;
-        dialog.SetFileTypes(&types)?;
+        dialog.SetTitle(title)?;
+        if !types.is_empty() {
+            dialog.SetFileTypes(types)?;
+        }
         dialog.Show(Some(owner))?;
         let chosen = dialog.GetResults()?;
         let mut paths = Vec::new();
@@ -49,12 +59,15 @@ fn show(owner: HWND) -> Result<Vec<PathBuf>> {
     }
 }
 
-/// What was dropped on the window. The handle is done with after this.
-pub fn dropped(drop: HDROP) -> Vec<PathBuf> {
+/// What was dropped on the window and where, in its pixels. The handle is done with after
+/// this.
+pub fn dropped(drop: HDROP) -> (Vec<PathBuf>, POINT) {
     /// The number that asks how many there are.
     const COUNT: u32 = u32::MAX;
     // SAFETY: the handle is that of the message, and the lengths go with the slices.
     unsafe {
+        let mut at = POINT::default();
+        let _ = DragQueryPoint(drop, &mut at);
         let paths = (0..DragQueryFileW(drop, COUNT, None)).map(|at| {
             let mut path = vec![0; DragQueryFileW(drop, at, None) as usize + 1];
             let len = DragQueryFileW(drop, at, Some(&mut path)) as usize;
@@ -62,7 +75,7 @@ pub fn dropped(drop: HDROP) -> Vec<PathBuf> {
         });
         let paths = paths.collect();
         DragFinish(drop);
-        paths
+        (paths, at)
     }
 }
 

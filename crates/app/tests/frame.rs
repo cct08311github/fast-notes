@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 
 use fastnotes_app::export::{ArchiveFormat, Format, TableFormat};
 use fastnotes_app::win::frame::{
-    controls, create, dispatch, end, export_listed, export_open, export_tasks, import_files,
-    showing, stored, Choice,
+    controls, create, dispatch, drop_files, end, export_file, export_listed, export_open,
+    export_tasks, import_files, showing, stored, Choice,
 };
 use fastnotes_app::win::window::with_view;
+use fastnotes_core::id::Id;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -373,6 +374,29 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     frame.key(VK_F6, false);
     frame.key(VK_Z, true);
     assert_eq!(text(), whole);
+
+    // Files dropped on it are kept with it and given out again.
+    let file = root.join("合約.pdf");
+    std::fs::write(&file, b"%PDF").unwrap();
+    drop_files(vec![file, root.join("沒有.txt")]);
+    frame.until("the file that was dropped", || {
+        text().contains("[合約.pdf](a:")
+    });
+    frame.picture("39-file");
+    let whole = text();
+    let id = whole.split("](a:").nth(1).and_then(|rest| rest.get(..32));
+    let id = Id::parse(id.unwrap()).unwrap();
+    let given = root.join("另存.pdf");
+    export_file(id, &given);
+    assert_eq!(std::fs::read(&given).unwrap(), b"%PDF");
+    let asked = close_dialog("匯出（匯出的檔案不加密）");
+    with_view(|view| view.asked = Some(id));
+    frame.key(VK_F6, false);
+    frame.run();
+    assert!(asked.join().unwrap());
+    frame.key(VK_R, true);
+    frame.picture("40-files");
+    frame.key(VK_ESCAPE, false);
     frame.key(VK_F, true);
     frame.write(2, "時程");
     frame.key(VK_RETURN, false);

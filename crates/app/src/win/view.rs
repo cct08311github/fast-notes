@@ -105,7 +105,7 @@ pub struct View {
     pub version: u64,
     /// The text can be read and copied but not changed.
     pub locked: bool,
-    /// Whether links to notes lead somewhere, and the one that was clicked.
+    /// Whether links to notes and files lead somewhere, and the one that was clicked.
     pub links: bool,
     /// See `links`; taken by whoever opens it.
     pub asked: Option<Id>,
