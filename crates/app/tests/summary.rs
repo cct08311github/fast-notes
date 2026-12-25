@@ -88,14 +88,15 @@ fn all_notes_go_into_one_file_with_names_and_links() {
     write_in(&mut desk, Home::Team, "同名", &text);
     write_in(&mut desk, Home::Mine, "同名", "另一則");
 
-    let (file, left_out) = desk.archive(ArchiveFormat::Markdown).unwrap();
-    assert_eq!(left_out, 0);
+    let archive = desk.archive(ArchiveFormat::Markdown).unwrap();
+    assert_eq!((archive.sensitive, archive.lost), (0, 0));
+    let file = archive.content;
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("notes.zip");
     std::fs::write(out, &file).unwrap();
     // Packed names are not ASCII here, and only templates are ever unpacked.
     assert!(unpack(&file).is_none());
 
-    let (file, _) = desk.archive(ArchiveFormat::Json).unwrap();
+    let file = desk.archive(ArchiveFormat::Json).unwrap().content;
     let whole: serde_json::Value = serde_json::from_slice(&file).unwrap();
     let notes = whole["notes"].as_array().unwrap();
     assert_eq!(notes.len(), 4, "{whole}");
@@ -106,7 +107,7 @@ fn all_notes_go_into_one_file_with_names_and_links() {
 
     // Only what is looked for.
     desk.look_for("另一則");
-    let (file, _) = desk.archive(ArchiveFormat::Json).unwrap();
+    let file = desk.archive(ArchiveFormat::Json).unwrap().content;
     let whole: serde_json::Value = serde_json::from_slice(&file).unwrap();
     assert_eq!(whole["notes"].as_array().unwrap().len(), 1);
 }

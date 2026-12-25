@@ -1,7 +1,11 @@
 //! What is taken out of the vaults as a whole: all the tasks of the user or of the team
 //! in one table, to be worked on in Excel, and all the listed notes.
 
+use std::collections::HashSet;
+
+use fastnotes_core::id::Id;
 use fastnotes_core::syntax::Due;
+use fastnotes_note::File;
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_work::query::TaskView;
@@ -9,16 +13,30 @@ use fastnotes_work::Waiting;
 
 use crate::day::day_words;
 use crate::desk::{title_of, Desk};
-use crate::export::{write_archive, ArchiveFormat, Cell, Kept, Table};
+use crate::export::{write_archive, ArchiveFormat, Attached, Cell, Kept, Table};
+use crate::files::LARGEST;
 use crate::vaults::Home;
+
+/// Many notes in one file.
+pub struct Archive {
+    /// The file.
+    pub content: Vec<u8>,
+    /// How many notes were left out as they are sensitive.
+    pub sensitive: usize,
+    /// How many files of the notes there was no room for, or could not be read.
+    pub lost: usize,
+}
 
 impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// All notes that match what is looked for, also those that the list has no room
-    /// for, as one file. Sensitive ones are left out; how many is told. `None` if they
-    /// are too much for one file.
-    pub fn archive(&self, format: ArchiveFormat) -> Option<(Vec<u8>, usize)> {
+    /// for, as one file. `None` if they are too much for one.
+    pub fn archive(&mut self, format: ArchiveFormat) -> Option<Archive> {
         let today = self.today()?;
         let found = self.matching();
+        let (files, lost) = match format {
+            ArchiveFormat::Markdown => self.files_of(&found),
+            ArchiveFormat::Json => (Attached::new(), 0),
+        };
         let kept = found.iter().filter_map(|&id| {
             let vaults = self.vaults();
             let note = vaults.note(id).filter(|note| !note.sensitive)?;
@@ -32,8 +50,38 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             })
         });
         let kept: Vec<Kept> = kept.collect();
-        let file = write_archive(&kept, self.names(), format)?;
-        Some((file, found.len() - kept.len()))
+        Some(Archive {
+            content: write_archive(&kept, self.names(), &files, format)?,
+            sensitive: found.len() - kept.len(),
+            lost,
+        })
+    }
+
+    /// What is in the files of these notes, as far as there is room and they can be read,
+    /// and how many are missing.
+    fn files_of(&mut self, notes: &[Id]) -> (Attached, usize) {
+        let vaults = self.vaults();
+        let notes = notes.iter().filter_map(|id| vaults.note(*id));
+        let notes = notes.filter(|note| !note.sensitive);
+        let files: Vec<File> = notes.flat_map(|note| note.files.clone()).collect();
+        let mut room = LARGEST as u64;
+        let mut read = Attached::new();
+        let mut lost = HashSet::new();
+        for file in files {
+            if read.contains_key(&file.id) {
+                continue;
+            }
+            let bytes = room.checked_sub(file.len).and_then(|left| {
+                let bytes = self.vaults_mut().mine.read_file(&file).ok()?;
+                room = left;
+                Some(bytes)
+            });
+            match bytes {
+                Some(bytes) => drop(read.insert(file.id, bytes)),
+                None => drop(lost.insert(file.id)),
+            }
+        }
+        (read, lost.len())
     }
 
     /// The table of the tasks in one vault, the open ones first and the earliest

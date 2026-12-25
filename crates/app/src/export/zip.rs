@@ -44,6 +44,9 @@ pub fn unpack_any(content: &[u8], room: &Room) -> Option<Vec<(String, Vec<u8>)>>
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut names = HashSet::new();
     let mut left = room.bytes;
+    // No byte belongs to two files, so all together are no longer than the whole. Else a
+    // short one could take hours.
+    let mut unread = content.len();
     for _ in 0..count {
         let entry = content.get(at..at.checked_add(46)?)?;
         let flags = short(entry, 8)?;
@@ -69,6 +72,7 @@ pub fn unpack_any(content: &[u8], room: &Room) -> Option<Vec<(String, Vec<u8>)>>
         let skip = usize::from(short(head, 26)?) + usize::from(short(head, 28)?);
         let from = place + 30 + skip;
         let bytes = content.get(from..from.checked_add(packed)?)?;
+        unread = unread.checked_sub(packed)?;
         let file = match method {
             0 => bytes.to_vec(),
             DEFLATE => decompress_to_vec_with_limit(bytes, size).ok()?,
@@ -100,12 +104,18 @@ pub fn pack(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut list = Vec::new();
     for (name, content) in files {
         let at = out.len() as u32;
-        let packed = compress_to_vec(content, 6);
+        // Pictures are packed already, which the start of them shows.
+        let start = content.get(..1 << 16).unwrap_or_default();
+        let raw = !start.is_empty() && compress_to_vec(start, 1).len() > start.len() / 10 * 9;
+        let (method, packed) = match raw {
+            true => (0, content.to_vec()),
+            false => (DEFLATE as u8, compress_to_vec(content, 6)),
+        };
         // What both kinds of entry have in common, from the version on. The day is
         // 1980-01-01, the first one there is, so that the file does not tell a time.
         // The flag says that the name is UTF-8.
         let utf8 = if name.is_ascii() { 0 } else { 8 };
-        let mut common = vec![20, 0, 0, utf8, DEFLATE as u8, 0, 0, 0, 0x21, 0];
+        let mut common = vec![20, 0, 0, utf8, method, 0, 0, 0, 0x21, 0];
         common.extend(crc32(content).to_le_bytes());
         common.extend((packed.len() as u32).to_le_bytes());
         common.extend((content.len() as u32).to_le_bytes());

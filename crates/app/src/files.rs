@@ -102,7 +102,7 @@ pub fn disk_name(file: &File) -> String {
 }
 
 /// Whether a file of this name is a picture.
-fn is_picture(name: &str) -> bool {
+pub(crate) fn is_picture(name: &str) -> bool {
     let end = name.rsplit_once('.').map(|(_, end)| end.to_lowercase());
     let ends = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff"];
     end.is_some_and(|end| ends.contains(&end.as_str()))

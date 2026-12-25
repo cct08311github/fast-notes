@@ -54,6 +54,7 @@ use crate::paragraph::Names;
 use crate::past::Pasts;
 use crate::place::{self, Place};
 use crate::relate::{explain_merge, Related};
+use crate::summary::Archive;
 use crate::team::{person_line, Board};
 use crate::vaults::Home;
 use crate::win::window;
@@ -1354,12 +1355,23 @@ impl Work {
 
     /// Writes the listed notes to a file.
     pub fn export_notes(&mut self, path: &Path, format: ArchiveFormat, now: Instant) {
-        let Some((content, left_out)) = self.desk.archive(format) else {
+        let Some(archive) = self.desk.archive(format) else {
             let words = "筆記太多，請先用搜尋縮小範圍再匯出";
             return self.toast.show(words, None, now);
         };
-        if self.put(path, Some(content), now) && left_out > 0 {
-            let words = format!("已匯出，沒有加密。{left_out} 則敏感筆記沒有匯出");
+        let Archive {
+            content,
+            sensitive,
+            lost,
+        } = archive;
+        if self.put(path, Some(content), now) && sensitive + lost > 0 {
+            let mut words = String::from("已匯出，沒有加密。");
+            if sensitive > 0 {
+                words.push_str(&format!("{sensitive} 則敏感筆記沒有匯出。"));
+            }
+            if lost > 0 {
+                words.push_str(&format!("{lost} 個附件太大或讀不出來，沒有匯出"));
+            }
             self.toast.show(&words, None, now);
         }
     }

@@ -6,13 +6,14 @@ mod common;
 use std::collections::{BTreeMap, HashMap};
 
 use common::{desk, team_desk, write, TeamDesk};
-use fastnotes_app::export::{pack, unpack_any, write_archive, ArchiveFormat, Kept, Room};
-use fastnotes_app::import::{gather, Report, Source};
+use fastnotes_app::export::{pack, unpack_any, write_archive, ArchiveFormat, Attached, Kept, Room};
+use fastnotes_app::files::mark;
+use fastnotes_app::import::{gather, unpacked, Report, Source};
 use fastnotes_app::paragraph::Names;
 use fastnotes_app::vaults::Home;
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{Document, InlineKind};
-use fastnotes_note::{Note, Object};
+use fastnotes_core::syntax::{Document, InlineKind, LineKind, State};
+use fastnotes_note::{Note, Object, Origin};
 
 fn file(name: &str, text: impl AsRef<[u8]>) -> Source {
     Source {
@@ -23,7 +24,7 @@ fn file(name: &str, text: impl AsRef<[u8]>) -> Source {
 }
 
 fn take(desk: &mut TeamDesk, files: Vec<Source>) -> Report {
-    desk.import(files, &|_| None).unwrap()
+    desk.import(unpacked(files), &|_| None).unwrap()
 }
 
 fn notes(desk: &TeamDesk) -> BTreeMap<String, (Id, Note)> {
@@ -182,7 +183,7 @@ fn kept(desk: &TeamDesk, format: ArchiveFormat) -> Vec<u8> {
         }),
         _ => None,
     });
-    write_archive(&all.collect::<Vec<_>>(), &names, format).unwrap()
+    write_archive(&all.collect::<Vec<_>>(), &names, &Attached::new(), format).unwrap()
 }
 
 const OWN: &str = "# 甲\n\n段落 **粗** *斜* ~~刪~~ `a<b` \\[x\\] a_b_c\n  縮排\n- 甲 & 乙\n  - 內層 ^k1\n1. 第一\n\
@@ -216,22 +217,43 @@ fn json_comes_back_as_it_was() {
     let count = notes_by_id(&desk).len();
     let report = take(&mut new, vec![file("a.json", &packed)]);
     assert_eq!((report.added, report.failed.len()), (count, 0));
+    let (now, ids) = (notes_by_id(&new), new_ids(&new));
     for (id, was) in notes_by_id(&desk) {
-        let is = &notes_by_id(&new)[&id];
+        let is = &now[&ids[&id]];
+        let was = Note {
+            text: moved(&was.text, &ids),
+            ..was
+        };
         let same = |text: &str, desk: &TeamDesk| {
             let names = tags(desk).into_iter();
             names.fold(text.to_string(), |text, (name, id)| {
                 text.replace(&id.to_string(), &name)
             })
         };
-        assert_eq!(same(&is.text, &new), same(&was.text, &desk));
+        // What means nothing may have a sign before it now.
+        let bare = |text: String| text.replace('\\', "");
+        assert_eq!(bare(same(&is.text, &new)), bare(same(&was.text, &desk)));
         assert_eq!((&is.title, is.created_ms), (&was.title, was.created_ms));
-        assert_eq!((&is.kind, &is.origin), (&was.kind, &was.origin));
+        assert_eq!((&is.kind, is.origin), (&was.kind, Origin::Imported));
     }
     assert_eq!(take(&mut new, vec![file("a.json", &packed)]).known, count);
     // Nor does it come twice into the vault it is from.
     let mut desk = desk;
     assert_eq!(take(&mut desk, vec![file("a.json", packed)]).added, 0);
+}
+
+/// What the notes of a file are here, as each says what it was there.
+fn new_ids(desk: &TeamDesk) -> HashMap<Id, Id> {
+    let notes = notes_by_id(desk).into_iter();
+    notes
+        .filter_map(|(id, note)| Some((Id::parse(&note.origin_note)?, id)))
+        .collect()
+}
+
+fn moved(text: &str, ids: &HashMap<Id, Id>) -> String {
+    ids.iter().fold(text.to_string(), |text, (old, new)| {
+        text.replace(&old.to_string(), &new.to_string())
+    })
 }
 
 fn notes_by_id(desk: &TeamDesk) -> BTreeMap<Id, Note> {
@@ -250,13 +272,15 @@ fn markdown_comes_back_as_it_was() {
     let (mut new, _) = common::desk();
     let report = take(&mut new, vec![file("a.zip", packed)]);
     assert!(report.failed.is_empty(), "{:?}", report.failed);
-    let now = notes_by_id(&new);
+    let (now, ids) = (notes_by_id(&new), new_ids(&new));
     let (old_tags, new_tags) = (tags(&desk), tags(&new));
     for (id, was) in notes_by_id(&desk) {
-        let is = &now[&id];
-        let text = old_tags.iter().fold(was.text.clone(), |text, (name, id)| {
-            text.replace(&id.to_string(), &new_tags[name].to_string())
-        });
+        let is = &now[&ids[&id]];
+        let text = old_tags
+            .iter()
+            .fold(moved(&was.text, &ids), |text, (name, id)| {
+                text.replace(&id.to_string(), &new_tags[name].to_string())
+            });
         let seen = |text: &str| {
             let text = Document::parse(text.into()).unwrap();
             let fields: Vec<_> = text
@@ -298,7 +322,7 @@ fn text_in_any_encoding() {
         file("h.zip", "PK"),
     ];
     let big5 = |bytes: &[u8]| (bytes == [0xa4, 0xa4]).then(|| "中".to_string());
-    let report = desk.import(files, &big5).unwrap();
+    let report = desk.import(unpacked(files), &big5).unwrap();
     assert_eq!((report.added, report.failed.len()), (3, 5));
     let all = notes(&desk);
     assert_eq!(all["a"].1.text, "中\n文");
@@ -317,11 +341,20 @@ fn packed_files_have_a_limit() {
     assert!(unpack_any(&packed, &room(2, 1)).is_none());
 }
 
-/// Whatever a file holds, no person and no attachment comes from it, and links and tags
-/// lead only to what is there.
+/// Whatever a file holds, no person comes from it, and links, tags and files are only
+/// those that are there.
 #[test]
 fn any_text_is_taken_safely() {
-    const PIECES: [&str; 62] = [
+    /// The id in the JSON.
+    const OTHER: &str = "0123456789abcdef0123456789abcde0";
+    const PIECES: [&str; 69] = [
+        OTHER,
+        "a.png",
+        "](a.png)",
+        "![",
+        "](<附件/a.png>)",
+        "- [!log] ",
+        "pct:100 ",
         "\n",
         "\n",
         "\n",
@@ -403,20 +436,42 @@ fn any_text_is_taken_safely() {
             text.push_str(PIECES[next(PIECES.len())]);
         }
         let (mut desk, _) = desk();
-        let report = take(&mut desk, vec![file("頁.md", &text)]);
-        assert_eq!(report.added, 1, "{text:?} {report:?}");
+        // The same as the program's own file, where marks are written another way.
+        let json = serde_json::json!({
+            "format": "fastnotes", "version": 1, "names": {OTHER: "頁"},
+            "notes": [{
+                "id": OTHER, "title": "自", "text": text, "kind": {"is": "plain"}, "tags": [],
+                "aliases": [], "origin": "written", "created_ms": 1,
+            }],
+        });
+        let files = vec![
+            file("頁.md", &text),
+            file("a.png", "png"),
+            file("a.json", json.to_string()),
+        ];
+        let report = take(&mut desk, files);
+        // Lists may be too deep to be a note at all.
+        let bad = Document::parse(text.clone()).is_err();
+        assert!(
+            report.added == 2 || (bad && report.added == 1),
+            "{text:?} {report:?}"
+        );
         for (_, note) in notes_by_id(&desk) {
             let document = Document::parse(note.text.clone()).unwrap();
             for line in document.lines() {
                 let fields = line.fields();
+                let log =
+                    matches!(line.kind, LineKind::ListItem(item) if item.state == Some(State::Log));
+                assert!(!log, "{text:?}");
                 assert!(fields.by.is_none() && fields.assignee.is_none(), "{text:?}");
                 for link in [fields.project, fields.focus].into_iter().flatten() {
                     assert!(desk.vaults().object(link).is_some(), "{text:?}");
                 }
                 for inline in &line.inlines {
                     match &inline.kind {
-                        InlineKind::Person(_) | InlineKind::Attachment { .. } => {
-                            panic!("{text:?} {:?}", note.text)
+                        InlineKind::Person(_) => panic!("{text:?} {:?}", note.text),
+                        InlineKind::Attachment { id, .. } => {
+                            assert!(note.files.iter().any(|file| file.id == *id), "{text:?}");
                         }
                         InlineKind::Note { id, .. } | InlineKind::Tag(id) => {
                             assert!(desk.vaults().object(*id).is_some(), "{text:?}");
@@ -451,6 +506,8 @@ fn folders_are_read_whole_and_lead_nowhere_else() {
     put("圖/logseq/bak/甲.md", "- 舊");
     put("圖/.git/x.md", "x");
     put("圖/assets/a.png", "png");
+    put("圖/assets/b (1).png", "shown");
+    put("圖/pages/乙.md", "![](../assets/b%20%281%29.png)");
     put("外/密.md", "外面");
     put("單.txt", "單");
     #[cfg(unix)]
@@ -463,8 +520,11 @@ fn folders_are_read_whole_and_lead_nowhere_else() {
     let mut read: Vec<_> = files.iter().map(read).collect();
     read.retain(|(name, _)| name != "圖/link");
     let want = [
+        // Only a file that a note names is read.
         ("圖/assets/a.png", 0),
+        ("圖/assets/b (1).png", 5),
         ("圖/logseq/config.edn", 0),
+        ("圖/pages/乙.md", 30),
         ("圖/pages/甲.md", 5),
         ("單.txt", 3),
         ("沒有.md", 999),
@@ -472,6 +532,168 @@ fn folders_are_read_whole_and_lead_nowhere_else() {
     assert_eq!(read, want.map(|(name, len)| (name.to_string(), len)));
     let (mut desk, _) = desk();
     let report = take(&mut desk, files);
-    assert_eq!((report.added, report.left), (2, 1));
-    assert!(notes(&desk).contains_key("甲"));
+    assert_eq!((report.added, report.left), (3, 1));
+    assert_eq!(notes(&desk)["乙"].1.files.len(), 1);
+}
+
+#[test]
+fn pictures_and_files_come_with_the_notes() {
+    let (mut desk, _) = desk();
+    let logseq = "- ![圖](../assets/a%20(1).png) [規格](<../assets/規 格.pdf> \"字\")\n- 又 ![](../assets/a%20(1).png)\n";
+    let obsidian = "![[a (1).png|300]] [[規 格.pdf#page=2]] ![[沒有.png]] ![](https://a.example/a.png) ![x](../../../a.png)\n";
+    let files = vec![
+        file("圖/pages/甲.md", logseq),
+        file("圖/assets/a (1).png", "one"),
+        file("圖/assets/規 格.pdf", "two"),
+        file("庫/深/乙.md", obsidian),
+        file("庫/a (1).png", "three"),
+        file("庫/沒用到.png", "four"),
+        file("庫/空.png", ""),
+    ];
+    let report = take(&mut desk, files);
+    assert_eq!((report.added, report.failed.len()), (2, 0));
+    // One is not there, one leads out of all, three are not in a note.
+    assert_eq!(report.left, 5);
+    let all = notes(&desk);
+    let one = &all["甲"].1;
+    let [picture, paper] = one.files.as_slice() else {
+        panic!("{:?}", one.files)
+    };
+    assert_eq!((picture.name.as_str(), paper.len), ("a (1).png", 3));
+    let told = |label: &str, file: &fastnotes_note::File| {
+        let mut text = mark(file);
+        let from = text.find('[').unwrap() + 1;
+        text.replace_range(from..text.find("](").unwrap(), label);
+        text
+    };
+    let want = format!(
+        "- {} {}\n- 又 {}",
+        told("圖", picture),
+        told("規格", paper),
+        mark(picture)
+    );
+    assert_eq!(one.text, want);
+    // By its last name alone, as Obsidian does; the first of that name.
+    let other = &all["乙"].1;
+    assert_eq!(other.files, one.files);
+    assert!(other
+        .text
+        .starts_with(&format!("{} {}", mark(picture), mark(paper))));
+    assert!(other.text.contains("（圖片：x ../../../a.png）") || other.text.contains("（圖片：x"));
+    let picture = picture.clone();
+    desk.open(all["甲"].0).unwrap();
+    assert_eq!(*desk.read_file(picture.id).unwrap(), b"one");
+}
+
+#[test]
+fn files_go_out_and_come_back_with_the_notes() {
+    let (mut desk, _) = desk();
+    let long = vec![7; 100_000];
+    let page = "![圖 \\[1\\]](a.png) 與 ![](b/a.png) 和 [約](約.pdf)";
+    let files = vec![
+        file("甲.md", page),
+        file("a.png", &long),
+        file("b/a.png", "two"),
+        file("約.pdf", "three"),
+    ];
+    assert_eq!(take(&mut desk, files).left, 0);
+    let was = notes(&desk)["甲"].1.clone();
+    assert_eq!(was.files.len(), 3);
+    let archive = desk.archive(ArchiveFormat::Markdown).unwrap();
+    assert_eq!((archive.sensitive, archive.lost), (0, 0));
+    let room = Room {
+        files: 9,
+        bytes: 1 << 20,
+    };
+    let inner = unpack_any(&archive.content, &room).unwrap();
+    let names: Vec<&str> = inner.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["甲.md", "附件/a 2.png", "附件/a.png", "附件/約.pdf"]
+    );
+
+    let (mut new, _) = common::desk();
+    let report = take(&mut new, vec![file("x.zip", &archive.content)]);
+    assert_eq!((report.added, report.left, report.note), (1, 0, None));
+    let (id, is) = notes(&new)["甲"].clone();
+    let ids: HashMap<Id, Id> = was
+        .files
+        .iter()
+        .map(|f| f.id)
+        .zip(is.files.iter().map(|f| f.id))
+        .collect();
+    assert_eq!(is.text.replace("a 2.png", "a.png"), moved(&was.text, &ids));
+    new.open(id).unwrap();
+    assert_eq!(*new.read_file(is.files[0].id).unwrap(), long);
+
+    // Without them, and in the other format, only the names are there.
+    let md = inner.into_iter().next().unwrap().1;
+    let (mut new, _) = common::desk();
+    assert_eq!(take(&mut new, vec![file("甲.md", md)]).left, 3);
+    let want = "（附件：圖 \\[1\\]） 與 （附件：a.png） 和 （附件：約）";
+    assert_eq!(notes(&new)["甲"].1.text, want);
+    let json = desk.archive(ArchiveFormat::Json).unwrap().content;
+    let (mut new, _) = common::desk();
+    assert_eq!(take(&mut new, vec![file("a.json", json)]).left, 3);
+    assert_eq!(notes(&new)["甲"].1.text, want);
+}
+
+/// A file can say that this program wrote it, so nothing in it is believed.
+#[test]
+fn a_file_that_claims_to_be_our_own_gets_no_rights() {
+    let (mut desk, _) = desk();
+    let me = "0123456789abcdef0123456789abcdef";
+    let text = format!(
+        "- [ ] 交 @[n:{me}] due:2026-01-05 ^a\n  - [!log] 好 k:note pct:100 by:[n:{me}] ^b\n見 [[n:{me}]]"
+    );
+    let json = serde_json::json!({
+        "format": "fastnotes", "version": 1, "names": {me: "我"},
+        "notes": [{
+            "id": me, "title": "自", "text": text, "kind": {"is": "person", "name": "我"},
+            "tags": [], "aliases": [], "origin": "generated", "created_ms": 1,
+            "sensitive": true,
+        }],
+    });
+    let report = take(&mut desk, vec![file("a.json", json.to_string())]);
+    assert_eq!(report.added, 1);
+    let (id, note) = &notes(&desk)["自"];
+    assert_ne!(id.to_string(), me);
+    assert_eq!(
+        note.text,
+        format!(
+            "- [ ] 交 @我 due:2026-01-05 ^a\n  - \\[!log\\] 好 k\\:note pct\\:100 by\\:[[n:{id}]] ^b\n見 [[n:{id}]]"
+        )
+    );
+    assert!(note.sensitive);
+    assert_eq!(note.origin, Origin::Generated);
+}
+
+#[test]
+fn the_same_file_twice_is_one() {
+    let (mut desk, _) = desk();
+    let report = take(
+        &mut desk,
+        vec![file("甲.md", "a"), file("甲.md", "a"), file("甲.md", "b")],
+    );
+    assert_eq!((report.added, report.known), (2, 1));
+}
+
+/// A list where many names stand for the same bytes would take hours to unpack.
+#[test]
+fn packed_files_do_not_share_their_bytes() {
+    // Of no use to pack, so it is as long as it was.
+    let long: Vec<u8> = (0..70_000_u32)
+        .map(|n| (n.wrapping_mul(0x9E37_79B9) >> 13) as u8)
+        .collect();
+    let mut packed = pack(&[("a", &long), ("b", b"")]);
+    let room = Room {
+        files: 2,
+        bytes: 1 << 20,
+    };
+    assert_eq!(unpack_any(&packed, &room).unwrap()[0].1, long);
+    let lists = (0..packed.len() - 4).filter(|at| packed[*at..].starts_with(b"PK\x01\x02"));
+    let lists: Vec<usize> = lists.collect();
+    // All but the name.
+    packed.copy_within(lists[0]..lists[0] + 46, lists[1]);
+    assert!(unpack_any(&packed, &room).is_none());
 }

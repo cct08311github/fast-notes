@@ -9,13 +9,17 @@ use fastnotes_core::syntax::{Anchor, Document, InlineKind, Mark};
 use fastnotes_note::{File, Note, Origin};
 use fastnotes_work::{Light, NoteKind};
 use serde_json::{json, Value};
+use zeroize::Zeroizing;
 
 use super::{file_name, zip};
+use crate::files::disk_name;
 use crate::paragraph::{clean, Names};
 use crate::vaults::Home;
 
 /// How much text goes into one file, for which the sizes in it have room.
 const LARGEST: usize = 1 << 30;
+/// The folder in it for the files of the notes.
+pub(crate) const FILES: &str = "附件";
 /// How many notes do.
 const MANY: usize = 60_000;
 
@@ -54,19 +58,28 @@ pub struct Kept<'a> {
     pub changed_ms: u64,
 }
 
-/// Writes them all; `None` if they are too much for one file.
-pub fn write(notes: &[Kept], names: &Names, format: ArchiveFormat) -> Option<Vec<u8>> {
+/// What is in the files of the notes, by their ids.
+pub type Attached = HashMap<Id, Zeroizing<Vec<u8>>>;
+
+/// Writes them all; `None` if they are too much for one file. Only Markdown has the files
+/// that belong to notes, those that are in `files`.
+pub fn write(
+    notes: &[Kept],
+    names: &Names,
+    files: &Attached,
+    format: ArchiveFormat,
+) -> Option<Vec<u8>> {
     let size = notes.iter().map(|kept| kept.note.text.len()).sum::<usize>();
     if size > LARGEST || notes.len() > MANY {
         return None;
     }
     match format {
-        ArchiveFormat::Markdown => markdown(notes, names),
+        ArchiveFormat::Markdown => markdown(notes, names, files),
         ArchiveFormat::Json => json(notes, names),
     }
 }
 
-fn markdown(notes: &[Kept], names: &Names) -> Option<Vec<u8>> {
+fn markdown(notes: &[Kept], names: &Names, attached: &Attached) -> Option<Vec<u8>> {
     let mut taken = HashSet::new();
     let mut next: HashMap<String, usize> = HashMap::new();
     let stems = notes.iter().map(|kept| {
@@ -92,6 +105,25 @@ fn markdown(notes: &[Kept], names: &Names) -> Option<Vec<u8>> {
             None => plain(&name(id)),
         }
     };
+    // Names of files are apart in the same way.
+    let mut places: HashMap<Id, String> = HashMap::new();
+    let mut taken = HashSet::new();
+    for file in notes.iter().flat_map(|kept| &kept.note.files) {
+        if !attached.contains_key(&file.id) || places.contains_key(&file.id) {
+            continue;
+        }
+        let name = disk_name(file);
+        let (stem, end) = name.rsplit_once('.').unwrap_or((&name, ""));
+        let mut names = (2..).map(|count| match end {
+            "" => format!("{stem} {count}"),
+            end => format!("{stem} {count}.{end}"),
+        });
+        let mut name = name.clone();
+        while !taken.insert(name.to_lowercase()) {
+            name = names.next()?;
+        }
+        places.insert(file.id, format!("{FILES}/{name}"));
+    }
     let mut files = Vec::with_capacity(notes.len());
     for kept in notes {
         let document = Document::parse(kept.note.text.clone()).ok()?;
@@ -116,7 +148,13 @@ fn markdown(notes: &[Kept], names: &Names) -> Option<Vec<u8>> {
             Mark::Note { id, anchor } => link(id, anchor),
             Mark::Person(id) => format!("@{}", plain(&name(id))),
             Mark::Tag(id) => format!("#[[{}]]", name(id).replace(['[', ']', '|'], "-")),
-            Mark::Attachment { label, .. } => plain(&clean(&label)),
+            Mark::Attachment { id, image, label } => match places.get(&id) {
+                Some(place) => {
+                    let sign = if image { "!" } else { "" };
+                    format!("{sign}[{}](<{place}>)", clean(&label))
+                }
+                None => format!("（附件：{}）", clean(&label)),
+            },
         };
         for line in source(&document, &mut say) {
             out.push_str(&clean(&line));
@@ -128,7 +166,12 @@ fn markdown(notes: &[Kept], names: &Names) -> Option<Vec<u8>> {
     if files.iter().map(|(_, text)| text.len()).sum::<usize>() > 2 * LARGEST {
         return None;
     }
-    let files: Vec<(&str, &[u8])> = files.iter().map(|(n, c)| (&**n, c.as_bytes())).collect();
+    let files = files.iter().map(|(name, text)| (&**name, text.as_bytes()));
+    let places = places.iter();
+    let places = places.filter_map(|(id, name)| Some((&**name, attached.get(id)?.as_slice())));
+    let mut files: Vec<(&str, &[u8])> = files.chain(places).collect();
+    // The order of a map is any.
+    files.sort_by_key(|(name, _)| *name);
     Some(zip::pack(&files))
 }
 
@@ -234,7 +277,7 @@ fn kind(kind: &NoteKind) -> Value {
 }
 
 /// The lines as they are written, with something said in place of each mark.
-fn source(document: &Document, say: &mut impl FnMut(Mark) -> String) -> Vec<String> {
+pub(crate) fn source(document: &Document, say: &mut impl FnMut(Mark) -> String) -> Vec<String> {
     let text = document.text();
     let lines = document.lines().iter().map(|line| {
         let whole = text.get(line.range()).unwrap_or_default();
@@ -245,6 +288,12 @@ fn source(document: &Document, say: &mut impl FnMut(Mark) -> String) -> Vec<Stri
                 InlineKind::Note { id, anchor } => {
                     let (id, anchor) = (*id, *anchor);
                     out.push_str(&say(Mark::Note { id, anchor }));
+                }
+                InlineKind::Attachment { id, image, label } => {
+                    // As it is written, so with its escapes.
+                    let (id, image) = (*id, *image);
+                    let label = part(label.start, label.end).into();
+                    out.push_str(&say(Mark::Attachment { id, image, label }));
                 }
                 InlineKind::Person(id) => out.push_str(&say(Mark::Person(*id))),
                 InlineKind::Tag(id) => {
@@ -293,7 +342,7 @@ fn short_tag(tag: &str) -> Option<String> {
 }
 
 /// A name in Markdown, where it must not begin anything.
-fn plain(name: &str) -> String {
+pub(crate) fn plain(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
         if matches!(

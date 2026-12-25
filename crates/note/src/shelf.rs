@@ -35,8 +35,9 @@ pub trait Shelf: sealed::Sealed {
     /// Reads what [`Shelf::write`] gave for this record.
     fn read(&self, record: Id, bytes: &[u8]) -> Result<(Id, Object, Vec<Vouch>), Damaged>;
 
-    /// Puts in a note in place of what was read from it before.
-    fn show(&mut self, note: NoteWork, document: &Document, vouched: &[Vouch]);
+    /// Puts in a note in place of what was read from it before; `own` if the user has
+    /// just made it so.
+    fn show(&mut self, note: NoteWork, document: &Document, vouched: &[Vouch], own: bool);
 
     /// Takes out a note.
     fn remove(&mut self, id: Id);
@@ -85,7 +86,7 @@ impl Shelf for Personal {
         }
     }
 
-    fn show(&mut self, note: NoteWork, _: &Document, _: &[Vouch]) {
+    fn show(&mut self, note: NoteWork, _: &Document, _: &[Vouch], _: bool) {
         self.0.replace(note);
     }
 
@@ -127,7 +128,7 @@ impl Team {
         }
         let mine = self.mine.get(&note.id);
         let vouched = mine.map_or(&[][..], |mine| &mine.vouched);
-        alone.show(note, document, vouched);
+        alone.show(note, document, vouched, true);
         alone.work
     }
 }
@@ -198,12 +199,12 @@ impl Shelf for Team {
         }
     }
 
-    fn show(&mut self, note: NoteWork, document: &Document, vouched: &[Vouch]) {
+    fn show(&mut self, note: NoteWork, document: &Document, vouched: &[Vouch], own: bool) {
         let logs = written(note.id, &note.title, document);
         self.mine
             .entry(note.id)
             .or_default()
-            .show(&logs, self.me, vouched);
+            .show(&logs, document.text(), self.me, vouched, own);
         self.work.replace(note, signed(&logs, vouched));
     }
 

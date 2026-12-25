@@ -5,27 +5,81 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use super::{ending, notes_in, skipped, Source, LARGEST, MANY};
+use super::shown::{self, Mentioned};
+use super::{ending, notes_in, skipped, Source, LARGEST, MANY, TOO_MANY};
+use crate::export::{unpack_any, Room};
 
 /// How deep folders may be.
 const DEEP: usize = 32;
 
-/// Reads files, and all that is in folders. This takes a while, so it is not for the
-/// thread of a window. What cannot be read says so in its place.
+/// Reads the notes among files and in folders, and then the files that they name. This
+/// takes a while, so it is not for the thread of a window. What cannot be read says so in
+/// its place.
 pub fn gather(chosen: &[PathBuf]) -> Vec<Source> {
     let mut all = Gathered {
         files: Vec::new(),
+        others: Vec::new(),
         room: LARGEST,
     };
     for path in chosen {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         all.add(path, &name, 0);
     }
-    all.files
+    let mut files = unpacked(all.files);
+    let mut mentioned = Mentioned::default();
+    for file in files.iter().filter(|file| notes_in(ending(&file.name))) {
+        mentioned.read(file.bytes.as_deref().unwrap_or_default());
+    }
+    let mut room = shown::LARGEST;
+    let mut others = all.others.into_iter();
+    let mut other = others.next();
+    for file in &mut files {
+        if let Some((_, path)) = other.take_if(|(name, _)| *name == file.name) {
+            if mentioned.has(&file.name) {
+                file.bytes = read(&path, &mut room);
+            }
+            other = others.next();
+        }
+    }
+    files
+}
+
+/// The same files with those in packed ones in their place.
+pub fn unpacked(files: Vec<Source>) -> Vec<Source> {
+    let mut out = Vec::with_capacity(files.len());
+    for file in files {
+        let bytes = match &file.bytes {
+            Ok(bytes) if ending(&file.name) == "zip" => bytes,
+            _ => {
+                out.push(file);
+                continue;
+            }
+        };
+        let room = Room {
+            files: MANY,
+            bytes: LARGEST + shown::LARGEST,
+        };
+        let Some(packed) = unpack_any(bytes, &room) else {
+            out.push(Source {
+                bytes: Err("這個 ZIP 讀不出來，或內容太多"),
+                ..file
+            });
+            continue;
+        };
+        let packed = packed.into_iter().filter(|(name, _)| !name.ends_with('/'));
+        out.extend(packed.map(|(name, bytes)| Source {
+            name: format!("{}/{name}", file.name),
+            changed_ms: file.changed_ms,
+            bytes: Ok(bytes),
+        }));
+    }
+    out
 }
 
 struct Gathered {
     files: Vec<Source>,
+    /// Those that hold no notes, by name, in the same order.
+    others: Vec<(String, PathBuf)>,
     /// How many bytes more may be read.
     room: usize,
 }
@@ -34,6 +88,9 @@ impl Gathered {
     fn add(&mut self, path: &Path, name: &str, depth: usize) {
         if self.files.len() > MANY || (depth > 0 && skipped(name)) {
             return;
+        }
+        if self.files.len() == MANY {
+            return self.failed(name, TOO_MANY);
         }
         // In a folder nothing is followed to another place, as that could be anywhere, or
         // lead round and round.
@@ -51,9 +108,11 @@ impl Gathered {
         let changed = changed.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
         let changed_ms = changed.and_then(|time| u64::try_from(time.as_millis()).ok());
         let bytes = match notes_in(ending(name)) {
-            true => self.read(path),
-            // Only its name is looked at.
-            false => Ok(Vec::new()),
+            true => read(path, &mut self.room),
+            false => {
+                self.others.push((name.into(), path.into()));
+                Ok(Vec::new())
+            }
         };
         self.files.push(Source {
             name: name.into(),
@@ -75,19 +134,6 @@ impl Gathered {
         }
     }
 
-    fn read(&mut self, path: &Path) -> Result<Vec<u8>, &'static str> {
-        let mut bytes = Vec::new();
-        // One more shows that it is too long, whatever its size was said to be.
-        let most = self.room as u64 + 1;
-        let file = File::open(path).and_then(|file| file.take(most).read_to_end(&mut bytes));
-        file.map_err(|_| "無法讀取檔案")?;
-        self.room = self
-            .room
-            .checked_sub(bytes.len())
-            .ok_or("一次匯入太多，請分幾次")?;
-        Ok(bytes)
-    }
-
     fn failed(&mut self, name: &str, why: &'static str) {
         self.files.push(Source {
             name: name.into(),
@@ -95,4 +141,15 @@ impl Gathered {
             bytes: Err(why),
         });
     }
+}
+
+/// Reads a file if there is room for it.
+fn read(path: &Path, room: &mut usize) -> Result<Vec<u8>, &'static str> {
+    let mut bytes = Vec::new();
+    // One more shows that it is too long, whatever its size was said to be.
+    let most = *room as u64 + 1;
+    let file = File::open(path).and_then(|file| file.take(most).read_to_end(&mut bytes));
+    file.map_err(|_| "無法讀取檔案")?;
+    *room = room.checked_sub(bytes.len()).ok_or(TOO_MANY)?;
+    Ok(bytes)
 }

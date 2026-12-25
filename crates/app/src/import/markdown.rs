@@ -8,11 +8,14 @@ use std::collections::HashSet;
 
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{escape, Anchor, Due, Limit, Repeat, State};
+use fastnotes_core::syntax::{escape, Anchor, Due, Limit, Mark, Repeat, State};
+use fastnotes_note::{File, MAX_ITEMS};
 use fastnotes_vault::Error;
 use serde_json::Value;
 
-use super::{blank, several, short, stem, Body, Found, Names, Source};
+use super::{blank, several, short, stem, Body, Found, Maker, Names, Source};
+use crate::export::FILES;
+use crate::files::is_picture;
 
 /// A line longer than this is taken as plain words, so that nothing can take long.
 const LONG: usize = 16 * 1024;
@@ -22,8 +25,6 @@ const DEEP: usize = 31;
 const FAR: usize = 2 * 1024;
 /// How many formats may be within each other.
 const NESTED: usize = 8;
-
-type NewId<'a> = &'a mut dyn FnMut() -> Result<Id, Error>;
 
 /// The text of a file, taken apart.
 #[derive(Default)]
@@ -414,6 +415,14 @@ fn escaped_start(text: &str) -> String {
 }
 
 impl Page {
+    /// The text of a note of this program.
+    pub fn own(text: &str) -> Page {
+        Page {
+            parts: own_parts(text),
+            own: true,
+        }
+    }
+
     /// A first heading that only says the title again goes.
     fn drop_title(&mut self, title: &str) {
         let first = self.parts.iter().position(|part| match part {
@@ -448,9 +457,15 @@ impl Page {
         })
     }
 
-    /// The text of the note.
-    pub fn write(self, names: &mut Names, id: NewId) -> Result<String, Error> {
+    /// The text of the note and the files in it. `page` is the name of the file it is from.
+    pub fn write(
+        self,
+        page: &str,
+        names: &mut Names,
+        make: &mut dyn Maker,
+    ) -> Result<(String, Vec<File>), Error> {
         let mut out = String::new();
+        let mut files = Vec::new();
         let mut taken = HashSet::new();
         // How far the lists above are set in, outermost first.
         let mut open: Vec<usize> = Vec::new();
@@ -469,8 +484,10 @@ impl Page {
                 }
                 Part::Line(line) => {
                     let mut writer = Writer {
+                        page,
                         names,
-                        id,
+                        make,
+                        files: &mut files,
                         out: String::new(),
                         own: self.own,
                     };
@@ -481,7 +498,7 @@ impl Page {
             out.push('\n');
         }
         out.pop();
-        Ok(out)
+        Ok((out, files))
     }
 }
 
@@ -494,8 +511,10 @@ fn block_name(block: &str) -> Option<Anchor> {
 
 /// Writes one line.
 struct Writer<'a, 'b> {
+    page: &'a str,
     names: &'a mut Names,
-    id: &'a mut (dyn FnMut() -> Result<Id, Error> + 'b),
+    make: &'a mut (dyn Maker + 'b),
+    files: &'a mut Vec<File>,
     out: String,
     own: bool,
 }
@@ -777,10 +796,13 @@ impl Writer<'_, '_> {
                 '\\' | '`' | '[' | '#' | '*' | '~' => piece(near, before),
                 // These are only words here.
                 '!' | '(' | '_' if !self.own => piece(near, before),
+                '!' if near.starts_with("![") && !near.starts_with("![[") => piece(near, before),
                 _ => None,
             };
-            let piece =
-                piece.filter(|(piece, _)| !self.own || !matches!(piece, Piece::Address(..)));
+            let piece = piece.filter(|(piece, _)| match piece {
+                Piece::Address(_, to) | Piece::Picture(_, to) => !self.own || own_file(to),
+                _ => true,
+            });
             let Some((piece, len)) = piece else {
                 at += c.len_utf8();
                 continue;
@@ -796,6 +818,15 @@ impl Writer<'_, '_> {
                 }
                 _ => None,
             };
+            let piece = match piece {
+                Piece::Note(name, _, label) if known.is_none() && !self.own => {
+                    match self.names.shown.has(self.page, name) {
+                        true => Piece::Address(label.unwrap_or(""), name),
+                        false => piece,
+                    }
+                }
+                piece => piece,
+            };
             if matches!(piece, Piece::Note(..) | Piece::Block(_)) && known.is_none() {
                 at += c.len_utf8();
                 continue;
@@ -803,7 +834,17 @@ impl Writer<'_, '_> {
             self.plain(text.get(from..at).unwrap_or_default());
             at += len;
             from = at;
+            if let Piece::Picture(label, target) | Piece::Address(label, target) = piece {
+                if self.file(label, target)? {
+                    continue;
+                }
+            }
             match piece {
+                // The file that a note of this program had is not there.
+                Piece::Picture(label, _) | Piece::Address(label, _) if self.own => {
+                    self.names.left += 1;
+                    self.plain(&format!("（附件：{}）", unescaped(label)));
+                }
                 Piece::Note(name, _, label) => {
                     // What this program writes there is only the title.
                     let label = label.filter(|label| *label != name && !self.own);
@@ -818,7 +859,7 @@ impl Writer<'_, '_> {
                 }
                 Piece::Block(_) => self.link(known),
                 Piece::Tag(name) => {
-                    let tag = self.names.tag(name, self.id)?;
+                    let tag = self.names.tag(name, self.make)?;
                     self.out.push_str(&format!("#[t:{tag}]"));
                 }
                 Piece::Raw(raw) => self.out.push_str(raw),
@@ -850,6 +891,31 @@ impl Writer<'_, '_> {
         }
         self.plain(text.get(from..).unwrap_or_default());
         Ok(())
+    }
+
+    /// Stores the file at an address and puts its mark, if there is one.
+    fn file(&mut self, label: &str, target: &str) -> Result<bool, Error> {
+        if self.files.len() >= MAX_ITEMS {
+            return Ok(false);
+        }
+        let shown = &mut self.names.shown;
+        let Some(file) = shown.take(self.page, target, self.make)? else {
+            return Ok(false);
+        };
+        let label = match unescaped(label).trim() {
+            "" => file.name.clone(),
+            label => label.into(),
+        };
+        let mark = Mark::Attachment {
+            id: file.id,
+            image: is_picture(&file.name),
+            label,
+        };
+        self.out.push_str(&mark.to_string());
+        if !self.files.contains(&file) {
+            self.files.push(file);
+        }
+        Ok(true)
     }
 
     fn link(&mut self, to: Option<(Id, Option<Anchor>)>) {
@@ -1019,6 +1085,25 @@ fn piece(rest: &str, before: Option<char>) -> Option<(Piece<'_>, usize)> {
     }
 }
 
+/// Whether this program wrote such an address for a file of a note.
+fn own_file(target: &str) -> bool {
+    target.starts_with("a:")
+        || target
+            .strip_prefix(FILES)
+            .is_some_and(|t| t.starts_with('/'))
+}
+
+/// Words without the signs that only keep others from being marks.
+fn unescaped(words: &str) -> String {
+    let mut out = String::with_capacity(words.len());
+    let mut chars = words.chars().peekable();
+    while let Some(c) = chars.next() {
+        let next = chars.next_if(|next| c == '\\' && next.is_ascii_punctuation());
+        out.push(next.unwrap_or(c));
+    }
+    out
+}
+
 fn picture(name: &str) -> bool {
     let end = name.rsplit_once('.').map(|(_, end)| end.to_lowercase());
     end.is_some_and(|end| {
@@ -1047,6 +1132,12 @@ fn address(rest: &str) -> Option<(&str, &str, usize)> {
     let end = end?;
     let label = rest.get(1..end)?;
     let inner = rest.get(end + 1..)?.strip_prefix('(')?;
+    if let Some((target, rest)) = inner.strip_prefix('<').and_then(|t| t.split_once('>')) {
+        // Anything may be in it, such as another bracket. A title may follow.
+        let close = rest.find(')')?;
+        let len = end + 2 + 1 + target.len() + 1 + close + 1;
+        return (!target.is_empty()).then_some((label, target, len));
+    }
     let mut depth = 1_usize;
     let close = inner.char_indices().find_map(|(at, c)| {
         match c {
@@ -1057,9 +1148,6 @@ fn address(rest: &str) -> Option<(&str, &str, usize)> {
         (depth == 0).then_some(at)
     })?;
     let target = inner.get(..close)?.trim();
-    let target = match target.strip_prefix('<').and_then(|t| t.split_once('>')) {
-        Some((target, _)) => target,
-        None => target.split([' ', '\t']).next()?,
-    };
+    let target = target.split([' ', '\t']).next()?;
     (!target.is_empty()).then_some((label, target, end + 1 + close + 2))
 }

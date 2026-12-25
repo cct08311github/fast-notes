@@ -37,6 +37,8 @@ pub(crate) struct Written {
     pub anchor: Anchor,
     pub by: Id,
     pub vouch: Vouch,
+    /// Stands for the line alone, wherever it is.
+    line: Print,
     /// Neither it nor the task above it shares its name with another line.
     pub alone: bool,
 }
@@ -64,9 +66,7 @@ pub(crate) fn written(id: Id, title: &str, document: &Document) -> Vec<Written> 
         let (anchor, by) = (log.at.anchor?, log.by?);
         let range = document.lines().get(log.at.line)?.range();
         let line = document.text().get(range)?;
-        let line = line.trim_start_matches([' ', '\t']);
-        let line = line.strip_suffix('\n').unwrap_or(line);
-        let line = line.strip_suffix('\r').unwrap_or(line);
+        let line = bare(line);
         let name = task.as_ref().map_or("", Anchor::as_str).as_bytes();
         let length = [u8::try_from(name.len()).ok()?];
         let parts: [&[u8]; 5] = [&id.0, &by.0, &length, name, line.as_bytes()];
@@ -75,10 +75,42 @@ pub(crate) fn written(id: Id, title: &str, document: &Document) -> Vec<Written> 
             anchor,
             by,
             vouch: Vouch { log, words },
+            line: print_of(line),
             alone: alone(&anchor) && task.as_ref().is_none_or(alone),
         })
     })
     .collect()
+}
+
+/// A line without what sets it in and without its end.
+fn bare(line: &str) -> &str {
+    let line = line.trim_start_matches([' ', '\t']);
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+fn print_of(line: &str) -> Print {
+    derived(b"fastnotes/v1/team-line", &[line.as_bytes()]).0
+}
+
+/// The lines in which something like the name of a line is, whatever else they are, by
+/// the name and with how often they are there.
+type Lines = BTreeMap<String, BTreeMap<Print, usize>>;
+
+fn named(text: &str) -> Lines {
+    let mut found = Lines::new();
+    for line in text.split('\n').filter(|line| line.contains('^')) {
+        let print = print_of(bare(line));
+        for rest in line.split('^').skip(1) {
+            let end = rest.find(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit());
+            let name = rest.get(..end.unwrap_or(rest.len())).unwrap_or_default();
+            if !name.is_empty() {
+                let lines = found.entry(name.into()).or_default();
+                *lines.entry(print).or_default() += 1;
+            }
+        }
+    }
+    found
 }
 
 /// What a line says between its marker and its fields.
@@ -104,13 +136,39 @@ pub(crate) struct Mine {
     /// Everything vouched for since the vault was opened, so that a line taken out and
     /// put back again by the user is still theirs, about the words it was written for.
     known: BTreeMap<Print, Print>,
+    /// The lines with a name in the note as it was last shown, but for the logs that count.
+    lines: Lines,
+    /// Names in it that others put there, or put into another line. A log of this name
+    /// may be hidden, such as in code, and come out by whatever the user does next.
+    foreign: BTreeSet<String>,
 }
 
 impl Mine {
-    /// Takes note of what is shown now.
-    pub fn show(&mut self, logs: &[Written], me: Id, vouched: &[Vouch]) {
-        let mine = logs.iter().filter(|log| log.by == me);
-        self.seen = mine.map(|log| log.vouch.log).collect();
+    /// Takes note of what is shown now, which the user made if `own`.
+    pub fn show(&mut self, logs: &[Written], text: &str, me: Id, vouched: &[Vouch], own: bool) {
+        let mine: Vec<&Written> = logs.iter().filter(|log| log.by == me).collect();
+        self.seen = mine.iter().map(|log| log.vouch.log).collect();
+        let prints: BTreeSet<Print> = vouched.iter().map(|vouch| vouch.log).collect();
+        let mut lines = named(text);
+        // Logs that count are where they belong.
+        for log in mine.iter().filter(|log| prints.contains(&log.vouch.log)) {
+            let count = lines.get_mut(log.anchor.as_str());
+            if let Some(count) = count.and_then(|lines| lines.get_mut(&log.line)) {
+                *count = count.saturating_sub(1);
+            }
+        }
+        let foreign = lines.iter().filter(|(name, lines)| {
+            let before = self.lines.get(*name);
+            let new = |(line, count): (&Print, &usize)| {
+                count > before.and_then(|lines| lines.get(line)).unwrap_or(&0)
+            };
+            match self.foreign.contains(*name) {
+                true => lines.values().any(|count| *count > 0),
+                false => !own && lines.iter().any(new),
+            }
+        });
+        self.foreign = foreign.map(|(name, _)| name.clone()).collect();
+        self.lines = lines;
         let vouches = vouched.iter().map(|vouch| (vouch.log, vouch.words));
         self.known.extend(vouches);
         self.vouched = vouched.to_vec();
@@ -140,12 +198,20 @@ impl Mine {
                 }
                 _ => None,
             };
-            if let Some(words) = words.or_else(|| self.known.get(&print).copied()) {
+            let known = || self.known.get(&print).filter(|_| !self.brought(log.anchor));
+            if let Some(words) = words.or_else(|| known().copied()) {
                 next.entry(print).or_insert(words);
             }
         }
         let next = next.into_iter();
         next.map(|(log, words)| Vouch { log, words }).collect()
+    }
+
+    /// Whether others put this name into what is shown, maybe with more after it.
+    fn brought(&self, name: Anchor) -> bool {
+        let name = name.as_str();
+        let mut after = self.foreign.range(name.to_string()..);
+        after.next().is_some_and(|other| other.starts_with(name))
     }
 }
 
@@ -172,12 +238,17 @@ mod tests {
         found.collect()
     }
 
+    /// What others made of the note, or I.
+    fn show(mine: &mut Mine, text: &str, vouched: &[Vouch], own: bool) {
+        mine.show(&logs(text), text, ME, vouched, own);
+    }
+
     /// Shows me one text, with what I vouch for so far, and lets me make another of it.
     fn edit(mine: &mut Mine, shown: &str, to: &str, cause: Cause) -> Vec<Vouch> {
         let vouched = mine.vouched.clone();
-        mine.show(&logs(shown), ME, &vouched);
+        show(mine, shown, &vouched, false);
         let next = mine.next(&logs(to), ME, cause);
-        mine.show(&logs(to), ME, &next);
+        show(mine, to, &next, true);
         next
     }
 
@@ -241,6 +312,50 @@ mod tests {
         assert_eq!(valid(&text, &next), [("a".into(), false)]);
     }
 
+    /// What others hid is not said again by what I do around it.
+    #[test]
+    fn a_log_that_others_put_back_in_disguise_does_not_come_out_as_mine() {
+        let (_, text) = said();
+        let without = "- [ ] 選廠商 ^t\n";
+        let log = text.replace(without, "");
+        let hidden = [
+            format!("{without}```\n{log}```\n"),
+            format!("{without}\n{log}"),
+            format!("{without}  - 別的\n  {log}"),
+            text.replace(" ^t", ""),
+            text.replace("  - [!log]", "  x- [!log]"),
+            text.replace("^a", "^ab"),
+            format!("- 又\n{log}{without}"),
+        ];
+        for hidden in &hidden {
+            let (mut mine, text) = said();
+            edit(&mut mine, &text, without, Cause::Written);
+            let next = edit(&mut mine, hidden, &text, Cause::Written);
+            assert_eq!(valid(&text, &next), [], "{hidden}");
+            // Also not after some other thing, or if they put it there before I took mine
+            // out.
+            let (mut mine, text) = said();
+            let both = format!("{text}{hidden}");
+            edit(&mut mine, &both, &format!("{hidden}我\n"), Cause::Written);
+            edit(&mut mine, &format!("{hidden}我\n"), hidden, Cause::Written);
+            let next = edit(&mut mine, hidden, &text, Cause::Written);
+            assert_eq!(valid(&text, &next), [], "{hidden}");
+            // What I did to my own I can take back, also at the next start.
+            for restarted in [false, true] {
+                let (mut mine, text) = said();
+                if restarted {
+                    let last = mine.vouched.clone();
+                    mine = Mine::default();
+                    show(&mut mine, &text, &last, false);
+                }
+                let next = mine.next(&logs(hidden), ME, Cause::Written);
+                show(&mut mine, hidden, &next, true);
+                let next = mine.next(&logs(&text), ME, Cause::Written);
+                assert_eq!(valid(&text, &next), [("a".into(), false)], "{hidden}");
+            }
+        }
+    }
+
     #[test]
     fn other_words_above_my_log_are_told() {
         let (mut mine, text) = said();
@@ -270,7 +385,7 @@ mod tests {
             false => (mine, Cause::Written),
         };
         let next = mine.next(&logs(text), ME, cause);
-        mine.show(&logs(text), ME, &next);
+        show(mine, text, &next, true);
         valid(text, &next)
     }
 
@@ -281,20 +396,20 @@ mod tests {
             let (mut mine, text) = said();
             let others = text.replace("選廠商", "不選廠商");
             let vouched = mine.vouched.clone();
-            mine.show(&logs(&others), ME, &vouched);
+            show(&mut mine, &others, &vouched, false);
             assert_eq!(back(&mut mine, &others, restarted), [("a".into(), true)]);
 
             // A log that I took out, and that others put back.
             let (mut mine, text) = said();
             let next = edit(&mut mine, &text, "- [ ] 選廠商 ^t\n", Cause::Written);
-            mine.show(&logs(&text), ME, &next);
+            show(&mut mine, &text, &next, false);
             assert_eq!(back(&mut mine, &text, restarted), []);
         }
         // One that others took out is not lost.
         let (mut mine, text) = said();
         let without = "- [ ] 選廠商 ^t\n";
         let vouched = mine.vouched.clone();
-        mine.show(&logs(without), ME, &vouched);
+        show(&mut mine, without, &vouched, false);
         back(&mut mine, without, false);
         assert_eq!(valid(&text, &mine.vouched), [("a".into(), false)]);
     }
@@ -305,7 +420,7 @@ mod tests {
         let others = text.replace("選廠商", "不選廠商");
         let vouched = mine.vouched.clone();
         for twice in [format!("{others}{text}"), format!("{text}{others}")] {
-            mine.show(&logs(&twice), ME, &vouched);
+            show(&mut mine, &twice, &vouched, false);
             let next = mine.next(&logs(&others), ME, Cause::Written);
             assert_eq!(valid(&others, &next), [("a".into(), true)]);
         }

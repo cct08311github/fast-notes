@@ -272,11 +272,18 @@ impl<D: Disk, S: Shelf> Library<D, S> {
                 None => self.unreadable.push(at),
             }
         }
-        self.show(at, held, document.as_ref(), &vouched);
+        self.show(at, held, document.as_ref(), &vouched, false);
     }
 
-    /// Puts a state into everything that is searched.
-    fn show(&mut self, at: Id, held: Held, document: Option<&Document>, vouched: &[Vouch]) {
+    /// Puts a state into everything that is searched; `own` if the user has just made it.
+    fn show(
+        &mut self,
+        at: Id,
+        held: Held,
+        document: Option<&Document>,
+        vouched: &[Vouch],
+        own: bool,
+    ) {
         let id = held.id;
         match (&held.object, document) {
             (Some(Object::Note(note)), Some(document)) => {
@@ -284,7 +291,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
                 self.index
                     .put(entry(id, note, document, &text, held.time_ms));
                 let note = NoteWork::read(id, note.kind.clone(), &note.title, document);
-                self.shelf.show(note, document, vouched);
+                self.shelf.show(note, document, vouched, own);
             }
             _ => {
                 self.index.remove(id);
@@ -432,7 +439,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         }
         writer.commit(&mut self.disk, &self.unlocked.key, &records, clock, rng)?;
         for (at, (held, document, vouched)) in shown {
-            self.show(at, held, document.as_ref(), &vouched);
+            self.show(at, held, document.as_ref(), &vouched, true);
         }
         Ok(())
     }

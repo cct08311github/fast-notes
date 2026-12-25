@@ -1,21 +1,29 @@
-//! What [`crate::export::ArchiveFormat::Json`] wrote: notes as they were, with their ids.
+//! What [`crate::export::ArchiveFormat::Json`] wrote. That a file says so proves nothing,
+//! so its texts go the same way as pages of Markdown.
 
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::collections::{HashMap, HashSet};
 
 use fastnotes_core::date::{Date, Month};
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{Document, InlineKind};
+use fastnotes_core::syntax::{Document, Mark};
 use fastnotes_note::Origin;
-use fastnotes_vault::Error;
 use fastnotes_work::{Light, NoteKind};
 use serde_json::Value;
 
-use super::{blank, several, Body, Found, Names, Source};
+use super::markdown::Page;
+use super::{blank, several, Body, Found, Source};
+use crate::export::{plain, source};
+
+/// How many values a file may have, as each takes far more room than its characters.
+const VALUES: usize = 4_000_000;
 
 /// The notes of a file, or why there are none.
 pub fn read(file: &Source, bytes: &[u8], now: u64) -> Result<Vec<Found>, &'static str> {
     const OTHER: &str = "不是這個程式匯出的 JSON";
+    let values = bytes.iter().filter(|b| b"[{,".contains(b)).count();
+    if values > VALUES {
+        return Err("檔案太大，請分幾次匯出");
+    }
     let whole: Value = serde_json::from_slice(bytes).map_err(|_| OTHER)?;
     if whole["format"] != "fastnotes" {
         return Err(OTHER);
@@ -25,25 +33,34 @@ pub fn read(file: &Source, bytes: &[u8], now: u64) -> Result<Vec<Found>, &'stati
     }
     let named = whole["names"].as_object().ok_or(OTHER)?.iter();
     let named = named.filter_map(|(id, name)| Some((Id::parse(id)?, name.as_str()?.into())));
-    let named: Rc<HashMap<Id, String>> = Rc::new(named.collect());
-    let notes = whole["notes"].as_array().ok_or(OTHER)?.iter();
-    let notes = notes.map(|note| one(file, note, &named, now).ok_or(OTHER));
+    let named: HashMap<Id, String> = named.collect();
+    let notes = whole["notes"].as_array().ok_or(OTHER)?;
+    let ids = notes
+        .iter()
+        .filter_map(|note| Id::parse(note["id"].as_str()?));
+    let ids: HashSet<Id> = ids.collect();
+    let notes = notes.iter();
+    let notes = notes.map(|note| one(file, note, &ids, &named, now).ok_or(OTHER));
     notes.collect()
 }
 
-fn one(file: &Source, read: &Value, named: &Rc<HashMap<Id, String>>, now: u64) -> Option<Found> {
+fn one(
+    file: &Source,
+    read: &Value,
+    ids: &HashSet<Id>,
+    named: &HashMap<Id, String>,
+    now: u64,
+) -> Option<Found> {
     let mut note = blank(file, read["title"].as_str()?, now);
-    note.text = read["text"].as_str()?.into();
     note.created_ms = read["created_ms"].as_u64()?;
     note.kind = kind(&read["kind"])?;
     note.origin = match read["origin"].as_str()? {
-        "written" => Origin::Written,
         "recognised" => Origin::Recognised,
         "generated" => Origin::Generated,
         "locked" => Origin::Locked,
         _ => Origin::Imported,
     };
-    note.origin_note = read["origin_note"].as_str()?.into();
+    note.sensitive = read["sensitive"].as_bool().unwrap_or(false);
     let words = |value: &Value| {
         let all = value.as_array()?.iter();
         all.map(|one| one.as_str().map(String::from))
@@ -58,7 +75,7 @@ fn one(file: &Source, read: &Value, named: &Rc<HashMap<Id, String>>, now: u64) -
         id: Some(Id::parse(read["id"].as_str()?)?),
         note,
         tags: several(tags),
-        body: Body::Native(named.clone()),
+        body: Body::Page(Page::own(&text(read["text"].as_str()?, ids, named))),
     })
 }
 
@@ -107,44 +124,22 @@ fn kind(read: &Value) -> Option<NoteKind> {
     })
 }
 
-/// The text with the tags that these names have here. Files are not brought in, so only
-/// their names stay.
-pub fn own(
-    text: &str,
-    tags: &HashMap<Id, String>,
-    names: &mut Names,
-    id: &mut dyn FnMut() -> Result<Id, Error>,
-) -> Result<String, Error> {
+/// The text as Markdown, where a note is named by its id.
+fn text(text: &str, ids: &HashSet<Id>, named: &HashMap<Id, String>) -> String {
     let Ok(document) = Document::parse(text.into()) else {
         // It is refused where all texts are looked at.
-        return Ok(text.into());
+        return text.into();
     };
-    let mut out = String::with_capacity(text.len());
-    let mut done = 0;
-    for line in document.lines() {
-        for inline in &line.inlines {
-            let place = |at: u32| line.start + at as usize;
-            let new = match &inline.kind {
-                InlineKind::Tag(tag) => match tags.get(tag).filter(|name| !name.is_empty()) {
-                    Some(name) => format!("#[t:{}]", names.tag(name, id)?),
-                    None => continue,
-                },
-                InlineKind::Attachment { label, .. } => {
-                    names.left += 1;
-                    // As it was written, so its escapes stay.
-                    let label = text.get(place(label.start)..place(label.end));
-                    format!("（附件：{}）", label.unwrap_or_default())
-                }
-                _ => continue,
-            };
-            out.push_str(
-                text.get(done..place(inline.range.start))
-                    .unwrap_or_default(),
-            );
-            out.push_str(&new);
-            done = place(inline.range.end);
-        }
-    }
-    out.push_str(text.get(done..).unwrap_or_default());
-    Ok(out)
+    let name = |id: Id| named.get(&id).map_or("找不到的筆記", String::as_str);
+    let lines = source(&document, &mut |mark| match mark {
+        Mark::Note { id, anchor } if ids.contains(&id) => match anchor {
+            Some(anchor) => format!("[[{id}#^{anchor}]]"),
+            None => format!("[[{id}]]"),
+        },
+        Mark::Note { id, .. } => plain(name(id)),
+        Mark::Person(id) => format!("@{}", plain(name(id))),
+        Mark::Tag(id) => format!("#[[{}]]", name(id)),
+        Mark::Attachment { id, label, .. } => format!("[{label}](a:{id})"),
+    });
+    lines.join("\n")
 }
