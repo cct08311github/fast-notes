@@ -1,0 +1,679 @@
+//! Daily backups: a pool of files named by their hash and one authenticated
+//! list for each backup; and getting a vault back from one (§9, §15.8).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+use crate::attachment;
+use crate::disk::{Disk, MemDisk};
+use crate::header::{self, Header, HeaderPaths, Unlocked, HEADER_LEN};
+use crate::keys::{sub_key, MasterKey, Purpose};
+use crate::open::{open, save_mark, Layout, MarkCheck};
+use crate::recovery::RecoveryKey;
+use crate::segment::{file_name, Chain};
+use crate::{Error, ErrorKind, Id, Result, FORMAT_VERSION};
+
+const MAGIC: &[u8; 4] = b"FNBK";
+const FILE: usize = 57;
+const MAC: usize = 32;
+/// The largest list that is read.
+const MAX_LIST: u64 = 256 << 20;
+/// Backups are kept for this many days that have one.
+pub const DAYS: usize = 30;
+
+type Hash = [u8; 32];
+
+/// What a file of a vault is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileKind {
+    Live,
+    History,
+    Attachment,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Entry {
+    kind: FileKind,
+    id: Id,
+    len: u64,
+    hash: Hash,
+}
+
+impl Entry {
+    fn place(&self, layout: &Layout) -> PathBuf {
+        match self.kind {
+            FileKind::Live => layout.live.join(file_name(&self.id)),
+            FileKind::History => layout.hist.join(file_name(&self.id)),
+            FileKind::Attachment => attachment::path(layout, &self.id),
+        }
+    }
+}
+
+struct VaultPart {
+    header: [u8; HEADER_LEN],
+    transaction: u64,
+    chain: Chain,
+    objects: u32,
+    files: Vec<Entry>,
+}
+
+/// One backup, as its list says. Nothing in it is to be believed until
+/// [`Backup::verify`] has passed.
+pub struct Backup {
+    /// When it was made, UTC milliseconds.
+    pub time_ms: u64,
+    /// The local day, as 20261225.
+    pub day: u32,
+    vault: Id,
+    parts: Vec<VaultPart>,
+    body: Vec<u8>,
+    mac: [u8; MAC],
+}
+
+impl std::fmt::Debug for Backup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Backup({})", self.day)
+    }
+}
+
+/// A vault to be backed up.
+#[derive(Debug)]
+pub struct Source<'a> {
+    /// Where it is.
+    pub layout: &'a Layout,
+    /// Its header and key.
+    pub unlocked: &'a Unlocked,
+}
+
+/// What a backup did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Done {
+    /// Files copied; the others were there already.
+    pub copied: usize,
+    /// Files in the pool found damaged and written anew. The day does not
+    /// count as backed up without a word to the user.
+    pub repaired: usize,
+    /// A vault has a problem and was copied as it is.
+    pub raw: bool,
+    /// Old backups were cleared as due. If not, all were left.
+    pub cleared: bool,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn mac(unlocked: &Unlocked, body: &[u8]) -> Result<Hmac<Sha256>> {
+    let vault = unlocked.header.vault();
+    let key = sub_key(&unlocked.key, &vault, Purpose::Backup, &vault)?;
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(&*key).map_err(|_| Error::new(ErrorKind::Damaged))?;
+    mac.update(body);
+    Ok(mac)
+}
+
+/// The folder of one personal vault's backups.
+pub fn folder(place: &Path, vault: &Id) -> PathBuf {
+    place.join(hex(vault))
+}
+
+fn pool_folder(folder: &Path, hash: &Hash) -> PathBuf {
+    folder.join("pool").join(hex(&hash[..1]))
+}
+
+fn pool_file(folder: &Path, hash: &Hash) -> PathBuf {
+    pool_folder(folder, hash).join(format!("{}.fnb", hex(hash)))
+}
+
+/// Reads `len` bytes of a file, handing on each piece, and returns the hash.
+fn pass<D: Disk>(
+    disk: &mut D,
+    file: &D::File,
+    len: u64,
+    mut each: impl FnMut(&mut D, u64, &[u8]) -> Result<()>,
+) -> Result<Hash> {
+    let mut hasher = blake3::Hasher::new();
+    let mut chunk = vec![0u8; 1 << 20];
+    let mut at = 0u64;
+    while at < len {
+        let want = (len - at).min(chunk.len() as u64) as usize;
+        let piece = chunk.get_mut(..want).unwrap_or_default();
+        if disk.read_at(file, at, piece)? != want {
+            return Err(Error::at(ErrorKind::Damaged, at));
+        }
+        hasher.update(piece);
+        each(disk, at, piece)?;
+        at += want as u64;
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Whether a pool file is what its name says.
+fn holds<D: Disk>(disk: &mut D, path: &Path, len: u64, hash: &Hash) -> Result<Option<bool>> {
+    let file = match disk.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if disk.len(&file)? != len {
+        return Ok(Some(false));
+    }
+    Ok(Some(pass(disk, &file, len, |_, _, _| Ok(()))? == *hash))
+}
+
+/// Writes a new file under another name, checks it, and renames it.
+fn place_new<D: Disk>(
+    disk: &mut D,
+    path: &Path,
+    len: u64,
+    hash: &Hash,
+    write: impl FnOnce(&mut D, &D::File) -> Result<()>,
+) -> Result<()> {
+    let new = path.with_extension("new");
+    match disk.remove(&new) {
+        Ok(()) => {}
+        Err(e) if e.kind == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let file = disk.create_new(&new)?;
+    write(disk, &file)?;
+    disk.sync_file(&file)?;
+    drop(file);
+    if holds(disk, &new, len, hash)? != Some(true) {
+        return Err(ErrorKind::Io.into());
+    }
+    disk.rename(&new, path)?;
+    disk.sync_dir(path.parent().unwrap_or(Path::new(".")))
+}
+
+/// Brings one file into the pool, or checks the one that is there.
+fn store<D: Disk>(
+    disk: &mut D,
+    folder: &Path,
+    from: &Path,
+    len: u64,
+    done: &mut Done,
+) -> Result<Hash> {
+    let file = disk.open(from)?;
+    let hash = pass(disk, &file, len, |_, _, _| Ok(()))?;
+    let to = pool_file(folder, &hash);
+    match holds(disk, &to, len, &hash)? {
+        Some(true) => return Ok(hash),
+        Some(false) => {
+            disk.rename(&to, &to.with_extension("bad"))?;
+            done.repaired += 1;
+        }
+        None => {}
+    }
+    disk.create_dir(&pool_folder(folder, &hash))?;
+    place_new(disk, &to, len, &hash, |disk, out| {
+        pass(disk, &file, len, |disk, at, piece| {
+            disk.write_at(out, at, piece)
+        })
+        .map(|_| ())
+    })?;
+    done.copied += 1;
+    Ok(hash)
+}
+
+/// The id in a name like `<32 hex digits>.<extension>`.
+fn named(path: &Path, extension: &str) -> Option<Id> {
+    let name = path.file_name()?.to_str()?;
+    let digits = name.strip_suffix(extension)?.strip_suffix('.')?;
+    let mut id = Id::default();
+    if digits.len() != 32 || !digits.is_ascii() {
+        return None;
+    }
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(digits.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    // Only the spelling this program uses.
+    (hex(&id) == digits).then_some(id)
+}
+
+/// Copies one vault and says whether all was well with it.
+fn part<D: Disk>(
+    disk: &mut D,
+    folder: &Path,
+    source: &Source<'_>,
+    now_ms: u64,
+    done: &mut Done,
+) -> Result<(VaultPart, bool)> {
+    let layout = source.layout;
+    let opened = match open(disk, layout, source.unlocked) {
+        Ok(opened) => Some(opened),
+        Err(e) if matches!(e.kind, ErrorKind::Unusable | ErrorKind::NewerVersion) => None,
+        Err(e) => return Err(e),
+    };
+    let mut files: Vec<(FileKind, Id, PathBuf, u64)> = Vec::new();
+    let sound = opened
+        .as_ref()
+        .filter(|o| o.findings.read_only.is_empty() && !o.findings.history_incomplete);
+    let mut calm = false;
+    if let Some(o) = sound {
+        calm = o.clock_agrees(now_ms)
+            && !matches!(o.findings.mark, MarkCheck::Older | MarkCheck::Replaced);
+        for (path, len) in &o.tidy.adopted {
+            let id = named(path, "fns").ok_or(ErrorKind::Damaged)?;
+            files.push((FileKind::Live, id, path.clone(), *len));
+        }
+        for listed in &o.checkpoint.history {
+            let path = layout.hist.join(file_name(&listed.segment));
+            files.push((FileKind::History, listed.segment, path, listed.len));
+        }
+    } else {
+        done.raw = true;
+        for (kind, dir) in [
+            (FileKind::Live, &layout.live),
+            (FileKind::History, &layout.hist),
+        ] {
+            for path in disk.list(dir)? {
+                if let Some(id) = named(&path, "fns") {
+                    let file = disk.open(&path)?;
+                    files.push((kind, id, path, disk.len(&file)?));
+                }
+            }
+        }
+    }
+    for prefix in 0..=u8::MAX {
+        for path in disk.list(&layout.attachments.join(format!("{prefix:02x}")))? {
+            if let Some(id) = named(&path, "fna") {
+                let file = disk.open(&path)?;
+                files.push((FileKind::Attachment, id, path, disk.len(&file)?));
+            }
+        }
+    }
+    let mut entries = Vec::with_capacity(files.len());
+    for (kind, id, path, len) in files {
+        let hash = store(disk, folder, &path, len, done)?;
+        entries.push(Entry {
+            kind,
+            id,
+            len,
+            hash,
+        });
+    }
+    let header = source
+        .unlocked
+        .header
+        .to_bytes()
+        .try_into()
+        .map_err(|_| Error::new(ErrorKind::Damaged))?;
+    let part = VaultPart {
+        header,
+        transaction: opened.as_ref().map_or(0, |o| o.position.transaction),
+        chain: opened.as_ref().map_or([0; 32], |o| o.position.chain),
+        objects: opened
+            .as_ref()
+            .map_or(0, |o| u32::try_from(o.objects.len()).unwrap_or(u32::MAX)),
+        files: entries,
+    };
+    Ok((part, calm))
+}
+
+/// Makes a backup of the personal vault and the team vaults that belong to it.
+/// Committing may go on meanwhile; compacting and changing the password not.
+/// `day` is the local day as 20261225.
+pub fn back_up<D: Disk>(
+    disk: &mut D,
+    place: &Path,
+    personal: &Source<'_>,
+    teams: &[Source<'_>],
+    day: u32,
+    now_ms: u64,
+) -> Result<Done> {
+    let vault = personal.unlocked.header.vault();
+    let folder = folder(place, &vault);
+    disk.create_dir(&folder)?;
+    let mut done = Done::default();
+    let mut calm = true;
+    // The personal vault holds the keys of the others, so it is read last and
+    // written first.
+    let mut parts = Vec::new();
+    for source in teams.iter().chain([personal]) {
+        let (part, well) = part(disk, &folder, source, now_ms, &mut done)?;
+        calm &= well;
+        parts.push(part);
+    }
+    parts.rotate_right(1);
+    let mut body = Vec::new();
+    body.extend_from_slice(MAGIC);
+    body.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    body.extend_from_slice(&vault);
+    body.extend_from_slice(&now_ms.to_le_bytes());
+    body.extend_from_slice(&day.to_le_bytes());
+    let count = |n: usize| {
+        u32::try_from(n)
+            .map(u32::to_le_bytes)
+            .map_err(|_| Error::new(ErrorKind::TooLarge))
+    };
+    body.extend_from_slice(&count(parts.len())?);
+    for part in &parts {
+        body.extend_from_slice(&part.header);
+        body.extend_from_slice(&part.transaction.to_le_bytes());
+        body.extend_from_slice(&part.chain);
+        body.extend_from_slice(&part.objects.to_le_bytes());
+        body.extend_from_slice(&count(part.files.len())?);
+        for file in &part.files {
+            body.push(match file.kind {
+                FileKind::Live => 1,
+                FileKind::History => 2,
+                FileKind::Attachment => 3,
+            });
+            body.extend_from_slice(&file.id);
+            body.extend_from_slice(&file.len.to_le_bytes());
+            body.extend_from_slice(&file.hash);
+        }
+    }
+    let tag = mac(personal.unlocked, &body)?.finalize().into_bytes();
+    body.extend_from_slice(&tag);
+    let hash: Hash = blake3::hash(&body).into();
+    let list = folder.join(format!("{day:08}-{now_ms:016x}.fnl"));
+    place_new(disk, &list, body.len() as u64, &hash, |disk, out| {
+        disk.write_at(out, 0, &body)
+    })?;
+    if calm && done.repaired == 0 {
+        done.cleared = clear(disk, &folder, personal.unlocked)?;
+    }
+    Ok(done)
+}
+
+/// Deletes lists that are past their time and pool files no list names; false,
+/// with nothing deleted, if any list cannot be read and verified.
+fn clear<D: Disk>(disk: &mut D, folder: &Path, unlocked: &Unlocked) -> Result<bool> {
+    let mut last_of_day: BTreeMap<u32, (u64, PathBuf)> = BTreeMap::new();
+    let mut all = Vec::new();
+    for path in lists(disk, folder)? {
+        let Ok(backup) = Backup::read(disk, &path) else {
+            return Ok(false);
+        };
+        if backup.verify(unlocked).is_err() {
+            return Ok(false);
+        }
+        let entry = last_of_day
+            .entry(backup.day)
+            .or_insert((backup.time_ms, path.clone()));
+        if backup.time_ms >= entry.0 {
+            *entry = (backup.time_ms, path.clone());
+        }
+        all.push((path, backup));
+    }
+    let kept: BTreeSet<&PathBuf> = last_of_day
+        .values()
+        .rev()
+        .take(DAYS)
+        .map(|(_, path)| path)
+        .collect();
+    let mut named = BTreeSet::new();
+    for (path, backup) in &all {
+        if kept.contains(path) {
+            named.extend(backup.parts.iter().flat_map(|p| &p.files).map(|f| f.hash));
+        }
+    }
+    for (path, _) in &all {
+        if !kept.contains(path) {
+            disk.remove(path)?;
+        }
+    }
+    disk.sync_dir(folder)?;
+    let named: BTreeSet<PathBuf> = named.iter().map(|h| pool_file(folder, h)).collect();
+    for prefix in 0..=u8::MAX {
+        for path in disk.list(&pool_folder(folder, &[prefix; 32]))? {
+            // Damaged ones, renamed to `.bad`, stay for the user to decide.
+            let ours = path.extension().is_some_and(|e| e == "fnb" || e == "new");
+            if ours && !named.contains(&path) {
+                disk.remove(&path)?;
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The lists in a backup folder, oldest day first.
+pub fn lists<D: Disk>(disk: &mut D, folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = disk.list(folder)?;
+    out.retain(|p| p.extension().is_some_and(|e| e == "fnl"));
+    Ok(out)
+}
+
+fn take<const N: usize>(from: &mut &[u8]) -> Result<[u8; N]> {
+    let (head, rest) = from
+        .split_first_chunk::<N>()
+        .ok_or(Error::new(ErrorKind::Damaged))?;
+    *from = rest;
+    Ok(*head)
+}
+
+/// A count of things of at least `size` bytes each, all still to be read.
+fn count(from: &mut &[u8], size: usize) -> Result<usize> {
+    let n = u32::from_le_bytes(take(from)?) as usize;
+    if n > from.len() / size {
+        return Err(ErrorKind::Damaged.into());
+    }
+    Ok(n)
+}
+
+impl Backup {
+    /// Reads a list. Nothing is authenticated yet.
+    pub fn read<D: Disk>(disk: &mut D, path: &Path) -> Result<Backup> {
+        let damaged = || Error::new(ErrorKind::Damaged);
+        let file = disk.open(path)?;
+        let len = disk.len(&file)?;
+        if len > MAX_LIST {
+            return Err(ErrorKind::TooLarge.into());
+        }
+        let mut body = vec![0u8; len as usize];
+        if disk.read_at(&file, 0, &mut body)? != body.len() {
+            return Err(damaged());
+        }
+        let mac = *body.last_chunk::<MAC>().ok_or_else(damaged)?;
+        body.truncate(body.len() - MAC);
+        let mut rest = body.as_slice();
+        if take::<4>(&mut rest)? != *MAGIC {
+            return Err(damaged());
+        }
+        match u16::from_le_bytes(take(&mut rest)?) {
+            FORMAT_VERSION => {}
+            v if v > FORMAT_VERSION => return Err(ErrorKind::NewerVersion.into()),
+            _ => return Err(damaged()),
+        }
+        let vault = take(&mut rest)?;
+        let time_ms = u64::from_le_bytes(take(&mut rest)?);
+        let day = u32::from_le_bytes(take(&mut rest)?);
+        let mut parts = Vec::new();
+        for _ in 0..count(&mut rest, HEADER_LEN)? {
+            let mut part = VaultPart {
+                header: take(&mut rest)?,
+                transaction: u64::from_le_bytes(take(&mut rest)?),
+                chain: take(&mut rest)?,
+                objects: u32::from_le_bytes(take(&mut rest)?),
+                files: Vec::new(),
+            };
+            for _ in 0..count(&mut rest, FILE)? {
+                part.files.push(Entry {
+                    kind: match take::<1>(&mut rest)? {
+                        [1] => FileKind::Live,
+                        [2] => FileKind::History,
+                        [3] => FileKind::Attachment,
+                        _ => return Err(damaged()),
+                    },
+                    id: take(&mut rest)?,
+                    len: u64::from_le_bytes(take(&mut rest)?),
+                    hash: take(&mut rest)?,
+                });
+            }
+            parts.push(part);
+        }
+        if !rest.is_empty() || parts.is_empty() {
+            return Err(damaged());
+        }
+        Ok(Backup {
+            time_ms,
+            day,
+            vault,
+            parts,
+            body,
+            mac,
+        })
+    }
+
+    /// Whether the list was made with this personal vault's key.
+    pub fn verify(&self, personal: &Unlocked) -> Result<()> {
+        if personal.header.vault() != self.vault {
+            return Err(ErrorKind::Damaged.into());
+        }
+        mac(personal, &self.body)?
+            .verify_slice(&self.mac)
+            .map_err(|_| ErrorKind::Damaged.into())
+    }
+
+    /// The vaults in it, the personal one first, each with its last
+    /// transaction and number of objects.
+    pub fn vaults(&self) -> Result<Vec<(Id, u64, u32)>> {
+        self.parts
+            .iter()
+            .map(|p| {
+                Header::parse(&p.header).map(|header| (header.vault(), p.transaction, p.objects))
+            })
+            .collect()
+    }
+
+    /// The header kept in the list, on a small disk of its own so that it is
+    /// opened like any other.
+    fn header(&self, index: usize) -> Result<(MemDisk, HeaderPaths)> {
+        let part = self
+            .parts
+            .get(index)
+            .ok_or(Error::new(ErrorKind::NotFound))?;
+        let paths = HeaderPaths {
+            first: "1".into(),
+            second: "2".into(),
+            outside: "3".into(),
+        };
+        let mut disk = MemDisk::default();
+        disk.put(&paths.first, part.header.to_vec());
+        Ok((disk, paths))
+    }
+
+    /// Opens the personal vault's header with the password it had then, and
+    /// verifies the list.
+    pub fn unlock(&self, password: &str, physical_memory: u64) -> Result<Unlocked> {
+        let (mut disk, paths) = self.header(0)?;
+        let unlocked = header::open_with_password(&mut disk, &paths, password, physical_memory)?;
+        self.verify(&unlocked).map(|()| unlocked)
+    }
+
+    /// As [`Backup::unlock`], with the recovery key.
+    pub fn unlock_with_recovery(&self, key: &RecoveryKey) -> Result<Unlocked> {
+        let (mut disk, paths) = self.header(0)?;
+        let unlocked = header::open_with_recovery(&mut disk, &paths, key)?;
+        self.verify(&unlocked).map(|()| unlocked)
+    }
+
+    /// Opens a team vault's header with its key from the personal vault.
+    pub fn unlock_team(&self, index: usize, key: MasterKey) -> Result<Unlocked> {
+        let (mut disk, paths) = self.header(index)?;
+        header::open_team(&mut disk, &paths, key)
+    }
+
+    /// Copies one of its vaults to an empty place, which may be on another
+    /// disk or in memory, and checks that it opens as it was. Only then are the
+    /// header and the mark written. The list must have been verified.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore<S: Disk, T: Disk>(
+        &self,
+        from: &mut S,
+        folder: &Path,
+        index: usize,
+        unlocked: &Unlocked,
+        to: &mut T,
+        layout: &Layout,
+        attachments: bool,
+    ) -> Result<()> {
+        let part = self
+            .parts
+            .get(index)
+            .ok_or(Error::new(ErrorKind::NotFound))?;
+        if Header::parse(&part.header)? != unlocked.header {
+            return Err(ErrorKind::Damaged.into());
+        }
+        if !to.list(&layout.live)?.is_empty() || !to.list(&layout.root)?.is_empty() {
+            return Err(ErrorKind::Exists.into());
+        }
+        let outside = layout.mark.parent().unwrap_or(Path::new("."));
+        for dir in [&*layout.root, &*layout.live, &*layout.hist, outside] {
+            to.create_dir(dir)?;
+        }
+        for file in &part.files {
+            if file.kind == FileKind::Attachment && !attachments {
+                continue;
+            }
+            copy(from, folder, file, to, &file.place(layout))?;
+        }
+        let opened = open(to, layout, unlocked)?;
+        if opened.position.transaction != part.transaction || opened.position.chain != part.chain {
+            return Err(ErrorKind::Damaged.into());
+        }
+        header::write_new(to, &layout.header, unlocked)?;
+        save_mark(to, layout, unlocked, &opened.position)
+    }
+
+    /// Copies one attachment to where the vault in use expects it, for a note
+    /// taken back from this backup.
+    pub fn restore_attachment<S: Disk, T: Disk>(
+        &self,
+        from: &mut S,
+        folder: &Path,
+        index: usize,
+        id: &Id,
+        to: &mut T,
+        layout: &Layout,
+    ) -> Result<()> {
+        let file = self
+            .parts
+            .get(index)
+            .and_then(|p| {
+                p.files
+                    .iter()
+                    .find(|f| f.kind == FileKind::Attachment && f.id == *id)
+            })
+            .ok_or(Error::new(ErrorKind::NotFound))?;
+        match copy(from, folder, file, to, &file.place(layout)) {
+            Err(e) if e.kind == ErrorKind::Exists => Ok(()),
+            other => other,
+        }
+    }
+}
+
+/// Copies a pool file to a new place, checking it on the way and once there.
+fn copy<S: Disk, T: Disk>(
+    from: &mut S,
+    folder: &Path,
+    entry: &Entry,
+    to: &mut T,
+    path: &Path,
+) -> Result<()> {
+    let source = from.open(&pool_file(folder, &entry.hash))?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    to.create_dir(dir)?;
+    let file = to.create_new(path)?;
+    let copied = (|| {
+        let hash = pass(from, &source, entry.len, |_, at, piece| {
+            to.write_at(&file, at, piece)
+        })?;
+        to.sync_file(&file)?;
+        to.sync_dir(dir)?;
+        if hash != entry.hash || holds(to, path, entry.len, &entry.hash)? != Some(true) {
+            return Err(ErrorKind::Damaged.into());
+        }
+        Ok(())
+    })();
+    if copied.is_err() {
+        drop(file);
+        let _ = to.remove(path);
+    }
+    copied
+}

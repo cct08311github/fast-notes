@@ -183,7 +183,8 @@ impl std::fmt::Debug for Opened {
 /// What has to happen before the first write.
 #[derive(Default)]
 pub(crate) struct Tidy {
-    adopted: Vec<PathBuf>,
+    /// With how far each is committed.
+    pub(crate) adopted: Vec<(PathBuf, u64)>,
     /// The last segment, when bytes follow its last Commit.
     torn: Option<PathBuf>,
     /// Without any record.
@@ -561,7 +562,7 @@ pub(crate) fn read<D: Disk>(
             apply(&mut objects, transaction, replaced.as_deref_mut());
         }
         let path = o.file(at)?.path.clone();
-        o.tidy.adopted.push(path.clone());
+        o.tidy.adopted.push((path.clone(), end));
         match next {
             Some((index, content)) => {
                 at = index;
@@ -577,11 +578,9 @@ pub(crate) fn read<D: Disk>(
             }
         }
     };
-    for index in used {
-        let path = o.file(index)?.path.clone();
-        if !o.tidy.adopted.contains(&path) {
-            o.tidy.adopted.push(path);
-        }
+    for listed in &start.list.base {
+        let path = layout.live.join(file_name(&listed.segment));
+        o.tidy.adopted.push((path, listed.len));
     }
 
     // Everything that was not adopted.
@@ -691,7 +690,7 @@ impl Opened {
         if self.needs_confirmation(unlocked) && !confirmed {
             return Err(ErrorKind::Unconfirmed.into());
         }
-        for path in &self.tidy.adopted {
+        for (path, _) in &self.tidy.adopted {
             let file = disk.open(path)?;
             disk.sync_file(&file)?;
         }
