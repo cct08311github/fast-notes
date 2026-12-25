@@ -339,6 +339,65 @@ fn the_day_from_a_typed_line_to_a_finished_task() {
 }
 
 #[test]
+fn the_team_from_its_first_name_to_its_report() {
+    let root = folder("frame-team");
+    let frame = begun(&root);
+    let text = || with_view(|v| v.editor.text().to_string()).unwrap();
+    let add = |line: &str| {
+        frame.write(5, line);
+        frame.focus(frame.control(5));
+        frame.key(VK_RETURN, false);
+        assert_eq!(frame.read(5), "", "{line}");
+    };
+    // A private line half written stays with the private notes.
+    frame.key(VK_T, true);
+    frame.write(5, "私人的事");
+    frame.key(VK_3, true);
+    assert_eq!(frame.read(5), "");
+    frame.picture("20-no-team");
+    assert!(!root.join("spaces").exists());
+    for line in ["王主任", "人員 李美玲", "人員 陳志明"] {
+        add(line);
+    }
+    frame.write(5, "人員 陳志明");
+    frame.focus(frame.control(5));
+    frame.key(VK_RETURN, false);
+    assert_eq!(frame.read(5), "人員 陳志明");
+    for line in ["寄報告 @李美玲 今天", "整理提案 @陳志明 1/5", "看合約 週五"] {
+        add(line);
+    }
+    frame.picture("21-overview");
+    // Personal notes only are counted here.
+    assert_eq!(stored(), Some(0));
+
+    // A note begun here is one of the team.
+    frame.key(VK_N, true);
+    frame.write(3, "系統更換");
+    frame.type_note("- [ ] 訂測試日期 due:2026-12-20\n");
+    frame.key(VK_K, true);
+    frame.write(7, "重大專案");
+    frame.key(VK_RETURN, false);
+    assert_eq!(stored(), Some(0));
+    // Again goes on to the next page.
+    for name in ["22-new", "23-plan", "24-projects", "25-week"] {
+        frame.key(VK_3, true);
+        frame.picture(name);
+    }
+
+    frame.key(VK_1, true);
+    assert_eq!(frame.read(5), "私人的事");
+    frame.picture("26-day");
+    frame.key(VK_L, true);
+    frame.write(0, PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    frame.key(VK_3, true);
+    frame.picture("27-again");
+    assert!(!text().is_empty());
+}
+
+#[test]
 fn what_cannot_be_stored_is_locked_all_the_same() {
     let root = folder("frame-kept");
     let frame = begun(&root);

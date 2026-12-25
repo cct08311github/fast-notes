@@ -315,7 +315,7 @@ impl App {
             return;
         };
         self.unlocked = Instant::now();
-        let new = |library| Box::new(Work::new(library, self.panes, zone_ms()));
+        let new = |notes| Box::new(Work::new(notes, self.place.clone(), self.panes, zone_ms()));
         match done {
             Err(error) => self.refused(error),
             Ok(Done::Made(library, key)) => {
@@ -481,6 +481,10 @@ impl App {
                     }
                     (true, VK_2) => {
                         work.turn_to(Side::Notes);
+                        true
+                    }
+                    (true, VK_3) => {
+                        work.turn_team();
                         true
                     }
                     (true, VK_L) => {

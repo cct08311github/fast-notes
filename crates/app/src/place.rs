@@ -7,7 +7,7 @@ use fastnotes_core::id::Id;
 use fastnotes_note::library::{new_id, Library, SaveError};
 use fastnotes_note::{Personal, Space, Team};
 use fastnotes_vault::disk::Disk;
-use fastnotes_vault::env::{Clock, SystemClock, SystemRng};
+use fastnotes_vault::env::{Clock, Rng, SystemClock, SystemRng};
 use fastnotes_vault::header::{
     check_password, check_recovery, new_personal, new_team, open_team, open_with_password,
     open_with_recovery, Header, HeaderPaths,
@@ -19,6 +19,7 @@ use fastnotes_vault::recovery::RecoveryKey;
 use fastnotes_vault::{Error, ErrorKind};
 use zeroize::Zeroizing;
 
+use crate::desk::Desk;
 use crate::vaults::Vaults;
 
 /// The folders of the program.
@@ -177,6 +178,15 @@ impl Place {
         team.start_writing(false, &SystemClock)?;
         mine.keep_space(space, &SystemClock, &mut SystemRng)?;
         Ok(team)
+    }
+}
+
+impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
+    /// Makes the team space of this user.
+    pub fn found(&mut self, place: &Place) -> Result<(), SaveError> {
+        let team = place.found_space(self.personal())?;
+        self.join(team);
+        Ok(())
     }
 }
 

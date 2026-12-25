@@ -15,6 +15,7 @@ use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::header::Copies;
 use fastnotes_vault::open::{Findings, MarkCheck, Reason};
 use fastnotes_vault::{Error, ErrorKind};
+use fastnotes_work::NoteKind;
 
 use crate::paragraph::Names;
 use crate::vaults::{Home, Vaults};
@@ -114,6 +115,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// The personal vault underneath.
     pub fn library(&self) -> &Library<D> {
         &self.vaults.mine
+    }
+
+    /// The personal vault, to keep the key of a space in.
+    pub(crate) fn personal(&mut self) -> &mut Library<D> {
+        &mut self.vaults.mine
     }
 
     /// Both vaults.
@@ -317,6 +323,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         };
         note.title = title.to_string();
         note.text = text.to_string();
+        if let NoteKind::Person { name, .. } = &mut note.kind {
+            // The title is where a name is changed.
+            if !title.trim().is_empty() {
+                *name = title.trim().to_string();
+            }
+        }
         page.after = Some(now + AGAIN);
         self.store(home, id, Object::Note(Box::new(note)))?;
         if let Some(page) = &mut self.page {
@@ -511,7 +523,7 @@ pub fn title_of(note: &Note) -> String {
 fn name_of(object: &Object) -> Option<String> {
     match object {
         Object::Note(note) => Some(match &note.kind {
-            fastnotes_work::NoteKind::Person { name, .. } => name.clone(),
+            NoteKind::Person { name, .. } => name.clone(),
             _ => title_of(note),
         }),
         Object::Tag { name } => Some(name.clone()),

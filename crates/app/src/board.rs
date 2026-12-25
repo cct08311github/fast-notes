@@ -39,9 +39,14 @@ impl Part {
 fn page(parts: Vec<Part>) -> Vec<Part> {
     let mut parts = parts;
     parts.retain(|part| !part.items.is_empty() || !part.note.is_empty());
+    name_parts(&mut parts);
+    parts
+}
+
+/// Gives every row of a page a name of its own.
+pub(crate) fn name_parts(parts: &mut [Part]) {
     let items = parts.iter_mut().enumerate();
     name_items(items.flat_map(|(at, part)| part.items.iter_mut().map(move |item| (at, item))));
-    parts
 }
 
 fn name(team: &TeamSnapshot, person: Option<Id>) -> Option<String> {
@@ -53,16 +58,25 @@ fn name(team: &TeamSnapshot, person: Option<Id>) -> Option<String> {
 
 /// Tasks with who does them, those past their day first.
 fn rows(team: &TeamSnapshot, tasks: Vec<TaskView>, today: Date) -> Vec<Item> {
-    let mut tasks = tasks;
-    tasks.sort_by_key(|task| {
-        let day = task.due.and_then(fastnotes_work::last_day);
-        (day.is_none(), day, task.source.note, task.source.line)
-    });
     let row = |task: TaskView| {
         let who = name(team, task.assignee);
         task_item(task, who, today)
     };
-    tasks.into_iter().map(row).collect()
+    by_day(tasks).into_iter().map(row).collect()
+}
+
+/// Tasks under the name of who does them.
+fn unnamed(tasks: Vec<TaskView>, today: Date) -> Vec<Item> {
+    let tasks = by_day(tasks).into_iter();
+    tasks.map(|task| task_item(task, None, today)).collect()
+}
+
+fn by_day(mut tasks: Vec<TaskView>) -> Vec<TaskView> {
+    tasks.sort_by_key(|task| {
+        let day = task.due.and_then(fastnotes_work::last_day);
+        (day.is_none(), day, task.source.note, task.source.line)
+    });
+    tasks
 }
 
 /// A row that is no task.
@@ -117,7 +131,10 @@ pub fn overview_page(team: &TeamSnapshot, today: Date) -> Vec<Part> {
     parts.push(Part::new("日期待定", rows(team, found.undecided, today)));
     parts.push(Part::new("沒有負責人", rows(team, found.unassigned, today)));
     parts.push(Part::new("待改派", rows(team, found.reassign, today)));
-    for person in found.people {
+    // Ids are random, so their order says nothing.
+    let mut people = found.people;
+    people.sort_by(|a, b| a.name.cmp(&b.name));
+    for person in people {
         let counts = [
             ("未結", person.tasks.len()),
             ("逾期", person.overdue()),
@@ -129,7 +146,7 @@ pub fn overview_page(team: &TeamSnapshot, today: Date) -> Vec<Part> {
         parts.push(Part {
             title: person.name.clone(),
             note: words.join("・"),
-            items: rows(team, person.tasks, today),
+            items: unnamed(person.tasks, today),
         });
     }
     page(parts)
@@ -260,7 +277,11 @@ pub fn report_page(report: &Report, today: Date) -> Vec<Part> {
             let due = entry.items.iter().filter(|item| !item.done);
             let due = due.filter_map(|item| item.due).next();
             let when = due.map_or_else(String::new, |due| day_words(due, today));
-            let mut item = row(first.source, title, texts.join("；"), when);
+            let mut words = texts.join("；");
+            if words == *title {
+                words.clear();
+            }
+            let mut item = row(first.source, title, words, when);
             item.late = entry.items.iter().any(|item| item.overdue);
             Some(item)
         });

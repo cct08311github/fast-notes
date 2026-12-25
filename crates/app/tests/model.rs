@@ -56,6 +56,23 @@ fn people_and_fields_are_chips() {
 }
 
 #[test]
+fn kinds_of_logs_and_repeats_are_words() {
+    let log = shown("- [!log] 等資料 k:wait on:2026-12-24 to:\"內控\"", false);
+    assert!(log.text.contains("等資料 等回覆 日期 2026-12-24 → 內控"));
+    let words = [
+        ("weekly", "每週"),
+        ("monthly", "每月"),
+        ("quarterly", "每季"),
+        ("halfyearly", "每半年"),
+        ("yearly", "每年"),
+    ];
+    for (written, word) in words {
+        let text = shown(&format!("- [ ] 盤點 rep:{written}"), false).text;
+        assert_eq!(text, format!("盤點 {word}"));
+    }
+}
+
+#[test]
 fn a_table_has_cells_and_outside_marks_are_visible() {
     let p = shown("| 甲 | 乙 |", false);
     let cells: Vec<_> = p.cells.iter().map(|c| &p.text[c.clone()]).collect();

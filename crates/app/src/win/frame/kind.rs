@@ -26,6 +26,8 @@ pub struct Kind {
     pub edit: Edit,
     /// Tells what the note is.
     pub button: Button,
+    /// What it is, as it would be typed.
+    line: String,
     field: Field,
     open: bool,
     typed: String,
@@ -39,12 +41,22 @@ impl Kind {
         Kind {
             edit,
             button: Button::new("", ButtonKind::Normal),
+            line: String::new(),
             field: Field::new("這則筆記是什麼"),
             open: false,
             typed: String::new(),
             hint: Default::default(),
             hint_at: Rect::default(),
         }
+    }
+
+    /// Tells what the note is, and whether others of the team see it.
+    pub fn tell(&mut self, line: String, shared: bool) {
+        self.button.label = match shared {
+            true => format!("團隊・{line}"),
+            false => line.clone(),
+        };
+        self.line = line;
     }
 
     /// Whether the line is shown.
@@ -55,7 +67,7 @@ impl Kind {
     /// Shows the line with what the note is now, ready to be typed over.
     pub fn open(&mut self) {
         self.open = true;
-        self.edit.set(&self.button.label);
+        self.edit.set(&self.line);
         self.typed.clear();
     }
 

@@ -8,8 +8,10 @@ use fastnotes_vault::{Error, ErrorKind};
 use fastnotes_work::report::{weekly, Period};
 use fastnotes_work::NoteKind;
 
-use crate::board::{overview_page, plan_page, project_page, projects_page, report_page, Part};
-use crate::desk::Desk;
+use crate::board::{
+    name_parts, overview_page, plan_page, project_page, projects_page, report_page, Part,
+};
+use crate::desk::{title_of, Desk};
 use crate::vaults::Home;
 
 /// A page of the team space.
@@ -37,9 +39,9 @@ impl Board {
     /// What the page says when there is nothing on it.
     pub fn empty(self) -> &'static str {
         match self {
-            Board::Overview => "還沒有同事，請在上面輸入：人員 姓名",
-            Board::Plan => "還沒有目標或重點。新增團隊筆記，把種類設成「目標 2027」",
-            Board::Projects => "還沒有專案。新增團隊筆記，把種類設成「專案」",
+            Board::Overview => "團隊還沒有工作",
+            Board::Plan => "還沒有年度目標或本月重點",
+            Board::Projects => "還沒有專案",
             Board::Week => "這週還沒有可以寫進週報的工作",
         }
     }
@@ -61,11 +63,20 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             Board::Overview => overview_page(team, today),
             Board::Plan => plan_page(team, today),
             Board::Projects => {
-                let open = self
-                    .open_note()
-                    .and_then(|id| project_page(team, id, today));
                 let mut parts = projects_page(team, today);
-                parts.extend(open.unwrap_or_default());
+                let open = self.open_note().and_then(|id| {
+                    let name = title_of(self.vaults().note(id)?);
+                    Some((name, project_page(team, id, today)?))
+                });
+                if let Some((name, page)) = open {
+                    let named = page.into_iter().map(|part| Part {
+                        title: format!("{name}：{}", part.title),
+                        ..part
+                    });
+                    parts.extend(named);
+                    // Both pages counted their rows from the start.
+                    name_parts(&mut parts);
+                }
                 parts
             }
             Board::Week => {
