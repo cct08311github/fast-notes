@@ -162,8 +162,12 @@ impl Team {
         }
     }
 
-    /// Says which seat is this one, and who has the others.
-    pub(crate) fn seat(&mut self, seat: Id, members: HashMap<Id, Member>) {
+    /// Says which seat is this one, who the manager is and who has the other seats.
+    pub(crate) fn seat(&mut self, seat: Id, manager: Id, members: HashMap<Id, Member>) {
+        if self.work.manager() != manager {
+            // Every note is put in again after this.
+            self.work = TeamSnapshot::new(manager);
+        }
         if self.seat != Some(seat) {
             // What was shown so far was shown without knowing what this seat has sent.
             self.mine.clear();
@@ -269,10 +273,11 @@ impl Team {
     }
 
     /// The two states of each object that has just as many, by the versions they are or
-    /// were made from.
+    /// were made from, unless it is known what both came from.
     pub(crate) fn pairs(&self) -> Vec<(Id, [Vec<VersionId>; 2])> {
         let several = self.versions.iter().filter(|(_, versions)| {
-            versions.heads.len() + usize::from(versions.pending.is_some()) > 1
+            let count = versions.heads.len() + usize::from(versions.pending.is_some());
+            count > 1 && versions.base.is_none()
         });
         let pair = |(id, versions): (&Id, &Versions)| {
             let states = self.states(*id);

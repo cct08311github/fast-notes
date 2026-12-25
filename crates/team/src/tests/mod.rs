@@ -2,6 +2,8 @@
 //! that what a member with a right key could send is tried, too.
 
 mod change;
+mod exchange;
+mod folder;
 mod invite;
 mod receive;
 mod roster;

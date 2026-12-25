@@ -221,6 +221,7 @@ impl Place {
             vault: unlocked.header.vault(),
             key: unlocked.key.stored(),
             me: new_id(&mut SystemRng)?,
+            shared: None,
         };
         let root = self.spaces.join(folder(&space.vault));
         std::fs::create_dir_all(&root).map_err(|_| Error::new(ErrorKind::Io))?;

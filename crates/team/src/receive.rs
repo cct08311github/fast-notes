@@ -2,7 +2,7 @@
 //! The answer about what a member did wrong depends on nothing but the file, the list
 //! and the files it names, so that every computer comes to the same one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fastnotes_core::id::Id;
 use fastnotes_note::{Damaged, Member, Object, VersionId};
@@ -143,7 +143,7 @@ impl Made {
 pub struct Received {
     roster: Roster,
     seats: HashMap<Id, Vec<Kept>>,
-    stopped: HashMap<Id, Stop>,
+    stopped: BTreeMap<Id, Stop>,
 }
 
 impl Received {
@@ -152,7 +152,7 @@ impl Received {
         Received {
             roster,
             seats: HashMap::new(),
-            stopped: HashMap::new(),
+            stopped: BTreeMap::new(),
         }
     }
 
@@ -211,6 +211,16 @@ impl Received {
         found
     }
 
+    /// What the next file of a seat has to say about where it belongs.
+    pub fn head(&self, seat: Id) -> Head {
+        Head {
+            before: self.last(seat).map_or([0; 32], |last| last.hash),
+            roster: self.roster.len(),
+            roster_hash: *self.roster.last(),
+            seen: self.seen(seat),
+        }
+    }
+
     /// The last file of every seat but this, as its own next one has to name them.
     pub fn seen(&self, by: Id) -> Vec<Seen> {
         let files = self.seats.values().filter_map(|files| files.last());
@@ -229,6 +239,11 @@ impl Received {
     /// Why nothing more is taken from a seat.
     pub fn stopped(&self, seat: Id) -> Option<Stop> {
         self.stopped.get(&seat).copied()
+    }
+
+    /// The seats that nothing more is taken from, by id.
+    pub fn stops(&self) -> impl Iterator<Item = (Id, Stop)> + '_ {
+        self.stopped.iter().map(|(seat, stop)| (*seat, *stop))
     }
 
     /// Takes nothing more from a seat. The first reason stays.
@@ -391,15 +406,8 @@ impl Received {
     /// Whether this file proves that the seat signed two with this number, one of which was
     /// taken in here.
     pub fn is_split_by(&self, seat: Id, number: u64, file: &[u8]) -> bool {
-        let other = self.genuine(seat, number, file);
+        let other = self.roster.genuine(seat, number, file);
         let ours = self.file(seat, number).map(|ours| ours.hash);
         ours.zip(other).is_some_and(|(ours, other)| ours != other)
-    }
-
-    /// The hash of a file, if it is that of this seat with this number.
-    pub fn genuine(&self, seat: Id, number: u64, file: &[u8]) -> Option<Hash> {
-        let member = self.roster.seat(seat)?;
-        let file = Placed::at(self.roster.space, seat, number, file).ok()?;
-        Some(file.signed(&member.keys.signing).ok()?.hash())
     }
 }

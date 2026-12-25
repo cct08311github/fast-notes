@@ -161,42 +161,9 @@ impl<D: Disk> Library<D> {
     pub fn spaces(&self) -> impl Iterator<Item = &Space> {
         let objects = self.held.values().filter_map(|held| held.object.as_ref());
         objects.filter_map(|object| match object {
-            Object::Space(space) => Some(space),
+            Object::Space(space) => Some(&**space),
             _ => None,
         })
-    }
-
-    /// Stores a file, for a note that is saved with it afterwards.
-    pub fn keep_file(
-        &mut self,
-        name: &str,
-        bytes: &mut dyn Read,
-        rng: &mut impl Rng,
-    ) -> Result<File, Error> {
-        if self.writer.is_none() {
-            return Err(ErrorKind::ReadOnly.into());
-        }
-        let Stored { id, len } =
-            attachment::add(&mut self.disk, &self.layout, &self.unlocked, bytes, rng)?;
-        Ok(File {
-            id: Id(id),
-            len,
-            name: name.into(),
-        })
-    }
-
-    /// What is in a file.
-    pub fn read_file(&mut self, file: &File) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let (id, len) = (file.id.0, file.len);
-        let stored = Stored { id, len };
-        let from = Attachment::open(&mut self.disk, &self.layout, &self.unlocked, &stored)?;
-        // The file is known by now to be as long as this.
-        let len = usize::try_from(len).map_err(|_| ErrorKind::TooLarge)?;
-        let mut bytes = Zeroizing::new(Vec::with_capacity(len));
-        for at in 0..from.chunks() {
-            bytes.extend_from_slice(&from.chunk(&mut self.disk, at)?);
-        }
-        Ok(bytes)
     }
 
     /// Keeps the key of a team space whose vault has just been made. A key that is
@@ -211,10 +178,24 @@ impl<D: Disk> Library<D> {
             return Err(Error::new(ErrorKind::Exists).into());
         }
         self.commit(
-            vec![Change::Put(space.id(), Object::Space(space))],
+            vec![Change::Put(space.id(), Object::Space(Box::new(space)))],
             clock,
             rng,
         )
+    }
+
+    /// Keeps something else about a space whose key is here, which stays the same.
+    pub fn change_space(
+        &mut self,
+        space: Space,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<(), SaveError> {
+        if !self.spaces().any(|old| space.follows(old)) {
+            return Err(Error::new(ErrorKind::ReadOnly).into());
+        }
+        let change = Change::Put(space.id(), Object::Space(Box::new(space)));
+        self.commit(vec![change], clock, rng)
     }
 }
 
@@ -230,10 +211,10 @@ impl<D: Disk> Library<D, Team> {
         self.shelf.with(note, document)
     }
 
-    /// Says which seat this computer has, and who has the others. Shows again what
-    /// depends on that.
-    pub fn seat(&mut self, seat: Id, members: HashMap<Id, Member>) {
-        self.shelf.seat(seat, members);
+    /// Says which seat this computer has, who the manager is and who has the other seats.
+    /// Shows again what depends on that.
+    pub fn seat(&mut self, seat: Id, manager: Id, members: HashMap<Id, Member>) {
+        self.shelf.seat(seat, manager, members);
         let ids: Vec<Id> = self.held.keys().copied().collect();
         ids.into_iter().for_each(|id| self.refresh(id));
     }
@@ -571,6 +552,39 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             _ => None,
         });
         Ok(parts.collect())
+    }
+
+    /// Stores a file, for something that is saved with it afterwards.
+    pub fn keep_file(
+        &mut self,
+        name: &str,
+        bytes: &mut dyn Read,
+        rng: &mut impl Rng,
+    ) -> Result<File, Error> {
+        if self.writer.is_none() {
+            return Err(ErrorKind::ReadOnly.into());
+        }
+        let Stored { id, len } =
+            attachment::add(&mut self.disk, &self.layout, &self.unlocked, bytes, rng)?;
+        Ok(File {
+            id: Id(id),
+            len,
+            name: name.into(),
+        })
+    }
+
+    /// What is in a file.
+    pub fn read_file(&mut self, file: &File) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let (id, len) = (file.id.0, file.len);
+        let stored = Stored { id, len };
+        let from = Attachment::open(&mut self.disk, &self.layout, &self.unlocked, &stored)?;
+        // The file is known by now to be as long as this.
+        let len = usize::try_from(len).map_err(|_| ErrorKind::TooLarge)?;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(len));
+        for at in 0..from.chunks() {
+            bytes.extend_from_slice(&from.chunk(&mut self.disk, at)?);
+        }
+        Ok(bytes)
     }
 
     /// Records how far the vault has got; called every minute and before

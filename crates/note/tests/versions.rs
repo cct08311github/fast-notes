@@ -37,7 +37,7 @@ fn open(kept: &Kept) -> Space {
     };
     let seats = [(MINE, ME), (HERS, ANN), (HER_OLD, ANN)];
     let seats = seats.map(|(seat, person)| (seat, member(person)));
-    space.seat(MINE, HashMap::from(seats));
+    space.seat(MINE, ME, HashMap::from(seats));
     space.start_writing(false, &SystemClock).unwrap();
     assert!(space.unreadable().is_empty());
     space

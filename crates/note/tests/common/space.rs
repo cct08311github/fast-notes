@@ -40,6 +40,7 @@ pub fn kept_by(me: Id) -> Kept {
         vault,
         key: unlocked.key.stored(),
         me,
+        shared: None,
     };
     Kept {
         disk,

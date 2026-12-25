@@ -11,7 +11,9 @@ use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::Anchor;
 use fastnotes_note::library::{Change, Library, SaveError};
-use fastnotes_note::{Cause, Made, Note, Object, Personal, Shelf, Stored, Team};
+use fastnotes_note::{
+    Asked, Cause, Invited, Made, Note, Object, Personal, Shelf, Space, Stored, Team,
+};
 use fastnotes_vault::disk::MemDisk;
 use fastnotes_vault::env::{SystemClock, SystemRng};
 use fastnotes_vault::header::{new_team, open_team, write_new, HeaderPaths};
@@ -219,17 +221,94 @@ fn the_key_of_a_space_is_kept_out_of_sight() {
     for change in [
         Change::Delete(id),
         Change::Put(id, note("別的")),
-        Change::Put(NOTE, Object::Space(space.clone())),
+        Change::Put(NOTE, Object::Space(Box::new(space.clone()))),
     ] {
         let refused = library.save(vec![change], &clock, &mut rng);
         assert!(matches!(refused, Err(SaveError::Store(_))));
     }
     drop(library);
+    let mut library = open(&disk);
+    assert_eq!(library.spaces().collect::<Vec<_>>(), [&space]);
+    // What belongs to the exchange can be added, but it stays the same space.
+    library.start_writing(false, &clock).unwrap();
+    let mut other = shared(&space);
+    let mut change = |space: &Space| {
+        let done = library.change_space(space.clone(), &clock, &mut rng);
+        done.is_ok()
+    };
+    assert!(change(&other));
+    other.me = ANN;
+    assert!(!change(&other));
+    other.me = ME;
+    other.key[0] ^= 1;
+    assert!(!change(&other));
+    drop(library);
+    let space = shared(&space);
     let library = open(&disk);
     assert_eq!(library.spaces().collect::<Vec<_>>(), [&space]);
     // Under any other id it is not taken for a key.
-    let bytes = Object::Space(space).to_bytes().unwrap();
+    let bytes = Object::Space(Box::new(space)).to_bytes().unwrap();
     assert!(Personal::new(ME).read(NOTE, &bytes).is_err());
+}
+
+/// With all there can be in it.
+fn shared(space: &Space) -> Space {
+    let code = |byte: u8| Asked {
+        invite: Id([byte; 16]),
+        password: [byte + 1; 16].into(),
+    };
+    let invited = Invited {
+        code: code(6),
+        until_ms: 1 << 40,
+        person: ANN,
+        reads: true,
+    };
+    let shared = fastnotes_note::Shared {
+        space: Id([4; 16]),
+        seat: [[1; 32].into(), [2; 32].into()],
+        owner: Some([3; 32].into()),
+        folder: r"\\server\部門".into(),
+        invites: vec![invited.clone(), invited],
+        asked: Some(code(8)),
+    };
+    Space {
+        shared: Some(shared),
+        ..space.clone()
+    }
+}
+
+#[test]
+fn a_space_has_one_form() {
+    let full = shared(&kept().space);
+    let part = |change: fn(&mut fastnotes_note::Shared)| {
+        let mut space = full.clone();
+        change(space.shared.as_mut().unwrap());
+        space
+    };
+    let less = [
+        part(|shared| shared.owner = None),
+        part(|shared| shared.invites.clear()),
+        part(|shared| shared.asked = None),
+        full.clone(),
+    ];
+    for space in less {
+        let object = Object::Space(Box::new(space));
+        let bytes = object.to_bytes().unwrap();
+        assert_eq!(Object::from_bytes(&bytes).unwrap(), object);
+        for end in 0..bytes.len() {
+            assert!(Object::from_bytes(&bytes[..end]).is_err());
+        }
+        // Where a byte is one of a secret, another is another secret.
+        for at in 0..bytes.len() {
+            let mut bad = bytes.to_vec();
+            bad[at] ^= 0x40;
+            if let Ok(other) = Object::from_bytes(&bad) {
+                assert!(other != object);
+            }
+        }
+    }
+    let long = part(|shared| shared.folder = "a".repeat(4097));
+    assert!(Object::Space(Box::new(long)).to_bytes().is_err());
 }
 
 #[test]

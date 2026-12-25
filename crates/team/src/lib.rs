@@ -1,16 +1,20 @@
 //! The files that the computers of a team exchange through a shared folder
 //! (`docs/team-format.md`; section numbers in this crate refer to it).
 //!
-//! Nothing here reaches a disk or knows a path: bytes go in and what they prove comes
-//! out. Whoever may write to the folder can put any bytes there, and whoever has a seat
+//! Most of it takes bytes and says what they prove. Only [`folder`] knows where a file
+//! belongs, and reaches it through [`folder::Share`]; [`exchange`] keeps in the vault what
+//! was taken in. Whoever may write to the folder can put any bytes there, and whoever has a seat
 //! can sign any, so every length is looked at before it is used.
 
 #![forbid(unsafe_code)]
 
 mod bytes;
 pub mod change;
+pub mod exchange;
+pub mod folder;
 pub mod invite;
 pub mod receive;
+mod record;
 pub mod roster;
 pub mod seat;
 

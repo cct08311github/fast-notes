@@ -10,6 +10,7 @@ use fastnotes_vault::{Error, ErrorKind};
 use zeroize::Zeroizing;
 
 use crate::bytes::{exactly, Head};
+use crate::change::Placed;
 use crate::seat::{
     decrypt, encrypt, hash, signed, split, SeatKeys, SeatPublic, Signing, SpaceKey, NONCE, SEAL,
 };
@@ -257,27 +258,36 @@ impl Roster {
     /// Whether this file proves that the owner signed two different entries with this
     /// number, one of which is here. Then nobody can tell which is right.
     pub fn is_split_by(&self, number: u32, file: &[u8]) -> bool {
-        let theirs = || {
-            let (bytes, signature) = split(file).ok()?;
-            let mut head = Head(bytes);
-            let place = head.array().ok()? == MAGIC
-                && head.u16().ok()? > 0
-                && head.id().ok()? == self.space
-                && head.u32().ok()? == number;
-            // The first has no space in it, as another one is another space.
-            let good = place && signed(&self.owner, Use::Member, bytes, signature);
-            good.then(|| hash(file).ok())?
-        };
-        file.len() <= MAX_FILE
-            && self
-                .hash(number)
-                .zip(theirs())
-                .is_some_and(|(ours, theirs)| *ours != theirs)
+        let both = self.hash(number).zip(self.signed_as(number, file));
+        both.is_some_and(|(ours, theirs)| *ours != theirs)
+    }
+
+    /// The hash of a file, if the owner signed it as the entry with this number. The first
+    /// never is one, as another first is another space.
+    pub fn signed_as(&self, number: u32, file: &[u8]) -> Option<Hash> {
+        if file.len() > MAX_FILE {
+            return None;
+        }
+        let (bytes, signature) = split(file).ok()?;
+        let mut head = Head(bytes);
+        let place = head.array().ok()? == MAGIC
+            && head.u16().ok()? > 0
+            && head.id().ok()? == self.space
+            && head.u32().ok()? == number;
+        let good = place && signed(&self.owner, Use::Member, bytes, signature);
+        good.then(|| hash(file).ok())?
     }
 
     /// The seat of this id.
     pub fn seat(&self, id: Id) -> Option<&Seat> {
         self.seats.iter().find(|seat| seat.id == id)
+    }
+
+    /// The hash of a file, if it is that of this seat with this number.
+    pub fn genuine(&self, seat: Id, number: u64, file: &[u8]) -> Option<Hash> {
+        let member = self.seat(seat)?;
+        let file = Placed::at(self.space, seat, number, file).ok()?;
+        Some(file.signed(&member.keys.signing).ok()?.hash())
     }
 
     /// The seat that was there first, which alone makes the copy of another space.

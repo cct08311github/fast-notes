@@ -1,0 +1,746 @@
+//! Several computers with a vault each, and a folder in memory between them.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use fastnotes_core::id::Id;
+use fastnotes_note::library::{Change, Library};
+use fastnotes_note::{Note, Object, Team};
+use fastnotes_vault::disk::{Disk, MemDisk};
+use fastnotes_vault::env::{SystemClock, SystemRng};
+use fastnotes_vault::header::{new_team, open_team};
+use fastnotes_vault::keys::MasterKey;
+use fastnotes_vault::open::{create, Layout};
+use fastnotes_work::NoteKind;
+use zeroize::Zeroizing;
+
+use super::{admission, keys, OTHER, OWNER};
+use crate::exchange::{Exchange, Trouble};
+use crate::folder::{list, Share, Spot};
+use crate::receive::{Stop, Wait};
+use crate::roster::{Admission, Role, Roster};
+use crate::seat::{Opening, SeatKeys, Signing};
+
+const NOTE: Id = Id([1; 16]);
+
+/// The folder. It can fail at a step, or lose the answer of one that was done.
+#[derive(Clone, Default)]
+struct Folder(Rc<RefCell<Inner>>);
+
+#[derive(Default)]
+struct Inner {
+    files: BTreeMap<PathBuf, Vec<u8>>,
+    steps: usize,
+    fail_at: Option<(usize, bool)>,
+}
+
+impl Folder {
+    fn step<T>(&self, act: impl FnOnce(&mut BTreeMap<PathBuf, Vec<u8>>) -> T) -> io::Result<T> {
+        let inner = &mut *self.0.borrow_mut();
+        inner.steps += 1;
+        let fails = inner.fail_at.filter(|(at, _)| *at == inner.steps);
+        if fails.is_some_and(|(_, done)| !done) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let result = act(&mut inner.files);
+        match fails {
+            Some(_) => Err(io::ErrorKind::TimedOut.into()),
+            None => Ok(result),
+        }
+    }
+
+    fn put(&self, space: Id, spot: Spot, bytes: &[u8]) {
+        let path = spot.path(space);
+        self.0.borrow_mut().files.insert(path, bytes.to_vec());
+    }
+
+    fn get(&self, space: Id, spot: Spot) -> Option<Vec<u8>> {
+        self.0.borrow().files.get(&spot.path(space)).cloned()
+    }
+
+    fn take(&self, space: Id, spot: Spot) -> Vec<u8> {
+        self.0.borrow_mut().files.remove(&spot.path(space)).unwrap()
+    }
+
+    fn names(&self) -> Vec<String> {
+        let inner = self.0.borrow();
+        inner
+            .files
+            .keys()
+            .map(|p| p.display().to_string())
+            .collect()
+    }
+}
+
+impl Share for Folder {
+    fn names(&mut self, folder: &Path) -> io::Result<Vec<String>> {
+        self.step(|files| {
+            let below = files
+                .keys()
+                .filter_map(|path| path.strip_prefix(folder).ok());
+            let first = below.filter_map(|path| path.iter().next());
+            let mut names: Vec<_> = first.map(|n| n.to_str().unwrap().to_string()).collect();
+            names.dedup();
+            names
+        })
+    }
+
+    fn read(&mut self, file: &Path, most: usize) -> io::Result<Option<Vec<u8>>> {
+        self.step(|files| {
+            let mut bytes = files.get(file)?.clone();
+            bytes.truncate(most + 1);
+            Some(bytes)
+        })
+    }
+
+    fn write(&mut self, file: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.step(|files| assert!(files.insert(file.into(), bytes.to_vec()).is_none()))
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.step(|files| {
+            if files.contains_key(to) {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            let bytes = files.remove(from).ok_or(io::ErrorKind::NotFound)?;
+            files.insert(to.into(), bytes);
+            Ok(())
+        })?
+    }
+
+    fn remove(&mut self, file: &Path) -> io::Result<()> {
+        self.step(|files| drop(files.remove(file)))
+    }
+}
+
+/// A disk that outlives the vault on it.
+#[derive(Clone, Default)]
+struct Kept(Rc<RefCell<MemDisk>>);
+
+macro_rules! forward {
+    ($($name:ident($($arg:ident: $t:ty),*) -> $r:ty;)*) => {
+        impl Disk for Kept {
+            type File = <MemDisk as Disk>::File;
+            type Lock = ();
+            $(fn $name(&mut self, $($arg: $t),*) -> fastnotes_vault::Result<$r> {
+                self.0.borrow_mut().$name($($arg),*)
+            })*
+        }
+    };
+}
+
+forward! {
+    lock(path: &Path) -> ();
+    create_new(path: &Path) -> Self::File;
+    open(path: &Path) -> Self::File;
+    read_at(file: &Self::File, offset: u64, out: &mut [u8]) -> usize;
+    write_at(file: &Self::File, offset: u64, data: &[u8]) -> ();
+    len(file: &Self::File) -> u64;
+    sync_file(file: &Self::File) -> ();
+    sync_dir(dir: &Path) -> ();
+    rename(from: &Path, to: &Path) -> ();
+    remove(path: &Path) -> ();
+    create_dir(dir: &Path) -> ();
+    list(dir: &Path) -> Vec<PathBuf>;
+}
+
+/// One computer.
+struct Computer {
+    disk: Kept,
+    layout: Layout,
+    master: Zeroizing<[u8; 32]>,
+    me: Id,
+    keys: SeatKeys,
+    space: Id,
+    folder: Folder,
+    library: Library<Kept, Team>,
+    exchange: Exchange,
+    owner: Option<Signing>,
+}
+
+fn copy(keys: &SeatKeys) -> SeatKeys {
+    SeatKeys {
+        signing: Signing::from_stored(keys.signing.stored()),
+        opening: Opening::from_stored(keys.opening.stored()),
+    }
+}
+
+fn opened(disk: &Kept, layout: &Layout, master: &[u8; 32], me: Id) -> Library<Kept, Team> {
+    let key = MasterKey::from_stored(Zeroizing::new(*master));
+    let unlocked = open_team(&mut disk.clone(), &layout.header, key).unwrap();
+    let shelf = Team::new(me, me);
+    let mut library = Library::open(disk.clone(), (), layout.clone(), unlocked, shelf).unwrap();
+    library.start_writing(true, &SystemClock).unwrap();
+    library
+}
+
+impl Computer {
+    fn new(folder: &Folder, me: Id, keys: SeatKeys, space: Id, list: &[Vec<u8>]) -> Self {
+        let mut disk = Kept::default();
+        let unlocked = new_team(&mut SystemRng).unwrap();
+        let vault = unlocked.header.vault();
+        let layout = Layout::new(Path::new("team"), Path::new("out"), &vault);
+        create(&mut disk, &layout, &unlocked, 1, &mut SystemRng).unwrap();
+        let master = unlocked.key.stored();
+        let mut library = opened(&disk, &layout, &master, me);
+        let env = (&SystemClock, &mut SystemRng);
+        let exchange = Exchange::begin(&mut library, copy(&keys), space, list, env).unwrap();
+        Computer {
+            disk,
+            layout,
+            master,
+            me,
+            keys,
+            space,
+            folder: folder.clone(),
+            library,
+            exchange,
+            owner: None,
+        }
+    }
+
+    /// Closes the vault and opens it again.
+    fn again(&mut self) {
+        self.library = opened(&self.disk, &self.layout, &self.master, self.me);
+        self.exchange = Exchange::open(&mut self.library, copy(&self.keys), self.space).unwrap();
+    }
+
+    /// The same vault on another disk, as from a backup.
+    fn copied(&self) -> Self {
+        let disk = Kept(Rc::new(RefCell::new(self.disk.0.borrow().clone())));
+        let mut library = opened(&disk, &self.layout, &self.master, self.me);
+        let exchange = Exchange::open(&mut library, copy(&self.keys), self.space).unwrap();
+        Computer {
+            disk,
+            layout: self.layout.clone(),
+            master: self.master.clone(),
+            me: self.me,
+            keys: copy(&self.keys),
+            space: self.space,
+            folder: self.folder.clone(),
+            library,
+            exchange,
+            owner: None,
+        }
+    }
+
+    /// Goes to the folder once. Gives whether to go again at once.
+    fn trip(&mut self) -> bool {
+        let owner = self.owner.is_some();
+        let errand = self.exchange.errand(&mut self.library, owner, Vec::new());
+        let Some(errand) = errand.unwrap() else {
+            return false;
+        };
+        let found = errand.run(&mut self.folder, &mut SystemRng);
+        let env = (&SystemClock, &mut SystemRng);
+        let taken = self.exchange.take(&mut self.library, found, env.0, env.1);
+        let (_, more) = taken.unwrap();
+        self.exchange.send(&mut self.library, env.0, env.1).unwrap() || more
+    }
+
+    fn sync(&mut self) {
+        for _ in 0..50 {
+            if !self.trip() {
+                return;
+            }
+        }
+        panic!("it goes on and on");
+    }
+
+    fn write(&mut self, id: Id, text: &str) {
+        let mut note = self.library.note(id).cloned().unwrap_or(Note::new(0));
+        note.title = "t".into();
+        note.text = text.into();
+        self.save(Change::Put(id, Object::Note(Box::new(note))));
+    }
+
+    fn save(&mut self, change: Change) {
+        let saved = self
+            .library
+            .save(vec![change], &SystemClock, &mut SystemRng);
+        saved.unwrap();
+        self.exchange.merge(&mut self.library).unwrap();
+    }
+
+    fn text(&self, id: Id) -> Option<&str> {
+        Some(&self.library.note(id)?.text)
+    }
+
+    fn seat(&self) -> Id {
+        self.keys.public().id()
+    }
+}
+
+fn person(name: &str) -> Object {
+    let mut note = Note::new(0);
+    note.kind = NoteKind::Person {
+        name: name.into(),
+        left: false,
+    };
+    note.title = name.into();
+    Object::Note(Box::new(note))
+}
+
+/// The owner and this many others, who have each other's first notes.
+fn team(others: usize) -> (Folder, Vec<Computer>) {
+    let folder = Folder::default();
+    let owner = Signing::random(&mut SystemRng).unwrap();
+    let mine = keys();
+    let first = admission(&mine, Role::Owner, OWNER, "Ann");
+    let key = Zeroizing::new([5; 32]);
+    let found = Roster::found(&owner, &first, key, None, &mut SystemRng);
+    let (roster, _, files) = found.unwrap();
+    let mut manager = Computer::new(&folder, OWNER, mine, roster.space, &files);
+    manager.owner = Some(owner);
+    manager.save(Change::Put(OWNER, person("Ann")));
+    manager.sync();
+    let mut all = vec![manager];
+    for n in 0..others {
+        let person = Id([OTHER.0[0] + n as u8; 16]);
+        let one = join(&folder, &mut all[0], Role::Editor, person);
+        all.push(one);
+    }
+    everyone(&mut all);
+    (folder, all)
+}
+
+fn join(folder: &Folder, manager: &mut Computer, role: Role, me: Id) -> Computer {
+    let new = keys();
+    let who = Admission {
+        invite: Some(Id(rand())),
+        ..admission(&new, role, me, "陳")
+    };
+    let owner = manager.owner.take().unwrap();
+    let (library, exchange) = (&mut manager.library, &mut manager.exchange);
+    exchange
+        .admit(library, &owner, &who, &SystemClock, &mut SystemRng)
+        .unwrap();
+    manager.owner = Some(owner);
+    manager.save(Change::Put(me, person("陳")));
+    manager.sync();
+    let files = list(&mut folder.clone(), manager.space).unwrap();
+    Computer::new(folder, me, new, manager.space, &files)
+}
+
+fn rand() -> [u8; 16] {
+    fastnotes_note::library::new_id(&mut SystemRng).unwrap().0
+}
+
+/// Lets all of them exchange until nothing is left.
+fn everyone(all: &mut [Computer]) {
+    for _ in 0..3 {
+        all.iter_mut().for_each(Computer::sync);
+    }
+}
+
+fn same(all: &[Computer]) {
+    let objects = |one: &Computer| -> Vec<(Id, Object)> {
+        let objects = one.library.objects();
+        objects
+            .map(|(id, object, _)| (id, object.clone()))
+            .collect()
+    };
+    let first = objects(&all[0]);
+    assert!(!first.is_empty());
+    for other in &all[1..] {
+        assert_eq!(objects(other), first);
+        assert_eq!(other.library.open_choices(), all[0].library.open_choices());
+    }
+}
+
+#[test]
+fn what_one_writes_the_others_read() {
+    let (_, mut all) = team(2);
+    all[0].write(NOTE, "one\n");
+    everyone(&mut all);
+    all[2].write(NOTE, "one\ntwo\n");
+    all[1].write(Id([3; 16]), "x\n");
+    everyone(&mut all);
+    same(&all);
+    assert_eq!(all[1].text(NOTE), Some("one\ntwo\n"));
+    assert_eq!(all[0].library.pending().count(), 0);
+    let person = all[1].library.work().manager();
+    assert_eq!(person, OWNER);
+    all[1].save(Change::Delete(NOTE));
+    everyone(&mut all);
+    same(&all);
+    assert_eq!(all[0].text(NOTE), None);
+    for one in &mut all {
+        one.again();
+        assert_eq!(one.exchange.troubles(), []);
+        let seat = one.seat();
+        assert!(one.exchange.heard(seat).is_some());
+    }
+    same(&all);
+    everyone(&mut all);
+    same(&all);
+}
+
+#[test]
+fn two_changes_of_one_note_come_together() {
+    let (_, mut all) = team(2);
+    all[0].write(NOTE, "one\ntwo\nthree\n");
+    everyone(&mut all);
+    all[0].write(NOTE, "ONE\ntwo\nthree\n");
+    all[1].write(NOTE, "one\ntwo\nthree\nfour\n");
+    everyone(&mut all);
+    same(&all);
+    assert_eq!(all[2].text(NOTE), Some("ONE\ntwo\nthree\nfour\n"));
+    // It stays so when it is read again, and one that goes on from it ends it.
+    all[2].again();
+    same(&all);
+    all[2].write(NOTE, "ONE\ntwo\nfour\n");
+    everyone(&mut all);
+    same(&all);
+    assert_eq!(all[0].library.states(NOTE).len(), 1);
+
+    // The same line, so that someone has to choose.
+    all[0].write(NOTE, "a\ntwo\nfour\n");
+    all[1].write(NOTE, "b\ntwo\nfour\n");
+    everyone(&mut all);
+    same(&all);
+    assert!(all[2].library.open_choices().contains(&NOTE));
+    let mut note = all[1].library.note(NOTE).unwrap().clone();
+    note.text = "a b\ntwo\nfour\n".into();
+    all[1].save(Change::Choose(NOTE, Object::Note(Box::new(note))));
+    everyone(&mut all);
+    same(&all);
+    assert_eq!(all[0].text(NOTE), Some("a b\ntwo\nfour\n"));
+    assert!(all[0].library.open_choices().is_empty());
+}
+
+#[test]
+fn what_is_not_sent_yet_goes_with_what_comes() {
+    let (_, mut all) = team(1);
+    all[0].write(NOTE, "one\ntwo\n");
+    everyone(&mut all);
+    all[0].write(NOTE, "one\ntwo\nthree\n");
+    all[0].sync();
+    all[1].write(NOTE, "zero\none\ntwo\n");
+    // It comes while this one is still being written.
+    let errand = {
+        let one = &mut all[1];
+        one.exchange
+            .errand(&mut one.library, false, Vec::new())
+            .unwrap()
+    };
+    let one = &mut all[1];
+    let found = errand.unwrap().run(&mut one.folder, &mut SystemRng);
+    one.exchange
+        .take(&mut one.library, found, &SystemClock, &mut SystemRng)
+        .unwrap();
+    assert_eq!(one.text(NOTE), Some("zero\none\ntwo\nthree\n"));
+    one.again();
+    assert_eq!(one.text(NOTE), Some("zero\none\ntwo\nthree\n"));
+    one.write(NOTE, "zero\none\ntwo\nthree\nend\n");
+    everyone(&mut all);
+    same(&all);
+    assert_eq!(all[0].library.states(NOTE).len(), 1);
+}
+
+/// Every one if there is time for it.
+fn step(often: usize) -> usize {
+    match std::env::var("FASTNOTES_ROUNDS") {
+        Ok(_) => 1,
+        Err(_) => often,
+    }
+}
+
+#[test]
+fn whatever_they_do_all_come_to_the_same() {
+    let rounds = std::env::var("FASTNOTES_ROUNDS").map_or(4, |n| n.parse().unwrap());
+    for round in 0..rounds {
+        let (folder, mut all) = team(2);
+        let mut random = Random(round);
+        for _ in 0..60 {
+            let one = random.below(all.len());
+            let one = &mut all[one];
+            let id = Id([random.below(2) as u8 + 1; 16]);
+            match random.below(12) {
+                0..5 => {
+                    let mut lines: Vec<String> = one
+                        .text(id)
+                        .map_or(Vec::new(), |text| text.lines().map(Into::into).collect());
+                    let at = random.below(lines.len() + 1);
+                    match random.below(3) {
+                        0 if at < lines.len() => drop(lines.remove(at)),
+                        1 if at < lines.len() => lines[at].push('x'),
+                        _ => lines.insert(at, random.below(1000).to_string()),
+                    }
+                    one.write(id, &(lines.join("\n") + "\n"));
+                }
+                5 => one.save(Change::Delete(id)),
+                6 if one.library.open_choices().contains(&id) => {
+                    let joined = one.library.joined(id);
+                    if let Some(object) = joined.object {
+                        one.save(Change::Choose(id, object));
+                    }
+                }
+                7 => one.again(),
+                8 => {
+                    let mut inner = folder.0.borrow_mut();
+                    inner.fail_at = Some((inner.steps + random.below(20), random.below(2) == 0));
+                }
+                _ => drop(one.trip()),
+            }
+        }
+        folder.0.borrow_mut().fail_at = None;
+        everyone(&mut all);
+        same(&all);
+        all.iter_mut().for_each(Computer::again);
+        same(&all);
+        for one in &all {
+            assert_eq!(one.exchange.troubles(), [], "{round}");
+            assert_eq!(one.library.pending().count(), 0);
+        }
+    }
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) as usize % end
+    }
+}
+
+#[test]
+fn a_folder_that_fails_only_delays() {
+    for done in [false, true] {
+        for at in (1..).step_by(step(7)) {
+            let (folder, mut all) = team(1);
+            all[0].write(NOTE, "one\n");
+            all[1].write(NOTE, "two\n");
+            {
+                let mut inner = folder.0.borrow_mut();
+                inner.fail_at = Some((inner.steps + at, done));
+            }
+            all[0].sync();
+            all[1].sync();
+            let steps = folder.0.borrow().steps;
+            let failed = folder.0.borrow().fail_at.unwrap().0 <= steps;
+            for one in &mut all {
+                one.again();
+            }
+            everyone(&mut all);
+            same(&all);
+            assert_eq!(all[0].library.states(NOTE).len(), 2);
+            assert_eq!(all[0].exchange.troubles(), []);
+            let left = folder
+                .names()
+                .into_iter()
+                .filter(|name| name.contains(".tmp"));
+            assert_eq!(left.count(), 0, "{at}");
+            if !failed {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_disk_that_fails_only_delays() {
+    use fastnotes_vault::disk::Fault;
+    for at in (1..400).step_by(step(29)) {
+        let (_, mut all) = team(1);
+        all[0].write(NOTE, "one\n");
+        all[1].write(NOTE, "two\n");
+        all[0].sync();
+        let one = &mut all[1];
+        one.disk.0.borrow_mut().fail_at(at, Fault::Once);
+        let errand = one.exchange.errand(&mut one.library, false, Vec::new());
+        if let Ok(Some(errand)) = errand {
+            let found = errand.run(&mut one.folder, &mut SystemRng);
+            let env = (&SystemClock, &mut SystemRng);
+            let _ = one.exchange.take(&mut one.library, found, env.0, env.1);
+            let _ = one.exchange.send(&mut one.library, env.0, env.1);
+        }
+        one.disk.0.borrow_mut().heal();
+        one.again();
+        everyone(&mut all);
+        same(&all);
+        assert_eq!(all[0].library.states(NOTE).len(), 2);
+    }
+}
+
+#[test]
+fn what_is_in_the_way_gets_another_name() {
+    let (folder, mut all) = team(1);
+    let (space, seat) = (all[1].space, all[1].seat());
+    let spot = Spot::Change(seat, all[1].exchange.received().next(seat));
+    folder.put(space, spot, b"junk");
+    all[0].sync();
+    let waits = Trouble::Waits(seat, Wait::File);
+    assert_eq!(all[0].exchange.troubles(), std::slice::from_ref(&waits));
+    all[1].write(NOTE, "one\n");
+    everyone(&mut all);
+    same(&all);
+    assert_eq!(all[0].exchange.troubles(), []);
+    let bad = folder
+        .names()
+        .into_iter()
+        .filter(|name| name.ends_with(".bad"));
+    assert_eq!(bad.count(), 1);
+    // The list, too.
+    let member = Spot::Member(all[0].exchange.received().roster().len());
+    let entry = folder.get(space, member).unwrap();
+    folder.put(space, member, b"junk");
+    all[0].sync();
+    assert_eq!(folder.get(space, member), Some(entry));
+}
+
+#[test]
+fn a_file_that_is_missing_holds_up_who_wrote_after_it() {
+    let (folder, mut all) = team(2);
+    let (space, seat) = (all[1].space, all[1].seat());
+    let spot = Spot::Change(seat, all[1].exchange.received().next(seat));
+    all[1].write(NOTE, "one\n");
+    all[1].sync();
+    all[2].sync();
+    let file = folder.take(space, spot);
+    all[2].write(NOTE, "two\n");
+    all[2].sync();
+    all[0].sync();
+    let Spot::Change(_, number) = spot else {
+        unreachable!()
+    };
+    let waits = Trouble::Waits(all[2].seat(), Wait::Other(seat, number));
+    assert_eq!(all[0].exchange.troubles(), [waits]);
+    assert_eq!(all[0].text(NOTE), None);
+    folder.put(space, spot, &file);
+    everyone(&mut all);
+    same(&all);
+    assert_eq!(all[0].text(NOTE), Some("two\n"));
+}
+
+#[test]
+fn a_copy_of_a_vault_does_not_send() {
+    let (_, mut all) = team(1);
+    let mut old = all[1].copied();
+    all[1].write(NOTE, "one\n");
+    everyone(&mut all);
+    old.write(NOTE, "old\n");
+    old.sync();
+    assert_eq!(old.exchange.troubles(), [Trouble::Copied]);
+    assert_eq!(old.library.pending().count(), 1);
+    old.again();
+    assert_eq!(old.exchange.troubles(), [Trouble::Copied]);
+    everyone(&mut all);
+    assert_eq!(all[0].text(NOTE), Some("one\n"));
+    assert_eq!(all[0].exchange.troubles(), []);
+}
+
+#[test]
+fn two_copies_that_write_at_once_are_found() {
+    let (folder, mut all) = team(2);
+    let mut twin = all[1].copied();
+    let (space, seat) = (all[1].space, all[1].seat());
+    let number = all[1].exchange.received().next(seat);
+    // Both make their next file before either is in the folder.
+    for one in [&mut all[1], &mut twin] {
+        one.trip();
+        one.write(NOTE, if one.owner.is_some() { "" } else { "one\n" });
+        one.trip();
+        assert!(!one.exchange.is_uploaded());
+    }
+    all[1].sync();
+    all[0].sync();
+    twin.sync();
+    assert!(twin.exchange.troubles().contains(&Trouble::Copied));
+    // Someone who shows the other file to a third.
+    let first = folder.take(space, Spot::Change(seat, number));
+    let errand = twin.exchange.original(&mut twin.library, (seat, number));
+    folder.put(space, Spot::Change(seat, number), &errand.unwrap());
+    all[2].sync();
+    folder.put(space, Spot::Change(seat, number), &first);
+    // The two see that they do not have the same as soon as one refers to it.
+    let id = Id([4; 16]);
+    all[2].write(id, "x\n");
+    everyone(&mut all);
+    everyone(&mut all);
+    let stopped = Trouble::Stopped(seat, Stop::Forked);
+    assert!(all[0].exchange.troubles().contains(&stopped));
+    assert!(all[2].exchange.troubles().contains(&stopped));
+    assert!(all[1].exchange.troubles().contains(&Trouble::Copied));
+    let forks = folder
+        .names()
+        .into_iter()
+        .filter(|name| name.contains("/fork/"));
+    assert_eq!(forks.count(), 2);
+}
+
+#[test]
+fn who_may_only_read_sends_nothing() {
+    let (folder, mut all) = team(1);
+    let reader = join(&folder, &mut all[0], Role::Reader, Id([6; 16]));
+    all.push(reader);
+    all[1].write(NOTE, "one\n");
+    everyone(&mut all);
+    same(&all);
+    all[2].write(NOTE, "two\n");
+    everyone(&mut all);
+    assert_eq!(all[0].text(NOTE), Some("one\n"));
+    let seat = all[2].seat().to_string();
+    assert!(!folder.names().iter().any(|name| name.contains(&seat)));
+}
+
+#[test]
+fn what_others_would_refuse_is_not_sent() {
+    let (_, mut all) = team(1);
+    all[1].save(Change::Put(OWNER, person("me")));
+    all[1].write(NOTE, "one\n");
+    everyone(&mut all);
+    assert_eq!(all[0].text(NOTE), Some("one\n"));
+    assert_eq!(all[0].exchange.troubles(), []);
+    assert_eq!(all[1].exchange.troubles(), [Trouble::Unsent(OWNER)]);
+    assert_eq!(all[1].library.pending().count(), 1);
+    let name = |one: &Computer| one.library.note(OWNER).unwrap().title.clone();
+    assert_eq!(name(&all[0]), "Ann");
+}
+
+#[test]
+fn two_lists_stop_everything() {
+    let (folder, mut all) = team(1);
+    let owner = all[0].owner.take().unwrap();
+    let mut twin = all[0].copied();
+    twin.owner = Some(owner);
+    let _ = join(&folder, &mut twin, Role::Editor, Id([6; 16]));
+    all[1].sync();
+    // The same number once more, with another in it.
+    let last = Spot::Member(twin.exchange.received().roster().len());
+    folder.take(twin.space, last);
+    let mut other = all[0].copied();
+    other.owner = twin.owner.take();
+    let _ = join(&folder, &mut other, Role::Editor, Id([5; 16]));
+    all[1].write(NOTE, "one\n");
+    all[1].sync();
+    assert_eq!(all[1].exchange.troubles(), [Trouble::TwoLists]);
+    all[1].again();
+    all[1].sync();
+    assert_eq!(all[1].exchange.troubles(), [Trouble::TwoLists]);
+    assert_eq!(all[1].library.pending().count(), 1);
+}
+
+#[test]
+fn much_at_once_is_asked_about() {
+    let (_, mut all) = team(1);
+    let seat = all[1].seat();
+    all[0].exchange.load.insert(seat, (u64::MAX - 9, 0));
+    all[1].write(NOTE, "one\n");
+    all[1].sync();
+    all[0].sync();
+    let much = Trouble::Much(seat);
+    assert_eq!(all[0].exchange.troubles(), [much]);
+    assert_eq!(all[0].text(NOTE), None);
+    all[0].exchange.allow(seat);
+    everyone(&mut all);
+    assert_eq!(all[0].exchange.troubles(), []);
+    same(&all);
+}

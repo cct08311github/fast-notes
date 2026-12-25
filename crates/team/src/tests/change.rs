@@ -174,11 +174,12 @@ fn what_others_would_refuse_is_not_written() {
     };
     let mut twice = change();
     twice.files.insert(0, twice.files[0].clone());
-    let space_note = Object::Space(fastnotes_note::Space {
+    let space_note = Object::Space(Box::new(fastnotes_note::Space {
         vault: [1; 16],
         key: Zeroizing::new([1; 32]),
         me: Id([1; 16]),
-    });
+        shared: None,
+    }));
     let bad = [
         Change::default(),
         twice,
