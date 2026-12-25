@@ -23,7 +23,8 @@ pub const PASSES: (u32, u32) = (3, 16);
 /// A 32-byte secret key that clears itself.
 pub(crate) type Secret = Zeroizing<[u8; 32]>;
 
-/// The master key of one vault. It cannot be read out of the crate.
+/// The master key of one vault. Its bytes leave the crate only by [`MasterKey::stored`],
+/// for the key of a team's vault, which is kept as an object of the personal one.
 pub struct MasterKey(pub(crate) Secret);
 
 impl std::fmt::Debug for MasterKey {
@@ -37,6 +38,16 @@ impl MasterKey {
         let mut key = Secret::default();
         rng.fill(&mut *key)?;
         Ok(MasterKey(key))
+    }
+
+    /// The bytes, to be kept in another vault and nowhere else.
+    pub fn stored(&self) -> Zeroizing<[u8; 32]> {
+        self.0.clone()
+    }
+
+    /// The key that was kept as [`MasterKey::stored`].
+    pub fn from_stored(bytes: Zeroizing<[u8; 32]>) -> Self {
+        MasterKey(bytes)
     }
 
     /// A chosen key, for tests and vectors only.

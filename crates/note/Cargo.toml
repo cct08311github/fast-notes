@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+blake3 = { version = "=1.8.9", default-features = false, features = ["pure"] }
 fastnotes-core = { path = "../core" }
 fastnotes-work = { path = "../work" }
 fastnotes-vault = { path = "../vault" }

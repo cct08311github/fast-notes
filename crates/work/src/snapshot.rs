@@ -122,9 +122,9 @@ impl TeamSnapshot {
     }
 
     /// Puts in a note in place of what was read from it before, together with
-    /// whose signature each named log of this content carries, which the caller
-    /// has verified. Both are replaced at once, because a signature covers one
-    /// exact content and must not survive a change of it.
+    /// who has vouched for each named log of this content (`docs/format.md` 15.10),
+    /// which the caller has verified. Both are replaced at once, because what was
+    /// vouched for is one exact line and must not survive a change of it.
     pub fn replace(&mut self, note: NoteWork, authors: HashMap<Anchor, Id>) {
         self.authors.insert(note.id, authors);
         self.notes.0.insert(note.id, note);
@@ -175,7 +175,7 @@ impl TeamSnapshot {
         let signed = anchor.and_then(|anchor| self.authors.get(&note)?.get(&anchor));
         let &person = signed.ok_or(LogState::Unverified)?;
         match log.by {
-            Some(by) if by != person => Err(LogState::Mismatch),
+            Some(by) if by != person => Err(LogState::Unverified),
             _ => Ok(person),
         }
     }

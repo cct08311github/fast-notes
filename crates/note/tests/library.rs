@@ -1,8 +1,11 @@
 //! A vault used the way the windows use it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod common;
+
 use std::path::Path;
 
+use common::Shared;
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
 use fastnotes_core::search::Query;
@@ -55,7 +58,7 @@ fn new_vault() -> MemDisk {
 fn read(disk: &MemDisk) -> Library<MemDisk> {
     // The same bytes make the same keys.
     let unlocked = new_team(&mut CountingRng(0)).unwrap();
-    Library::open(disk.clone(), (), layout(), unlocked, ME).unwrap()
+    Library::open(disk.clone(), (), layout(), unlocked, Personal::new(ME)).unwrap()
 }
 
 fn note(title: &str, text: &str) -> Object {
@@ -83,7 +86,8 @@ const FILE: Id = Id([4; 16]);
 fn saved(changes: Vec<Vec<Change>>) -> MemDisk {
     let shared = Shared::new(new_vault());
     let unlocked = new_team(&mut CountingRng(0)).unwrap();
-    let mut library = Library::open(shared.clone(), (), layout(), unlocked, ME).unwrap();
+    let mut library =
+        Library::open(shared.clone(), (), layout(), unlocked, Personal::new(ME)).unwrap();
     library.start_writing(false, &Fixed).unwrap();
     let mut rng = Seeded(2);
     for changes in changes {
@@ -92,43 +96,6 @@ fn saved(changes: Vec<Vec<Change>>) -> MemDisk {
     library.save_mark().unwrap();
     let disk = shared.0.borrow().clone();
     disk
-}
-
-/// A disk two owners can look at.
-#[derive(Clone)]
-struct Shared(std::rc::Rc<std::cell::RefCell<MemDisk>>);
-
-impl Shared {
-    fn new(disk: MemDisk) -> Self {
-        Shared(std::rc::Rc::new(std::cell::RefCell::new(disk)))
-    }
-}
-
-macro_rules! forward {
-    ($($name:ident($($arg:ident: $t:ty),*) -> $r:ty;)*) => {
-        impl Disk for Shared {
-            type File = <MemDisk as Disk>::File;
-            type Lock = ();
-            $(fn $name(&mut self, $($arg: $t),*) -> fastnotes_vault::Result<$r> {
-                self.0.borrow_mut().$name($($arg),*)
-            })*
-        }
-    };
-}
-
-forward! {
-    lock(path: &Path) -> ();
-    create_new(path: &Path) -> Self::File;
-    open(path: &Path) -> Self::File;
-    read_at(file: &Self::File, offset: u64, out: &mut [u8]) -> usize;
-    write_at(file: &Self::File, offset: u64, data: &[u8]) -> ();
-    len(file: &Self::File) -> u64;
-    sync_file(file: &Self::File) -> ();
-    sync_dir(dir: &Path) -> ();
-    rename(from: &Path, to: &Path) -> ();
-    remove(path: &Path) -> ();
-    create_dir(dir: &Path) -> ();
-    list(dir: &Path) -> Vec<std::path::PathBuf>;
 }
 
 #[test]
@@ -200,7 +167,8 @@ fn a_failed_save_changes_nothing_shown() {
     for at in 0.. {
         let shared = Shared::new(new_vault());
         let unlocked = new_team(&mut CountingRng(0)).unwrap();
-        let mut library = Library::open(shared.clone(), (), layout(), unlocked, ME).unwrap();
+        let mut library =
+            Library::open(shared.clone(), (), layout(), unlocked, Personal::new(ME)).unwrap();
         library.start_writing(false, &Fixed).unwrap();
         let mut rng = Seeded(3);
         let first = vec![Change::Put(A, note("甲", "舊的"))];

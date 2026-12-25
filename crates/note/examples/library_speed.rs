@@ -11,6 +11,7 @@ use std::time::Instant;
 use fastnotes_core::id::Id;
 use fastnotes_core::search::Query;
 use fastnotes_note::library::{new_id, Change, Library};
+use fastnotes_note::Personal;
 use fastnotes_note::{Note, Object};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{CountingRng, SystemClock, SystemRng};
@@ -34,7 +35,14 @@ fn main() {
     create(&mut RealDisk, &layout, &unlocked(), 1, &mut rng).unwrap();
     let open = |layout: &Layout| {
         let lock = RealDisk.lock(&layout.lock).unwrap();
-        Library::open(RealDisk, lock, layout.clone(), unlocked(), Id([1; 16])).unwrap()
+        Library::open(
+            RealDisk,
+            lock,
+            layout.clone(),
+            unlocked(),
+            Personal::new(Id([1; 16])),
+        )
+        .unwrap()
     };
     let mut library = open(&layout);
     library.start_writing(false, &clock).unwrap();

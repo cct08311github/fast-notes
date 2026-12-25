@@ -187,10 +187,10 @@ fn a_log_needs_a_verified_author() {
 }
 
 #[test]
-fn a_by_that_differs_from_the_signature_is_a_mismatch() {
+fn a_by_that_differs_from_who_vouched_does_not_count() {
     let by = |id| format!("x k:help by:{} ^a", person(id));
     let wrong = state(&task(&[&by(BOB)]), &ann(&["a"]));
-    assert_eq!(wrong.logs, [LogState::Mismatch]);
+    assert_eq!(wrong.logs, [LogState::Unverified]);
     assert_eq!(wrong.waiting, Waiting::No);
     let right = state(&task(&[&by(ANN)]), &ann(&["a"]));
     assert_eq!(right.logs, [LogState::Used]);

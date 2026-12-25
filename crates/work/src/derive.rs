@@ -13,10 +13,8 @@ pub enum LogState {
     Used,
     /// 無效紀錄: its fields do not fit its kind.
     Invalid,
-    /// 作者未驗證: nothing shows who wrote it.
+    /// 作者未驗證: nothing shows that whom it names wrote it.
     Unverified,
-    /// 作者不符: its `by:` is not who signed it.
-    Mismatch,
 }
 
 /// What an open task waits for.

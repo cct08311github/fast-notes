@@ -225,6 +225,7 @@ dependencies = [
 name = "fastnotes-note"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "fastnotes-core",
  "fastnotes-vault",
  "fastnotes-work",

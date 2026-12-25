@@ -10,6 +10,9 @@
 
 mod cbor;
 pub mod library;
+mod shelf;
+
+pub use shelf::{Personal, Shelf, Team};
 
 use fastnotes_core::date::{Date, Month};
 use fastnotes_core::id::Id;
@@ -145,12 +148,52 @@ pub enum Object {
         /// The object it is part of now.
         into: Id,
     },
+    /// The key to the vault of a team space; only in the personal vault.
+    Space(Space),
+}
+
+/// What opens the vault of a team space on this computer (`docs/format.md` 15.10).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Space {
+    /// The id of that vault.
+    pub vault: [u8; 16],
+    /// Its master key.
+    pub key: Zeroizing<[u8; 32]>,
+    /// Who the owner of the personal vault is in the team.
+    pub me: Id,
+}
+
+impl Space {
+    /// The only object id it is kept under, so that a vault has no two keys.
+    pub fn id(&self) -> Id {
+        derived(b"fastnotes/v1/space", &[&self.vault])
+    }
+}
+
+/// Without the key.
+impl std::fmt::Debug for Space {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Space")
+    }
+}
+
+/// An id that follows from other ids, whose lengths are fixed.
+fn derived(domain: &[u8], parts: &[&[u8]]) -> Id {
+    let mut hash = blake3::Hasher::new();
+    hash.update(domain);
+    for part in parts {
+        hash.update(part);
+    }
+    let mut id = Id([0; 16]);
+    hash.finalize_xof().fill(&mut id.0);
+    id
 }
 
 const NOTE: u64 = 1;
 const TAG: u64 = 2;
 const TEMPLATE: u64 = 3;
 const MERGED: u64 = 4;
+const SPACE: u64 = 5;
 
 impl Object {
     /// The files it refers to, for the store to keep.
@@ -173,7 +216,7 @@ impl Object {
             Object::Note(note) => note.fits(),
             Object::Tag { name } => name.len() <= MAX_NAME,
             Object::Template { name, text } => name.len() <= MAX_NAME && text_fits(text),
-            Object::Merged { .. } => true,
+            Object::Merged { .. } | Object::Space(_) => true,
         };
         fits.then_some(()).ok_or(TooLong)
     }
@@ -217,6 +260,17 @@ impl Object {
                 out.uint(1);
                 out.bytes(&into.0);
             }
+            Object::Space(space) => {
+                out.map(4);
+                out.uint(0);
+                out.uint(SPACE);
+                out.uint(1);
+                out.bytes(&space.vault);
+                out.uint(2);
+                out.bytes(&*space.key);
+                out.uint(3);
+                out.bytes(&space.me.0);
+            }
         }
         bytes
     }
@@ -243,6 +297,19 @@ impl Object {
             MERGED => Object::Merged {
                 into: id(key(&mut input, 1)?)?,
             },
+            SPACE => Object::Space(Space {
+                vault: id(key(&mut input, 1)?)?.0,
+                key: {
+                    let mut own = Zeroizing::new([0; 32]);
+                    let bytes = key(&mut input, 2)?.bytes()?;
+                    if bytes.len() != own.len() {
+                        return Err(Damaged);
+                    }
+                    own.copy_from_slice(bytes);
+                    own
+                },
+                me: id(key(&mut input, 3)?)?,
+            }),
             _ => return Err(Damaged),
         };
         if object.check().is_err() || **object.write() != *bytes {

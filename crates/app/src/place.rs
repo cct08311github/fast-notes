@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use fastnotes_core::id::Id;
 use fastnotes_note::library::Library;
+use fastnotes_note::Personal;
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, SystemClock, SystemRng};
 use fastnotes_vault::header::{
@@ -76,7 +77,7 @@ impl Place {
         let layout = Layout::new(&self.vault, &self.anchors, &vault);
         let now = SystemClock.now_ms();
         create(&mut RealDisk, &layout, &unlocked, now, &mut SystemRng)?;
-        let library = Library::open(RealDisk, lock, layout, unlocked, Id(vault))?;
+        let library = Library::open(RealDisk, lock, layout, unlocked, Personal::new(Id(vault)))?;
         Ok((library, recovery.text()))
     }
 
@@ -98,7 +99,7 @@ impl Place {
         };
         let (layout, unlocked) = open::unlock(&mut RealDisk, &self.vault, &self.anchors, open)?;
         let me = Id(unlocked.header.vault());
-        Library::open(RealDisk, lock, layout, unlocked, me)
+        Library::open(RealDisk, lock, layout, unlocked, Personal::new(me))
     }
 }
 

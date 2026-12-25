@@ -9,6 +9,7 @@ use std::time::Instant;
 use fastnotes_app::desk::Desk;
 use fastnotes_core::id::Id;
 use fastnotes_note::library::Library;
+use fastnotes_note::Personal;
 use fastnotes_vault::disk::MemDisk;
 use fastnotes_vault::env::{Clock, CountingRng, SystemRng};
 use fastnotes_vault::header::new_team;
@@ -33,7 +34,7 @@ pub fn desk() -> (Desk<MemDisk, Hands, SystemRng>, Hands) {
     let vault = unlocked.header.vault();
     let layout = Layout::new(Path::new("v"), Path::new("a"), &vault);
     create(&mut disk, &layout, &unlocked, NOW, &mut SystemRng).unwrap();
-    let library = Library::open(disk, (), layout, unlocked, Id([9; 16])).unwrap();
+    let library = Library::open(disk, (), layout, unlocked, Personal::new(Id([9; 16]))).unwrap();
     let hands = Hands(Rc::new(Cell::new(NOW)));
     let mut desk = Desk::new(library, hands.clone(), SystemRng, TAIPEI);
     desk.start_writing(false).unwrap();

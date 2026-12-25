@@ -1,5 +1,5 @@
-//! The personal vault as the windows use it: every note in memory, found by
-//! words and links, and read for work management. What is saved is written to
+//! A vault as the windows use it: every note in memory, found by words and links, and
+//! read for work management. What is saved is written to
 //! the store first and shown only once it is durable.
 
 use std::collections::BTreeMap;
@@ -15,10 +15,11 @@ use fastnotes_vault::open::{open, save_mark, Findings, Layout, Opened};
 use fastnotes_vault::segment::{Record, RecordKind};
 use fastnotes_vault::writer::Writer;
 use fastnotes_vault::{Error, ErrorKind};
-use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot};
+use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, TeamSnapshot};
 use zeroize::Zeroizing;
 
-use crate::{Note, Object};
+use crate::shelf::Print;
+use crate::{Note, Object, Personal, Shelf, Space, Team};
 
 /// Why nothing was saved. What is shown stays as it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,8 +59,10 @@ pub enum Change {
     Delete(Id),
 }
 
-/// What is remembered of an object.
+/// What is remembered of a record.
 struct Held {
+    /// The object in it.
+    id: Id,
     /// How often it has been written.
     generation: u64,
     /// When last.
@@ -68,8 +71,8 @@ struct Held {
     object: Option<Object>,
 }
 
-/// An opened personal vault.
-pub struct Library<D: Disk> {
+/// An opened vault: the personal one, or that of a team space.
+pub struct Library<D: Disk, S = Personal> {
     /// Keeps other programs out as long as this one can write.
     _lock: D::Lock,
     disk: D,
@@ -77,28 +80,75 @@ pub struct Library<D: Disk> {
     unlocked: Unlocked,
     opened: Opened,
     writer: Option<Writer<D::File>>,
+    /// By record, which only in the personal vault is named like the object in it.
     held: BTreeMap<Id, Held>,
     unreadable: Vec<Id>,
     index: Index,
-    work: PersonalSnapshot,
+    shelf: S,
 }
 
-impl<D: Disk> std::fmt::Debug for Library<D> {
+impl<D: Disk, S> std::fmt::Debug for Library<D, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Library")
     }
 }
 
 impl<D: Disk> Library<D> {
-    /// Reads the whole vault. `me` is the person whose vault it is, and `lock` that
-    /// of [`Layout::lock`]: two programs in one vault would lose each other's notes.
+    /// The notes for the queries and reports of work management.
+    pub fn work(&self) -> &PersonalSnapshot {
+        &self.shelf.0
+    }
+
+    /// The team spaces whose keys are kept here.
+    pub fn spaces(&self) -> impl Iterator<Item = &Space> {
+        let objects = self.held.values().filter_map(|held| held.object.as_ref());
+        objects.filter_map(|object| match object {
+            Object::Space(space) => Some(space),
+            _ => None,
+        })
+    }
+
+    /// Keeps the key of a team space whose vault has just been made. A key that is
+    /// there already is never replaced.
+    pub fn keep_space(
+        &mut self,
+        space: Space,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<(), SaveError> {
+        if self.held.contains_key(&space.id()) {
+            return Err(Error::new(ErrorKind::Exists).into());
+        }
+        self.commit(
+            vec![Change::Put(space.id(), Object::Space(space))],
+            clock,
+            rng,
+        )
+    }
+}
+
+impl<D: Disk> Library<D, Team> {
+    /// The notes for the queries and reports of work management.
+    pub fn work(&self) -> &TeamSnapshot {
+        &self.shelf.work
+    }
+
+    /// Who the user is in the team.
+    pub fn me(&self) -> Id {
+        self.shelf.me
+    }
+}
+
+impl<D: Disk, S: Shelf> Library<D, S> {
+    /// Reads the whole vault. `shelf` says whose it is, and `lock` is that of
+    /// [`Layout::lock`]: two programs in one vault would lose each other's notes.
     /// Nothing is written until [`Library::start_writing`].
     pub fn open(
         mut disk: D,
         lock: D::Lock,
         layout: Layout,
         unlocked: Unlocked,
-        me: Id,
+        shelf: S,
     ) -> Result<Self, Error> {
         let mut opened = open(&mut disk, &layout, &unlocked)?;
         let records = std::mem::take(&mut opened.objects);
@@ -112,7 +162,7 @@ impl<D: Disk> Library<D> {
             held: BTreeMap::new(),
             unreadable: Vec::new(),
             index: Index::new(),
-            work: PersonalSnapshot::new(me),
+            shelf,
         };
         for (id, record) in records {
             library.load(Id(id), &record);
@@ -120,45 +170,49 @@ impl<D: Disk> Library<D> {
         Ok(library)
     }
 
-    fn load(&mut self, id: Id, record: &Record) {
-        let read = match record.kind {
-            RecordKind::Put => Object::from_bytes(&record.content)
-                .ok()
-                .and_then(|object| Some((parsed(&object).ok()?, object))),
-            _ => None,
-        };
-        if read.is_none() && record.kind == RecordKind::Put {
-            self.unreadable.push(id);
-        }
-        let (document, object) = read.unzip();
-        let held = Held {
+    fn load(&mut self, at: Id, record: &Record) {
+        let mut held = Held {
+            id: at,
             generation: record.object_generation,
             time_ms: record.time_ms,
-            object,
+            object: None,
         };
-        self.show(id, held, document.flatten().as_ref());
+        let mut document = None;
+        let mut vouched = Vec::new();
+        if record.kind == RecordKind::Put {
+            let read = self.shelf.read(at, &record.content).ok();
+            let read = read.and_then(|(id, object, vouched)| {
+                let document = parsed(&object).ok()?;
+                Some((id, object, vouched, document))
+            });
+            match read {
+                Some((id, object, prints, parsed)) => {
+                    (held.id, held.object) = (id, Some(object));
+                    (document, vouched) = (parsed, prints);
+                }
+                None => self.unreadable.push(at),
+            }
+        }
+        self.show(at, held, document.as_ref(), &vouched);
     }
 
     /// Puts a state into everything that is searched.
-    fn show(&mut self, id: Id, held: Held, document: Option<&Document>) {
+    fn show(&mut self, at: Id, held: Held, document: Option<&Document>, vouched: &[Print]) {
+        let id = held.id;
         match (&held.object, document) {
             (Some(Object::Note(note)), Some(document)) => {
-                self.index.put(entry(
-                    id,
-                    note,
-                    document,
-                    &document.visible_text().text,
-                    held.time_ms,
-                ));
-                self.work
-                    .replace(NoteWork::read(id, note.kind.clone(), &note.title, document));
+                let text = document.visible_text().text;
+                self.index
+                    .put(entry(id, note, document, &text, held.time_ms));
+                let note = NoteWork::read(id, note.kind.clone(), &note.title, document);
+                self.shelf.show(note, document, vouched);
             }
             _ => {
                 self.index.remove(id);
-                self.work.remove(id);
+                self.shelf.remove(id);
             }
         }
-        self.held.insert(id, held);
+        self.held.insert(at, held);
     }
 
     /// What the user must hear about the vault.
@@ -176,7 +230,7 @@ impl<D: Disk> Library<D> {
         &self.unlocked.copies
     }
 
-    /// Objects whose content cannot be read. They are kept as they are.
+    /// Records whose content cannot be read. They are kept as they are.
     pub fn unreadable(&self) -> &[Id] {
         &self.unreadable
     }
@@ -203,8 +257,27 @@ impl<D: Disk> Library<D> {
     }
 
     /// Saves all of the changes or none. An object that cannot be read is not
-    /// replaced: a newer version may have written it.
+    /// replaced: a newer version may have written it. Nor is the key of a space, for
+    /// which there is [`Library::keep_space`].
     pub fn save(
+        &mut self,
+        changes: Vec<Change>,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<(), SaveError> {
+        for change in &changes {
+            let (Change::Put(id, _) | Change::Delete(id)) = change;
+            let held = self.held.get(&self.shelf.record(*id));
+            let is_space = |object: &Object| matches!(object, Object::Space(_));
+            let put = matches!(change, Change::Put(_, object) if is_space(object));
+            if put || held.and_then(|h| h.object.as_ref()).is_some_and(is_space) {
+                return Err(Error::new(ErrorKind::ReadOnly).into());
+            }
+        }
+        self.commit(changes, clock, rng)
+    }
+
+    fn commit(
         &mut self,
         changes: Vec<Change>,
         clock: &impl Clock,
@@ -219,18 +292,19 @@ impl<D: Disk> Library<D> {
             .ok_or(Error::new(ErrorKind::ReadOnly))?;
         let time_ms = clock.now_ms();
         let mut records = Vec::with_capacity(changes.len());
-        let mut shown: BTreeMap<Id, (Held, Option<Document>)> = BTreeMap::new();
+        let mut shown: BTreeMap<Id, (Held, Option<Document>, Vec<Print>)> = BTreeMap::new();
         for change in changes {
             let (id, object) = match change {
                 Change::Put(id, object) => (id, Some(object)),
                 Change::Delete(id) => (id, None),
             };
-            if self.unreadable.contains(&id) {
+            let at = self.shelf.record(id);
+            if self.unreadable.contains(&at) {
                 return Err(Error::new(ErrorKind::ReadOnly).into());
             }
-            let last = shown.get(&id).map(|(held, _)| held);
+            let last = shown.get(&at).map(|(held, ..)| held);
             let generation = last
-                .or(self.held.get(&id))
+                .or(self.held.get(&at))
                 .map_or(0, |held| held.generation)
                 .checked_add(1)
                 .ok_or(Error::new(ErrorKind::Overflow))?;
@@ -238,9 +312,12 @@ impl<D: Disk> Library<D> {
                 Some(object) => parsed(object).map_err(SaveError::Syntax)?,
                 None => None,
             };
-            let content = match &object {
-                Some(object) => object.to_bytes().map_err(|_| SaveError::TooLong)?,
-                None => Zeroizing::default(),
+            let (content, vouched) = match &object {
+                Some(object) => {
+                    let written = self.shelf.write(id, object, document.as_ref());
+                    written.map_err(|_| SaveError::TooLong)?
+                }
+                None => (Zeroizing::default(), Vec::new()),
             };
             records.push(Record {
                 kind: if object.is_some() {
@@ -248,7 +325,7 @@ impl<D: Disk> Library<D> {
                 } else {
                     RecordKind::Delete
                 },
-                object: id.0,
+                object: at.0,
                 object_generation: generation,
                 time_ms,
                 version: None,
@@ -256,15 +333,16 @@ impl<D: Disk> Library<D> {
                 content,
             });
             let held = Held {
+                id,
                 generation,
                 time_ms,
                 object,
             };
-            shown.insert(id, (held, document));
+            shown.insert(at, (held, document, vouched));
         }
         writer.commit(&mut self.disk, &self.unlocked.key, &records, clock, rng)?;
-        for (id, (held, document)) in shown {
-            self.show(id, held, document.as_ref());
+        for (at, (held, document, vouched)) in shown {
+            self.show(at, held, document.as_ref(), &vouched);
         }
         Ok(())
     }
@@ -279,9 +357,10 @@ impl<D: Disk> Library<D> {
         save_mark(&mut self.disk, &self.layout, &self.unlocked, &position)
     }
 
-    /// An object, unless it was deleted or cannot be read.
+    /// An object, unless it was deleted, cannot be read or is the key of a space.
     pub fn object(&self, id: Id) -> Option<&Object> {
-        self.held.get(&id)?.object.as_ref()
+        let held = self.held.get(&self.shelf.record(id))?;
+        held.object.as_ref().filter(shown)
     }
 
     /// A note.
@@ -294,19 +373,17 @@ impl<D: Disk> Library<D> {
 
     /// When an object was last saved, in UTC milliseconds.
     pub fn changed_ms(&self, id: Id) -> Option<u64> {
-        self.held.get(&id).map(|held| held.time_ms)
-    }
-
-    /// Every object with the time it was last saved, by id.
-    pub fn objects(&self) -> impl Iterator<Item = (Id, &Object, u64)> {
         self.held
-            .iter()
-            .filter_map(|(id, held)| Some((*id, held.object.as_ref()?, held.time_ms)))
+            .get(&self.shelf.record(id))
+            .map(|held| held.time_ms)
     }
 
-    /// The notes for the queries and reports of work management.
-    pub fn work(&self) -> &PersonalSnapshot {
-        &self.work
+    /// Every object but the keys of spaces, with the time it was last saved.
+    pub fn objects(&self) -> impl Iterator<Item = (Id, &Object, u64)> {
+        self.held.values().filter_map(|held| {
+            let object = held.object.as_ref().filter(shown)?;
+            Some((held.id, object, held.time_ms))
+        })
     }
 
     /// The notes that match, best first.
@@ -322,7 +399,7 @@ impl<D: Disk> Library<D> {
     /// The notes that link to this one, by id.
     pub fn linked_from(&self, id: Id) -> Vec<Id> {
         let mut found: Vec<Id> = self
-            .work
+            .shelf
             .notes()
             .filter(|note| note.id != id && note.links.binary_search(&id).is_ok())
             .map(|note| note.id)
@@ -354,6 +431,11 @@ impl<D: Disk> Library<D> {
             _ => None,
         })
     }
+}
+
+/// Whether an object is for the user to see.
+fn shown(object: &&Object) -> bool {
+    !matches!(object, Object::Space(_))
 }
 
 /// An id for a new object.
