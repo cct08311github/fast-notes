@@ -73,7 +73,7 @@ fn team() -> TeamSnapshot {
            - [!log] 等對方提供資料 k:wait on:2026-12-21 by:[n:{ANN}] to:\"內控單位\" ^logw\n\
          - [ ] 選廠商 @[n:{ANN}] due:tbd ^pick\n  \
            - [!log] 請主管決定 k:help on:2026-12-23 by:[n:{ANN}] ^logh\n\
-         - [ ] 整理舊檔 ^old\n"
+         - [ ] 整理舊檔 due:2026-12-23 ^old\n"
     );
     let by = [("logw", ANN), ("logh", ANN)];
     put(&mut team, Id([1; 16]), NoteKind::Work, "工作", &text, &by);
@@ -95,7 +95,7 @@ fn the_overview_puts_what_is_stuck_or_late_first() {
     let parts = overview_page(&team(), day("2026-12-24"));
     let expected = [
         ("需要您處理", "1 件", vec!["選廠商"]),
-        ("逾期", "1 件", vec!["確認規格"]),
+        ("逾期", "2 件", vec!["確認規格", "整理舊檔"]),
         ("等 內控單位 回覆", "1 件", vec!["測試報告"]),
         ("日期待定", "1 件", vec!["選廠商"]),
         ("沒有負責人", "1 件", vec!["整理舊檔"]),
@@ -157,11 +157,10 @@ fn a_weekly_report_has_a_row_for_each_subject() {
     };
     let parts = report_page(&weekly(&team(), period, today), today);
     let expected = [
-        ("需關注事項", "2 件", vec!["測試報告", "選廠商"]),
-        ("其他推進", "1 件", vec!["整理舊檔"]),
+        ("需關注事項", "3 件", vec!["整理舊檔", "測試報告", "選廠商"]),
         ("重大項目進度", "1 件", vec!["系統更換"]),
     ];
     assert_eq!(outline(&parts), expected);
-    let major = &parts[2].items[0];
+    let major = &parts[1].items[0];
     assert_eq!((major.detail.as_str(), major.late), ("確認規格", true));
 }

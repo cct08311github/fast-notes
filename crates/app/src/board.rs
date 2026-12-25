@@ -91,7 +91,9 @@ fn top(note: Id) -> Source {
 /// what everybody has.
 pub fn overview_page(team: &TeamSnapshot, today: Date) -> Vec<Part> {
     let found = overview(team, today);
-    let open: Vec<&TaskView> = found.people.iter().flat_map(|p| &p.tasks).collect();
+    let theirs = found.people.iter().flat_map(|person| &person.tasks);
+    let nobody = found.unassigned.iter().chain(&found.reassign);
+    let open: Vec<&TaskView> = theirs.chain(nobody).collect();
     let pick = |test: &dyn Fn(&TaskView) -> bool| {
         let picked = open.iter().filter(|task| test(task));
         rows(team, picked.map(|&task| task.clone()).collect(), today)

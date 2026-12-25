@@ -16,12 +16,14 @@
   - `crates/app/src/desk.rs`（清單、開啟中的筆記、何時存檔）與 `place.rs`（位置、建立、解鎖）不含畫面，在 Linux 也能測。`win/frame.rs`、`win/frame/` 是視窗；`win/window.rs` 是筆記本文，成為主視窗的一部分。
   - 規則：視窗不靠通知判斷內容有沒有改，每次事件後由 `Work::sync` 直接比對。這樣忙碌時漏接通知也不會漏存。
   - 存檔在視窗執行緒進行；慢磁碟會不會頓，還沒量。
-- **筆記種類**：標題右邊的按鈕或 Ctrl+K，打一行設定，例如「會議 1/5 14:00 週會」「重大專案」「目標 2027 黃燈 廠商延後」「重點 1月 目標名稱」。讀寫在 `crates/work/src/input/kind.rs`，存檔在 `crates/app/src/kind.rs`，畫面在 `win/frame/kind.rs`。只在 Wine 測過，還沒推去 Windows 檢查。
+- **筆記種類**：標題右邊的按鈕或 Ctrl+K，打一行設定，例如「會議 1/5 14:00 週會」「重大專案」「目標 2027 黃燈 廠商延後」「重點 1月 目標名稱」。讀寫在 `crates/work/src/input/kind.rs`，存檔在 `crates/app/src/kind.rs`，畫面在 `win/frame/kind.rs`。改目標時在筆記裡留一筆紀錄。只在 Wine 測過，還沒推去 Windows 檢查。
+- **團隊頁面的內容**：`crates/app/src/board.rs` 把總覽、計畫、專案清單、單一專案、週報整理成「標題＋列」，輸入是 `TeamSnapshot`，有測試；**還沒接上畫面**，因為要先有團隊空間。
 - 加 `--trial yes` 才會開啟原本的試作筆記；`--png`、`--measure` 照舊。正式版前要拿掉或限制這些參數。
 - 量測（Linux 雲端主機 4 核心，1 萬則、每則約 40 行，一次執行）：開啟並建立索引 0.36 秒、存一則中位數 0.18 毫秒、搜尋 3 毫秒。這台主機的強制寫入很快，不能當成公司電腦的成績。
-- 測試：在 Linux 執行 `cargo test --locked --workspace`，314 項通過、0 項失敗；兩個目標的 clippy 都通過。
+- 測試：在 Linux 執行 `cargo test --locked --workspace`，322 項通過、0 項失敗；兩個目標的 clippy 都通過。
 - GitHub 檢查 2026-12-25 10:14 起恢復，費用由使用者的每月上限支付。合併幾次修改再推；只改文件的提交在訊息加 `[skip ci]`。
 - 不花檢查額度也能測主視窗：`scripts/wine-test.sh` 在 Linux 用 Wine 執行同一份測試，約 40 秒，圖放在 `.work/pics`。Wine 畫不出含工作或連結的筆記本文（整塊黑），輸入框的中文是方塊；這兩點以 Windows 檢查的圖為準。
+- 2026-12-25 的 Windows 檢查（55e9ae3）全部通過，看過圖：今天頁與含工作的筆記本文顯示正常。之後的提交都用 `[skip ci]`，還沒在 Windows 跑。
 - 主視窗的測試（`crates/app/tests/frame.rs`）在 Windows 檢查中操作真的視窗，並留下每個畫面的圖。圖在成品 `screen-trial` 的 `screens/`，也以 base64 印在「Keep the pictures of the main window」這一步的紀錄。
 
 ### 審查狀態
@@ -31,8 +33,10 @@
 | `format.md` 第 1 到 15.5 節、`team.md` | Fable 審過文件，意見已改；修正後未再送審 |
 | `format.md` 全文、`crates/vault`、`crates/note`（95e0993） | Fable 於 2026-12-25 完整審過，9 項（1 高、3 中、5 低），逐項處理見下表；bc6d7fb 的修正經 Fable 複查成立 |
 | `crates/app` 的筆記本文（6d1759e 以前） | 自家安全審查一次，找到的問題已修正 |
-| `crates/app` 的 `desk`、`place`、`win/frame`（bc6d7fb） | Fable 於 2026-12-25 審過，9 項（1 中、其餘低），見第二張表；修正待複查 |
-| 「今天」頁（6015e86 起） | 待 Fable 審查 |
+| `crates/app` 的 `desk`、`place`、`win/frame`（bc6d7fb） | Fable 於 2026-12-25 審過，9 項（1 中、其餘低），見第二張表；修正（55e9ae3）經 Fable 讀程式複查成立 |
+| 「今天」頁、筆記種類（be96cc1） | Fable 於 2026-12-25 審過，4 項（1 中、3 低），全部在 2403602 修正，複查中 |
+| `format.md` 15.10 團隊空間存放 | 第一版未通過（3 高）；第二版（2403602）作者規則重寫，複審中。**通過前不可實作** |
+| `board.rs` | 送審中 |
 | 全部程式與文件 | 待 Gemini 審查 |
 
 Fable 2026-12-25 的 9 項：
@@ -69,8 +73,8 @@ Fable 另外建議的整併還沒做：位元組讀取器有 4 份、`hex` 3 份
 
 ## 下一步
 
-1. 看「今天」頁在 Windows 檢查的圖。
-2. 工作管理畫面：總覽、計畫、專案、會議，週報月報與 Word 範本；告一段落後請 Fable 複查主視窗的修正並審查新畫面。
+1. 15.10 第二版通過後實作：`TeamSnapshot::replace` 改收「已驗證的紀錄代號集合」並移除 `LogState::Mismatch`；個人庫的「空間」物件；`spaces/<庫代號>/` 的團隊庫、待送版本、簽過的紀錄。
+2. 接上畫面：團隊空間、總覽、計畫、專案、會議，再做週報月報與 Word 範本（`docs/exports.md`）；告一段落後請 Fable 審查。
 3. 團隊同步。先把「待送」版本的欄位寫進 `docs/format.md` 並送審，才能寫程式。
 4. 合併（要處理同名段落代號與舊連結轉向）、歷史版本還原、匯入匯出，以及關聯與標籤的畫面；接 `fast-protocol`；鎖定時的快速記事、短密碼、救援。
 5. 還沒做的安全項目：未同步資料遺失的假磁碟測試（`docs/storage-tests.md` 第 2 節）、偵測網路磁碟與同步資料夾、從損壞檔案救援。

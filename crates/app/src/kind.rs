@@ -106,23 +106,27 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     }
 }
 
-/// The text with the line at its end, or at its start where the end is an open block of
-/// code, in which it would be plain words.
+/// The text with the line at its end. Where the end is an open block of code, in which
+/// it would be plain words, it follows the last line like it, or comes first.
 fn with_log(note: &Note, id: Id, log: &str) -> String {
-    let read = |text: &str| {
+    let read = |text: &str| -> Option<Vec<usize>> {
         let document = Document::parse(text.into()).ok()?;
         let read = NoteWork::read(id, note.kind.clone(), &note.title, &document);
-        Some(read.loose_logs.len())
+        Some(read.loose_logs.iter().map(|log| log.at.line + 1).collect())
     };
     let gap = match note.text.is_empty() || note.text.ends_with('\n') {
         true => "",
         false => "\n",
     };
     let ended = format!("{}{gap}{log}\n", note.text);
-    match read(&ended) > read(&note.text) {
-        true => ended,
-        false => format!("{log}\n{}", note.text),
+    let before = read(&note.text).unwrap_or_default();
+    if read(&ended).is_some_and(|after| after.len() > before.len()) {
+        return ended;
     }
+    let above = before.last().copied().unwrap_or(0);
+    let lines = note.text.split_inclusive('\n').take(above);
+    let (above, below) = note.text.split_at(lines.map(str::len).sum());
+    format!("{above}{log}\n{below}")
 }
 
 /// What went wrong and what to do, for the user.

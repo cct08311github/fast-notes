@@ -87,5 +87,9 @@ fn a_change_of_a_goal_leaves_a_line_that_says_why() {
             .lines()
             .position(|line| line.starts_with("- [!log] 目標 2026 紅燈 廠商延後 k:note on:"));
         assert_eq!(line, Some(if first { 0 } else { 1 }), "{text}");
+        desk.set_kind("目標 2026 黃燈 已改善").unwrap();
+        let text = &desk.library().note(id).unwrap().text;
+        let next = text.lines().position(|line| line.contains("黃燈"));
+        assert_eq!(next, line.map(|line| line + 1), "{text}");
     }
 }
