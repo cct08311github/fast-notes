@@ -14,6 +14,7 @@ use fast_ui::widgets::{
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
 use fastnotes_vault::env::{SystemClock, SystemRng};
+use fastnotes_vault::header::Header;
 use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_work::Source;
 use windows::Win32::Foundation::HWND;
@@ -162,6 +163,8 @@ pub struct Work {
     panes: Panes,
     /// Why nothing can be changed, if so.
     fixed: Option<&'static str>,
+    /// What the user should know about the vault.
+    warning: Option<String>,
     /// What went wrong when saving last.
     trouble: Option<&'static str>,
     side: Side,
@@ -190,13 +193,13 @@ impl Work {
     pub fn new(library: place::Notes, panes: Panes, zone_ms: i64) -> Work {
         let mut search = Field::new("搜尋筆記");
         search.icon = Some(Icon::Search);
-        search.button = Some(Button::icon_only(Icon::Close, "清除搜尋"));
         let mut list = List::two_line("沒有筆記");
         list.wheel = wheel_step();
         Work {
             desk: Desk::new(library, SystemClock, SystemRng, zone_ms),
             panes,
             fixed: Some("目前只能看，不能修改。"),
+            warning: None,
             trouble: None,
             side: Side::Notes,
             tabs: ["今天", "筆記"].map(|name| Button::new(name, ButtonKind::Normal)),
@@ -225,6 +228,7 @@ impl Work {
     /// Shows the notes. `write` says whether they may be changed, and `confirmed`
     /// that the user accepted an older vault.
     pub fn start(&mut self, write: bool, confirmed: bool, now: Instant) {
+        self.warning = self.desk.warning();
         if write {
             match self.desk.start_writing(confirmed) {
                 Ok(()) => self.fixed = None,
@@ -236,8 +240,7 @@ impl Work {
         self.panes.title.lock(fixed);
         (self.new.disabled, self.delete.disabled) = (fixed, fixed);
         self.day.fix(fixed);
-        let hint = (!fixed).then_some("新增筆記");
-        self.list.set_empty("還沒有任何筆記", hint);
+        self.empties();
         self.close_page();
         self.listed();
         let first = self.day.selected().map(|item| item.at.note);
@@ -254,14 +257,21 @@ impl Work {
         if lost > 0 {
             let words = format!("有 {lost} 筆內容無法讀取，檔案保留著沒有更動");
             self.toast.show(&words, None, now);
-        } else if self.desk.library().findings().torn {
-            let words = "最後一次修改沒有寫完，殘留的部分已另外保存";
-            self.toast.show(words, None, now);
         }
         self.focus(match self.side {
             Side::Day => Stop::Tasks,
             Side::Notes => Stop::List,
         });
+    }
+
+    /// Says why the list is empty, if it is.
+    fn empties(&mut self) {
+        if self.words.trim().is_empty() {
+            let hint = self.fixed.is_none().then_some("新增筆記");
+            self.list.set_empty("還沒有任何筆記", hint);
+        } else {
+            self.list.set_empty("找不到符合的筆記", None);
+        }
     }
 
     fn turn(&mut self, side: Side) {
@@ -432,6 +442,7 @@ impl Work {
         if *words != self.words {
             self.words = words.to_string();
             self.desk.look_for(&self.words);
+            self.empties();
             self.listed();
         }
         if let Some(line) = self.day.typed() {
@@ -495,7 +506,12 @@ impl Work {
             self.listed();
         }
         if self.desk.due().is_some_and(|due| due <= now) {
-            self.save(now);
+            // Half a word would take the place of what was there before it.
+            if window::with_view(|view| view.composing()).unwrap_or(true) {
+                self.desk.put_off(now);
+            } else {
+                self.save(now);
+            }
         }
         if self.desk.mark_due().is_some_and(|due| due <= now) {
             self.mark(now);
@@ -530,11 +546,20 @@ impl Work {
         };
         let (title, text) = (note.title.clone(), note.text.clone());
         self.show(title, text);
+        if self.desk.open_note().is_none() {
+            self.toast.show("這則筆記無法顯示，沒有更動", None, now);
+        }
     }
 
+    /// Shows the open note, or closes it if that fails: what is on the screen would be
+    /// stored in its place.
     fn show(&mut self, title: String, text: String) {
         let names = self.desk.names().clone();
-        window::replace(text, names, self.fixed.is_some());
+        if !window::replace(text, names, self.fixed.is_some()) {
+            self.desk.abandon();
+            self.close_page();
+            return self.listed();
+        }
         self.panes.title.set(&title);
         // As the control has it, which may shorten it, so that this is no change.
         self.title = self.panes.title.text().to_string();
@@ -724,6 +749,10 @@ impl Work {
         let room = (wide - CONTROL - 3.0 * pad).max(1.0);
         self.search.focused = self.panes.search.focused();
         self.search.filled = !self.words.is_empty();
+        if self.search.filled != self.search.button.is_some() {
+            let clear = || Button::icon_only(Icon::Close, "清除搜尋");
+            self.search.button = self.search.filled.then(clear);
+        }
         self.search.place(pad, under, room, m);
         self.new.rect = Rect::new(room + 2.0 * pad, under, CONTROL, CONTROL);
         let foot = bounds.h - CONTROL - pad;
@@ -733,9 +762,6 @@ impl Work {
         let top = under + CONTROL + pad;
         let list = Rect::new(0.0, top, wide - 1.0, (foot - pad - top).max(0.0));
         self.list.set_rect(list);
-        self.toast
-            .place(Rect::new(0.0, 0.0, wide, foot.max(0.0)), m);
-
         self.strip = Rect::new(wide, 0.0, (bounds.w - wide).max(0.0), STRIP);
         let side = self.strip.right() - CONTROL - pad;
         self.delete.rect = Rect::new(side, (STRIP - CONTROL) / 2.0, CONTROL, CONTROL);
@@ -759,6 +785,12 @@ impl Work {
             Side::Day => self.day.layout(page, scale, m),
             Side::Notes => self.day.hide(),
         }
+        // Over the list, so that nothing to click is under it.
+        let list = match self.side {
+            Side::Day => self.day.list.rect(),
+            Side::Notes => list,
+        };
+        self.toast.place(list, m);
         self.panes.title.place(open.then_some(title), scale);
         let px = |v: f32| (v * scale).round() as i32;
         let r = self.page;
@@ -775,9 +807,13 @@ impl Work {
     }
 
     /// The line under the title, if there is something to say, and whether it is bad.
-    fn said(&self) -> Option<(&'static str, bool)> {
-        let trouble = self.trouble.map(|words| (words, true));
-        trouble.or(self.fixed.map(|words| (words, false)))
+    fn said(&self) -> Option<(String, bool)> {
+        if let Some(words) = self.trouble {
+            return Some((words.into(), true));
+        }
+        let parts = [self.fixed, self.warning.as_deref()];
+        let words: String = parts.into_iter().flatten().collect();
+        (!words.is_empty()).then_some((words, false))
     }
 
     /// Draws all but the note.
@@ -819,14 +855,15 @@ impl Work {
                 let w = (self.strip.right() - left - 2.0 * GAP).max(1.0);
                 let place = Rect::new(left, self.strip.bottom() + 1.0, w, CONTROL);
                 let color = if bad { t.error } else { t.text_dim };
-                p.text(Text::new(place, words, Font::Body, color));
+                p.text(Text::new(place, &words, Font::Body, color));
             }
         } else {
             let w = (self.page.w - 8.0 * GAP).max(1.0);
             let y = (self.page.bottom() * 0.4).floor();
             let place = Rect::new(self.page.x + 4.0 * GAP, y, w, CONTROL);
-            let words = self.fixed.unwrap_or("從左邊選一則筆記，或按 Ctrl+N 寫新的");
-            p.text(Text::new(place, words, Font::Body, t.text_dim).centered());
+            let said = self.said().map(|(words, _)| words);
+            let words = said.unwrap_or_else(|| "從左邊選一則筆記，或按 Ctrl+N 寫新的".into());
+            p.text(Text::new(place, &words, Font::Body, t.text_dim).centered());
         }
         self.toast.paint(p);
     }
@@ -1089,11 +1126,28 @@ impl Work {
         }
     }
 
+    /// What tells whether a password is the one of these notes.
+    pub fn header(&self) -> &Header {
+        self.desk.library().header()
+    }
+
+    /// Goes on after [`Work::veil`].
+    pub fn resume(&mut self, now: Instant) {
+        self.leave(now);
+        self.focus(Stop::Lock);
+    }
+
     /// Takes everything of the notes off the screen, before they are dropped.
     pub fn wipe(&mut self) {
         self.close_page();
         self.day.wipe();
         self.panes.search.set("");
+        self.veil();
+    }
+
+    /// Takes the notes off the screen, with what is not stored kept in memory.
+    pub fn veil(&mut self) {
+        self.day.hide();
         self.panes.search.place(None, 1.0);
         self.panes.title.place(None, 1.0);
         self.toast.hide();

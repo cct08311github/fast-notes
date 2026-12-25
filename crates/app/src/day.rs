@@ -176,6 +176,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if let Some(due) = task.original_due.filter(|due| Some(*due) != task.due) {
             parts.push(format!("原定 {}", day_words(due, today)));
         }
+        if parts.is_empty() {
+            parts.push("還沒有進度".into());
+        }
         Item {
             key: 0,
             at: task.source,

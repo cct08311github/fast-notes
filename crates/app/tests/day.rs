@@ -39,7 +39,13 @@ fn a_typed_line_becomes_a_task_in_the_note_of_the_month() {
         .iter()
         .map(|i| (i.title.as_str(), i.when.as_str(), i.detail.as_str()))
         .collect();
-    assert_eq!(seen, [("寄報告", "明天", ""), ("看 *提案*", "", "")]);
+    assert_eq!(
+        seen,
+        [
+            ("寄報告", "明天", "還沒有進度"),
+            ("看 *提案*", "", "還沒有進度")
+        ]
+    );
 
     // Far away, so it is only counted.
     desk.add_task("年會 3/1").unwrap();

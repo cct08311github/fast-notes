@@ -10,7 +10,7 @@ use fastnotes_core::search::{Entry, Highlights, Index, Query, Results};
 use fastnotes_core::syntax::{Document, InlineKind, SyntaxError};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
-use fastnotes_vault::header::Unlocked;
+use fastnotes_vault::header::{Copies, Header, Unlocked};
 use fastnotes_vault::open::{open, save_mark, Findings, Layout, Opened};
 use fastnotes_vault::segment::{Record, RecordKind};
 use fastnotes_vault::writer::Writer;
@@ -164,6 +164,16 @@ impl<D: Disk> Library<D> {
     /// What the user must hear about the vault.
     pub fn findings(&self) -> &Findings {
         &self.opened.findings
+    }
+
+    /// The header the vault was opened with.
+    pub fn header(&self) -> &Header {
+        &self.unlocked.header
+    }
+
+    /// What the copies of the header looked like.
+    pub fn copies(&self) -> &Copies {
+        &self.unlocked.copies
     }
 
     /// Objects whose content cannot be read. They are kept as they are.

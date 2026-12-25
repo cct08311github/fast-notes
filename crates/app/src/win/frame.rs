@@ -65,8 +65,16 @@ enum Screen {
     Work(Box<Work>),
 }
 
-/// What the thread has done, and the new recovery key if it made a vault.
-type Arrived = std::result::Result<(Notes, Option<Zeroizing<String>>), Error>;
+/// What the thread has done.
+enum Done {
+    /// Made a vault, with this recovery key.
+    Made(Notes, Zeroizing<String>),
+    Unlocked(Notes),
+    /// Found that the secret is the one of the notes that are kept.
+    Same,
+}
+
+type Arrived = std::result::Result<Done, Error>;
 
 struct App {
     hwnd: HWND,
@@ -79,6 +87,9 @@ struct App {
     secrets: [Edit; 2],
     panes: Panes,
     screen: Screen,
+    /// Notes that were locked with something that could not be stored. They stay in
+    /// memory behind the password.
+    kept: Option<Box<Work>>,
     /// What the running thread was asked for, to ask again if it fails.
     asked: Ask,
     sender: Sender<Arrived>,
@@ -135,7 +146,8 @@ impl App {
         let mut wake = None;
         match &mut self.screen {
             Screen::Ask(gate) => gate.layout(bounds, self.scale, &self.renderer),
-            Screen::Busy(_) => {}
+            // A message can be missed while the state is busy.
+            Screen::Busy(_) => wake = Some(now + Duration::from_secs(1)),
             Screen::Notice(notice) => {
                 notice.layout(bounds, &self.renderer);
                 wake = Some(now + LOOK);
@@ -268,13 +280,18 @@ impl App {
         });
         self.keyboard_here();
         let (place, asked, sender) = (self.place.clone(), self.asked, self.sender.clone());
+        let kept = self.kept.as_ref().map(|work| work.header().clone());
         // Handles are plain numbers to other threads; posting to one is allowed.
         let window = self.hwnd.0 as isize;
         std::thread::spawn(move || {
+            let open = |secret| match &kept {
+                Some(header) => place.check(header, &secret).map(|()| Done::Same),
+                None => place.unlock(&secret).map(Done::Unlocked),
+            };
             let done = match asked {
-                Ask::New => place.create(&secret).map(|(u, key)| (u, Some(key))),
-                Ask::Password => place.unlock(&Secret::Password(secret)).map(|u| (u, None)),
-                Ask::Recovery => place.unlock(&Secret::Recovery(secret)).map(|u| (u, None)),
+                Ask::New => place.create(&secret).map(|(u, key)| Done::Made(u, key)),
+                Ask::Password => open(Secret::Password(secret)),
+                Ask::Recovery => open(Secret::Recovery(secret)),
             };
             // If the window has gone nobody waits, and the vault is closed again.
             let _ = sender.send(done);
@@ -292,20 +309,30 @@ impl App {
 
     /// The vault is open, or could not be opened.
     fn arrived(&mut self) {
-        self.unlocked = Instant::now();
         let Ok(done) = self.arrived.try_recv() else {
             return;
         };
+        self.unlocked = Instant::now();
+        let new = |library| Box::new(Work::new(library, self.panes, zone_ms()));
         match done {
             Err(error) => self.refused(error),
-            Ok((library, key)) => {
-                let work = Box::new(Work::new(library, self.panes, zone_ms()));
-                match key {
-                    Some(key) => self.screen = Screen::Notice(Notice::key(key, work)),
-                    None if work.needs_confirmation() => {
-                        self.screen = Screen::Notice(Notice::older(work));
+            Ok(Done::Made(library, key)) => {
+                self.screen = Screen::Notice(Notice::key(key, new(library)));
+            }
+            Ok(Done::Unlocked(library)) => {
+                let work = new(library);
+                if work.needs_confirmation() {
+                    self.screen = Screen::Notice(Notice::older(work));
+                } else {
+                    self.work(work, true, false);
+                }
+            }
+            Ok(Done::Same) => {
+                if let Some(work) = self.kept.take() {
+                    self.show(work);
+                    if let Screen::Work(work) = &mut self.screen {
+                        work.resume(Instant::now());
                     }
-                    None => self.work(work, true, false),
                 }
             }
         }
@@ -321,12 +348,17 @@ impl App {
             | ErrorKind::Locked
             | ErrorKind::OutOfMemory
             | ErrorKind::Io => self.ask(self.asked, Some(why)),
+            _ if self.kept.is_some() => self.ask(self.asked, Some(why)),
             _ => self.screen = Screen::Notice(Notice::failed(why)),
         }
     }
 
     fn work(&mut self, mut work: Box<Work>, write: bool, confirmed: bool) {
         work.start(write, confirmed, Instant::now());
+        self.show(work);
+    }
+
+    fn show(&mut self, work: Box<Work>) {
         self.screen = Screen::Work(work);
         self.restyle();
     }
@@ -345,25 +377,35 @@ impl App {
         false
     }
 
-    /// Stores and closes the notes. They stay open if they cannot be stored, and
-    /// while the recovery key is shown, which would be lost.
+    /// Stores and closes the notes. If they cannot be stored they are kept behind the
+    /// password. Nothing is locked while the recovery key is shown, which would be lost.
     fn lock(&mut self) {
-        let work = match &mut self.screen {
-            Screen::Work(work) => work,
+        match std::mem::replace(&mut self.screen, Screen::Busy("")) {
+            Screen::Work(work) => self.put_away(work),
             Screen::Notice(Notice {
                 then: Then::Older(_),
                 ..
-            }) => return self.ask(Ask::Password, None),
-            _ => return,
-        };
-        let now = Instant::now();
-        if !work.leave(now) {
-            return;
+            }) => self.ask(Ask::Password, None),
+            other => self.screen = other,
         }
+    }
+
+    fn put_away(&mut self, mut work: Box<Work>) {
+        let now = Instant::now();
+        let stored = work.leave(now);
         work.mark(now);
-        work.wipe();
+        if stored {
+            work.wipe();
+            // Closed before the password can be asked for, as that opens it again.
+            drop(work);
+            self.ask(Ask::Password, None);
+        } else {
+            work.veil();
+            self.kept = Some(work);
+            let words = "有一則筆記還沒存檔，內容仍留著。解鎖後會再存一次。";
+            self.ask(Ask::Password, Some(words));
+        }
         self.renderer.clear_cache();
-        self.ask(Ask::Password, None);
     }
 
     fn mouse(&mut self, event: Event) -> bool {
@@ -465,6 +507,9 @@ impl App {
     fn tick(&mut self) {
         if let Screen::Work(work) = &mut self.screen {
             work.tick(Instant::now());
+        }
+        if let Screen::Busy(_) = self.screen {
+            self.arrived();
         }
         if idle().min(self.unlocked.elapsed()) >= IDLE {
             self.lock();
@@ -584,22 +629,37 @@ fn agreed(hwnd: HWND, question: windows::core::PCWSTR) -> bool {
 
 /// Stores and closes, unless the user wants to stay.
 fn close(hwnd: HWND) {
-    let question = update(|app| match &mut app.screen {
+    enum Then {
+        Stay,
+        Shut,
+        Ask(windows::core::PCWSTR),
+    }
+    const LOSES: Then = Then::Ask(w!("這則筆記還沒存檔，關閉後最近的修改會消失。仍要關閉嗎？"));
+    let then = update(|app| match &mut app.screen {
+        // The vault that is being made has a recovery key that nobody has seen.
+        Screen::Busy(_) if app.asked == Ask::New => Then::Stay,
+        _ if app.kept.is_some() => LOSES,
         Screen::Work(work) => {
             let now = Instant::now();
-            if work.leave(now) {
-                work.mark(now);
-                None
-            } else {
-                Some(w!("這則筆記還沒存檔，關閉後最近的修改會消失。仍要關閉嗎？"))
+            if !work.leave(now) {
+                return LOSES;
             }
+            work.mark(now);
+            Then::Shut
         }
         Screen::Notice(Notice {
-            then: Then::Key(_), ..
-        }) => Some(w!("復原金鑰只會顯示這一次。確定已經抄下，要關閉嗎？")),
-        _ => None,
+            then: gate::Then::Key(_),
+            ..
+        }) => Then::Ask(w!("復原金鑰只會顯示這一次。確定已經抄下，要關閉嗎？")),
+        _ => Then::Shut,
     });
-    if question.flatten().is_none_or(|words| agreed(hwnd, words)) {
+    let shuts = match then {
+        Some(Then::Shut) => true,
+        Some(Then::Ask(words)) => agreed(hwnd, words),
+        // Nothing can be stored while the state is busy.
+        Some(Then::Stay) | None => false,
+    };
+    if shuts {
         shut();
     }
 }
@@ -784,6 +844,7 @@ pub fn create(root: &Path) -> Result<HWND> {
         secrets,
         panes,
         screen: Screen::Busy(""),
+        kept: None,
         asked: Ask::Password,
         sender,
         arrived,

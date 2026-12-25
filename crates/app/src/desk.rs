@@ -12,6 +12,7 @@ use fastnotes_note::library::{new_id, Change, Library, SaveError};
 use fastnotes_note::{Note, Object};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
+use fastnotes_vault::open::{MarkCheck, Reason};
 use fastnotes_vault::{Error, ErrorKind};
 
 use crate::paragraph::Names;
@@ -110,6 +111,38 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         &self.library
     }
 
+    /// What the user should hear about the vault, before anything is written to it.
+    pub fn warning(&self) -> Option<String> {
+        let (findings, copies) = (self.library.findings(), self.library.copies());
+        let newer = findings.read_only.contains(&Reason::NewerHeader);
+        let known = matches!(
+            findings.mark,
+            MarkCheck::Same | MarkCheck::Older | MarkCheck::Replaced
+        );
+        let parts = [
+            (newer, "有檔案是較新的版本寫的，請先更新程式"),
+            (
+                !newer && !findings.read_only.is_empty(),
+                "筆記庫的檔案不完整或被動過，請從備份還原",
+            ),
+            (
+                !known,
+                "這台電腦沒有筆記庫上次的紀錄，無法確認它是不是最新的",
+            ),
+            (
+                findings.history_incomplete,
+                "部分較早的版本遺失，目前的筆記不受影響",
+            ),
+            (
+                copies.damaged || copies.only_outside,
+                "筆記庫開頭的檔案有損壞，已改用備用的那一份，請儘快備份",
+            ),
+            (findings.torn, "最後一次修改沒有寫完，殘留的部分已另外保存"),
+        ];
+        let said: Vec<_> = parts.iter().filter(|p| p.0).map(|p| p.1).collect();
+        (!said.is_empty()).then(|| said.join("；") + "。")
+    }
+
     /// Prepares for saving; see [`Library::start_writing`].
     pub fn start_writing(&mut self, confirmed: bool) -> Result<(), Error> {
         self.library.start_writing(confirmed, &self.clock)?;
@@ -197,10 +230,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         self.page.as_ref().map(|page| page.id)
     }
 
-    /// Opens a note. Whatever is open has to be saved first, as
+    /// Opens a note, unless what is open has to be saved first, as
     /// [`Desk::unsaved`] tells.
     pub fn open(&mut self, id: Id) -> Option<&Note> {
-        debug_assert!(!self.unsaved(), "a note was left without saving it");
+        if self.unsaved() {
+            return None;
+        }
         self.library.note(id)?;
         self.page = Some(Page {
             id,
@@ -210,9 +245,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         self.library.note(id)
     }
 
-    /// Opens a new note. It is stored once something is written in it.
+    /// Opens a new note, which is stored once something is written in it. Whatever is
+    /// open has to be saved first.
     pub fn begin(&mut self) -> Result<Id, Error> {
-        debug_assert!(!self.unsaved(), "a note was left without saving it");
+        if self.unsaved() {
+            return Err(ErrorKind::Cancelled.into());
+        }
         let id = new_id(&mut self.rng)?;
         self.page = Some(Page {
             id,
@@ -241,6 +279,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let (first, last) = page.dirty?;
         let due = (last + QUIET).min(first + LONGEST);
         Some(page.after.map_or(due, |after| due.max(after)))
+    }
+
+    /// Leaves saving for a moment, as when a word is only half composed.
+    pub fn put_off(&mut self, now: Instant) {
+        if let Some(page) = &mut self.page {
+            page.after = Some(now + QUIET);
+        }
     }
 
     /// Stores the open note as it is on the screen, if it was changed.
@@ -452,7 +497,7 @@ fn name_of(object: &Object) -> Option<String> {
 /// What went wrong and what to do, for the user.
 pub fn explain(error: &SaveError) -> &'static str {
     match error {
-        SaveError::TooLong => "標題太長，這則筆記還沒存檔。請縮短標題。",
+        SaveError::TooLong => "標題或內容太長，這則筆記還沒存檔。請縮短標題或拆成兩則。",
         SaveError::Syntax(_) => "內容超過一則筆記的上限，還沒存檔。請拆成兩則。",
         SaveError::Store(error) => explain_store(error.kind),
     }
@@ -472,7 +517,10 @@ pub fn explain_store(kind: ErrorKind) -> &'static str {
             "筆記庫損壞，無法開啟。檔案都保留著，請從備份還原。"
         }
         ErrorKind::Exists => "這裡已經有筆記庫的檔案，沒有更動。",
-        ErrorKind::Io | ErrorKind::NotFound => "讀寫磁碟失敗，請確認磁碟空間與權限。",
+        ErrorKind::NotFound => {
+            "找不到筆記庫的檔案，可能沒有建立完成，或檔案被移走。留下的檔案都沒有更動。"
+        }
+        ErrorKind::Io => "讀寫磁碟失敗，請確認磁碟空間與權限。",
         _ => "發生問題，沒有更動任何筆記。",
     }
 }

@@ -64,6 +64,10 @@ impl Slot {
         aad
     }
 
+    fn open(&self, kek: &Secret, vault: &Id) -> Result<MasterKey> {
+        keys::unwrap(kek, &self.nonce, &self.aad(vault), &self.wrapped)
+    }
+
     fn put_params(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.params.memory_kib.to_le_bytes());
         out.extend_from_slice(&self.params.passes.to_le_bytes());
@@ -534,7 +538,7 @@ pub fn open_with_password<D: Disk>(
             _ => keys::password_kek(&password, &slot.salt, slot.params, physical_memory)?,
         };
         derived = Some((slot.salt, slot.params, kek.clone()));
-        keys::unwrap(&kek, &slot.nonce, &slot.aad(&header.vault), &slot.wrapped)
+        slot.open(&kek, &header.vault)
     })
 }
 
@@ -547,8 +551,25 @@ pub fn open_with_recovery<D: Disk>(
     choose(disk, paths, |header| {
         let slot = header.recovery.ok_or(ErrorKind::WrongSecretOrDamaged)?;
         let kek = recovery.kek(&header.vault)?;
-        keys::unwrap(&kek, &slot.nonce, &slot.aad(&header.vault), &slot.wrapped)
+        slot.open(&kek, &header.vault)
     })
+}
+
+/// Whether the master password opens this header, for a vault that is already open.
+/// The header has to come from there and not from the disk, where anybody could have
+/// put one with a password of theirs.
+pub fn check_password(header: &Header, password: &str, physical_memory: u64) -> Result<()> {
+    let slot = header.password.ok_or(ErrorKind::WrongSecretOrDamaged)?;
+    let password = Password::new(password);
+    let kek = keys::password_kek(&password, &slot.salt, slot.params, physical_memory)?;
+    header.verify(&slot.open(&kek, &header.vault)?)
+}
+
+/// The same for the recovery key.
+pub fn check_recovery(header: &Header, recovery: &RecoveryKey) -> Result<()> {
+    let slot = header.recovery.ok_or(ErrorKind::WrongSecretOrDamaged)?;
+    let kek = recovery.kek(&header.vault)?;
+    header.verify(&slot.open(&kek, &header.vault)?)
 }
 
 /// Opens a team's local vault with the key kept in the personal vault.

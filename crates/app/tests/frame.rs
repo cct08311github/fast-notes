@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use fastnotes_app::win::frame::{controls, create, dispatch, end, showing, stored};
 use fastnotes_app::win::window::with_view;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -22,8 +22,12 @@ struct Frame(HWND);
 impl Frame {
     fn new(root: &Path) -> Frame {
         let hwnd = create(root).unwrap();
+        // Wholly on the screen, as only that part is drawn.
         // SAFETY: a window of this thread.
-        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        unsafe {
+            SetWindowPos(hwnd, None, 0, 0, 1000, 700, SWP_NOZORDER).unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
         let frame = Frame(hwnd);
         frame.run();
         frame
@@ -117,6 +121,8 @@ impl Frame {
         };
         std::fs::create_dir_all(&folder).unwrap();
         self.run();
+        // What was drawn reaches the screen a moment later.
+        std::thread::sleep(Duration::from_millis(100));
         let file = PathBuf::from(folder).join(format!("{name}.bmp"));
         std::fs::write(file, bitmap(self.0)).unwrap();
     }
@@ -146,6 +152,10 @@ fn bitmap(hwnd: HWND) -> Vec<u8> {
         let old = SelectObject(dc, picture.into());
         // 2 is PW_RENDERFULLCONTENT: also what Direct2D draws.
         let _ = PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(2));
+        // Wine draws nothing then, but the window is wholly on the screen.
+        if GetPixel(dc, w / 2, h - 20) == COLORREF(0) {
+            let _ = BitBlt(dc, 0, 0, w, h, Some(screen), r.left, r.top, SRCCOPY);
+        }
         SelectObject(dc, old);
         let mut info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -195,6 +205,10 @@ fn begun(root: &Path) -> Frame {
     frame.key(VK_RETURN, false);
     frame.until_shown("key");
     frame.picture("2-key");
+    // Enter may still be down from the form.
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "key");
+    frame.key(VK_TAB, false);
     frame.key(VK_RETURN, false);
     frame.until_shown("notes");
     frame
@@ -309,6 +323,44 @@ fn the_day_from_a_typed_line_to_a_finished_task() {
     frame.picture("13-again");
     frame.key(VK_2, true);
     frame.picture("14-notes");
+}
+
+#[test]
+fn what_cannot_be_stored_is_locked_all_the_same() {
+    let root = folder("frame-kept");
+    let frame = begun(&root);
+    frame.key(VK_N, true);
+    // Longer than a title may be, which typing does not allow.
+    frame.write(3, &"長".repeat(400));
+    frame.type_note("還沒存檔的內容");
+    frame.key(VK_L, true);
+    assert_eq!(showing(), "password");
+    for control in 2..7 {
+        // SAFETY: a window of this thread.
+        let visible = unsafe { IsWindowVisible(frame.control(control)) };
+        assert!(!visible.as_bool(), "control {control}");
+    }
+    frame.picture("15-kept");
+    for password in ["not the password", PASSWORD] {
+        frame.write(0, password);
+        frame.focus(frame.control(0));
+        frame.key(VK_RETURN, false);
+        assert_eq!(showing(), "busy");
+        frame.until("checked", || showing() != "busy");
+        let there = password == PASSWORD;
+        assert_eq!(showing(), if there { "notes" } else { "password" });
+    }
+    let text = with_view(|v| v.editor.text().to_string()).unwrap();
+    assert_eq!(text, "還沒存檔的內容");
+    assert_eq!(stored(), Some(0));
+    frame.picture("16-back");
+    frame.write(3, "短標題");
+    frame.key(VK_L, true);
+    frame.write(0, PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    assert_eq!((stored(), frame.read(3)), (Some(1), "短標題".into()));
 }
 
 #[test]

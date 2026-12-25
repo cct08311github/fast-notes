@@ -13,6 +13,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 ## 建置與測試
 
 - `cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`（Linux 與 Windows 都可）。
+- `scripts/wine-test.sh`：在 Linux 用 Wine 測主視窗，不花 GitHub 檢查額度。只改文件的提交在訊息加 `[skip ci]`。
 - 隨機測試用環境變數 `FASTNOTES_ROUNDS` 加大次數，搭配 `--release`。
 - 量測：`cargo run --release -p fastnotes-core --example syntax_speed`、`-p fastnotes-edit --example edit_speed`、`-p fastnotes-work --example query_speed`；筆記庫另需 `cargo run --release --config profile.release.debug-assertions=true -p fastnotes-note --example library_speed`。
 - `cargo deny check` 在 2026-12-25 用 0.19.4 跑過並通過；只能經代理連線時，要在 `deny.toml` 的副本加 `git-fetch-with-cli = true`。CI 還沒有這一項。

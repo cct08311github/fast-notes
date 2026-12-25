@@ -64,6 +64,22 @@ fn what_cannot_be_saved_stays_unsaved_and_is_tried_again() {
 }
 
 #[test]
+fn what_is_not_saved_is_not_left() {
+    let (mut desk, _) = desk();
+    let other = write(&mut desk, "另一則", "");
+    let id = desk.begin().unwrap();
+    let now = Instant::now();
+    desk.touched(now);
+    assert!(desk.open(other).is_none() && desk.begin().is_err());
+    assert_eq!(desk.open_note(), Some(id));
+    // Half a word is not stored yet.
+    desk.put_off(now + Duration::from_secs(9));
+    assert_eq!(desk.due(), Some(now + Duration::from_secs(10)));
+    desk.abandon();
+    assert!(desk.open(other).is_some());
+}
+
+#[test]
 fn the_list_shows_title_words_and_time() {
     let (mut desk, hands) = desk();
     hands.0.set(NOW - 400 * 24 * HOUR);
@@ -128,6 +144,7 @@ fn a_vault_on_disk_is_made_locked_and_unlocked() {
     let password = "夠長的主密碼 一二三四五六";
     let (made, recovery) = place.create(password).unwrap();
     let mut desk = Desk::new(made, fastnotes_vault::env::SystemClock, SystemRng, 0);
+    assert_eq!(desk.warning(), None);
     desk.start_writing(false).unwrap();
     let id = desk.begin().unwrap();
     desk.touched(Instant::now());
@@ -152,5 +169,14 @@ fn a_vault_on_disk_is_made_locked_and_unlocked() {
     for secret in [typed(password), Secret::Recovery(recovery)] {
         let opened = place.unlock(&secret).unwrap();
         assert_eq!(opened.note(id).unwrap().text, "內容");
+        place.check(opened.header(), &secret).unwrap();
     }
+
+    // What is told when the record outside is gone and a copy of the header is damaged.
+    std::fs::remove_dir_all(root.join("anchors")).unwrap();
+    std::fs::write(root.join("vault/vault.hdr2"), "x").unwrap();
+    let opened = place.unlock(&typed(password)).unwrap();
+    let desk = Desk::new(opened, fastnotes_vault::env::SystemClock, SystemRng, 0);
+    let warning = desk.warning().unwrap();
+    assert!(warning.contains("沒有筆記庫上次的紀錄") && warning.contains("備用的那一份"));
 }

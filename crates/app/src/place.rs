@@ -7,7 +7,10 @@ use fastnotes_core::id::Id;
 use fastnotes_note::library::Library;
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, SystemClock, SystemRng};
-use fastnotes_vault::header::{new_personal, open_with_password, open_with_recovery, HeaderPaths};
+use fastnotes_vault::header::{
+    check_password, check_recovery, new_personal, open_with_password, open_with_recovery, Header,
+    HeaderPaths,
+};
 use fastnotes_vault::keys::Argon2Params;
 use fastnotes_vault::open::{self, create, Layout};
 use fastnotes_vault::real_disk::RealDisk;
@@ -75,6 +78,15 @@ impl Place {
         create(&mut RealDisk, &layout, &unlocked, now, &mut SystemRng)?;
         let library = Library::open(RealDisk, lock, layout, unlocked, Id(vault))?;
         Ok((library, recovery.text()))
+    }
+
+    /// Whether a secret opens a vault that is still open, with the header it was opened
+    /// with.
+    pub fn check(&self, header: &Header, secret: &Secret) -> Result<(), Error> {
+        match secret {
+            Secret::Password(password) => check_password(header, password, self.memory),
+            Secret::Recovery(key) => check_recovery(header, &RecoveryKey::parse(key)?),
+        }
     }
 
     /// Unlocks the vault and reads every note.

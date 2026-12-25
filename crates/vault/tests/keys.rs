@@ -46,6 +46,18 @@ fn open(disk: &mut MemDisk, password: &str) -> Result<Unlocked, ErrorKind> {
 }
 
 #[test]
+fn a_secret_is_checked_against_a_header_in_memory() {
+    let (_, unlocked, recovery) = created();
+    let header = &unlocked.header;
+    assert_eq!(check_password(header, PASSWORD, RAM), Ok(()));
+    assert_eq!(check_recovery(header, &recovery), Ok(()));
+    let wrong = Err(ErrorKind::WrongSecretOrDamaged.into());
+    assert_eq!(check_password(header, OTHER, RAM), wrong);
+    let (_, other) = new_personal(OTHER, PARAMS, RAM, &mut CountingRng(5)).unwrap();
+    assert_eq!(check_recovery(header, &other), wrong);
+}
+
+#[test]
 fn format_vectors() {
     let v = load(VECTORS);
     let mk = array::<32>(v["mk"]);

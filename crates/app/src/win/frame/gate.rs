@@ -293,7 +293,12 @@ impl Notice {
             "抄在紙上，和電腦分開放。不要拍照上傳，也不要存在這台電腦。",
             vec![Button::new("已經抄好，開始使用", ButtonKind::Primary)],
         );
-        Notice::new(card, Some(key), Then::Key(work))
+        let mut notice = Notice::new(card, Some(key), Then::Key(work));
+        // Enter is still down from the form, and must not take the key away unseen.
+        for button in &mut notice.card.buttons {
+            button.focus = Focus::None;
+        }
+        notice
     }
 
     /// Asks whether to go on with an older vault.
