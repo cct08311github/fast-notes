@@ -85,10 +85,15 @@ fn wide(text: &str) -> Vec<u16> {
 /// Asks for a place and a kind of file. The state must not be borrowed, as the window
 /// goes on getting messages meanwhile. `None` if the user thought better of it.
 pub fn ask<T>(owner: HWND, name: &str, kinds: Vec<Kind<T>>) -> Result<Option<(PathBuf, T)>> {
+    asked(|| show(owner, name, kinds))
+}
+
+/// Shows a dialog of the system; `None` if the user thought better of it.
+pub fn asked<T>(show: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
     // SAFETY: undone below if it succeeded, after everything made in between is gone.
     let started =
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-    let answer = show(owner, name, kinds);
+    let answer = show();
     if started.is_ok() {
         // SAFETY: goes with the call above.
         unsafe { CoUninitialize() };

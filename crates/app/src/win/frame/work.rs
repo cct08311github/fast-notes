@@ -32,9 +32,11 @@ use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow, SWP_NOAC
 use super::day::{Day, Wish};
 use super::edits::Edit;
 use super::kind::{Ask, Kind};
+use super::open::decode;
 use super::past::{self, PastPane};
 use super::relate::{self, Relate};
 use super::save::{simplified, Choice};
+use super::Dialog;
 use crate::board::Part;
 use crate::day::{explain_day, DayError, Deed};
 use crate::desk::{explain, explain_store, title_of, Desk};
@@ -43,6 +45,7 @@ use crate::export::{
     explain_template, export, file_name, fill, read_template, risky, store, write_table,
     ArchiveFormat, Cell, Manner, TableFormat,
 };
+use crate::import;
 use crate::kind::explain_kind;
 use crate::paragraph::Names;
 use crate::past::Pasts;
@@ -107,6 +110,8 @@ enum Stop {
     Draft(usize),
     /// All the tasks as a file.
     Table,
+    /// Notes from files.
+    Import,
     New,
     Add,
     Tasks,
@@ -135,7 +140,7 @@ enum Stop {
     Note,
 }
 
-const STOPS: [Stop; 39] = [
+const STOPS: [Stop; 40] = [
     Stop::Tab(0),
     Stop::Tab(1),
     Stop::Tab(2),
@@ -159,6 +164,7 @@ const STOPS: [Stop; 39] = [
     Stop::Table,
     Stop::Search,
     Stop::List,
+    Stop::Import,
     Stop::Gone,
     Stop::Lock,
     Stop::Past,
@@ -274,6 +280,7 @@ pub struct Work {
     drafts: [Button; 6],
     drafts_at: Rect,
     table: Button,
+    import: Button,
     day: Day,
     search: Field,
     list: List,
@@ -323,6 +330,7 @@ impl Work {
             drafts: Draft::ALL.map(|(_, name)| Button::new(name, ButtonKind::Normal)),
             drafts_at: Rect::default(),
             table: Button::new("匯出工作總表", ButtonKind::Normal),
+            import: Button::new("匯入", ButtonKind::Normal),
             day: Day::new(panes.task[0], panes.task[1]),
             search,
             list,
@@ -1139,21 +1147,72 @@ impl Work {
     /// Stores the open note and has the window ask where to put it as a file.
     pub fn ask_export(&mut self, now: Instant) {
         if self.to_export().is_some() && self.leave(now) {
-            self.ask_place(0);
+            self.ask_place(Dialog::Note);
         }
     }
 
     /// The same for the table of tasks, or for all listed notes.
     fn ask_table(&mut self, now: Instant) {
         if self.leave(now) {
-            self.ask_place(if self.side == Side::Notes { 2 } else { 1 });
+            self.ask_place(match self.side {
+                Side::Notes => Dialog::Notes,
+                _ => Dialog::Table,
+            });
         }
     }
 
-    fn ask_place(&self, what: usize) {
+    /// Has the window ask for files with notes.
+    fn ask_import(&mut self, now: Instant) {
+        if self.leave(now) {
+            self.ask_place(Dialog::Import);
+        }
+    }
+
+    /// Whether notes can be brought in; if so, says that they are being read.
+    pub fn brings_in(&mut self, first: &Path, more: bool, now: Instant) -> bool {
+        let name = first.file_name().unwrap_or_default().to_string_lossy();
+        let words = match (self.fixed, more) {
+            (Some(why), _) => why.into(),
+            (None, false) => format!("正在讀取「{name}」…"),
+            (None, true) => "正在讀取檔案…".into(),
+        };
+        self.toast.show(&words, None, now);
+        self.fixed.is_none()
+    }
+
+    /// Brings in the notes of files.
+    pub fn bring_in(&mut self, files: Vec<import::Source>, now: Instant) {
+        // Why the open note could not be stored is told where it is.
+        if self.fixed.is_some() || !self.leave(now) {
+            return self.toast.show("沒有匯入：開著的筆記還沒存檔", None, now);
+        }
+        let report = match self.desk.import(files, &decode) {
+            Ok(report) => report,
+            Err(error) => return self.toast.show(explain(&error), None, now),
+        };
+        self.turn(Side::Notes);
+        self.listed();
+        if let Some(note) = report.note {
+            self.open(note, now);
+        }
+        let known = match report.known {
+            0 => String::new(),
+            known => format!("，{known} 則已經有"),
+        };
+        let told = match report.note {
+            Some(_) => "，詳見報告",
+            None => "",
+        };
+        let words = format!("匯入了 {} 則{known}{told}", report.added);
+        let undo = (report.added > 0).then_some("復原");
+        self.toast.show(&words, undo, now);
+        self.focus(Stop::List);
+    }
+
+    fn ask_place(&self, what: Dialog) {
         let main = Some(self.panes.main);
         // SAFETY: a window of this thread, and no pointers.
-        let _ = unsafe { PostMessageW(main, super::EXPORT, WPARAM(what), LPARAM(0)) };
+        let _ = unsafe { PostMessageW(main, super::DIALOG, WPARAM(what as usize), LPARAM(0)) };
     }
 
     /// Writes the tasks of one vault to a file.
@@ -1352,6 +1411,7 @@ impl Work {
             (on(self.relate.merge.focus), Stop::Merge),
             (on(self.relate.list.focus), Stop::Related),
             (on(self.table.focus), Stop::Table),
+            (on(self.import.focus), Stop::Import),
             (on(self.export.focus), Stop::Export),
             (on(self.delete.focus), Stop::Delete),
         ];
@@ -1386,6 +1446,7 @@ impl Work {
         self.past.back.focus = of(Stop::Back);
         self.relate.past.focus = of(Stop::Older);
         self.table.focus = of(Stop::Table);
+        self.import.focus = of(Stop::Import);
         self.export.focus = of(Stop::Export);
         self.delete.focus = of(Stop::Delete);
         self.kind.button.focus = of(Stop::Kind);
@@ -1440,6 +1501,7 @@ impl Work {
                 Side::Team => team && self.board == Board::Overview && self.desk.in_team(),
                 Side::Notes => self.desk.total() > 0,
             },
+            Stop::Import => notes && self.fixed.is_none(),
             Stop::Export => self.desk.open_note().is_some(),
             Stop::Add => day && self.day.adds(),
             Stop::Tasks => day,
@@ -1485,9 +1547,17 @@ impl Work {
         let page = Rect::new(0.0, under, wide, (foot - pad - under).max(0.0));
         let top = under + CONTROL + pad;
         let mut end = foot - pad;
-        if self.side == Side::Notes && self.usable(Stop::Table) {
+        let (table, import) = (self.usable(Stop::Table), self.usable(Stop::Import));
+        if self.side == Side::Notes && (table || import) {
             end -= CONTROL + pad;
-            self.table.rect = Rect::new(pad, foot - pad - CONTROL, wide - 2.0 * pad, CONTROL);
+            let at = foot - pad - CONTROL;
+            let mut w = wide - 2.0 * pad;
+            if import {
+                let own = if table { self.import.width(m) } else { w };
+                self.import.rect = Rect::new(pad + w - own, at, own, CONTROL);
+                w -= own + pad;
+            }
+            self.table.rect = Rect::new(pad, at, w.max(1.0), CONTROL);
             self.table.label = match self.desk.looking() {
                 true => format!("匯出找到的 {} 則", self.desk.total()),
                 false => format!("匯出全部 {} 則", self.desk.total()),
@@ -1605,6 +1675,9 @@ impl Work {
         }
         if self.usable(Stop::Table) {
             self.table.paint(p);
+        }
+        if self.usable(Stop::Import) {
+            self.import.paint(p);
         }
         let offered = self.drafts.get(self.offered()).unwrap_or_default();
         if !offered.is_empty() {
@@ -1726,6 +1799,10 @@ impl Work {
         }
         if self.usable(Stop::Table) && self.table.event(event) {
             self.ask_table(now);
+            return false;
+        }
+        if self.usable(Stop::Import) && self.import.event(event) {
+            self.ask_import(now);
             return false;
         }
         if let Some(at) = self.drafted(event) {
@@ -2044,6 +2121,12 @@ impl Work {
             (_, Some(Stop::Table)) => {
                 if self.table.event(&Event::Key(key)) {
                     self.ask_table(now);
+                }
+                (true, false)
+            }
+            (_, Some(Stop::Import)) => {
+                if self.import.event(&Event::Key(key)) {
+                    self.ask_import(now);
                 }
                 (true, false)
             }

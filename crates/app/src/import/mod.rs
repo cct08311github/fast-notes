@@ -5,6 +5,7 @@
 //! is foreign text: only what is known here becomes a mark, all else shows as it is
 //! written (`docs/exports.md` section 4).
 
+mod gather;
 mod json;
 mod markdown;
 
@@ -24,12 +25,14 @@ use crate::export::{unpack_any, Room};
 
 use crate::vaults::Home;
 
+pub use gather::gather;
+
 use markdown::Page;
 
 /// How many files are read at once.
 const MANY: usize = 60_000;
 /// And how large they are together.
-pub const LARGEST: usize = 128 << 20;
+const LARGEST: usize = 128 << 20;
 
 /// A file as it was found.
 pub struct Source {
@@ -37,8 +40,8 @@ pub struct Source {
     pub name: String,
     /// When it was last changed, in UTC milliseconds.
     pub changed_ms: Option<u64>,
-    /// What is in it.
-    pub bytes: Vec<u8>,
+    /// What is in it, or why that is not known.
+    pub bytes: Result<Vec<u8>, &'static str>,
 }
 
 /// What came of it.
@@ -125,9 +128,16 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let mut found = Vec::new();
         let now = self.now_ms();
         for file in opened(files, &mut report) {
+            let bytes = match &file.bytes {
+                Ok(bytes) => bytes,
+                Err(why) => {
+                    report.failed.push((file.name, why));
+                    continue;
+                }
+            };
             let read = match ending(&file.name) {
-                "json" => json::read(&file, now),
-                end => match text(&file.bytes, decode) {
+                "json" => json::read(&file, bytes, now),
+                end => match text(bytes, decode) {
                     Some(text) if text.len() > MAX_BYTES => Err("內容超過 4 MiB"),
                     Some(text) if end == "txt" => Ok(vec![plain(&file, &text, now)]),
                     Some(text) => Ok(vec![markdown::read(&file, &text, now)]),
@@ -152,7 +162,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             new_tags: Vec::new(),
             left: 0,
         };
-        let mut before: HashMap<(&str, &str), Id> = HashMap::new();
+        // The time is part of it, as a file may be another by the same name, or changed.
+        let mut before: HashSet<(&str, &str, u64)> = HashSet::new();
         for (id, object) in here {
             match object {
                 Object::Note(note) => {
@@ -160,7 +171,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                         names.notes.entry(folded(name)).or_insert(id);
                     }
                     if note.origin == Origin::Imported {
-                        before.insert((&note.origin_note, &note.title), id);
+                        before.insert((&note.origin_note, &note.title, note.created_ms));
                     }
                 }
                 Object::Tag { name } => {
@@ -174,7 +185,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         for one in found {
             let known = match one.id {
                 Some(id) => vaults.home(id).is_some() || !ids.insert(id),
-                None => before.contains_key(&(one.file.as_str(), one.note.title.as_str())),
+                None => {
+                    let (file, note) = (one.file.as_str(), &one.note);
+                    before.contains(&(file, note.title.as_str(), note.created_ms))
+                }
             };
             match known {
                 true => report.known += 1,
@@ -295,10 +309,16 @@ fn opened(files: Vec<Source>, report: &mut Report) -> Vec<Source> {
         if skipped(&file.name) {
             return;
         }
+        let size = match &file.bytes {
+            Ok(bytes) => bytes.len(),
+            Err(why) => return report.failed.push((file.name, why)),
+        };
         match ending(&file.name) {
             "md" | "markdown" | "txt" | "json" => {}
             // What Logseq keeps about itself.
-            "edn" | "css" | "js" | "org" if file.name.starts_with("logseq/") => return,
+            "edn" | "css" | "js" | "org" if format!("/{}", file.name).contains("/logseq/") => {
+                return
+            }
             "org" | "html" | "htm" | "docx" | "pdf" | "xlsx" => {
                 report.failed.push((file.name, "還不能匯入這種檔案"));
                 return;
@@ -308,7 +328,7 @@ fn opened(files: Vec<Source>, report: &mut Report) -> Vec<Source> {
                 return;
             }
         }
-        match room.checked_sub(file.bytes.len()) {
+        match room.checked_sub(size) {
             Some(left) if out.len() < MANY => {
                 room = left;
                 out.push(file);
@@ -317,19 +337,23 @@ fn opened(files: Vec<Source>, report: &mut Report) -> Vec<Source> {
         }
     };
     for file in files {
-        if ending(&file.name) != "zip" {
-            take(file, report);
-            continue;
-        }
+        let bytes = match &file.bytes {
+            Ok(bytes) if ending(&file.name) == "zip" => bytes,
+            _ => {
+                take(file, report);
+                continue;
+            }
+        };
         let limits = Room {
             files: MANY,
             bytes: LARGEST,
         };
-        match unpack_any(&file.bytes, &limits) {
+        match unpack_any(bytes, &limits) {
             Some(packed) => {
                 for (name, bytes) in packed {
                     if !name.ends_with('/') {
                         let changed_ms = file.changed_ms;
+                        let bytes = Ok(bytes);
                         let packed = Source {
                             name,
                             changed_ms,
@@ -347,8 +371,13 @@ fn opened(files: Vec<Source>, report: &mut Report) -> Vec<Source> {
     out
 }
 
+/// Whether there may be notes in files with this [`ending`].
+fn notes_in(ending: &str) -> bool {
+    ["md", "markdown", "txt", "json", "zip"].contains(&ending)
+}
+
 /// Whether a file is in a folder that other programs keep for themselves.
-pub fn skipped(name: &str) -> bool {
+fn skipped(name: &str) -> bool {
     let mut parts = name.split('/').rev();
     let file = parts.next().unwrap_or_default();
     file.starts_with('.')

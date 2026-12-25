@@ -8,6 +8,7 @@ mod day;
 mod edits;
 mod gate;
 mod kind;
+mod open;
 mod past;
 mod relate;
 mod save;
@@ -40,6 +41,7 @@ use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use zeroize::Zeroizing;
 
@@ -50,6 +52,7 @@ use self::work::{Panes, Side, Work};
 use super::{current_theme, window};
 use crate::desk::explain_store;
 use crate::export::{ArchiveFormat, TableFormat};
+use crate::import;
 use crate::paragraph::Names;
 use crate::place::{Notes, Place, Secret};
 use crate::vaults::Home;
@@ -59,13 +62,28 @@ const TIMER: usize = 1;
 const DAYLIGHT: u32 = 2;
 /// Posted by the thread that made or unlocked the vault.
 const ARRIVED: u32 = WM_APP + 2;
-/// Posted to ask where to put the open note as a file, or the table of tasks if there is
-/// a number with it; that cannot be done while the state is busy.
-const EXPORT: u32 = WM_APP + 3;
+/// Posted to ask for a file with one of the dialogs in [`Dialog`], which cannot be done
+/// while the state is busy.
+const DIALOG: u32 = WM_APP + 3;
+/// Posted by the thread that read the files to be brought in.
+const GATHERED: u32 = WM_APP + 4;
 /// Locks after so long without keyboard and mouse.
 const IDLE: Duration = Duration::from_secs(10 * 60);
 /// Looks at least so often whether that time has come.
 const LOOK: Duration = Duration::from_secs(20);
+
+/// What a file is asked for.
+#[derive(Clone, Copy)]
+enum Dialog {
+    /// The open note.
+    Note,
+    /// The table of tasks.
+    Table,
+    /// The listed notes.
+    Notes,
+    /// Notes that come from files.
+    Import,
+}
 
 /// What the window shows.
 enum Screen {
@@ -86,6 +104,7 @@ enum Done {
 }
 
 type Arrived = std::result::Result<Done, Error>;
+type Gathered = (u64, Vec<import::Source>);
 
 struct App {
     hwnd: HWND,
@@ -105,6 +124,11 @@ struct App {
     asked: Ask,
     sender: Sender<Arrived>,
     arrived: Receiver<Arrived>,
+    /// Files read by a thread, with the number of the notes they are for.
+    gathering: (Sender<Gathered>, Receiver<Gathered>),
+    /// Counts how often notes were unlocked, so that files that were read for notes that
+    /// were locked meanwhile are not taken.
+    count: u64,
     /// When the notes were unlocked, which counts as doing something: programs that
     /// type for the user may leave the system's own count alone.
     unlocked: Instant,
@@ -320,6 +344,16 @@ impl App {
         let _ = unsafe { SetFocus(Some(self.hwnd)) };
     }
 
+    /// The files to be brought in were read.
+    fn gathered(&mut self) {
+        while let Ok((count, files)) = self.gathering.1.try_recv() {
+            match &mut self.screen {
+                Screen::Work(work) if count == self.count => work.bring_in(files, Instant::now()),
+                _ => {}
+            }
+        }
+    }
+
     /// The vault is open, or could not be opened.
     fn arrived(&mut self) {
         let Ok(done) = self.arrived.try_recv() else {
@@ -372,6 +406,7 @@ impl App {
     }
 
     fn show(&mut self, work: Box<Work>) {
+        self.count += 1;
         self.screen = Screen::Work(work);
         self.restyle();
     }
@@ -759,8 +794,41 @@ fn notes_to(path: &Path, format: ArchiveFormat) {
     });
 }
 
+/// Asks for files with notes and brings them in.
+fn bring_in(hwnd: HWND) {
+    match open::ask(hwnd) {
+        Ok(Some(paths)) => gather(paths),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
+    }
+}
+
+/// Has a thread read the files, which may take a while.
+fn gather(paths: Vec<PathBuf>) {
+    let (Some(first), more) = (paths.first().cloned(), paths.len() > 1) else {
+        return;
+    };
+    let ready = update(|app| {
+        let Screen::Work(work) = &mut app.screen else {
+            return None;
+        };
+        let wanted = work.brings_in(&first, more, Instant::now());
+        // Handles are plain numbers to other threads; posting to one is allowed.
+        wanted.then(|| (app.count, app.gathering.0.clone(), app.hwnd.0 as isize))
+    });
+    let Some((count, sender, window)) = ready.flatten() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let _ = sender.send((count, import::gather(&paths)));
+        let window = Some(HWND(window as *mut _));
+        // SAFETY: no pointers are passed; a window that has gone is an error.
+        let _ = unsafe { PostMessageW(window, GATHERED, WPARAM(0), LPARAM(0)) };
+    });
+}
+
 fn no_dialog(error: &windows::core::Error) {
-    let words = format!("無法開啟存檔視窗（{:08X}）", error.code().0);
+    let words = format!("無法開啟選檔視窗（{:08X}）", error.code().0);
     #[cfg(feature = "test-hooks")]
     eprintln!("{words} {error}");
     update(|app| {
@@ -842,10 +910,16 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         ARRIVED => drop(update(App::arrived)),
         // Asked a second time while the dialog is up.
         // SAFETY: a window of this thread.
-        EXPORT if !unsafe { IsWindowEnabled(hwnd) }.as_bool() => {}
-        EXPORT if wparam.0 == 0 => export(hwnd),
-        EXPORT if wparam.0 == 1 => export_table(hwnd),
-        EXPORT => export_notes(hwnd),
+        DIALOG if !unsafe { IsWindowEnabled(hwnd) }.as_bool() => {}
+        DIALOG if wparam.0 == Dialog::Note as usize => export(hwnd),
+        DIALOG if wparam.0 == Dialog::Table as usize => export_table(hwnd),
+        DIALOG if wparam.0 == Dialog::Notes as usize => export_notes(hwnd),
+        DIALOG if wparam.0 == Dialog::Import as usize => bring_in(hwnd),
+        GATHERED => drop(update(App::gathered)),
+        WM_DROPFILES => {
+            gather(open::dropped(HDROP(wparam.0 as *mut _)));
+            return LRESULT(0);
+        }
         // Something was typed, or the keyboard went elsewhere: refreshing sees to it.
         window::NEWS | WM_COMMAND => drop(update(|_| ())),
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
@@ -937,6 +1011,7 @@ pub fn create(root: &Path) -> Result<HWND> {
         )?;
         // Without this the notes lock by the time that passes alone.
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        DragAcceptFiles(hwnd, true);
         (hwnd, instance)
     };
     let edit = |secret| Edit::new(hwnd, instance, secret);
@@ -970,6 +1045,8 @@ pub fn create(root: &Path) -> Result<HWND> {
         asked: Ask::Password,
         sender,
         arrived,
+        gathering: channel(),
+        count: 0,
         unlocked: Instant::now(),
     };
     app.restyle();
@@ -1096,6 +1173,12 @@ pub fn export_tasks(path: &Path, format: TableFormat) {
 #[cfg(feature = "test-hooks")]
 pub fn export_listed(path: &Path, format: ArchiveFormat) {
     notes_to(path, format);
+}
+
+/// Brings in files, for tests, without the dialog.
+#[cfg(feature = "test-hooks")]
+pub fn import_files(paths: Vec<PathBuf>) {
+    gather(paths);
 }
 
 /// How many notes are stored, for tests.

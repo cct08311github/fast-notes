@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use common::{desk, team_desk, write, TeamDesk};
 use fastnotes_app::export::{pack, unpack_any, write_archive, ArchiveFormat, Kept, Room};
-use fastnotes_app::import::{Report, Source};
+use fastnotes_app::import::{gather, Report, Source};
 use fastnotes_app::paragraph::Names;
 use fastnotes_app::vaults::Home;
 use fastnotes_core::id::Id;
@@ -18,7 +18,7 @@ fn file(name: &str, text: impl AsRef<[u8]>) -> Source {
     Source {
         name: name.into(),
         changed_ms: Some(5),
-        bytes: text.as_ref().to_vec(),
+        bytes: Ok(text.as_ref().to_vec()),
     }
 }
 
@@ -435,4 +435,43 @@ fn a_team_does_not_get_what_is_taken_in() {
     take(&mut desk, vec![file("頁.md", "a")]);
     let id = notes(&desk)["頁"].0;
     assert_eq!(desk.vaults().home(id), Some(Home::Mine));
+}
+
+#[test]
+fn folders_are_read_whole_and_lead_nowhere_else() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("import-gather");
+    let _ = std::fs::remove_dir_all(&root);
+    let put = |name: &str, content: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    put("圖/pages/甲.md", "- 甲");
+    put("圖/logseq/config.edn", "{}");
+    put("圖/logseq/bak/甲.md", "- 舊");
+    put("圖/.git/x.md", "x");
+    put("圖/assets/a.png", "png");
+    put("外/密.md", "外面");
+    put("單.txt", "單");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("外"), root.join("圖/link")).unwrap();
+    let files = gather(&[root.join("圖"), root.join("單.txt"), root.join("沒有.md")]);
+    let read = |file: &Source| match &file.bytes {
+        Ok(bytes) => (file.name.clone(), bytes.len()),
+        Err(_) => (file.name.clone(), 999),
+    };
+    let mut read: Vec<_> = files.iter().map(read).collect();
+    read.retain(|(name, _)| name != "圖/link");
+    let want = [
+        ("圖/assets/a.png", 0),
+        ("圖/logseq/config.edn", 0),
+        ("圖/pages/甲.md", 5),
+        ("單.txt", 3),
+        ("沒有.md", 999),
+    ];
+    assert_eq!(read, want.map(|(name, len)| (name.to_string(), len)));
+    let (mut desk, _) = desk();
+    let report = take(&mut desk, files);
+    assert_eq!((report.added, report.left), (2, 1));
+    assert!(notes(&desk).contains_key("甲"));
 }

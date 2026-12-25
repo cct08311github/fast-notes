@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use fastnotes_app::export::{ArchiveFormat, Format, TableFormat};
 use fastnotes_app::win::frame::{
-    controls, create, dispatch, end, export_listed, export_open, export_tasks, showing, stored,
-    Choice,
+    controls, create, dispatch, end, export_listed, export_open, export_tasks, import_files,
+    showing, stored, Choice,
 };
 use fastnotes_app::win::window::with_view;
 use windows::core::PCWSTR;
@@ -382,7 +382,8 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     frame.key(VK_DELETE, false);
     assert_ne!(frame.read(3), "週會紀錄");
     frame.picture("7-deleted");
-    // Later it is found among those that were deleted.
+    // Later it is found among those that were deleted, after the button to import.
+    frame.key(VK_TAB, false);
     frame.key(VK_TAB, false);
     frame.key(VK_RETURN, false);
     assert_eq!(text(), whole);
@@ -540,6 +541,18 @@ fn the_team_from_its_first_name_to_its_report() {
     let file = root.join("out.zip");
     export_listed(&file, ArchiveFormat::Markdown);
     assert!(std::fs::read(&file).unwrap().starts_with(b"PK"));
+    // Notes of others, in the code page of the system or not, taken in and back.
+    let folder = root.join("舊筆記");
+    std::fs::create_dir_all(folder.join("pages")).unwrap();
+    std::fs::write(folder.join("pages/採購.md"), "- TODO 比價 [[廠商]]\n").unwrap();
+    std::fs::write(folder.join("pages/廠商.md"), "- 三家\n").unwrap();
+    std::fs::write(folder.join("合約.docx"), "x").unwrap();
+    import_files(vec![folder]);
+    frame.until("the notes that are brought in", || stored() == Some(4));
+    assert!(text().contains("合約.docx：還不能匯入"), "{}", text());
+    frame.picture("37-import");
+    frame.key(VK_Z, true);
+    assert_eq!(stored(), Some(1));
     frame.key(VK_3, true);
     let file = root.join("out.csv");
     export_tasks(&file, TableFormat::Csv);

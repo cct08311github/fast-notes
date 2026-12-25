@@ -14,9 +14,9 @@ use serde_json::Value;
 use super::{blank, several, Body, Found, Names, Source};
 
 /// The notes of a file, or why there are none.
-pub fn read(file: &Source, now: u64) -> Result<Vec<Found>, &'static str> {
+pub fn read(file: &Source, bytes: &[u8], now: u64) -> Result<Vec<Found>, &'static str> {
     const OTHER: &str = "不是這個程式匯出的 JSON";
-    let whole: Value = serde_json::from_slice(&file.bytes).map_err(|_| OTHER)?;
+    let whole: Value = serde_json::from_slice(bytes).map_err(|_| OTHER)?;
     if whole["format"] != "fastnotes" {
         return Err(OTHER);
     }
