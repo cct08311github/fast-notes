@@ -47,16 +47,18 @@ pub use self::save::Choice;
 use self::work::{Panes, Side, Work};
 use super::{current_theme, window};
 use crate::desk::explain_store;
+use crate::export::TableFormat;
 use crate::paragraph::Names;
 use crate::place::{Notes, Place, Secret};
+use crate::vaults::Home;
 
 const TIMER: usize = 1;
 /// `TIME_ZONE_ID_DAYLIGHT`, which the bindings leave out.
 const DAYLIGHT: u32 = 2;
 /// Posted by the thread that made or unlocked the vault.
 const ARRIVED: u32 = WM_APP + 2;
-/// Posted to ask where to put the open note as a file, which cannot be done while the
-/// state is busy.
+/// Posted to ask where to put the open note as a file, or the table of tasks if there is
+/// a number with it; that cannot be done while the state is busy.
 const EXPORT: u32 = WM_APP + 3;
 /// Locks after so long without keyboard and mouse.
 const IDLE: Duration = Duration::from_secs(10 * 60);
@@ -687,11 +689,6 @@ fn close(hwnd: HWND) {
 /// Asks where the open note is to go as a file, and writes it. If the notes were locked
 /// meanwhile, nothing is written.
 fn export(hwnd: HWND) {
-    // Asked a second time while the dialog is up.
-    // SAFETY: a window of this thread.
-    if !unsafe { IsWindowEnabled(hwnd) }.as_bool() {
-        return;
-    }
     let open = with(|app| match &app.screen {
         Screen::Work(work) => work.to_export().map(|open| (open, app.place.clone())),
         _ => None,
@@ -699,9 +696,50 @@ fn export(hwnd: HWND) {
     let Some(((id, name), place)) = open.flatten() else {
         return;
     };
-    if let Some((path, choice)) = save::ask(hwnd, &name, place.templates()) {
-        export_to(id, &path, choice);
+    match save::ask(hwnd, &name, save::note_kinds(place.templates())) {
+        Ok(Some((path, choice))) => export_to(id, &path, choice),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
     }
+}
+
+/// The same for the table of the tasks that are shown.
+fn export_table(hwnd: HWND) {
+    let shown = with(|app| match &app.screen {
+        Screen::Work(work) => Some(work.home()),
+        _ => None,
+    });
+    let Some(home) = shown.flatten() else {
+        return;
+    };
+    let name = match home {
+        Home::Mine => "我的工作總表",
+        Home::Team => "團隊工作總表",
+    };
+    match save::ask(hwnd, name, save::table_kinds()) {
+        Ok(Some((path, format))) => table_to(home, &path, format),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
+    }
+}
+
+fn table_to(home: Home, path: &Path, format: TableFormat) {
+    update(|app| {
+        if let Screen::Work(work) = &mut app.screen {
+            work.export_table(home, path, format, Instant::now());
+        }
+    });
+}
+
+fn no_dialog(error: &windows::core::Error) {
+    let words = format!("無法開啟存檔視窗（{:08X}）", error.code().0);
+    #[cfg(feature = "test-hooks")]
+    eprintln!("{words} {error}");
+    update(|app| {
+        if let Screen::Work(work) = &mut app.screen {
+            work.say(&words, Instant::now());
+        }
+    });
 }
 
 fn export_to(id: Id, path: &Path, choice: Choice) {
@@ -774,7 +812,11 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         WM_TIMER => drop(update(App::tick)),
         ARRIVED => drop(update(App::arrived)),
-        EXPORT => export(hwnd),
+        // Asked a second time while the dialog is up.
+        // SAFETY: a window of this thread.
+        EXPORT if !unsafe { IsWindowEnabled(hwnd) }.as_bool() => {}
+        EXPORT if wparam.0 == 0 => export(hwnd),
+        EXPORT => export_table(hwnd),
         // Something was typed, or the keyboard went elsewhere: refreshing sees to it.
         window::NEWS | WM_COMMAND => drop(update(|_| ())),
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
@@ -1004,6 +1046,18 @@ pub fn export_open(path: &Path, choice: Choice) {
     });
     if let Some((id, _)) = open.flatten() {
         export_to(id, path, choice);
+    }
+}
+
+/// Writes the tasks of the shown side to a file, for tests, without the dialog.
+#[cfg(feature = "test-hooks")]
+pub fn export_tasks(path: &Path, format: TableFormat) {
+    let shown = with(|app| match &app.screen {
+        Screen::Work(work) => Some(work.home()),
+        _ => None,
+    });
+    if let Some(home) = shown.flatten() {
+        table_to(home, path, format);
     }
 }
 

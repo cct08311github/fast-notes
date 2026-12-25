@@ -4,6 +4,7 @@
 mod html;
 mod markdown;
 mod plain;
+mod table;
 mod template;
 mod word;
 mod xml;
@@ -61,6 +62,7 @@ pub struct Manner<'a> {
 #[cfg(feature = "test-hooks")]
 pub use zip::{pack, unpack};
 
+pub use table::{risky, write as write_table, Cell, Table, TableFormat};
 pub use template::{explain as explain_template, TemplateError};
 
 /// A note ready to be written.

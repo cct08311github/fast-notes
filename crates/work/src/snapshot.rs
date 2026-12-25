@@ -90,6 +90,15 @@ macro_rules! notes {
             self.notes.named(block)
         }
 
+        /// Every task as the queries show it, in note and line order.
+        pub fn tasks(&self, today: Date) -> impl Iterator<Item = TaskView> + '_ {
+            let tasks = move |note: &NoteWork| {
+                let views = note.tasks.iter().map(|task| self.view(note, task, today));
+                views.collect::<Vec<_>>()
+            };
+            self.notes().flat_map(tasks)
+        }
+
         /// The project a task of `note` belongs to.
         pub(crate) fn topic_of<'a>(
             &'a self,

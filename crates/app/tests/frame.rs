@@ -6,9 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use fastnotes_app::export::Format;
+use fastnotes_app::export::{Format, TableFormat};
 use fastnotes_app::win::frame::{
-    controls, create, dispatch, end, export_open, showing, stored, Choice,
+    controls, create, dispatch, end, export_open, export_tasks, showing, stored, Choice,
 };
 use fastnotes_app::win::window::with_view;
 use windows::core::PCWSTR;
@@ -436,13 +436,24 @@ fn the_team_from_its_first_name_to_its_report() {
         Err(_) => assert!(std::env::var_os("WINEPREFIX").is_some()),
     }
 
-    let asked = close_dialog("匯出筆記（匯出的檔案不加密）");
+    let asked = close_dialog("匯出（匯出的檔案不加密）");
     frame.key(VK_E, true);
     assert!(asked.join().unwrap());
     // Asking put the first templates there.
     let file = root.join("out.docx");
     export_open(&file, choice(Format::Word, Some("週報.docx"), false));
     assert!(std::fs::read(&file).unwrap().starts_with(b"PK"));
+
+    // All the tasks of the team, from the button of the first page.
+    frame.key(VK_3, true);
+    let file = root.join("out.xlsx");
+    export_tasks(&file, TableFormat::Excel);
+    assert!(std::fs::read(&file).unwrap().starts_with(b"PK"));
+    let file = root.join("out.csv");
+    export_tasks(&file, TableFormat::Csv);
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("寄報告"), "{written}");
+    frame.picture("25b-table");
 
     frame.key(VK_1, true);
     assert_eq!(frame.read(5), "私人的事");

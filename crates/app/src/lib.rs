@@ -14,6 +14,7 @@ pub mod kind;
 pub mod paragraph;
 pub mod place;
 pub mod sample;
+pub mod summary;
 pub mod team;
 pub mod text;
 pub mod vaults;

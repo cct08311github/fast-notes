@@ -234,7 +234,8 @@ fn run(words: &str, properties: &str) -> String {
     format!("<w:r>{properties}{}</w:r>", texts.join("<w:tab/>"))
 }
 
-fn text(words: &str) -> String {
+/// Words as the text of XML.
+pub fn text(words: &str) -> String {
     let mut out = String::with_capacity(words.len());
     escape(words, &mut out);
     out
