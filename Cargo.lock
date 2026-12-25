@@ -218,6 +218,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastnotes-note"
+version = "0.1.0"
+dependencies = [
+ "fastnotes-core",
+ "fastnotes-work",
+ "zeroize",
+]
+
+[[package]]
 name = "fastnotes-vault"
 version = "0.1.0"
 dependencies = [
