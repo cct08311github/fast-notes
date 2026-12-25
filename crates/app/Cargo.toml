@@ -18,6 +18,8 @@ fastnotes-work = { path = "../work" }
 # To read and fill in templates of Word.
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 quick-xml = "=0.43.0"
+# To write all notes as JSON.
+serde_json = "=1.0.157"
 unicode-segmentation = "1"
 zeroize = "=1.8.2"
 

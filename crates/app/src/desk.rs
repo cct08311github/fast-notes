@@ -194,6 +194,17 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         self.total
     }
 
+    /// All that match, listed or not.
+    pub(crate) fn matching(&self) -> Vec<Id> {
+        let results = self.vaults.search(&self.query, usize::MAX);
+        results.hits.iter().map(|hit| hit.id).collect()
+    }
+
+    /// Whether only some notes are listed because of what is looked for.
+    pub fn looking(&self) -> bool {
+        !self.query.text.trim().is_empty()
+    }
+
     /// The note at a place of the list.
     pub fn at(&self, index: usize) -> Option<Id> {
         self.hits.get(index).map(|hit| hit.id)

@@ -206,6 +206,7 @@ dependencies = [
  "fastnotes-work",
  "miniz_oxide",
  "quick-xml",
+ "serde_json",
  "unicode-segmentation",
  "windows",
  "windows-core",

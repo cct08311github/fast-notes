@@ -61,7 +61,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         })
     }
 
-    fn words(&self, kind: &NoteKind, today: Date) -> String {
+    pub(crate) fn words(&self, kind: &NoteKind, today: Date) -> String {
         let title = |id| self.vaults().note(id).map(title_of);
         kind_words(kind, today, title)
     }

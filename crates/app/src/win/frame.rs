@@ -47,7 +47,7 @@ pub use self::save::Choice;
 use self::work::{Panes, Side, Work};
 use super::{current_theme, window};
 use crate::desk::explain_store;
-use crate::export::TableFormat;
+use crate::export::{ArchiveFormat, TableFormat};
 use crate::paragraph::Names;
 use crate::place::{Notes, Place, Secret};
 use crate::vaults::Home;
@@ -731,6 +731,23 @@ fn table_to(home: Home, path: &Path, format: TableFormat) {
     });
 }
 
+/// The same for the notes that are listed.
+fn export_notes(hwnd: HWND) {
+    match save::ask(hwnd, "筆記", save::archive_kinds()) {
+        Ok(Some((path, format))) => notes_to(&path, format),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
+    }
+}
+
+fn notes_to(path: &Path, format: ArchiveFormat) {
+    update(|app| {
+        if let Screen::Work(work) = &mut app.screen {
+            work.export_notes(path, format, Instant::now());
+        }
+    });
+}
+
 fn no_dialog(error: &windows::core::Error) {
     let words = format!("無法開啟存檔視窗（{:08X}）", error.code().0);
     #[cfg(feature = "test-hooks")]
@@ -816,7 +833,8 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         // SAFETY: a window of this thread.
         EXPORT if !unsafe { IsWindowEnabled(hwnd) }.as_bool() => {}
         EXPORT if wparam.0 == 0 => export(hwnd),
-        EXPORT => export_table(hwnd),
+        EXPORT if wparam.0 == 1 => export_table(hwnd),
+        EXPORT => export_notes(hwnd),
         // Something was typed, or the keyboard went elsewhere: refreshing sees to it.
         window::NEWS | WM_COMMAND => drop(update(|_| ())),
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
@@ -1059,6 +1077,12 @@ pub fn export_tasks(path: &Path, format: TableFormat) {
     if let Some(home) = shown.flatten() {
         table_to(home, path, format);
     }
+}
+
+/// Writes the listed notes to a file, for tests, without the dialog.
+#[cfg(feature = "test-hooks")]
+pub fn export_listed(path: &Path, format: ArchiveFormat) {
+    notes_to(path, format);
 }
 
 /// How many notes are stored, for tests.

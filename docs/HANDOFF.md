@@ -28,12 +28,13 @@
   - 簡體字由 Windows 逐字轉換，不改用詞。2026-12-25 的 Windows 檢查確認轉換正確（Wine 沒有這個功能）；產生的 Word 檔只用 LibreOffice 開過，**還沒用 Word 開過**。
 - **Word 範本**：資料夾 `templates/` 裡的 .docx 會列在匯出的檔案類型。記號與安全規則見 `docs/exports.md` 第 3 節。讀範本用 `quick-xml` 與 `miniz_oxide`（都禁用 `unsafe`）；`cargo deny` 加入這兩個之後還沒重跑。
 - **工作總表**：「今天」與團隊頁下方的「匯出工作總表」，存成 Excel 或 CSV（內容在 `crates/app/src/summary.rs`，檔案格式在 `export/table.rs`）。只用 openpyxl 與 LibreOffice 開過，**還沒用 Excel 開過**。
+- **一次匯出多則**：「筆記」頁清單下方的「匯出全部 N 則」，有搜尋字時是「匯出找到的 N 則」，存成 Markdown（ZIP）或 JSON（`export/archive.rs`、`summary.rs` 的 `archive`）。敏感筆記不含。附件與歷史還沒匯出；沒有匯入。新增依賴 `serde_json`（原本只有測試用）。
 - 加 `--trial yes` 才會開啟原本的試作筆記；`--png`、`--measure` 照舊。正式版前要拿掉或限制這些參數。
 - 量測（Linux 雲端主機 4 核心，1 萬則、每則約 40 行，一次執行）：開啟並建立索引 0.36 秒、存一則中位數 0.18 毫秒、搜尋 3 毫秒。這台主機的強制寫入很快，不能當成公司電腦的成績。
-- 測試：在 Linux 執行 `cargo test --locked --workspace`，355 項通過、0 項失敗；兩個目標的 clippy 都通過。
+- 測試：在 Linux 執行 `cargo test --locked --workspace`，356 項通過、0 項失敗；兩個目標的 clippy 都通過。
 - GitHub 檢查 2026-12-25 10:14 起恢復，費用由使用者的每月上限支付。推送不再觸發檢查，改用標籤，規則見 AGENTS.md。
 - 不花檢查額度也能測主視窗：`scripts/wine-test.sh` 在 Linux 用 Wine 執行同一份測試，約 40 秒，圖放在 `.work/pics`。Wine 畫不出含工作或連結的筆記本文（整塊黑），輸入框的中文是方塊；這兩點以 Windows 檢查的圖為準。
-- 2026-12-25 的 Windows 檢查（55e9ae3）全部通過，看過圖：今天頁與含工作的筆記本文顯示正常。98fded3 只有 1 項失敗：存檔對話框沒有出現。推測是測試存圖的程式（`win/png.rs`）先把同一個執行緒設成多執行緒 COM，已改成單執行緒；結果看下一次檢查。對話框打不開時畫面會寫出錯誤代碼。
+- 2026-12-25 的 Windows 檢查（55e9ae3）全部通過，看過圖：今天頁與含工作的筆記本文顯示正常。98fded3 只有 1 項失敗：存檔對話框沒有出現。推測是測試存圖的程式（`win/png.rs`）先把同一個執行緒設成多執行緒 COM，改成單執行緒後 12220d7 的檢查確認對話框正常。同一次檢查另有 1 項失敗（`the_day_…`，按 Enter 沒存進度）；推測是同時執行的測試各有視窗、對話框搶走鍵盤，已改成一次一個視窗，**還沒重跑確認**。對話框打不開時畫面會寫出錯誤代碼。
 - 主視窗的測試（`crates/app/tests/frame.rs`）在 Windows 檢查中操作真的視窗，並留下每個畫面的圖。圖在成品 `screen-trial` 的 `screens/`，也以 base64 印在「Keep the pictures of the main window」這一步的紀錄。
 
 ### 審查狀態
@@ -49,7 +50,7 @@
 | `board.rs`、第三輪的 4 項修正（2403602） | Fable 第四輪審過，另有 2 個低級問題已修 |
 | `shelf.rs`、`Library` 分兩種庫、`vaults.rs`、`team.rs`、`place.rs` 的空間、團隊畫面（d897127） | Fable 第五輪審過，沒查到金鑰外洩、個人與團隊互串或資料遺失；3 中、4 低，見第三張表。修正經第六輪複查成立 |
 | `draft.rs`、`export/`、`win/frame/save.rs`、CI 設定（98fded3） | Fable 第六輪審過，2 高、3 中、4 低，見第四張表；修正待複查 |
-| `export/table.rs`、`summary.rs`（工作總表） | 未審 |
+| `export/table.rs`、`export/archive.rs`、`summary.rs`（工作總表、多則匯出） | 未審 |
 | 全部程式與文件 | 待 Gemini 審查 |
 
 Fable 2026-12-25 的 9 項：
@@ -109,8 +110,8 @@ Fable 另外建議的整併還沒做：位元組讀取器有 4 份、`hex` 3 份
 
 ## 下一步
 
-1. 請 Fable 複查第六輪的修正，並審查工作總表。
-2. 整庫匯出 Markdown 與 JSON；年終報告。
+1. 請 Fable 複查第六輪的修正，並審查工作總表與多則匯出。
+2. 年終報告的畫面。
 3. 團隊同步。先把「待送」版本的欄位寫進 `docs/format.md` 並送審，才能寫程式。
 4. 合併（要處理同名段落代號與舊連結轉向）、歷史版本還原、匯入匯出，以及關聯與標籤的畫面；接 `fast-protocol`；鎖定時的快速記事、短密碼、救援。
 5. 還沒做的安全項目：未同步資料遺失的假磁碟測試（`docs/storage-tests.md` 第 2 節）、偵測網路磁碟與同步資料夾、從損壞檔案救援。

@@ -73,7 +73,8 @@ fn long(bytes: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32::from_le_bytes(four.try_into().ok()?)).ok()
 }
 
-/// Packs files with their names, which have to be ASCII.
+/// Packs files with their names. There have to be fewer than 65,536 of them, with
+/// less than 4 GiB together.
 pub fn pack(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut list = Vec::new();
@@ -82,7 +83,9 @@ pub fn pack(files: &[(&str, &[u8])]) -> Vec<u8> {
         let packed = compress_to_vec(content, 6);
         // What both kinds of entry have in common, from the version on. The day is
         // 1980-01-01, the first one there is, so that the file does not tell a time.
-        let mut common = vec![20, 0, 0, 0, DEFLATE as u8, 0, 0, 0, 0x21, 0];
+        // The flag says that the name is UTF-8.
+        let utf8 = if name.is_ascii() { 0 } else { 8 };
+        let mut common = vec![20, 0, 0, utf8, DEFLATE as u8, 0, 0, 0, 0x21, 0];
         common.extend(crc32(content).to_le_bytes());
         common.extend((packed.len() as u32).to_le_bytes());
         common.extend((content.len() as u32).to_le_bytes());

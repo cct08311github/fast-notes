@@ -314,7 +314,8 @@ fn visible_mark(c: char) -> String {
     format!("‹{:04X}›", u32::from(c))
 }
 
-fn clean(text: &str) -> String {
+/// The text with visible marks in place of characters that hide or reorder others.
+pub fn clean(text: &str) -> String {
     text.chars()
         .map(|c| {
             if hostile(c) {

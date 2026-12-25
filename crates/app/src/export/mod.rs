@@ -1,6 +1,7 @@
 //! Notes as files of other programs. What is written is what the screen shows: names
 //! in place of ids, and characters that would hide or reorder others as visible marks.
 
+mod archive;
 mod html;
 mod markdown;
 mod plain;
@@ -62,6 +63,7 @@ pub struct Manner<'a> {
 #[cfg(feature = "test-hooks")]
 pub use zip::{pack, unpack};
 
+pub use archive::{write as write_archive, ArchiveFormat, Kept};
 pub use table::{risky, write as write_table, Cell, Table, TableFormat};
 pub use template::{explain as explain_template, TemplateError};
 

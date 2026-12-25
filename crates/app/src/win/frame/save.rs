@@ -16,7 +16,7 @@ use windows::Win32::UI::Shell::{
     FOS_NOREADONLYRETURN, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
 };
 
-use crate::export::{Format, TableFormat};
+use crate::export::{ArchiveFormat, Format, TableFormat};
 
 /// A kind of file as the dialog offers it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +35,16 @@ pub type Kind<T> = (String, &'static str, T);
 /// The kinds of files for a table.
 pub fn table_kinds() -> Vec<Kind<TableFormat>> {
     let kinds = [("Excel", TableFormat::Excel), ("CSV", TableFormat::Csv)];
+    let kinds = kinds.map(|(name, format)| (name.into(), format.extension(), format));
+    kinds.into()
+}
+
+/// The kinds of files for many notes.
+pub fn archive_kinds() -> Vec<Kind<ArchiveFormat>> {
+    let kinds = [
+        ("Markdown，每則一檔（ZIP）", ArchiveFormat::Markdown),
+        ("JSON，供搬移", ArchiveFormat::Json),
+    ];
     let kinds = kinds.map(|(name, format)| (name.into(), format.extension(), format));
     kinds.into()
 }

@@ -6,7 +6,7 @@ mod common;
 use std::path::Path;
 
 use common::{team_desk, write_in};
-use fastnotes_app::export::{risky, unpack, write_table, Cell, TableFormat};
+use fastnotes_app::export::{risky, unpack, write_table, ArchiveFormat, Cell, TableFormat};
 use fastnotes_app::vaults::Home;
 use fastnotes_core::date::Date;
 
@@ -58,4 +58,46 @@ fn words_that_look_like_a_formula_are_known() {
         assert!(risky(words), "{words}");
     }
     assert!(!risky("甲=乙") && !risky(""));
+}
+
+#[test]
+fn all_notes_go_into_one_file_with_names_and_links() {
+    let mut desk = team_desk();
+    desk.add_person("李美玲").unwrap();
+    let who = *desk
+        .names()
+        .iter()
+        .find(|(_, name)| *name == "李美玲")
+        .unwrap()
+        .0;
+    let first = write_in(&mut desk, Home::Mine, "會議: \"甲/乙\"", "內容 ^a1\n");
+    let text = format!(
+        "見 [[n:{first}#^a1]] 與 @[n:{who}]，[[n:{}]]\n- [ ] 寄報告 @[n:{who}] due:2026-01-05 ^t1\n\
+         `[[n:{first}]]` \u{202e}\n```\n[[n:{first}]]\n```\n",
+        "0a".repeat(16),
+    );
+    write_in(&mut desk, Home::Team, "同名", &text);
+    write_in(&mut desk, Home::Mine, "同名", "另一則");
+
+    let (file, left_out) = desk.archive(ArchiveFormat::Markdown).unwrap();
+    assert_eq!(left_out, 0);
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("notes.zip");
+    std::fs::write(out, &file).unwrap();
+    // Packed names are not ASCII here, and only templates are ever unpacked.
+    assert!(unpack(&file).is_none());
+
+    let (file, _) = desk.archive(ArchiveFormat::Json).unwrap();
+    let whole: serde_json::Value = serde_json::from_slice(&file).unwrap();
+    let notes = whole["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 4, "{whole}");
+    let same = notes.iter().find(|note| note["text"] == text.as_str());
+    assert_eq!(same.unwrap()["space"], "team");
+    assert_eq!(whole["names"][who.to_string()], "李美玲");
+    assert!(whole["names"]["0a".repeat(16)].is_null());
+
+    // Only what is looked for.
+    desk.look_for("另一則");
+    let (file, _) = desk.archive(ArchiveFormat::Json).unwrap();
+    let whole: serde_json::Value = serde_json::from_slice(&file).unwrap();
+    assert_eq!(whole["notes"].as_array().unwrap().len(), 1);
 }

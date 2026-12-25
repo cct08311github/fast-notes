@@ -37,8 +37,8 @@ use crate::day::{explain_day, DayError, Deed};
 use crate::desk::{explain, explain_store, title_of, Desk};
 use crate::draft::Draft;
 use crate::export::{
-    explain_template, export, file_name, fill, read_template, risky, store, write_table, Cell,
-    Manner, TableFormat,
+    explain_template, export, file_name, fill, read_template, risky, store, write_table,
+    ArchiveFormat, Cell, Manner, TableFormat,
 };
 use crate::kind::explain_kind;
 use crate::paragraph::Names;
@@ -879,10 +879,10 @@ impl Work {
         }
     }
 
-    /// The same for the table of tasks.
+    /// The same for the table of tasks, or for all listed notes.
     fn ask_table(&mut self, now: Instant) {
         if self.leave(now) {
-            self.ask_place(1);
+            self.ask_place(if self.side == Side::Notes { 2 } else { 1 });
         }
     }
 
@@ -904,6 +904,18 @@ impl Work {
         if self.put(path, content, now) && marked {
             let words = "已匯出，沒有加密。像公式的文字前面加了單引號";
             self.toast.show(words, None, now);
+        }
+    }
+
+    /// Writes the listed notes to a file.
+    pub fn export_notes(&mut self, path: &Path, format: ArchiveFormat, now: Instant) {
+        let Some((content, left_out)) = self.desk.archive(format) else {
+            let words = "筆記太多，請先用搜尋縮小範圍再匯出";
+            return self.toast.show(words, None, now);
+        };
+        if self.put(path, Some(content), now) && left_out > 0 {
+            let words = format!("已匯出，沒有加密。{left_out} 則敏感筆記沒有匯出");
+            self.toast.show(&words, None, now);
         }
     }
 
@@ -1124,7 +1136,7 @@ impl Work {
             Stop::Table => match self.side {
                 Side::Day => true,
                 Side::Team => team && self.board == Board::Overview && self.desk.in_team(),
-                Side::Notes => false,
+                Side::Notes => self.desk.total() > 0,
             },
             Stop::Export => self.desk.open_note().is_some(),
             Stop::Add => day && self.day.adds(),
@@ -1164,7 +1176,18 @@ impl Work {
         self.lock.rect = Rect::new(wide - w - pad, foot, w, CONTROL);
         let page = Rect::new(0.0, under, wide, (foot - pad - under).max(0.0));
         let top = under + CONTROL + pad;
-        let list = Rect::new(0.0, top, wide - 1.0, (foot - pad - top).max(0.0));
+        let mut end = foot - pad;
+        if self.side == Side::Notes && self.usable(Stop::Table) {
+            end -= CONTROL + pad;
+            self.table.rect = Rect::new(pad, foot - pad - CONTROL, wide - 2.0 * pad, CONTROL);
+            self.table.label = match self.desk.looking() {
+                true => format!("匯出找到的 {} 則", self.desk.total()),
+                false => format!("匯出全部 {} 則", self.desk.total()),
+            };
+        } else {
+            self.table.label = "匯出工作總表".into();
+        }
+        let list = Rect::new(0.0, top, wide - 1.0, (end - top).max(0.0));
         self.list.set_rect(list);
         self.strip = Rect::new(wide, 0.0, (bounds.w - wide).max(0.0), STRIP);
         let side = self.strip.right() - CONTROL - pad;

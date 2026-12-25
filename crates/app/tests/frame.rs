@@ -4,11 +4,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use fastnotes_app::export::{Format, TableFormat};
+use fastnotes_app::export::{ArchiveFormat, Format, TableFormat};
 use fastnotes_app::win::frame::{
-    controls, create, dispatch, end, export_open, export_tasks, showing, stored, Choice,
+    controls, create, dispatch, end, export_listed, export_open, export_tasks, showing, stored,
+    Choice,
 };
 use fastnotes_app::win::window::with_view;
 use windows::core::PCWSTR;
@@ -20,10 +22,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const PASSWORD: &str = "correct horse battery";
 
-struct Frame(HWND);
+/// One window at a time: the system gives the keyboard to only one of them, and a
+/// dialog of another test would take it away in the middle of this one.
+static ALONE: Mutex<()> = Mutex::new(());
+
+struct Frame(HWND, #[allow(dead_code)] MutexGuard<'static, ()>);
 
 impl Frame {
     fn new(root: &Path) -> Frame {
+        // A test that failed is no reason for the others to.
+        let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         let hwnd = create(root).unwrap();
         // Wholly on the screen, as only that part is drawn.
         // SAFETY: a window of this thread.
@@ -31,7 +39,7 @@ impl Frame {
             SetWindowPos(hwnd, None, 0, 0, 1000, 700, SWP_NOZORDER).unwrap();
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
-        let frame = Frame(hwnd);
+        let frame = Frame(hwnd, alone);
         frame.run();
         frame
     }
@@ -89,6 +97,9 @@ impl Frame {
         unsafe {
             SetKeyboardState(&keys).unwrap();
             let focus = GetFocus();
+            if focus.is_invalid() {
+                eprintln!("no control has the keyboard for {key:?}");
+            }
             let hwnd = if focus.is_invalid() { self.0 } else { focus };
             dispatch(&MSG {
                 hwnd,
@@ -449,6 +460,13 @@ fn the_team_from_its_first_name_to_its_report() {
     let file = root.join("out.xlsx");
     export_tasks(&file, TableFormat::Excel);
     assert!(std::fs::read(&file).unwrap().starts_with(b"PK"));
+    // All notes, from the button under their list.
+    frame.key(VK_2, true);
+    frame.picture("27-all-notes");
+    let file = root.join("out.zip");
+    export_listed(&file, ArchiveFormat::Markdown);
+    assert!(std::fs::read(&file).unwrap().starts_with(b"PK"));
+    frame.key(VK_3, true);
     let file = root.join("out.csv");
     export_tasks(&file, TableFormat::Csv);
     let written = std::fs::read_to_string(&file).unwrap();
