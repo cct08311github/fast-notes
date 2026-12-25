@@ -1,0 +1,821 @@
+//! Creating a vault, and opening one: which generation holds, the chain of
+//! live segments from its Checkpoint, and what must be tidied before writing
+//! (§4, §14, §15). Opening changes no file.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use crate::checkpoint::{Checkpoint, Listed};
+use crate::disk::Disk;
+use crate::env::Rng;
+use crate::header::{self, HeaderPaths, Unlocked};
+use crate::keys::MasterKey;
+use crate::mark::{Mark, Stored};
+use crate::segment::{
+    chain_start, file_name, first_transaction, read_segment, read_segment_header, Chain, Record,
+    RecordKind, Segment, SegmentContent, SegmentHeader, SegmentKind, Tail, Transaction,
+    FILE_HEADER_LEN, RECORDS_START,
+};
+use crate::writer::{Position, Writer};
+use crate::{Error, ErrorKind, Id, Result};
+
+/// Every object's latest record, by object id.
+pub type Objects = BTreeMap<Id, Record>;
+
+/// The most files kept in `recovered/`.
+const RECOVERED: usize = 10;
+
+/// Where the parts of one vault are (§2).
+#[derive(Clone, Debug)]
+pub struct Layout {
+    /// The vault folder.
+    pub root: PathBuf,
+    /// `live/`.
+    pub live: PathBuf,
+    /// `hist/`.
+    pub hist: PathBuf,
+    /// `recovered/`.
+    pub recovered: PathBuf,
+    /// `vault.lock`.
+    pub lock: PathBuf,
+    /// The three header copies.
+    pub header: HeaderPaths,
+    /// The anti-rollback mark, outside the vault.
+    pub mark: PathBuf,
+}
+
+impl Layout {
+    /// The places for a vault in `root` whose outside files go to `anchors`.
+    pub fn new(root: &Path, anchors: &Path, vault: &Id) -> Self {
+        let name = file_name(vault);
+        let outside = anchors.join(name);
+        Layout {
+            root: root.to_path_buf(),
+            live: root.join("live"),
+            hist: root.join("hist"),
+            recovered: root.join("recovered"),
+            lock: root.join("vault.lock"),
+            header: HeaderPaths {
+                first: root.join("vault.hdr"),
+                second: root.join("vault.hdr2"),
+                outside: outside.with_extension("hdr"),
+            },
+            mark: outside.with_extension("mark"),
+        }
+    }
+
+    /// Finds which vault `root` holds: from its header copies, else from a
+    /// segment. Only a claim until the header is opened.
+    pub fn find<D: Disk>(disk: &mut D, root: &Path, anchors: &Path) -> Result<Self> {
+        for name in ["vault.hdr", "vault.hdr2"] {
+            if let Ok(id) = claimed(disk, &root.join(name), b"FNVH", 8) {
+                return Ok(Layout::new(root, anchors, &id));
+            }
+        }
+        for path in disk.list(&root.join("live"))? {
+            if let Ok(id) = claimed(disk, &path, b"FNSG", 7) {
+                return Ok(Layout::new(root, anchors, &id));
+            }
+        }
+        Err(ErrorKind::NotFound.into())
+    }
+}
+
+/// The vault id a file claims at this offset.
+fn claimed<D: Disk>(disk: &mut D, path: &Path, magic: &[u8; 4], at: usize) -> Result<Id> {
+    let file = disk.open(path)?;
+    let mut bytes = [0u8; 32];
+    let n = disk.read_at(&file, 0, &mut bytes)?;
+    let read = bytes.get(..n).unwrap_or_default();
+    read.get(at..)
+        .and_then(|b| b.first_chunk())
+        .filter(|_| read.starts_with(magic))
+        .copied()
+        .ok_or(ErrorKind::Damaged.into())
+}
+
+/// Why a vault may only be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// A header copy comes from a newer version.
+    NewerHeader,
+    /// A segment lost both copies of its file header.
+    LostHeader,
+    /// A file is not what its name or folder says.
+    Misplaced,
+    /// Two segments claim the same place in the chain, or two Checkpoints the
+    /// same generation.
+    Fork,
+    /// Committed transactions that cannot be reached from the Checkpoint.
+    Unreachable,
+    /// Damage with later transactions after it.
+    MiddleDamage,
+    /// A generation that cannot be opened holds later transactions.
+    NewerGeneration,
+    /// The previous generation went on after this one began.
+    OlderGeneration,
+}
+
+/// How the vault compares with the mark outside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkCheck {
+    /// As this computer last saw it, or further.
+    Same,
+    /// There is no mark, so nothing can be said.
+    Missing,
+    /// The mark is damaged, so nothing can be said.
+    Unusable,
+    /// The vault is older than when last seen.
+    Older,
+    /// The vault holds other content than when last seen.
+    Replaced,
+}
+
+/// What the user must hear after opening.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Findings {
+    /// Why writing is refused; empty if it is not.
+    pub read_only: Vec<Reason>,
+    /// An unfinished transaction at the end was left out.
+    pub torn: bool,
+    /// A file with older versions is missing or too short.
+    pub history_incomplete: bool,
+    /// The comparison with the mark.
+    pub mark: MarkCheck,
+}
+
+/// An opened vault, not yet written to.
+pub struct Opened {
+    /// Every object's latest record; deleted ones have a Delete.
+    pub objects: Objects,
+    /// What was noticed.
+    pub findings: Findings,
+    /// The last transaction and where it is.
+    pub position: Position,
+    /// The current list of base and history segments.
+    pub checkpoint: Checkpoint,
+    generation: u64,
+    attempt: u32,
+    tidy: Tidy,
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Opened")
+            .field("findings", &self.findings)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What has to happen before the first write.
+#[derive(Default)]
+struct Tidy {
+    adopted: Vec<PathBuf>,
+    /// The last segment, when bytes follow its last Commit.
+    torn: Option<PathBuf>,
+    /// Without any record.
+    empty: Vec<PathBuf>,
+    /// Goes to `recovered/`.
+    stray: Vec<PathBuf>,
+    /// Of older generations.
+    older: Vec<PathBuf>,
+}
+
+/// A live file whose header holds.
+struct File {
+    path: PathBuf,
+    header: SegmentHeader,
+    len: u64,
+}
+
+impl File {
+    fn is_root(&self) -> bool {
+        self.header.kind == SegmentKind::Live
+            && self.header.previous == Id::default()
+            && self.header.previous_len == 0
+    }
+}
+
+/// A segment read without knowing the transaction before it.
+enum Loose {
+    /// No Commit and nothing later either.
+    Empty,
+    /// Records that cannot be placed.
+    Damaged,
+    Commits(SegmentContent),
+}
+
+struct Opening<'a, D: Disk> {
+    disk: &'a mut D,
+    mk: &'a MasterKey,
+    vault: Id,
+    files: Vec<File>,
+    reasons: Vec<Reason>,
+    tidy: Tidy,
+}
+
+struct Start {
+    file: usize,
+    content: SegmentContent,
+    list: Checkpoint,
+}
+
+/// Applies a transaction to the objects.
+fn apply(objects: &mut Objects, transaction: Transaction) {
+    for record in transaction.records {
+        if record.kind != RecordKind::Checkpoint {
+            objects.insert(record.object, record);
+        }
+    }
+}
+
+impl<D: Disk> Opening<'_, D> {
+    fn reason(&mut self, reason: Reason) {
+        if !self.reasons.contains(&reason) {
+            self.reasons.push(reason);
+        }
+    }
+
+    /// Reads every file header in `live/`.
+    fn scan(&mut self, live: &Path) -> Result<()> {
+        for path in self.disk.list(live)? {
+            if path.extension().is_none_or(|e| e != "fns") {
+                continue;
+            }
+            match read_segment_header(self.disk, &path, self.mk, &self.vault) {
+                Ok((header, len)) => {
+                    let named = path
+                        .file_name()
+                        .is_some_and(|n| *n == *file_name(&header.segment));
+                    if named && header.kind != SegmentKind::History {
+                        self.files.push(File { path, header, len });
+                    } else {
+                        self.reason(Reason::Misplaced);
+                    }
+                }
+                Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::NewerVersion) => {
+                    let file = self.disk.open(&path)?;
+                    // The header is on disk before any record is written, so
+                    // only a file without records can lack one innocently.
+                    if self.disk.len(&file)? <= RECORDS_START {
+                        self.tidy.empty.push(path);
+                    } else if e.kind == ErrorKind::NewerVersion {
+                        return Err(e);
+                    } else {
+                        self.reason(Reason::LostHeader);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, file: usize, before: u64, committed: Option<u64>) -> Result<SegmentContent> {
+        let file = self.file(file)?;
+        read_segment(
+            self.disk,
+            &file.path.clone(),
+            self.mk,
+            &self.vault,
+            before,
+            committed,
+        )
+    }
+
+    fn file(&self, index: usize) -> Result<&File> {
+        self.files.get(index).ok_or(Error::new(ErrorKind::NotFound))
+    }
+
+    fn loose(&mut self, index: usize) -> Result<Loose> {
+        let path = self.file(index)?.path.clone();
+        let first = first_transaction(self.disk, &path, self.mk, &self.vault)?;
+        let before = first.and_then(|n| n.checked_sub(1)).unwrap_or(0);
+        let content = self.read(index, before, None)?;
+        Ok(if !content.transactions.is_empty() {
+            Loose::Commits(content)
+        } else if matches!(content.tail, Tail::Middle(_)) {
+            Loose::Damaged
+        } else {
+            Loose::Empty
+        })
+    }
+
+    /// The Checkpoint a segment begins a generation with, if it holds one.
+    fn start(&mut self, index: usize) -> Result<Option<Start>> {
+        if !self.file(index)?.is_root() {
+            return Ok(None);
+        }
+        let Loose::Commits(content) = self.loose(index)? else {
+            return Ok(None);
+        };
+        let [transaction] = content.transactions.as_slice() else {
+            return Ok(None);
+        };
+        let [record] = transaction.records.as_slice() else {
+            return Ok(None);
+        };
+        Ok(Checkpoint::from_record(record).ok().map(|list| Start {
+            file: index,
+            content,
+            list,
+        }))
+    }
+
+    fn in_generation(&self, generation: u64) -> Vec<usize> {
+        (0..self.files.len())
+            .filter(|i| {
+                self.files
+                    .get(*i)
+                    .is_some_and(|f| f.header.generation == generation)
+            })
+            .collect()
+    }
+
+    /// The objects in the base segments, or `None` if any is not as listed.
+    fn base(&mut self, generation: u64, list: &[Listed]) -> Result<Option<(Objects, Vec<usize>)>> {
+        let mut objects = BTreeMap::new();
+        let mut used = Vec::new();
+        for listed in list {
+            let Some(index) = self.files.iter().position(|f| {
+                f.header.segment == listed.segment
+                    && f.header.kind == SegmentKind::Base
+                    && f.header.generation == generation
+            }) else {
+                return Ok(None);
+            };
+            let content = self.read(index, 0, Some(listed.len))?;
+            if content.tail != Tail::Clean || content.chain != listed.chain {
+                return Ok(None);
+            }
+            for transaction in content.transactions {
+                apply(&mut objects, transaction);
+            }
+            used.push(index);
+        }
+        Ok(Some((objects, used)))
+    }
+
+    /// Files of a generation newer than the adopted one.
+    fn newer(&mut self, index: usize, last: &Position) -> Result<()> {
+        let file = self.file(index)?;
+        let (path, base, root, chain) = (
+            file.path.clone(),
+            file.header.kind == SegmentKind::Base,
+            file.is_root(),
+            file.header.previous_chain,
+        );
+        if !base {
+            match self.loose(index)? {
+                // A compaction that did not verify: all of it is here too.
+                Loose::Commits(c)
+                    if root
+                        && c.transactions.len() == 1
+                        && Some(c.last_transaction) == last.transaction.checked_add(1)
+                        && chain == last.chain => {}
+                Loose::Commits(c) if c.last_transaction <= last.transaction => {}
+                Loose::Empty => {}
+                Loose::Commits(_) | Loose::Damaged => self.reason(Reason::NewerGeneration),
+            }
+        }
+        self.tidy.stray.push(path);
+        Ok(())
+    }
+
+    /// Files of a generation older than the adopted one.
+    fn older(&mut self, index: usize, checkpoint: u64) -> Result<()> {
+        let file = self.file(index)?;
+        let path = file.path.clone();
+        if file.header.kind != SegmentKind::Base {
+            match self.loose(index)? {
+                Loose::Commits(c) if c.last_transaction >= checkpoint => {
+                    self.reason(Reason::OlderGeneration);
+                }
+                Loose::Damaged => {
+                    self.tidy.stray.push(path);
+                    return Ok(());
+                }
+                Loose::Commits(_) | Loose::Empty => {}
+            }
+        }
+        self.tidy.older.push(path);
+        Ok(())
+    }
+}
+
+/// Opens a vault whose header has been opened. Reads only.
+pub fn open<D: Disk>(disk: &mut D, layout: &Layout, unlocked: &Unlocked) -> Result<Opened> {
+    let vault = unlocked.header.vault();
+    let mut o = Opening {
+        disk,
+        mk: &unlocked.key,
+        vault,
+        files: Vec::new(),
+        reasons: Vec::new(),
+        tidy: Tidy::default(),
+    };
+    if unlocked.copies.newer_version {
+        o.reason(Reason::NewerHeader);
+    }
+    o.scan(&layout.live)?;
+
+    // The newest generation whose Checkpoint and base segments all hold.
+    let generations: BTreeSet<u64> = o.files.iter().map(|f| f.header.generation).collect();
+    let mut adopted = None;
+    for generation in generations.iter().rev().copied() {
+        let mut starts = Vec::new();
+        for index in o.in_generation(generation) {
+            starts.extend(o.start(index)?);
+        }
+        if starts.len() > 1 {
+            o.reason(Reason::Fork);
+        }
+        if let Some(start) = starts.into_iter().next() {
+            if let Some((objects, used)) = o.base(generation, &start.list.base)? {
+                adopted = Some((generation, start, objects, used));
+                break;
+            }
+        }
+    }
+    let Some((generation, start, mut objects, mut used)) = adopted else {
+        return Err(ErrorKind::Unusable.into());
+    };
+    let first = start.content.last_transaction;
+    let before = start.content.header.previous_chain;
+    let mut chains: BTreeMap<u64, Chain> = BTreeMap::new();
+    if let Some(number) = first.checked_sub(1) {
+        chains.insert(number, before);
+    }
+
+    // Along the chain. `rest` are the files not yet placed.
+    used.push(start.file);
+    let mut rest: Vec<usize> = o
+        .in_generation(generation)
+        .into_iter()
+        .filter(|i| !used.contains(i))
+        .collect();
+    let mut attempt = 0u32;
+    for index in &rest {
+        attempt = attempt.max(o.file(*index)?.header.attempt);
+    }
+    let mut at = start.file;
+    let mut current = start.content;
+    let position = loop {
+        let id = current.header.segment;
+        let mut followers: Vec<(usize, SegmentContent)> = Vec::new();
+        let mut unplaced = Vec::new();
+        for index in std::mem::take(&mut rest) {
+            let header = o.file(index)?.header;
+            if header.previous != id || header.kind != SegmentKind::Live {
+                unplaced.push(index);
+                continue;
+            }
+            let Some(from) = current
+                .transactions
+                .iter()
+                .find(|t| t.end == header.previous_len && t.chain == header.previous_chain)
+                .map(|t| t.number)
+            else {
+                unplaced.push(index);
+                continue;
+            };
+            let content = o.read(index, from, None)?;
+            if !content.transactions.is_empty() {
+                followers.push((index, content));
+                continue;
+            }
+            if matches!(content.tail, Tail::Middle(_)) {
+                o.reason(Reason::MiddleDamage);
+            }
+            let path = o.file(index)?.path.clone();
+            o.tidy.stray.push(path);
+        }
+        rest = unplaced;
+
+        followers.sort_by_key(|(_, c)| c.header.attempt);
+        let next = followers.pop();
+        if let (Some((_, a)), Some((_, b))) = (&next, followers.last()) {
+            if a.header.attempt == b.header.attempt {
+                o.reason(Reason::Fork);
+            }
+        }
+        for (index, content) in followers {
+            // A rival is a write that failed and landed all the same: one
+            // transaction, never more.
+            if content.transactions.len() > 1 {
+                o.reason(Reason::Unreachable);
+            }
+            let path = o.file(index)?.path.clone();
+            o.tidy.stray.push(path);
+        }
+
+        let end = next
+            .as_ref()
+            .map_or(current.committed_len, |(_, c)| c.header.previous_len);
+        let mut last = Position {
+            segment: id,
+            len: end,
+            chain: current.header.previous_chain,
+            transaction: 0,
+        };
+        for transaction in std::mem::take(&mut current.transactions) {
+            if transaction.end > end {
+                break;
+            }
+            last.transaction = transaction.number;
+            last.chain = transaction.chain;
+            chains.insert(transaction.number, transaction.chain);
+            apply(&mut objects, transaction);
+        }
+        let path = o.file(at)?.path.clone();
+        o.tidy.adopted.push(path.clone());
+        match next {
+            Some((index, content)) => {
+                at = index;
+                current = content;
+            }
+            None => {
+                match current.tail {
+                    Tail::Clean => {}
+                    Tail::Torn(_) => o.tidy.torn = Some(path),
+                    Tail::Middle(_) => o.reason(Reason::MiddleDamage),
+                }
+                break last;
+            }
+        }
+    };
+    for index in used {
+        let path = o.file(index)?.path.clone();
+        if !o.tidy.adopted.contains(&path) {
+            o.tidy.adopted.push(path);
+        }
+    }
+
+    // Everything that was not adopted.
+    for index in rest {
+        let file = o.file(index)?;
+        let (path, base) = (file.path.clone(), file.header.kind == SegmentKind::Base);
+        if !base && !matches!(o.loose(index)?, Loose::Empty) {
+            o.reason(Reason::Unreachable);
+        }
+        o.tidy.stray.push(path);
+    }
+    for index in 0..o.files.len() {
+        let g = o.file(index)?.header.generation;
+        if g > generation {
+            o.newer(index, &position)?;
+        } else if g < generation {
+            o.older(index, first)?;
+        }
+    }
+    // Nothing can be lost with a file that has no records.
+    let short: BTreeSet<&Path> = o
+        .files
+        .iter()
+        .filter(|f| f.len <= RECORDS_START)
+        .map(|f| f.path.as_path())
+        .collect();
+    let (empty, stray): (Vec<_>, Vec<_>) = std::mem::take(&mut o.tidy.stray)
+        .into_iter()
+        .partition(|p| short.contains(p.as_path()));
+    o.tidy.empty.extend(empty);
+    o.tidy.stray = stray;
+
+    let mut history_incomplete = false;
+    for listed in &start.list.history {
+        let path = layout.hist.join(file_name(&listed.segment));
+        match o.disk.open(&path) {
+            Ok(file) => history_incomplete |= o.disk.len(&file)? < listed.len,
+            Err(e) if e.kind == ErrorKind::NotFound => history_incomplete = true,
+            Err(e) => return Err(e),
+        }
+    }
+    let mark = match Mark::read(o.disk, &layout.mark, o.mk, &vault)? {
+        Stored::Missing => MarkCheck::Missing,
+        Stored::Unusable => MarkCheck::Unusable,
+        Stored::Known(m)
+            if m.header_generation > unlocked.header.generation()
+                || m.transaction > position.transaction =>
+        {
+            MarkCheck::Older
+        }
+        Stored::Known(m) if chains.get(&m.transaction).is_some_and(|c| *c != m.chain) => {
+            MarkCheck::Replaced
+        }
+        Stored::Known(_) => MarkCheck::Same,
+    };
+    Ok(Opened {
+        objects,
+        findings: Findings {
+            read_only: o.reasons,
+            torn: o.tidy.torn.is_some(),
+            history_incomplete,
+            mark,
+        },
+        position,
+        checkpoint: start.list,
+        generation,
+        attempt,
+        tidy: o.tidy,
+    })
+}
+
+impl Opened {
+    /// Whether the user has to accept an older or replaced vault first (§5).
+    pub fn needs_confirmation(&self, unlocked: &Unlocked) -> bool {
+        matches!(self.findings.mark, MarkCheck::Older | MarkCheck::Replaced)
+            || unlocked.copies.outside_ahead
+    }
+
+    /// Makes what was adopted durable, puts aside what was not, and returns the
+    /// writer. `confirmed` says the user accepted the warnings of
+    /// [`Opened::needs_confirmation`]. After an error nothing may be written;
+    /// open the vault again.
+    pub fn start_writing<D: Disk>(
+        &mut self,
+        disk: &mut D,
+        layout: &Layout,
+        unlocked: &Unlocked,
+        confirmed: bool,
+        now_ms: u64,
+    ) -> Result<Writer<D::File>> {
+        if !self.findings.read_only.is_empty() {
+            return Err(ErrorKind::ReadOnly.into());
+        }
+        if self.needs_confirmation(unlocked) && !confirmed {
+            return Err(ErrorKind::Unconfirmed.into());
+        }
+        for path in &self.tidy.adopted {
+            let file = disk.open(path)?;
+            disk.sync_file(&file)?;
+        }
+        disk.sync_dir(&layout.live)?;
+
+        if self.tidy.torn.is_some() || !self.tidy.stray.is_empty() {
+            disk.create_dir(&layout.recovered)?;
+        }
+        if let Some(path) = self.tidy.torn.take() {
+            save_tail(disk, layout, &path, &self.position, now_ms)?;
+        }
+        for path in self.tidy.stray.drain(..) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let to = layout.recovered.join(format!("{now_ms:016x}-{name}"));
+            disk.rename(&path, &to)?;
+            disk.sync_dir(&layout.recovered)?;
+        }
+        for path in self.tidy.empty.drain(..) {
+            disk.remove(&path)?;
+        }
+        disk.sync_dir(&layout.live)?;
+
+        // From here on nothing depends on success: what stays is found again.
+        if !self.findings.history_incomplete {
+            for path in self.tidy.older.drain(..) {
+                let _ = disk.remove(&path);
+            }
+            let listed: Vec<PathBuf> = self
+                .checkpoint
+                .history
+                .iter()
+                .map(|l| layout.hist.join(file_name(&l.segment)))
+                .collect();
+            for path in disk.list(&layout.hist).unwrap_or_default() {
+                if path.extension().is_some_and(|e| e == "fns") && !listed.contains(&path) {
+                    let _ = disk.remove(&path);
+                }
+            }
+        }
+        if let Ok(kept) = disk.list(&layout.recovered) {
+            let extra = kept.len().saturating_sub(RECOVERED);
+            for path in kept.iter().take(extra) {
+                let _ = disk.remove(path);
+            }
+        }
+        let attempt = self
+            .attempt
+            .checked_add(1)
+            .ok_or(Error::new(ErrorKind::Overflow))?;
+        Ok(Writer::new(
+            layout.live.clone(),
+            unlocked.header.vault(),
+            self.generation,
+            attempt,
+            self.position,
+        ))
+    }
+}
+
+/// Keeps the bytes after the last Commit: file header, offset, bytes.
+fn save_tail<D: Disk>(
+    disk: &mut D,
+    layout: &Layout,
+    path: &Path,
+    position: &Position,
+    now_ms: u64,
+) -> Result<()> {
+    let name = file_name(&position.segment);
+    let same = format!("-{}-{:x}.tail", name.trim_end_matches(".fns"), position.len);
+    let kept = disk.list(&layout.recovered)?;
+    if kept.iter().any(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with(&same))
+    }) {
+        return Ok(());
+    }
+    let file = disk.open(path)?;
+    let len = disk.len(&file)?;
+    let mut head = [0u8; FILE_HEADER_LEN + 8];
+    let (header, offset) = head.split_at_mut(FILE_HEADER_LEN);
+    disk.read_at(&file, 0, header)?;
+    offset.copy_from_slice(&position.len.to_le_bytes());
+    let to = layout.recovered.join(format!("{now_ms:016x}{same}"));
+    let out = disk.create_new(&to)?;
+    let copied = (|| {
+        disk.write_at(&out, 0, &head)?;
+        let mut chunk = vec![0u8; 1 << 20];
+        let (mut from, mut at) = (position.len, head.len() as u64);
+        while from < len {
+            let n = disk.read_at(&file, from, &mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            disk.write_at(&out, at, chunk.get(..n).unwrap_or_default())?;
+            from += n as u64;
+            at += n as u64;
+        }
+        disk.sync_file(&out)?;
+        disk.sync_dir(&layout.recovered)
+    })();
+    if copied.is_err() {
+        drop(out);
+        // Otherwise the half copy would count as saved next time.
+        let _ = disk.remove(&to);
+    }
+    copied
+}
+
+/// Records how far the vault has got (§5); called every minute, on locking and
+/// on closing.
+pub fn save_mark<D: Disk>(
+    disk: &mut D,
+    layout: &Layout,
+    unlocked: &Unlocked,
+    position: &Position,
+) -> Result<()> {
+    Mark {
+        header_generation: unlocked.header.generation(),
+        transaction: position.transaction,
+        chain: position.chain,
+    }
+    .write(disk, &layout.mark, &unlocked.key, &unlocked.header.vault())
+}
+
+/// Writes a new vault: folders, the first Checkpoint, then the header, then
+/// the mark. Refuses a folder that already holds segments or a header.
+pub fn create<D: Disk>(
+    disk: &mut D,
+    layout: &Layout,
+    unlocked: &Unlocked,
+    now_ms: u64,
+    rng: &mut impl Rng,
+) -> Result<()> {
+    let vault = unlocked.header.vault();
+    if !disk.list(&layout.live)?.is_empty() {
+        return Err(ErrorKind::Exists.into());
+    }
+    for path in [&layout.header.first, &layout.header.second] {
+        match disk.open(path) {
+            Ok(_) => return Err(ErrorKind::Exists.into()),
+            Err(e) if e.kind == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let outside = layout.mark.parent().unwrap_or(Path::new("."));
+    for dir in [&*layout.root, &*layout.live, &*layout.hist, outside] {
+        disk.create_dir(dir)?;
+    }
+    let mut segment = Id::default();
+    rng.fill(&mut segment)?;
+    let header = SegmentHeader {
+        kind: SegmentKind::Live,
+        vault,
+        segment,
+        generation: 1,
+        attempt: 0,
+        previous: Id::default(),
+        previous_len: 0,
+        previous_chain: chain_start(&vault),
+    };
+    let mut first = Segment::create(disk, &layout.live, &unlocked.key, header, 0)?;
+    let record = Checkpoint::default().to_record(now_ms)?;
+    first.append(disk, &[record], now_ms, rng)?;
+    disk.sync_dir(&layout.root)?;
+    header::write_new(disk, &layout.header, unlocked)?;
+    let position = Position {
+        segment,
+        len: first.committed_len(),
+        chain: first.chain(),
+        transaction: first.last_transaction(),
+    };
+    save_mark(disk, layout, unlocked, &position)
+}

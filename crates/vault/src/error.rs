@@ -26,6 +26,15 @@ pub enum ErrorKind {
     Damaged,
     /// Larger than the format allows.
     TooLarge,
+    /// No generation of the vault can be opened; only salvage is left (§15.3).
+    Unusable,
+    /// The vault may only be read; the findings say why.
+    ReadOnly,
+    /// The vault looks older than, or different from, what this computer last
+    /// saw, and the user has not accepted that yet.
+    Unconfirmed,
+    /// Another program has the vault open.
+    Locked,
     /// A counter cannot grow any further.
     Overflow,
 }

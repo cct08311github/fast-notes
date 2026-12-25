@@ -27,7 +27,9 @@ pub trait Disk {
     fn rename(&mut self, from: &Path, to: &Path) -> Result<()>;
     /// Removes a file.
     fn remove(&mut self, path: &Path) -> Result<()>;
-    /// The files directly in a directory, sorted.
+    /// Creates a directory and its parents where missing.
+    fn create_dir(&mut self, dir: &Path) -> Result<()>;
+    /// The files directly in a directory, sorted; none if it is missing.
     fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>>;
 }
 
@@ -43,7 +45,7 @@ pub enum Fault {
 /// A disk in memory that can fail at the n-th operation. A failing write
 /// leaves the first half of its bytes behind. It does not yet model data lost
 /// for want of a sync; that is the fault disk of `storage-tests.md` section 2.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MemDisk {
     files: BTreeMap<PathBuf, usize>,
     data: Vec<Vec<u8>>,
@@ -183,6 +185,10 @@ impl Disk for MemDisk {
             .remove(path)
             .map(|_| ())
             .ok_or(Error::new(ErrorKind::NotFound))
+    }
+
+    fn create_dir(&mut self, _dir: &Path) -> Result<()> {
+        self.step()
     }
 
     fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>> {

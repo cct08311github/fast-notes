@@ -50,6 +50,8 @@ pub enum SegmentKind {
     Live,
     /// In `hist/`.
     History,
+    /// In `live/`, written by a compaction and listed in its Checkpoint.
+    Base,
 }
 
 /// The authenticated file header of a segment.
@@ -81,6 +83,7 @@ impl SegmentHeader {
         out.push(match self.kind {
             SegmentKind::Live => 1,
             SegmentKind::History => 2,
+            SegmentKind::Base => 3,
         });
         out.extend_from_slice(&self.vault);
         out.extend_from_slice(&self.segment);
@@ -123,6 +126,7 @@ impl SegmentHeader {
         let kind = match r.take::<1>()? {
             [1] => SegmentKind::Live,
             [2] => SegmentKind::History,
+            [3] => SegmentKind::Base,
             _ => return Err(damaged()),
         };
         let header = SegmentHeader {
@@ -215,6 +219,10 @@ pub struct Transaction {
     pub number: u64,
     /// Its records, without the Commit.
     pub records: Vec<Record>,
+    /// The offset after its Commit.
+    pub end: u64,
+    /// The chain value there.
+    pub chain: Chain,
 }
 
 /// What follows the last committed transaction.
@@ -651,12 +659,13 @@ impl<D: Disk> Source<'_, D> {
         })
     }
 
-    /// Whether, past `from`, a record of a transaction later than `current`
-    /// still authenticates. The bytes tried are at most four times the file.
+    /// Whether, from `from` on, a record of a transaction later than `current`
+    /// still authenticates. The bytes tried are at most four times the file; no
+    /// file this program wrote needs that many, so running out counts as yes.
     fn later_record(&mut self, from: u64, current: u64) -> Result<bool> {
         let mut budget = self.end.saturating_mul(4);
         let mut chunk = vec![0u8; 64 * 1024];
-        let mut at = from.saturating_add(1);
+        let mut at = from;
         while at < self.end {
             let want = (self.end - at).min(chunk.len() as u64) as usize;
             let got =
@@ -675,7 +684,7 @@ impl<D: Disk> Source<'_, D> {
                     continue;
                 };
                 let Some(left) = budget.checked_sub(u64::from(len)) else {
-                    return Ok(false);
+                    return Ok(true);
                 };
                 budget = left;
                 match self.record(offset) {
@@ -695,7 +704,8 @@ impl<D: Disk> Source<'_, D> {
     }
 }
 
-/// The first copy of the file header that authenticates.
+/// The first copy of the file header that authenticates. A copy that claims a
+/// newer version only counts when neither does.
 fn read_header<D: Disk>(
     disk: &mut D,
     file: &D::File,
@@ -703,6 +713,7 @@ fn read_header<D: Disk>(
     vault: &Id,
 ) -> Result<(SegmentHeader, [u8; FILE_HEADER_LEN])> {
     let mut found = None;
+    let mut newer = false;
     for at in [0, SECOND_COPY] {
         let mut bytes = [0u8; FILE_HEADER_LEN];
         if disk.read_at(file, at, &mut bytes)? != bytes.len() {
@@ -717,11 +728,51 @@ fn read_header<D: Disk>(
                 }
                 Some(_) => {}
             },
-            Err(e) if e.kind == ErrorKind::NewerVersion => return Err(e),
-            Err(_) => {}
+            Err(e) => newer |= e.kind == ErrorKind::NewerVersion,
         }
     }
-    found.ok_or(Error::new(ErrorKind::Damaged))
+    found.ok_or(Error::new(if newer {
+        ErrorKind::NewerVersion
+    } else {
+        ErrorKind::Damaged
+    }))
+}
+
+/// The file header of a segment, and the length of the file.
+pub fn read_segment_header<D: Disk>(
+    disk: &mut D,
+    path: &Path,
+    mk: &MasterKey,
+    vault: &Id,
+) -> Result<(SegmentHeader, u64)> {
+    let file = disk.open(path)?;
+    let (header, _) = read_header(disk, &file, mk, vault)?;
+    Ok((header, disk.len(&file)?))
+}
+
+/// The number of the transaction a segment begins with, or `None` when its
+/// first record does not authenticate. For segments with no predecessor to
+/// tell it (§15.2).
+pub fn first_transaction<D: Disk>(
+    disk: &mut D,
+    path: &Path,
+    mk: &MasterKey,
+    vault: &Id,
+) -> Result<Option<u64>> {
+    let file = disk.open(path)?;
+    let (header, header_bytes) = read_header(disk, &file, mk, vault)?;
+    let mut source = Source {
+        end: disk.len(&file)?,
+        key: sub_key(mk, vault, Purpose::Segment, &header.segment)?,
+        header: header_bytes,
+        disk,
+        file,
+    };
+    match source.record(RECORDS_START) {
+        Ok(opened) => Ok(Some(opened.parsed.number)),
+        Err(e) if e.kind == ErrorKind::Damaged => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Reads a segment, applying only committed transactions.
@@ -799,6 +850,8 @@ pub fn read_segment<D: Disk>(
             content.transactions.push(Transaction {
                 number,
                 records: std::mem::take(&mut pending),
+                end: opened.next,
+                chain,
             });
             content.chain = chain;
             content.last_transaction = number;

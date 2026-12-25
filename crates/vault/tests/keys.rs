@@ -224,13 +224,35 @@ fn truncated_and_extended_headers() {
     }
 }
 
+/// One copy from a newer version: opened with a warning, never written (§14).
+/// All copies from a newer version: refused.
 #[test]
-fn a_newer_version_refuses_everything() {
+fn a_newer_version_is_never_overwritten() {
     let (mut disk, unlocked, recovery) = created();
     let mut newer = unlocked.header.to_bytes();
     newer[4] = 2;
-    disk.put(&paths().second, newer);
-    let e = open_with_recovery(&mut disk, &paths(), &recovery).unwrap_err();
+    let p = paths();
+    for path in [&p.first, &p.second, &p.outside] {
+        let mut disk = MemDisk::default();
+        set_all(&mut disk, &unlocked.header.to_bytes());
+        disk.put(path, newer.clone());
+        let mut opened = open_with_recovery(&mut disk, &p, &recovery).unwrap();
+        assert!(opened.copies.newer_version && !opened.copies.damaged);
+        let e = change_password(
+            &mut disk,
+            &p,
+            &mut opened,
+            OTHER,
+            PARAMS,
+            RAM,
+            &mut CountingRng(50),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NewerVersion);
+        assert_eq!(disk.bytes(path), Some(&newer[..]));
+    }
+    set_all(&mut disk, &newer);
+    let e = open_with_recovery(&mut disk, &p, &recovery).unwrap_err();
     assert_eq!(e.kind, ErrorKind::NewerVersion);
 }
 
@@ -273,15 +295,18 @@ fn the_newest_valid_copy_is_chosen() {
         disk.put(&paths().first, first.clone());
         disk.put(&paths().second, second.clone());
         assert_eq!(open(&mut disk, OTHER).unwrap().header.generation(), 2);
-        // The older copy still opens with the older password.
-        assert_eq!(open(&mut disk, PASSWORD).unwrap().header.generation(), 1);
+        // The older copy still opens with the older password, but the header in
+        // use is the newest one under that key.
+        assert_eq!(open(&mut disk, PASSWORD).unwrap().header.generation(), 2);
     }
     // A newer copy that does not verify loses to an older one that does.
     let mut forged = new.clone();
     forged[24] = 200;
     disk.put(&paths().first, forged);
     disk.put(&paths().second, old.clone());
-    assert_eq!(open(&mut disk, PASSWORD).unwrap().header.generation(), 1);
+    let opened = open(&mut disk, PASSWORD).unwrap();
+    assert_eq!(opened.header.generation(), 1);
+    assert!(opened.copies.damaged && opened.copies.outside_ahead);
 }
 
 /// A password change stopped or failing at each operation: some password
@@ -391,7 +416,8 @@ fn debug_and_errors_hold_no_secrets() {
     assert_eq!(format!("{:?}", Password::new(PASSWORD)), "Password");
     assert_eq!(
         format!("{unlocked:?}"),
-        "Unlocked { header: Header, key: MasterKey }"
+        "Unlocked { header: Header, key: MasterKey, copies: Copies { newer_version: false, \
+         only_outside: false, outside_ahead: false, damaged: false } }"
     );
     let error = open_with_password(&mut disk, &paths(), OTHER, RAM).unwrap_err();
     assert_eq!(error.to_string(), "WrongSecretOrDamaged");

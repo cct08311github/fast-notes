@@ -14,11 +14,15 @@
 #[cfg(all(feature = "test-hooks", not(debug_assertions)))]
 compile_error!("test-hooks hands out keys and must not be in a release build");
 
+pub mod checkpoint;
 pub mod disk;
 pub mod env;
 mod error;
 pub mod header;
 pub mod keys;
+pub mod mark;
+pub mod open;
+pub mod real_disk;
 pub mod recovery;
 pub mod segment;
 pub mod writer;

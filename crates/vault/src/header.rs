@@ -255,6 +255,22 @@ pub struct Unlocked {
     pub header: Header,
     /// The master key.
     pub key: MasterKey,
+    /// What the other copies looked like when this one was chosen.
+    pub copies: Copies,
+}
+
+/// What the user must hear about the copies of a header (§14).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Copies {
+    /// A copy was written by a newer version: open for reading only, and
+    /// leave every copy as it is.
+    pub newer_version: bool,
+    /// Neither copy in the vault folder could be used.
+    pub only_outside: bool,
+    /// The outside copy is of a later generation than the one chosen.
+    pub outside_ahead: bool,
+    /// A copy in the vault folder is there but cannot be used.
+    pub damaged: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -356,7 +372,13 @@ fn build_personal(
         mac: [0; 32],
     };
     header.seal(&key)?;
-    Ok((Unlocked { header, key }, recovery_key))
+    let copies = Copies::default();
+    let unlocked = Unlocked {
+        header,
+        key,
+        copies,
+    };
+    Ok((unlocked, recovery_key))
 }
 
 /// Makes a team's local vault: a new key and a header without slots.
@@ -374,7 +396,11 @@ pub fn new_team(rng: &mut impl Rng) -> Result<Unlocked> {
         mac: [0; 32],
     };
     header.seal(&key)?;
-    Ok(Unlocked { header, key })
+    Ok(Unlocked {
+        header,
+        key,
+        copies: Copies::default(),
+    })
 }
 
 /// Where the copies of a header are.
@@ -396,46 +422,97 @@ fn read_copy<D: Disk>(disk: &mut D, path: &Path) -> Result<Header> {
     Header::parse(bytes.get(..n).unwrap_or_default())
 }
 
-/// The copies in the vault folder, or the outside one if neither can be read
-/// as a header. A copy from a newer version stops everything.
-fn candidates<D: Disk>(disk: &mut D, paths: &HeaderPaths) -> Result<[Option<Header>; 3]> {
-    let mut found: [Option<Header>; 3] = [None, None, None];
-    let mut failure = None;
-    let all = [&paths.first, &paths.second, &paths.outside];
-    for (slot, path) in found.iter_mut().zip(all) {
-        match read_copy(disk, path) {
-            Ok(header) => *slot = Some(header),
-            Err(e) if e.kind == ErrorKind::NewerVersion => return Err(e),
-            Err(e) if e.kind == ErrorKind::NotFound => {}
-            Err(e) => failure = Some(e),
-        }
-    }
-    if found.iter().all(Option::is_none) {
-        return Err(failure.unwrap_or_else(|| ErrorKind::NotFound.into()));
-    }
-    Ok(found)
+/// The copies as read: first, second, outside.
+fn read_copies<D: Disk>(disk: &mut D, paths: &HeaderPaths) -> [Result<Header>; 3] {
+    [&paths.first, &paths.second, &paths.outside].map(|path| read_copy(disk, path))
 }
 
-/// The newest copy whose slot opens and whose HMAC holds. The copies in the
-/// vault folder come first; the outside one only when neither of them works.
+fn is_newer(copy: &Result<Header>) -> bool {
+    matches!(copy, Err(e) if e.kind == ErrorKind::NewerVersion)
+}
+
+/// Tries the secret on the copies in the vault folder, newest first, and on the
+/// outside one only when neither works; the header is then the newest copy in
+/// the folder that holds under the key.
 fn choose<D: Disk>(
     disk: &mut D,
     paths: &HeaderPaths,
     mut open: impl FnMut(&Header) -> Result<MasterKey>,
 ) -> Result<Unlocked> {
-    let [first, second, outside] = candidates(disk, paths)?;
-    let mut inside: Vec<Header> = [first, second].into_iter().flatten().collect();
+    let found = read_copies(disk, paths);
+    let mut copies = Copies {
+        newer_version: found.iter().any(is_newer),
+        ..Copies::default()
+    };
+    let mut failure = Error::new(ErrorKind::NotFound);
+    if copies.newer_version {
+        failure = ErrorKind::NewerVersion.into();
+    } else if let Some(e) = found
+        .iter()
+        .filter_map(|c| c.as_ref().err())
+        .find(|e| e.kind != ErrorKind::NotFound)
+    {
+        failure = *e;
+    }
+    let [first, second, outside] = found;
+    let mut inside = Vec::new();
+    for copy in [first, second] {
+        match copy {
+            Ok(header) => inside.push(header),
+            Err(e) => {
+                copies.damaged |= !matches!(e.kind, ErrorKind::NotFound | ErrorKind::NewerVersion);
+            }
+        }
+    }
     inside.sort_by_key(|h| std::cmp::Reverse(h.generation));
-    let mut failure: Error = ErrorKind::WrongSecretOrDamaged.into();
-    for header in inside.into_iter().chain(outside) {
-        match open(&header).and_then(|key| header.verify(&key).map(|()| key)) {
-            Ok(key) => return Ok(Unlocked { header, key }),
-            Err(e) if e.kind == ErrorKind::WrongSecretOrDamaged => failure = e,
-            Err(e) if e.kind == ErrorKind::ParamsOutOfRange => failure = e,
+    let outside = outside.ok();
+    let mut key = None;
+    for header in &inside {
+        match open(header).and_then(|key| header.verify(&key).map(|()| key)) {
+            Ok(found) => {
+                key = Some(found);
+                break;
+            }
+            Err(e) if refused(&e) => failure = e,
             Err(e) => return Err(e),
         }
     }
-    Err(failure)
+    if let Some(key) = key {
+        // The secret may be the old password on an older copy; the newest copy
+        // under the same key is still the header of this vault.
+        let mut chosen = None;
+        for header in inside {
+            if header.verify(&key).is_err() {
+                copies.damaged = true;
+            } else if chosen.is_none() {
+                chosen = Some(header);
+            }
+        }
+        let header = chosen.ok_or(ErrorKind::Damaged)?;
+        copies.outside_ahead =
+            outside.is_some_and(|o| o.verify(&key).is_ok() && o.generation > header.generation);
+        return Ok(Unlocked {
+            header,
+            key,
+            copies,
+        });
+    }
+    let header = outside.ok_or(failure)?;
+    let key = open(&header).and_then(|key| header.verify(&key).map(|()| key))?;
+    copies.only_outside = true;
+    Ok(Unlocked {
+        header,
+        key,
+        copies,
+    })
+}
+
+/// Failures of one copy after which another is still worth trying.
+fn refused(e: &Error) -> bool {
+    matches!(
+        e.kind,
+        ErrorKind::WrongSecretOrDamaged | ErrorKind::ParamsOutOfRange
+    )
 }
 
 /// Opens with the master password.
@@ -566,7 +643,11 @@ pub fn change_password<D: Disk>(
     let password = Password::new_master(new_password)?;
     // Past every generation on disk, also of copies that were not chosen.
     let mut newest = unlocked.header.generation;
-    for header in candidates(disk, paths)?.into_iter().flatten() {
+    let found = read_copies(disk, paths);
+    if found.iter().any(is_newer) {
+        return Err(ErrorKind::NewerVersion.into());
+    }
+    for header in found.into_iter().flatten() {
         if header.verify(&unlocked.key).is_ok() {
             newest = newest.max(header.generation);
         }
@@ -587,8 +668,10 @@ pub fn change_password<D: Disk>(
     let next = Unlocked {
         header,
         key: MasterKey(unlocked.key.0.clone()),
+        copies: Copies::default(),
     };
     rewrite(disk, paths, &next)?;
     unlocked.header = next.header;
+    unlocked.copies = next.copies;
     Ok(())
 }
