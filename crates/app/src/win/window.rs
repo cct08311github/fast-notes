@@ -65,7 +65,14 @@ struct App {
     high: Option<u16>,
     /// Frames drawn.
     frames: u64,
+    /// The window this is a part of, if any, and the version of the text it was
+    /// last told of.
+    parent: Option<HWND>,
+    told: u64,
 }
+
+/// Sent to the parent after the text was changed or a link was clicked.
+pub const NEWS: u32 = WM_APP + 1;
 
 // Set for measuring, so that presenting does not wait for the screen.
 thread_local!(static AT_ONCE: Cell<bool> = const { Cell::new(false) });
@@ -112,6 +119,18 @@ impl App {
             size.height as f32 / self.scale,
         );
         self.repaint();
+    }
+
+    /// Tells the parent what happened since it was last told.
+    fn news(&mut self) {
+        let version = self.view.version;
+        if let Some(parent) = self.parent {
+            if version != self.told || self.view.asked.is_some() {
+                self.told = version;
+                // SAFETY: a window of this thread.
+                let _ = unsafe { PostMessageW(Some(parent), NEWS, WPARAM(0), LPARAM(0)) };
+            }
+        }
     }
 
     fn repaint(&self) {
@@ -393,7 +412,7 @@ pub fn ime_events(hwnd: HWND, events: Vec<ime::Event>) {
 }
 
 /// Has the input method commit what it composes, before something else is done.
-fn finish(hwnd: HWND) {
+pub fn finish(hwnd: HWND) {
     if with(|app| app.view.composing()) != Some(true) {
         return;
     }
@@ -499,6 +518,15 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     if ends {
         finish(hwnd);
     }
+    let parent = with(|app| app.parent).flatten();
+    if parent.is_some() && matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+        // SAFETY: a window of this thread, and no borrow is held.
+        let _ = unsafe { SetFocus(Some(hwnd)) };
+    }
+    if msg == WM_DESTROY && parent.is_some() {
+        APP.with(|app| app.borrow_mut().take());
+        return LRESULT(0);
+    }
     if msg == WM_DESTROY {
         // SAFETY: no pointers.
         unsafe { PostQuitMessage(0) };
@@ -549,11 +577,44 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     if msg == WM_PAINT {
         place(hwnd);
     }
+    with(App::news);
     result
+}
+
+/// Shows another text, or none at all; the version it has then counts as told.
+/// Finish composing first.
+pub fn replace(text: String, names: Names, locked: bool) -> bool {
+    with(|app| {
+        let shown = app.view.replace(text, names).is_ok();
+        app.view.locked = locked;
+        app.told = app.view.version;
+        app.high = None;
+        app.repaint();
+        shown
+    })
+    .unwrap_or(false)
+}
+
+/// Follows a new size of a pixel; for a part of another window.
+pub fn rescale(scale: f32) {
+    with(|app| {
+        app.scale = scale;
+        app.resize();
+    });
 }
 
 /// Makes the window, not yet shown, with a text in it.
 pub fn create(text: String, names: Names, fixed: Option<Theme>) -> Result<HWND> {
+    create_in(None, text, names, fixed)
+}
+
+/// The same, as a part of another window if `parent` is given.
+pub fn create_in(
+    parent: Option<HWND>,
+    text: String,
+    names: Names,
+    fixed: Option<Theme>,
+) -> Result<HWND> {
     let view = View::new(text, names, fixed.unwrap_or_else(current_theme))
         .map_err(|e| windows::core::Error::new(E_FAIL, e))?;
     // SAFETY: plain calls; the class and title are static strings, and the window
@@ -573,12 +634,12 @@ pub fn create(text: String, names: Names, fixed: Option<Theme>) -> Result<HWND> 
             WINDOW_EX_STYLE::default(),
             class.lpszClassName,
             w!("筆記畫面試作"),
-            WS_OVERLAPPEDWINDOW,
+            parent.map_or(WS_OVERLAPPEDWINDOW, |_| WS_CHILD),
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            None,
+            parent,
             None,
             Some(instance),
             None,
@@ -606,8 +667,13 @@ pub fn create(text: String, names: Names, fixed: Option<Theme>) -> Result<HWND> 
                 scale,
                 high: None,
                 frames: 0,
+                parent,
+                told: 0,
             });
         });
+        if parent.is_some() {
+            return Ok(hwnd);
+        }
         let size = |v: f32| (v * scale) as i32;
         SetWindowPos(
             hwnd,

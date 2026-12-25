@@ -8,6 +8,7 @@ use fast_ui::d2d::Renderer;
 use fast_ui::paint::{Painter, Rect};
 use fast_ui::theme::{Theme, DARK, LIGHT};
 use fast_ui::widgets::{Axis, Scrollbar, Toast};
+use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Line, LineKind, SyntaxError};
 use fastnotes_edit::{Change, Editor};
 use windows::core::Result;
@@ -100,6 +101,14 @@ pub struct View {
     pub bar: Scrollbar,
     /// Messages.
     pub toast: Toast,
+    /// Grows with every change of the text, composed text included.
+    pub version: u64,
+    /// The text can be read and copied but not changed.
+    pub locked: bool,
+    /// Whether links to notes lead somewhere, and the one that was clicked.
+    pub links: bool,
+    /// See `links`; taken by whoever opens it.
+    pub asked: Option<Id>,
 }
 
 impl View {
@@ -126,7 +135,33 @@ impl View {
             caret_width: 1.0,
             bar: Scrollbar::new(Axis::Vertical),
             toast: Toast::default(),
+            version: 0,
+            locked: false,
+            links: false,
+            asked: None,
         })
+    }
+
+    /// Shows another text from its start, with nothing to undo.
+    pub fn replace(&mut self, text: String, names: Names) -> std::result::Result<(), SyntaxError> {
+        self.editor = Editor::new(text)?;
+        self.names = names;
+        self.cache.clear();
+        self.flow = Flow::default();
+        self.marks = None;
+        (self.upstream, self.composing) = (false, false);
+        (self.wanted, self.drag, self.double, self.asked) = (None, None, None, None);
+        self.toast.hide();
+        self.bar.scroll_to(0.0);
+        let (width, height) = self.size;
+        self.resize(width, height);
+        Ok(())
+    }
+
+    /// New names for the same text.
+    pub fn rename(&mut self, names: Names) {
+        self.names = names;
+        self.cache.clear();
     }
 
     /// Width and height in DIPs.
@@ -177,6 +212,7 @@ impl View {
         if change.removed == 0 && change.added == 0 {
             return;
         }
+        self.version += 1;
         let mut anchor = self.flow.anchor(self.bar.offset());
         let new = self.editor.document().lines();
         let heights = new

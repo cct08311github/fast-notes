@@ -44,6 +44,9 @@ impl View {
     /// Follows an event of the input method; false if the editor refused, and the
     /// composition is over.
     pub fn compose(&mut self, event: Event) -> bool {
+        if self.locked {
+            return false;
+        }
         let event = match event {
             Event::Started => ImeEvent::Start,
             Event::Updated(composition) => update(&composition),

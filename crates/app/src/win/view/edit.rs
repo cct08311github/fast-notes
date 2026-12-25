@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use fast_ui::input::Event;
 use fast_ui::paint::Rect;
-use fastnotes_core::syntax::MAX_BYTES;
+use fastnotes_core::id::Id;
+use fastnotes_core::syntax::{InlineKind, MAX_BYTES};
 use fastnotes_edit::{Change, Direction, EditorError, Motion};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -332,6 +333,8 @@ impl View {
             VK_NEXT => self.page(true, shift),
             VK_HOME => self.row_end(false, shift),
             VK_END => self.row_end(true, shift),
+            VK_RETURN | VK_BACK | VK_DELETE if self.locked => self.refuse(),
+            VIRTUAL_KEY(0x59 | 0x5a) if ctrl && self.locked => self.refuse(),
             VK_RETURN => self.insert("\n"),
             VK_BACK | VK_DELETE => {
                 self.upstream = false;
@@ -359,8 +362,15 @@ impl View {
         true
     }
 
+    fn refuse(&mut self) {
+        self.tell("這則筆記目前只能看，不能修改");
+    }
+
     /// Typed text.
     pub fn insert(&mut self, text: &str) {
+        if self.locked {
+            return self.refuse();
+        }
         self.upstream = false;
         self.wanted = None;
         let result = self.editor.insert(text);
@@ -369,6 +379,9 @@ impl View {
 
     /// Text from the clipboard.
     pub fn paste(&mut self, text: &str) {
+        if self.locked {
+            return self.refuse();
+        }
         self.upstream = false;
         self.wanted = None;
         let result = self.editor.paste(text);
@@ -377,6 +390,9 @@ impl View {
 
     /// Removes the selection, for cutting.
     pub fn remove_selection(&mut self) {
+        if self.locked {
+            return self.refuse();
+        }
         if !self.editor.selection().range().is_empty() {
             let result = self.editor.delete(Direction::Backward);
             self.done(result);
@@ -425,6 +441,10 @@ impl View {
         let chip = line.chip_at(lx, ly);
         if let Some((ChipKind::Note, range)) = &chip {
             let name = line.paragraph.text.get(range.clone()).unwrap_or_default();
+            if self.links {
+                self.asked = self.link_at(number, line.paragraph.map.to_source(range.start));
+                return;
+            }
             self.tell(&format!("「{name}」：試作版不開啟其他筆記"));
         }
         // The height of the row that was clicked.
@@ -469,6 +489,17 @@ impl View {
             self.hold(kept);
             self.drag = Some((x, y));
         }
+    }
+
+    /// The note a link in a line leads to, by a place in the source of the link.
+    fn link_at(&self, number: usize, at: usize) -> Option<Id> {
+        let line = self.editor.document().lines().get(number)?;
+        line.inlines.iter().find_map(|inline| match inline.kind {
+            InlineKind::Note { id, .. } if inline.range.contains(&u32::try_from(at).ok()?) => {
+                Some(id)
+            }
+            _ => None,
+        })
     }
 
     fn drag_to(&mut self, x: f32, y: f32) {
