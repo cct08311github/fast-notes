@@ -115,7 +115,7 @@ fn markdown(notes: &[Kept], names: &Names) -> Option<Vec<u8>> {
         let mut say = |mark| match mark {
             Mark::Note { id, anchor } => link(id, anchor),
             Mark::Person(id) => format!("@{}", plain(&name(id))),
-            Mark::Tag(id) => format!("#{}", plain(&name(id))),
+            Mark::Tag(id) => format!("#[[{}]]", name(id).replace(['[', ']', '|'], "-")),
             Mark::Attachment { label, .. } => plain(&clean(&label)),
         };
         for line in source(&document, &mut say) {
@@ -247,7 +247,13 @@ fn source(document: &Document, say: &mut impl FnMut(Mark) -> String) -> Vec<Stri
                     out.push_str(&say(Mark::Note { id, anchor }));
                 }
                 InlineKind::Person(id) => out.push_str(&say(Mark::Person(*id))),
-                InlineKind::Tag(id) => out.push_str(&say(Mark::Tag(*id))),
+                InlineKind::Tag(id) => {
+                    let after = part(inline.range.end, line.content.end);
+                    let apart = (out.is_empty() || out.ends_with(' '))
+                        && (after.is_empty() || after.starts_with(' '));
+                    let said = say(Mark::Tag(*id));
+                    out.push_str(&short_tag(&said).filter(|_| apart).unwrap_or(said));
+                }
                 _ => out.push_str(part(inline.range.start, inline.range.end)),
             }
         }
@@ -276,6 +282,14 @@ fn source(document: &Document, say: &mut impl FnMut(Mark) -> String) -> Vec<Stri
         out
     });
     lines.collect()
+}
+
+/// A tag without brackets, if its name needs none.
+fn short_tag(tag: &str) -> Option<String> {
+    let name = tag.strip_prefix("#[[")?.strip_suffix("]]")?;
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '/');
+    let words = name.chars().any(|c| !c.is_ascii_digit());
+    (words && name.chars().all(part)).then(|| format!("#{name}"))
 }
 
 /// A name in Markdown, where it must not begin anything.

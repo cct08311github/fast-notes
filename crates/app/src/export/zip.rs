@@ -1,17 +1,36 @@
 //! The container of a Word file: files one after another and a list of them at the end.
 
+use std::collections::HashSet;
+
 use miniz_oxide::deflate::compress_to_vec;
 use miniz_oxide::inflate::decompress_to_vec_with_limit;
 
-/// How many files are read from one.
-const MANY: usize = 1_000;
-/// And how large they are together.
-const LARGEST: usize = 64 << 20;
+/// What there is room for when files are unpacked.
+pub struct Room {
+    /// How many files.
+    pub files: usize,
+    /// And how large they are together.
+    pub bytes: usize,
+}
+
 /// Deflate, the one way of compressing that Word uses.
 const DEFLATE: u16 = 8;
 
-/// Unpacks the files in the order of the list; `None` if anything is not as it should be.
+/// Unpacks a Word or Excel file, of which no part has a name in other letters.
 pub fn unpack(content: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    let room = Room {
+        files: 1_000,
+        bytes: 64 << 20,
+    };
+    let files = unpack_any(content, &room)?;
+    files
+        .iter()
+        .all(|(name, _)| name.is_ascii())
+        .then_some(files)
+}
+
+/// Unpacks the files in the order of the list; `None` if anything is not as it should be.
+pub fn unpack_any(content: &[u8], room: &Room) -> Option<Vec<(String, Vec<u8>)>> {
     // The end of the list has a comment after it, which may be empty.
     let first = content.len().saturating_sub(22 + usize::from(u16::MAX));
     let mut ends = content.get(first..)?.windows(4);
@@ -19,11 +38,12 @@ pub fn unpack(content: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     let end = content.get(end..end + 22)?;
     let count = usize::from(short(end, 10)?);
     let mut at = long(end, 16)?;
-    if count > MANY {
+    if count > room.files {
         return None;
     }
-    let mut files: Vec<(String, Vec<u8>)> = Vec::with_capacity(count);
-    let mut left = LARGEST;
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut names = HashSet::new();
+    let mut left = room.bytes;
     for _ in 0..count {
         let entry = content.get(at..at.checked_add(46)?)?;
         let flags = short(entry, 8)?;
@@ -40,9 +60,9 @@ pub fn unpack(content: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
             return None;
         }
         let name = std::str::from_utf8(name).ok()?.to_string();
-        let twice = files.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name));
+        let twice = !names.insert(name.to_ascii_lowercase());
         let odd = name.contains(['\\', ':', '\0']) || name.split('/').any(|part| part == "..");
-        if twice || odd || name.starts_with('/') || !name.is_ascii() {
+        if twice || odd || name.starts_with('/') {
             return None;
         }
         let head = content.get(place..place.checked_add(30)?)?;

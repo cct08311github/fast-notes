@@ -550,7 +550,8 @@ pub fn new_id(rng: &mut impl Rng) -> Result<Id, Error> {
     Ok(id)
 }
 
-fn folded(name: &str) -> Vec<u16> {
+/// A name as it is compared with others.
+pub fn folded(name: &str) -> Vec<u16> {
     name.trim().encode_utf16().map(fold_unit).collect()
 }
 

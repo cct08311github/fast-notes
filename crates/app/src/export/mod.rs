@@ -64,6 +64,8 @@ pub struct Manner<'a> {
 #[cfg(feature = "test-hooks")]
 pub use zip::{pack, unpack};
 
+pub use zip::{unpack_any, Room};
+
 pub use archive::{write as write_archive, ArchiveFormat, Kept};
 pub use table::{risky, write as write_table, Cell, Table, TableFormat};
 pub use template::{explain as explain_template, TemplateError};
