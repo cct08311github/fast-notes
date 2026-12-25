@@ -199,10 +199,61 @@ fn a_template_that_does_something_is_refused() {
         &[],
     );
     refused(&field(&["begin", " PAGE "]), &[]);
+    refused(&field(&[" PAGE ", "end"]), &[]);
+    refused(
+        &field(&["begin", " HYPERLINK \"\\\\\\\\server\\a\" ", "end"]),
+        &[],
+    );
+
+    // What Word leaves out must not hide the rest from the check.
+    let picture = "<w:instrText>INCLUDEPICTURE \"http://a\"</w:instrText>";
+    for decoy in [
+        "<mc:AlternateContent><mc:Choice Requires=\"z\"><w:r><w:instrText> DATE </w:instrText>\
+         </w:r></mc:Choice><mc:Fallback/></mc:AlternateContent>",
+        "<x:y><w:instrText> DATE </w:instrText></x:y>",
+        "<x:instrText> DATE </x:instrText>",
+        "<w:delInstrText> DATE </w:delInstrText>",
+        "<w:del><w:r><w:instrText> DATE </w:instrText></w:r></w:del>",
+    ] {
+        let begin = "<w:fldChar w:fldCharType=\"begin\"/>";
+        let end = "<w:fldChar w:fldCharType=\"end\"/>";
+        refused(&format!("<w:p>{begin}{decoy}{picture}{end}</w:p>"), &[]);
+    }
+    refused(
+        "<w:fldSimple x:instr=\" PAGE \" w:instr=\" INCLUDEPICTURE a \"/>",
+        &[],
+    );
+    refused(
+        "<w:fldChar x:fldCharType=\"end\" w:fldCharType=\"begin\"/>",
+        &[],
+    );
+    refused(
+        "<w:p xmlns:w=\"urn:x\"><w:fldSimple w:instr=\"PAGE\"/></w:p>",
+        &[],
+    );
+    refused("<x:webVideoPr embeddedHtml=\"a\"/>", &[]);
+    refused("<x:imagedata src=\"http://a/b.png\"/>", &[]);
+    for decoy in [
+        "Type=\"http://x/image\" Target=\"a.png\" x:TargetMode=\"Internal\" TargetMode=\"External\"",
+        "x:Type=\"http://x/image\" Type=\"http://x/oleObject\" Target=\"a.png\"",
+    ] {
+        let relation = format!("<Relationships><Relationship Id=\"r\" {decoy}/></Relationships>");
+        refused("", &[("word/_rels/document.xml.rels", &relation)]);
+    }
+    refused("", &[("word/_rels/document.xml.rels", "<x/>")]);
+    // A picture that Word would read as a part with fields.
+    let hidden = "<Types><Default Extension=\"png\" ContentType=\"application/vnd.openxmlformats-\
+                  officedocument.wordprocessingml.header+xml\"/></Types>";
+    refused("", &[("[Content_Types].xml", hidden)]);
 
     let links = relation("hyperlink", "https://example.com/", outside);
     let numbers = field(&["begin", " PAGE ", "separate", "end"]);
-    let body = format!("{}{numbers}", p("{{標題}}"));
+    // A box with a field of its own, in both of its forms.
+    let boxed = format!(
+        "<w:p><mc:AlternateContent><mc:Choice Requires=\"wps\">{numbers}</mc:Choice>\
+         <mc:Fallback>{numbers}</mc:Fallback></mc:AlternateContent></w:p>"
+    );
+    let body = format!("{}{numbers}{boxed}", p("{{標題}}"));
     let more = [("word/_rels/document.xml.rels", &*links)];
     assert!(filled(&template(&body, &more), &note()).is_ok());
 }
@@ -219,6 +270,14 @@ fn a_template_that_is_no_word_file_is_refused() {
     unreadable(&template("", &[("word/a.xml", text)]));
     let deep = "<a>".repeat(100_000) + &"</a>".repeat(100_000);
     unreadable(&template("", &[("word/a.xml", &deep)]));
+    // Many small things in parts that are each small enough.
+    let many = format!("<a>{}</a>", "<a/>".repeat(400_000));
+    let more = [
+        ("word/a.xml", &*many),
+        ("word/b.xml", &many),
+        ("word/c.xml", &many),
+    ];
+    unreadable(&template(&p("{{標題}}"), &more));
 
     // Bytes changed anywhere: an answer, whatever it is.
     let good = include_bytes!("../../../docs/templates/週報.docx");
@@ -227,4 +286,14 @@ fn a_template_that_is_no_word_file_is_refused() {
         bad[at] ^= 0x41;
         let _ = filled(&bad, &note());
     }
+}
+
+#[test]
+fn many_marks_in_one_paragraph_take_no_time() {
+    let runs = "<w:r><w:t>{{標題}}</w:t></w:r>".repeat(40_000);
+    let start = std::time::Instant::now();
+    let body = format!("<w:p>{runs}</w:p>");
+    assert!(filled(&template(&body, &[]), &note()).is_ok());
+    // It took nine seconds when each piece looked at every mark.
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }

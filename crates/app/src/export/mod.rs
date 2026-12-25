@@ -218,7 +218,9 @@ pub fn file_name(title: &str) -> String {
             false => rest.is_empty(),
         })
     };
-    let reserved = ["CON", "PRN", "AUX", "NUL", "COM", "LPT"];
+    let reserved = [
+        "CON", "PRN", "AUX", "NUL", "COM", "LPT", "CONIN$", "CONOUT$", "CLOCK$",
+    ];
     match name {
         "" => "筆記".into(),
         name if reserved.iter().any(|word| device(word)) => format!("_{name}"),

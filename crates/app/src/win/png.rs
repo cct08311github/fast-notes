@@ -8,7 +8,7 @@ use windows::Win32::Foundation::{E_FAIL, GENERIC_WRITE};
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 
 use super::view::View;
@@ -54,7 +54,7 @@ fn write(view: &mut View, file: &str, scale: f32) -> Result<()> {
         .collect();
     // SAFETY: plain COM calls; every pointer is to a value that outlives its call.
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let bitmap =

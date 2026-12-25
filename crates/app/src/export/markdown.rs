@@ -7,7 +7,9 @@ pub fn write(page: &Page, manner: Manner) -> String {
     let mut out = format!("# {}\n\n", text(&(manner.words)(&page.title)));
     let mut table = false;
     let mut before = &Kind::Text;
-    for line in &page.lines {
+    // The signs around the code that is being written.
+    let mut fence: Option<String> = None;
+    for (at, line) in page.lines.iter().enumerate() {
         let row = line.kind == Kind::Table;
         if row && rules(line) {
             // Written after the first row, where a table has to have it.
@@ -51,7 +53,17 @@ pub fn write(page: &Page, manner: Manner) -> String {
                 }
             }
             Kind::Quote => out.push_str("> "),
-            Kind::Fence => out.push_str("```"),
+            Kind::Fence => {
+                let start = fence.take();
+                let signs = start.clone().unwrap_or_else(|| {
+                    let code = page.lines.get(at + 1..).unwrap_or_default().iter();
+                    let code = code.take_while(|line| line.kind == Kind::Code);
+                    let most = code.map(|line| backticks(&line.text)).max();
+                    "`".repeat(most.unwrap_or(0).max(2) + 1)
+                });
+                out.push_str(&signs);
+                fence = start.is_none().then_some(signs);
+            }
             Kind::Rule => out.push_str("---"),
             Kind::Code => out.push_str(&(manner.words)(&line.text)),
             Kind::Table => {
@@ -85,12 +97,7 @@ fn words(line: &Paragraph, from: usize, to: usize, manner: Manner) -> String {
         let piece = (manner.words)(piece);
         if run.code {
             // As many backticks as it takes to hold those inside.
-            let mut most = 0;
-            let mut now = 0;
-            for c in piece.chars() {
-                now = if c == '`' { now + 1 } else { 0 };
-                most = most.max(now);
-            }
+            let most = backticks(&piece);
             let ticks = "`".repeat(most + 1);
             let pad = if most > 0 { " " } else { "" };
             out.push_str(&format!("{ticks}{pad}{piece}{pad}{ticks}"));
@@ -115,6 +122,12 @@ fn words(line: &Paragraph, from: usize, to: usize, manner: Manner) -> String {
         out.push_str(&piece[start + inner.len()..]);
     }
     out
+}
+
+/// The most backticks in a row.
+fn backticks(text: &str) -> usize {
+    let runs = text.split(|c| c != '`').map(str::len);
+    runs.max().unwrap_or(0)
 }
 
 /// Words that stay words: every sign that could begin something is escaped.

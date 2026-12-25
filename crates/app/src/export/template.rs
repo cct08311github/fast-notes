@@ -10,8 +10,17 @@ use crate::paragraph::{Kind, Sign};
 
 /// Largest template.
 pub const LARGEST: usize = 32 << 20;
+/// Elements and texts in all its parts.
+const PARTS: usize = 1_000_000;
 /// Elements that filling in may make.
 const MANY: usize = 2_000_000;
+/// Bytes of words that may be filled in.
+const TEXT: usize = 64 << 20;
+/// What `w` stands for, in both kinds of Word files.
+const WORDS: [&str; 2] = [
+    "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    "http://purl.oclc.org/ooxml/wordprocessingml/main",
+];
 /// What a part may be to another, by the last word of its address.
 const RELATIONS: [&str; 22] = [
     "officeDocument",
@@ -52,7 +61,7 @@ const ENDS: [&str; 12] = [
     "xml", "rels", "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "emf", "wmf", "odttf",
 ];
 /// Elements that run or fetch something.
-const REFUSED: [&str; 8] = [
+const REFUSED: [&str; 10] = [
     "altChunk",
     "object",
     "OLEObject",
@@ -61,6 +70,8 @@ const REFUSED: [&str; 8] = [
     "subDoc",
     "frameset",
     "docVars",
+    "webVideoPr",
+    "saveThroughXslt",
 ];
 /// Fields that only show something of the file itself.
 const FIELDS: [&str; 16] = [
@@ -153,7 +164,7 @@ pub fn fill(
     };
     let body = word::body(page, manner, &word::Look::Theirs(&styles));
     // Written just now, so that it reads.
-    let body = xml::read(body.as_bytes()).ok_or(TemplateError::TooLarge)?;
+    let body = xml::read(body.as_bytes(), &mut MANY.clone()).ok_or(TemplateError::TooLarge)?;
     let mut filling = Filling {
         data,
         lists: lists(page, data),
@@ -161,6 +172,7 @@ pub fn fill(
         manner,
         marks: 0,
         made: 0,
+        bytes: 0,
     };
     for (_, part) in &mut trees {
         if let Part::Tree(root) = part {
@@ -195,7 +207,7 @@ enum Part {
 fn checked(parts: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Part)>, TemplateError> {
     let mut trees = Vec::new();
     let mut main = false;
-    let end = |name: &str| name.rsplit('.').next().unwrap_or_default().to_lowercase();
+    let mut left = PARTS;
     for (name, content) in parts {
         if name.ends_with('/') || name.starts_with("docProps/") || name == "word/people.xml" {
             continue;
@@ -208,11 +220,14 @@ fn checked(parts: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Part)>, Templat
             trees.push((name, Part::Bytes(content)));
             continue;
         }
-        let mut root = xml::read(&content).ok_or(TemplateError::Unreadable)?;
-        match local(&root.name) {
-            "Relationships" => relations(&mut root)?,
-            "Types" => main = types(&mut root)?,
-            _ => harmless(&mut root)?,
+        let mut root = xml::read(&content, &mut left).ok_or(TemplateError::Unreadable)?;
+        // What a part is comes from its name; what it calls itself proves nothing.
+        if end == "rels" {
+            relations(&mut root)?;
+        } else if name.eq_ignore_ascii_case("[Content_Types].xml") {
+            main = types(&mut root)?;
+        } else {
+            harmless(&mut root)?;
         }
         trees.push((name, Part::Tree(root)));
     }
@@ -223,8 +238,39 @@ fn checked(parts: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Part)>, Templat
     }
 }
 
+fn end(name: &str) -> String {
+    let end = name.rsplit('.').next().unwrap_or_default();
+    end.to_ascii_lowercase()
+}
+
+/// Leaves only elements of these names, with these attributes and nothing in them. What
+/// has a prefix is refused: it could look like one thing here and be another to Word.
+fn plain(
+    root: &mut Element,
+    name: &str,
+    kinds: &[&str],
+    keys: &[&str],
+) -> Result<(), TemplateError> {
+    let mut refused = root.name != name;
+    root.children.retain_mut(|node| {
+        let Node::Element(element) = node else {
+            return false;
+        };
+        let known = |(key, _): &(String, String)| keys.contains(&&**key) || key == "xmlns";
+        refused |= !kinds.contains(&&*element.name) || !element.attributes.iter().all(known);
+        element.children.clear();
+        true
+    });
+    match refused {
+        true => Err(TemplateError::Refused),
+        false => Ok(()),
+    }
+}
+
 /// Leaves out what tells who made it, and refuses what is not in the file itself.
 fn relations(root: &mut Element) -> Result<(), TemplateError> {
+    let keys = ["Id", "Type", "Target", "TargetMode"];
+    plain(root, "Relationships", &["Relationship"], &keys)?;
     let mut refused = false;
     root.children.retain(|node| {
         let Node::Element(relation) = node else {
@@ -255,73 +301,108 @@ fn relations(root: &mut Element) -> Result<(), TemplateError> {
 
 /// Whether the main part is that of an ordinary Word file.
 fn types(root: &mut Element) -> Result<bool, TemplateError> {
+    let keys = ["Extension", "PartName", "ContentType"];
+    plain(root, "Types", &["Default", "Override"], &keys)?;
     let mut main = false;
-    for kind in root.elements() {
-        let named = kind.attribute("ContentType").unwrap_or_default();
-        let lower = named.to_lowercase();
-        if ["macro", "vba", "oleobject", "activex"]
-            .iter()
-            .any(|word| lower.contains(word))
-        {
-            return Err(TemplateError::Refused);
-        }
-        main |= kind.attribute("PartName") == Some("/word/document.xml")
-            && lower.ends_with("wordprocessingml.document.main+xml");
-    }
+    let mut refused = false;
     root.children.retain(|node| {
         let Node::Element(kind) = node else {
             return false;
         };
         let part = kind.attribute("PartName").unwrap_or_default();
-        !part.starts_with("/docProps/") && part != "/word/people.xml"
+        let end = end(kind.attribute("Extension").unwrap_or(part));
+        let named = kind.attribute("ContentType").unwrap_or_default();
+        let named = named.to_lowercase();
+        let odd = ["macro", "vba", "oleobject", "activex"];
+        refused |= odd.iter().any(|word| named.contains(word));
+        // Pictures and fonts are not looked into, so Word must not read them as more.
+        let picture = named.starts_with("image/") && !named.contains("xml");
+        let font = end == "odttf" && named.ends_with(".obfuscatedfont");
+        let known = ENDS.contains(&&*end);
+        refused |= known && end != "xml" && end != "rels" && !picture && !font;
+        main |=
+            part == "/word/document.xml" && named.ends_with("wordprocessingml.document.main+xml");
+        known && !part.starts_with("/docProps/") && part != "/word/people.xml"
     });
-    Ok(main)
+    match refused {
+        true => Err(TemplateError::Refused),
+        false => Ok(main),
+    }
+}
+
+/// Follows the fields through the elements in the order of the text. Of each open one
+/// there is what it says, unless its result is being shown. False if one of them, or
+/// an element, could do something.
+fn quiet(element: &Element, fields: &mut Vec<Option<String>>) -> bool {
+    let name = local(&element.name);
+    let fine = element.attributes.iter().all(|(key, value)| match &**key {
+        "xmlns:w" => WORDS.contains(&&**value),
+        // Pictures by address, as old Word files have them.
+        key if matches!(local(key), "src" | "href" | "althref") => {
+            !value.contains([':', '\\']) && !value.starts_with("//")
+        }
+        _ => true,
+    });
+    if !fine || REFUSED.contains(&name) {
+        return false;
+    }
+    let field = matches!(name, "fldSimple" | "fldChar" | "instrText" | "delInstrText");
+    if field && !element.name.starts_with("w:") {
+        return false;
+    }
+    match &*element.name {
+        "w:fldSimple" if !allowed(element.attribute("w:instr").unwrap_or_default()) => {
+            return false;
+        }
+        "w:fldChar" => match element.attribute("w:fldCharType") {
+            Some("begin") => {
+                // What a field says must not be put together by another one.
+                if let Some(Some(said)) = fields.last() {
+                    if !allowed(said) || !said.ends_with([' ', '"']) {
+                        return false;
+                    }
+                }
+                fields.push(Some(String::new()));
+            }
+            Some("separate") => {
+                let said = fields.last_mut().and_then(Option::take);
+                if !said.is_some_and(|said| allowed(&said)) {
+                    return false;
+                }
+            }
+            Some("end") => match fields.pop() {
+                Some(said) if said.as_deref().is_none_or(allowed) => {}
+                _ => return false,
+            },
+            _ => return false,
+        },
+        "w:instrText" => match fields.last_mut() {
+            Some(Some(said)) => said.push_str(&own_text(element)),
+            _ if own_text(element).trim().is_empty() => {}
+            _ => return false,
+        },
+        "w:delInstrText" => return false,
+        // Text where a field says what it does could be read as part of that.
+        "w:t" if matches!(fields.last(), Some(Some(_))) && !own_text(element).trim().is_empty() => {
+            return false;
+        }
+        _ => {}
+    }
+    // Word may leave out what is in these, so a field must not be partly in one.
+    let apart = !element.name.starts_with("w:")
+        || matches!(
+            &*element.name,
+            "w:del" | "w:ins" | "w:moveFrom" | "w:moveTo"
+        );
+    let mut own = Vec::new();
+    let inside = if apart { &mut own } else { fields };
+    element.elements().all(|child| quiet(child, inside)) && own.is_empty()
 }
 
 /// Refuses elements and fields that do something, and takes out who wrote it.
 fn harmless(root: &mut Element) -> Result<(), TemplateError> {
-    let mut refused = false;
-    // For each field that is open what it says, unless its result is being shown.
-    let mut fields: Vec<Option<String>> = Vec::new();
-    root.each(&mut |element| {
-        let name = local(&element.name);
-        refused |= REFUSED.contains(&name);
-        match name {
-            "fldSimple" => {
-                refused |= !allowed(element.attribute("instr").unwrap_or_default());
-            }
-            "fldChar" => match element.attribute("fldCharType") {
-                Some("begin") => {
-                    // What a field says must not be put together by another one.
-                    if let Some(Some(said)) = fields.last() {
-                        refused |= !allowed(said) || !said.ends_with([' ', '"']);
-                    }
-                    fields.push(Some(String::new()));
-                }
-                Some("separate") => {
-                    if let Some(Some(said)) = fields.last_mut().map(Option::take) {
-                        refused |= !allowed(&said);
-                    }
-                }
-                Some("end") => {
-                    if let Some(Some(said)) = fields.pop() {
-                        refused |= !allowed(&said);
-                    }
-                }
-                _ => refused = true,
-            },
-            "instrText" | "delInstrText" => {
-                let said = own_text(element);
-                match fields.last_mut() {
-                    Some(Some(field)) => field.push_str(&said),
-                    _ => refused |= !said.trim().is_empty(),
-                }
-            }
-            _ => {}
-        }
-    });
-    refused |= !fields.is_empty();
-    if refused {
+    let mut fields = Vec::new();
+    if !quiet(root, &mut fields) || !fields.is_empty() {
         return Err(TemplateError::Refused);
     }
     root.each_mut(&mut |element| {
@@ -339,7 +420,9 @@ fn harmless(root: &mut Element) -> Result<(), TemplateError> {
 
 fn allowed(field: &str) -> bool {
     let word = field.split_whitespace().next().unwrap_or_default();
-    FIELDS.contains(&&*word.to_ascii_uppercase())
+    // Links lead where those of relations may, not to files of other computers.
+    let away = field.contains("\\\\") || field.to_ascii_lowercase().contains("file:");
+    FIELDS.contains(&&*word.to_ascii_uppercase()) && !away
 }
 
 fn own_text(element: &Element) -> String {
@@ -353,9 +436,9 @@ fn own_text(element: &Element) -> String {
 /// The styles of the template by the names that are the same in every language.
 fn names_of(styles: &Element) -> HashMap<String, String> {
     let found = styles.elements().filter_map(|style| {
-        let id = style.attribute("styleId")?;
+        let id = style.attribute("w:styleId")?;
         let name = style.elements().find(|e| local(&e.name) == "name")?;
-        Some((name.attribute("val")?.to_lowercase(), id.to_string()))
+        Some((name.attribute("w:val")?.to_lowercase(), id.to_string()))
     });
     found.collect()
 }
@@ -431,6 +514,7 @@ struct Filling<'a> {
     /// How many marks were filled in.
     marks: usize,
     made: usize,
+    bytes: usize,
 }
 
 impl Filling<'_> {
@@ -533,7 +617,12 @@ impl Filling<'_> {
             let mut known = item.into_iter().chain([&self.data.words]).flatten();
             let known = known.find(|(key, _)| *key == name);
             let (_, words) = known.ok_or_else(|| TemplateError::Unknown(short(name)))?;
-            found.push((start..end, (self.manner.words)(words)));
+            let words = (self.manner.words)(words);
+            self.bytes += words.len();
+            if self.bytes > TEXT {
+                return Err(TemplateError::TooLarge);
+            }
+            found.push((start..end, words));
             from = end;
         }
         if found.is_empty() {
@@ -541,16 +630,22 @@ impl Filling<'_> {
         }
         self.marks += found.len();
         let mut at = 0;
+        // The marks that end before this piece are done with.
+        let mut done = 0;
         each_text(paragraph, &mut |text| {
             let old = own_text(text);
             let here = at..at + old.len();
             at = here.end;
             let mut new = String::new();
             let mut kept = here.start;
-            for (range, words) in &found {
-                if range.end <= here.start || range.start >= here.end {
-                    continue;
-                }
+            while found
+                .get(done)
+                .is_some_and(|(range, _)| range.end <= here.start)
+            {
+                done += 1;
+            }
+            let rest = found.get(done..).unwrap_or_default();
+            for (range, words) in rest.iter().take_while(|(r, _)| r.start < here.end) {
                 let before = all.get(kept..range.start.max(kept)).unwrap_or_default();
                 new.push_str(before);
                 if range.start >= here.start {

@@ -6,8 +6,6 @@ use quick_xml::{Reader, XmlVersion};
 
 /// How deep elements may be in each other.
 const DEEP: usize = 200;
-/// How many elements and texts one part may have.
-const MANY: usize = 1_000_000;
 
 /// A part of a document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,10 +30,11 @@ pub fn local(name: &str) -> &str {
 }
 
 impl Element {
-    /// An attribute by its name without the prefix.
+    /// An attribute by its whole name. One with another prefix means nothing to Word,
+    /// so it must not be taken for this one.
     pub fn attribute(&self, name: &str) -> Option<&str> {
         let mut all = self.attributes.iter();
-        let found = all.find(|(key, _)| local(key) == name)?;
+        let found = all.find(|(key, _)| key == name)?;
         Some(&found.1)
     }
 
@@ -71,14 +70,14 @@ impl Element {
 }
 
 /// Reads one part; `None` if it is not whole or has something in it that is refused.
-pub fn read(content: &[u8]) -> Option<Element> {
+/// `left` is how many elements and texts there may still be in all parts together.
+pub fn read(content: &[u8], left: &mut usize) -> Option<Element> {
     let text = std::str::from_utf8(content).ok()?;
     let mut reader = Reader::from_str(text.trim_start_matches('\u{feff}'));
     let mut open = vec![Element::default()];
-    let mut count = 0;
     loop {
-        count += 1;
-        if count > MANY || open.len() > DEEP {
+        *left = left.checked_sub(1)?;
+        if open.len() > DEEP {
             return None;
         }
         match reader.read_event().ok()? {

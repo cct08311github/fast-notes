@@ -45,6 +45,19 @@ fn a_page_for_a_browser_has_words_only() {
 }
 
 #[test]
+fn code_with_fences_in_it_stays_code_in_markdown() {
+    let mut note = Note::new(1);
+    note.text = "````\n```\n<b>甲</b>\n````\n**乙**\n".into();
+    let manner = Manner {
+        format: Format::Markdown,
+        words: &str::to_string,
+        simplified: false,
+    };
+    let page = String::from_utf8(export(&note, &Names::new(), manner).unwrap()).unwrap();
+    assert!(page.contains("````\n```\n<b>甲</b>\n````\n"), "{page}");
+}
+
+#[test]
 fn markdown_keeps_the_form_and_escapes_the_words() {
     let page = String::from_utf8(written(Format::Markdown)).unwrap();
     assert!(
@@ -84,6 +97,7 @@ fn names_of_files_that_windows_accepts() {
     assert_eq!(file_name(" ..\\..\\a:b. "), "-..-a-b");
     assert_eq!(file_name("con.txt"), "_con.txt");
     assert_eq!(file_name("COM1"), "_COM1");
+    assert_eq!(file_name("conout$"), "_conout$");
     assert_eq!(file_name("Company"), "Company");
     assert_eq!(file_name("?"), "-");
     assert_eq!(file_name(""), "筆記");
