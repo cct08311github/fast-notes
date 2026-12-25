@@ -9,13 +9,15 @@ use fastnotes_core::id::Id;
 use fastnotes_core::search::{byte_ranges, Hit, Query};
 use fastnotes_core::syntax::{Anchor, Document};
 use fastnotes_note::library::{new_id, Change, Library, SaveError};
-use fastnotes_note::{Note, Object};
+use fastnotes_note::{Note, Object, Team};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
-use fastnotes_vault::open::{MarkCheck, Reason};
+use fastnotes_vault::header::Copies;
+use fastnotes_vault::open::{Findings, MarkCheck, Reason};
 use fastnotes_vault::{Error, ErrorKind};
 
 use crate::paragraph::Names;
+use crate::vaults::{Home, Vaults};
 
 /// Most notes listed; the search still counts the rest.
 const LISTED: usize = 500;
@@ -37,6 +39,7 @@ const UNNAMED: &str = "未命名的筆記";
 /// The note that is open.
 struct Page {
     id: Id,
+    home: Home,
     /// Changes that are not stored: when the first and the last were made.
     dirty: Option<(Instant, Instant)>,
     /// Not before this, after a failure.
@@ -59,13 +62,14 @@ pub struct Row {
 /// An object before and after it was deleted or a task in it was acted on.
 struct Step {
     id: Id,
+    home: Home,
     before: Option<Object>,
     after: Option<Object>,
 }
 
 /// The notes as one window uses them.
 pub struct Desk<D: Disk, C, R> {
-    library: Library<D>,
+    vaults: Vaults<D>,
     clock: C,
     rng: R,
     /// Local time less UTC, in milliseconds.
@@ -82,9 +86,9 @@ pub struct Desk<D: Disk, C, R> {
 
 impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// The desk of an opened vault, with every note listed.
-    pub fn new(library: Library<D>, clock: C, rng: R, zone_ms: i64) -> Self {
+    pub fn new(vaults: Vaults<D>, clock: C, rng: R, zone_ms: i64) -> Self {
         let mut desk = Desk {
-            library,
+            vaults,
             clock,
             rng,
             zone_ms,
@@ -96,57 +100,51 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             names: Names::default(),
             marked: None,
         };
-        for (id, object, _) in desk.library.objects() {
+        for (id, object) in desk.vaults.objects() {
             if let Some(name) = name_of(object) {
                 desk.names.insert(id, name);
             }
         }
-        desk.names.insert(desk.library.work().owner(), "我".into());
+        desk.names
+            .insert(desk.vaults.mine.work().owner(), "我".into());
         desk.list();
         desk
     }
 
-    /// The notes underneath.
+    /// The personal vault underneath.
     pub fn library(&self) -> &Library<D> {
-        &self.library
+        &self.vaults.mine
     }
 
-    /// What the user should hear about the vault, before anything is written to it.
+    /// Both vaults.
+    pub fn vaults(&self) -> &Vaults<D> {
+        &self.vaults
+    }
+
+    /// What the user should hear about the vaults, before anything is written to them.
     pub fn warning(&self) -> Option<String> {
-        let (findings, copies) = (self.library.findings(), self.library.copies());
-        let newer = findings.read_only.contains(&Reason::NewerHeader);
-        let known = matches!(
-            findings.mark,
-            MarkCheck::Same | MarkCheck::Older | MarkCheck::Replaced
-        );
-        let parts = [
-            (newer, "有檔案是較新的版本寫的，請先更新程式"),
-            (
-                !newer && !findings.read_only.is_empty(),
-                "筆記庫的檔案不完整或被動過，請從備份還原",
-            ),
-            (
-                !known,
-                "這台電腦沒有筆記庫上次的紀錄，無法確認它是不是最新的",
-            ),
-            (
-                findings.history_incomplete,
-                "部分較早的版本遺失，目前的筆記不受影響",
-            ),
-            (
-                copies.damaged || copies.only_outside,
-                "筆記庫開頭的檔案有損壞，已改用備用的那一份，請儘快備份",
-            ),
-            (findings.torn, "最後一次修改沒有寫完，殘留的部分已另外保存"),
-        ];
-        let said: Vec<_> = parts.iter().filter(|p| p.0).map(|p| p.1).collect();
+        let mine = &self.vaults.mine;
+        let mut said: Vec<String> = Vec::new();
+        said.extend(trouble(mine.findings(), mine.copies()).map(String::from));
+        if let Some(team) = &self.vaults.team {
+            let team = trouble(team.findings(), team.copies());
+            said.extend(team.map(|words| format!("團隊空間：{words}")));
+        }
+        said.extend(self.vaults.trouble.map(String::from));
         (!said.is_empty()).then(|| said.join("；") + "。")
     }
 
-    /// Prepares for saving; see [`Library::start_writing`].
+    /// Prepares for saving; see [`Library::start_writing`]. A team space that cannot be
+    /// written to is no reason to lock the personal notes.
     pub fn start_writing(&mut self, confirmed: bool) -> Result<(), Error> {
-        self.library.start_writing(confirmed, &self.clock)?;
+        self.vaults.mine.start_writing(confirmed, &self.clock)?;
         self.marked = Some(Instant::now());
+        if let Some(team) = &mut self.vaults.team {
+            let started = team.start_writing(confirmed, &self.clock);
+            if started.is_err() {
+                self.vaults.trouble = Some("團隊空間目前只能閱讀");
+            }
+        }
         Ok(())
     }
 
@@ -162,7 +160,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     }
 
     fn list(&mut self) {
-        let results = self.library.search(&self.query, LISTED);
+        let results = self.vaults.search(&self.query, LISTED);
         self.hits = results.hits;
         self.total = results.total;
     }
@@ -190,24 +188,29 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// How the note at a place of the list looks.
     pub fn row(&self, index: usize) -> Option<Row> {
         let hit = self.hits.get(index)?;
-        let note = self.library.note(hit.id)?;
+        let note = self.vaults.note(hit.id)?;
         let title = title_of(note);
         // The places are only right for a title the note really has.
         let marked = if note.title.trim().is_empty() || self.query.text.trim().is_empty() {
             Vec::new()
         } else {
-            let found = self.library.highlights(hit.id, &self.query, 20);
+            let found = self.vaults.highlights(hit.id, &self.query, 20);
             byte_ranges(&title, &found.map(|f| f.title).unwrap_or_default())
         };
         let detail = match hit.body_at.filter(|_| hit.title_terms == 0) {
             Some(at) => around(&note.text, at),
             None => lines(&note.text).find(|line| *line != title),
         };
-        let changed = self.library.changed_ms(hit.id).unwrap_or_default();
+        let changed = self.vaults.changed_ms(hit.id).unwrap_or_default();
+        let detail = detail.unwrap_or_default();
+        let shared = self.vaults.home(hit.id) == Some(Home::Team);
         Some(Row {
             title,
             marked,
-            detail: detail.unwrap_or_default(),
+            detail: match shared {
+                true => format!("團隊　{detail}"),
+                false => detail,
+            },
             when: self.when(changed),
         })
     }
@@ -236,28 +239,34 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if self.unsaved() {
             return None;
         }
-        self.library.note(id)?;
         self.page = Some(Page {
             id,
+            home: self.vaults.home(id)?,
             dirty: None,
             after: None,
         });
-        self.library.note(id)
+        self.vaults.note(id)
     }
 
-    /// Opens a new note, which is stored once something is written in it. Whatever is
-    /// open has to be saved first.
-    pub fn begin(&mut self) -> Result<Id, Error> {
+    /// Opens a new note, which is stored in this vault once something is written in it.
+    /// Whatever is open has to be saved first.
+    pub fn begin(&mut self, home: Home) -> Result<Id, Error> {
         if self.unsaved() {
             return Err(ErrorKind::Cancelled.into());
         }
         let id = new_id(&mut self.rng)?;
         self.page = Some(Page {
             id,
+            home,
             dirty: None,
             after: None,
         });
         Ok(id)
+    }
+
+    /// Which vault the open note is in, or will be.
+    pub fn home(&self) -> Option<Home> {
+        self.page.as_ref().map(|page| page.home)
     }
 
     /// Something in the open note was changed.
@@ -293,8 +302,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let Some(page) = self.page.as_mut().filter(|page| page.dirty.is_some()) else {
             return Ok(());
         };
-        let id = page.id;
-        let mut note = match self.library.note(id) {
+        let (id, home) = (page.id, page.home);
+        let mut note = match self.vaults.note(id) {
             Some(note) if note.title == title && note.text == text => {
                 page.dirty = None;
                 return Ok(());
@@ -309,7 +318,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         note.title = title.to_string();
         note.text = text.to_string();
         page.after = Some(now + AGAIN);
-        self.store(id, Object::Note(Box::new(note)))?;
+        self.store(home, id, Object::Note(Box::new(note)))?;
         if let Some(page) = &mut self.page {
             (page.dirty, page.after) = (None, None);
         }
@@ -322,11 +331,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         self.page = None;
     }
 
-    fn store(&mut self, id: Id, object: Object) -> Result<(), SaveError> {
+    fn store(&mut self, home: Home, id: Id, object: Object) -> Result<(), SaveError> {
         let name = name_of(&object);
         let change = Change::Put(id, object);
-        self.library
-            .save(vec![change], &self.clock, &mut self.rng)?;
+        self.vaults.save(home, change, &self.clock, &mut self.rng)?;
         if let Some(name) = name {
             self.names.insert(id, name);
         }
@@ -336,11 +344,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// Deletes a note, whether stored or only begun.
     pub fn delete(&mut self, id: Id) -> Result<(), SaveError> {
-        if let Some(object) = self.library.object(id).cloned() {
-            self.library
-                .save(vec![Change::Delete(id)], &self.clock, &mut self.rng)?;
+        let found = self.vaults.home(id).zip(self.vaults.object(id).cloned());
+        if let Some((home, object)) = found {
+            let change = Change::Delete(id);
+            self.vaults.save(home, change, &self.clock, &mut self.rng)?;
             self.last = Some(Step {
                 id,
+                home,
                 before: Some(object),
                 after: None,
             });
@@ -353,12 +363,24 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         Ok(())
     }
 
+    /// Takes in the team space that was made or opened just now.
+    pub fn join(&mut self, team: Library<D, Team>) {
+        for (id, object, _) in team.objects() {
+            if let Some(name) = name_of(object) {
+                self.names.insert(id, name);
+            }
+        }
+        self.vaults.team = Some(team);
+        self.list();
+    }
+
     /// Stores an object in a way that [`Desk::undo`] can take back.
-    pub(crate) fn step(&mut self, id: Id, object: Object) -> Result<(), SaveError> {
-        let before = self.library.object(id).cloned();
-        self.store(id, object.clone())?;
+    pub(crate) fn step(&mut self, home: Home, id: Id, object: Object) -> Result<(), SaveError> {
+        let before = self.vaults.object(id).cloned();
+        self.store(home, id, object.clone())?;
         self.last = Some(Step {
             id,
+            home,
             before,
             after: Some(object),
         });
@@ -368,18 +390,19 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// Takes back the last deletion or action on a task, unless the note was changed
     /// since. The note it was, if anything was done.
     pub fn undo(&mut self) -> Result<Option<Id>, SaveError> {
-        let Some(Step { id, before, after }) = self.last.take() else {
+        let Some(step) = self.last.take() else {
             return Ok(None);
         };
-        if self.library.object(id) != after.as_ref() {
+        let (id, home) = (step.id, step.home);
+        if self.vaults.object(id) != step.after.as_ref() {
             return Ok(None);
         }
-        let done = match before.clone() {
-            Some(object) => self.store(id, object),
+        let done = match step.before.clone() {
+            Some(object) => self.store(home, id, object),
             None => self.delete(id),
         };
         // Deleting is a step of its own, but taking back is not to be taken back.
-        self.last = done.is_err().then_some(Step { id, before, after });
+        self.last = done.is_err().then_some(step);
         done.map(|()| Some(id))
     }
 
@@ -419,7 +442,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// Brings the store's mark up to date: every minute, and before locking.
     pub fn mark(&mut self, now: Instant) -> Result<(), Error> {
         self.marked = Some(now);
-        self.library.save_mark()
+        let team = self.vaults.team.as_mut().map(Library::save_mark);
+        self.vaults.mine.save_mark()?;
+        team.unwrap_or(Ok(()))
     }
 }
 
@@ -523,4 +548,34 @@ pub fn explain_store(kind: ErrorKind) -> &'static str {
         ErrorKind::Io => "讀寫磁碟失敗，請確認磁碟空間與權限。",
         _ => "發生問題，沒有更動任何筆記。",
     }
+}
+
+/// What was found out about one vault, in words.
+fn trouble(findings: &Findings, copies: &Copies) -> impl Iterator<Item = &'static str> {
+    let newer = findings.read_only.contains(&Reason::NewerHeader);
+    let known = matches!(
+        findings.mark,
+        MarkCheck::Same | MarkCheck::Older | MarkCheck::Replaced
+    );
+    let parts = [
+        (newer, "有檔案是較新的版本寫的，請先更新程式"),
+        (
+            !newer && !findings.read_only.is_empty(),
+            "筆記庫的檔案不完整或被動過，請從備份還原",
+        ),
+        (
+            !known,
+            "這台電腦沒有筆記庫上次的紀錄，無法確認它是不是最新的",
+        ),
+        (
+            findings.history_incomplete,
+            "部分較早的版本遺失，目前的筆記不受影響",
+        ),
+        (
+            copies.damaged || copies.only_outside,
+            "筆記庫開頭的檔案有損壞，已改用備用的那一份，請儘快備份",
+        ),
+        (findings.torn, "最後一次修改沒有寫完，殘留的部分已另外保存"),
+    ];
+    parts.into_iter().filter(|part| part.0).map(|part| part.1)
 }

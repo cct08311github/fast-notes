@@ -36,17 +36,21 @@ impl From<Error> for SetError {
 
 impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     fn open_kind(&self) -> NoteKind {
-        let note = self.open_note().and_then(|id| self.library().note(id));
+        let note = self.open_note().and_then(|id| self.vaults().note(id));
         note.map_or(NoteKind::Plain, |note| note.kind.clone())
     }
 
     /// The goal of this title: the one the note belongs to already, or the only one.
     fn goal(&self, title: &str, now: &NoteKind) -> Option<Id> {
-        let notes = self.library().work().notes();
-        let named = notes.filter(|note| {
-            matches!(note.kind, NoteKind::Goal { .. }) && note.title.trim() == title
+        let objects = self.vaults().objects();
+        let named = objects.filter(|(id, object)| match object {
+            Object::Note(note) => {
+                let goal = matches!(note.kind, NoteKind::Goal { .. });
+                goal && note.title.trim() == title && self.vaults().home(*id) == self.home()
+            }
+            _ => false,
         });
-        let named: Vec<Id> = named.map(|note| note.id).collect();
+        let named: Vec<Id> = named.map(|(id, _)| id).collect();
         let kept = match now {
             NoteKind::Focus { goal, .. } => goal.filter(|id| named.contains(id)),
             _ => None,
@@ -58,7 +62,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     }
 
     fn words(&self, kind: &NoteKind, today: Date) -> String {
-        let title = |id| self.library().note(id).map(title_of);
+        let title = |id| self.vaults().note(id).map(title_of);
         kind_words(kind, today, title)
     }
 
@@ -83,11 +87,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// Makes the open note what the line says. Save it first.
     pub fn set_kind(&mut self, line: &str) -> Result<(), SetError> {
-        let Some(id) = self.open_note().filter(|_| !self.unsaved()) else {
+        let open = self.open_note().zip(self.home());
+        let Some((id, home)) = open.filter(|_| !self.unsaved()) else {
             return Err(Error::new(ErrorKind::Cancelled).into());
         };
         let (kind, day) = self.read_kind(line)?;
-        let mut note = match self.library().note(id) {
+        let mut note = match self.vaults().note(id) {
             Some(note) if note.kind == kind => return Ok(()),
             Some(note) => note.clone(),
             None => Note::new(self.now_ms()),
@@ -95,13 +100,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let goals = [&note.kind, &kind].map(|kind| matches!(kind, NoteKind::Goal { .. }));
         if goals == [true, true] {
             // What a goal was before has to be found again later.
-            let me = self.library().work().owner();
+            let me = self.vaults().me(home);
             let name = self.line_name()?;
             let log = input::write_reason(&self.words(&kind, day), day, me, name);
             note.text = with_log(&note, id, &log);
         }
         note.kind = kind;
-        self.step(id, Object::Note(Box::new(note)))?;
+        self.step(home, id, Object::Note(Box::new(note)))?;
         Ok(())
     }
 }

@@ -133,6 +133,12 @@ impl<D: Disk> Library<D, Team> {
         &self.shelf.work
     }
 
+    /// What an action on one note needs: it as it was read just now, which is not
+    /// stored yet, and who is in the team.
+    pub fn work_with(&self, note: NoteWork, document: &Document) -> TeamSnapshot {
+        self.shelf.with(note, document)
+    }
+
     /// Who the user is in the team.
     pub fn me(&self) -> Id {
         self.shelf.me
@@ -239,6 +245,11 @@ impl<D: Disk, S: Shelf> Library<D, S> {
     /// writing.
     pub fn needs_confirmation(&self) -> bool {
         self.opened.needs_confirmation(&self.unlocked)
+    }
+
+    /// Whether [`Library::start_writing`] succeeded.
+    pub fn writes(&self) -> bool {
+        self.writer.is_some()
     }
 
     /// Prepares the vault for saving. After an error it has to be opened again,

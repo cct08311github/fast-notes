@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use common::{desk, write, HOUR, NOW};
 use fastnotes_app::desk::{Desk, Row};
 use fastnotes_app::place::{Place, Secret};
+use fastnotes_app::vaults::Home;
 use fastnotes_note::library::SaveError;
 use fastnotes_vault::env::SystemRng;
 use fastnotes_vault::ErrorKind;
@@ -17,7 +18,7 @@ use zeroize::Zeroizing;
 #[test]
 fn a_note_is_saved_a_moment_after_typing_stops() {
     let (mut desk, _) = desk();
-    let id = desk.begin().unwrap();
+    let id = desk.begin(Home::Mine).unwrap();
     assert_eq!(desk.due(), None);
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
@@ -39,7 +40,7 @@ fn a_note_is_saved_a_moment_after_typing_stops() {
 #[test]
 fn an_untouched_or_empty_note_is_not_stored() {
     let (mut desk, _) = desk();
-    desk.begin().unwrap();
+    desk.begin(Home::Mine).unwrap();
     desk.save("", "", Instant::now()).unwrap();
     desk.touched(Instant::now());
     desk.save(" ", "\n", Instant::now()).unwrap();
@@ -50,7 +51,7 @@ fn an_untouched_or_empty_note_is_not_stored() {
 #[test]
 fn what_cannot_be_saved_stays_unsaved_and_is_tried_again() {
     let (mut desk, _) = desk();
-    let id = desk.begin().unwrap();
+    let id = desk.begin(Home::Mine).unwrap();
     let now = Instant::now();
     desk.touched(now);
     let long = "長".repeat(2_000);
@@ -67,10 +68,10 @@ fn what_cannot_be_saved_stays_unsaved_and_is_tried_again() {
 fn what_is_not_saved_is_not_left() {
     let (mut desk, _) = desk();
     let other = write(&mut desk, "另一則", "");
-    let id = desk.begin().unwrap();
+    let id = desk.begin(Home::Mine).unwrap();
     let now = Instant::now();
     desk.touched(now);
-    assert!(desk.open(other).is_none() && desk.begin().is_err());
+    assert!(desk.open(other).is_none() && desk.begin(Home::Mine).is_err());
     assert_eq!(desk.open_note(), Some(id));
     // Half a word is not stored yet.
     desk.put_off(now + Duration::from_secs(9));
@@ -146,7 +147,7 @@ fn a_vault_on_disk_is_made_locked_and_unlocked() {
     let mut desk = Desk::new(made, fastnotes_vault::env::SystemClock, SystemRng, 0);
     assert_eq!(desk.warning(), None);
     desk.start_writing(false).unwrap();
-    let id = desk.begin().unwrap();
+    let id = desk.begin(Home::Mine).unwrap();
     desk.touched(Instant::now());
     desk.save("甲", "內容", Instant::now()).unwrap();
     desk.mark(Instant::now()).unwrap();
@@ -169,7 +170,7 @@ fn a_vault_on_disk_is_made_locked_and_unlocked() {
     for secret in [typed(password), Secret::Recovery(recovery)] {
         let opened = place.unlock(&secret).unwrap();
         assert_eq!(opened.note(id).unwrap().text, "內容");
-        place.check(opened.header(), &secret).unwrap();
+        place.check(opened.mine.header(), &secret).unwrap();
     }
 
     // What is told when the record outside is gone and a copy of the header is damaged.
@@ -179,4 +180,43 @@ fn a_vault_on_disk_is_made_locked_and_unlocked() {
     let desk = Desk::new(opened, fastnotes_vault::env::SystemClock, SystemRng, 0);
     let warning = desk.warning().unwrap();
     assert!(warning.contains("沒有筆記庫上次的紀錄") && warning.contains("備用的那一份"));
+}
+
+#[test]
+fn a_team_space_is_made_and_opens_with_the_personal_notes() {
+    let root = folder("space");
+    let place = Place::new(&root, 256 << 20);
+    let password = "夠長的主密碼 一二三四五六";
+    let (mut made, _) = place.create(password).unwrap();
+    // The key has nowhere to go before that.
+    assert!(place.found_space(&mut made.mine).is_err());
+    made.mine
+        .start_writing(true, &fastnotes_vault::env::SystemClock)
+        .unwrap();
+    assert!(!root.join("spaces").exists());
+
+    let team = place.found_space(&mut made.mine).unwrap();
+    let mut desk = Desk::new(made, fastnotes_vault::env::SystemClock, SystemRng, 0);
+    desk.join(team);
+    desk.start_writing(true).unwrap();
+    desk.add_person("王主任").unwrap();
+    desk.mark(Instant::now()).unwrap();
+    drop(desk);
+
+    let secret = Secret::Password(Zeroizing::new(password.into()));
+    let opened = place.unlock(&secret).unwrap();
+    assert_eq!(opened.trouble, None);
+    let members = opened.members();
+    assert!(members.len() == 1 && members[0].manager);
+    assert_eq!(members[0].id, opened.me(Home::Team));
+    drop(opened);
+
+    // The files of the space are gone: nothing is made in their place.
+    let space = std::fs::read_dir(root.join("spaces")).unwrap();
+    let space = space.flatten().next().unwrap().path();
+    std::fs::rename(&space, root.join("spaces/other")).unwrap();
+    let opened = place.unlock(&secret).unwrap();
+    assert!(opened.team.is_none());
+    assert!(opened.trouble.unwrap().contains("無法開啟"));
+    assert!(!space.join("vault.hdr").exists());
 }

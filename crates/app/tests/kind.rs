@@ -5,6 +5,7 @@ mod common;
 
 use common::{desk, write, NOW};
 use fastnotes_app::kind::explain_kind;
+use fastnotes_app::vaults::Home;
 use fastnotes_work::NoteKind;
 
 #[test]
@@ -42,7 +43,7 @@ fn a_focus_belongs_to_a_goal_by_its_title() {
 #[test]
 fn a_new_note_can_be_given_a_kind_before_it_is_written() {
     let (mut desk, _) = desk();
-    let id = desk.begin().unwrap();
+    let id = desk.begin(Home::Mine).unwrap();
     desk.set_kind("重大專案").unwrap();
     let note = desk.library().note(id).unwrap();
     assert_eq!(note.kind, NoteKind::Project { major: true });

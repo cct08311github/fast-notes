@@ -139,13 +139,13 @@ fn projects_and_one_project() {
     assert_eq!(row.detail, "逾期 1・未結 1・完成 0");
     assert_eq!((row.when.as_str(), row.late), ("2027/1/10 週日", true));
 
-    let parts = project_page(&team, PROJECT, today);
+    let parts = project_page(&team, PROJECT, today).unwrap();
     let expected = [
         ("未結工作", "1 件", vec!["確認規格"]),
         ("時間軸", "1 件", vec!["上線"]),
     ];
     assert_eq!(outline(&parts), expected);
-    assert!(project_page(&team, GOAL, today).is_empty());
+    assert!(project_page(&team, GOAL, today).is_none());
 }
 
 #[test]

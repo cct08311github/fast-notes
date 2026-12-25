@@ -18,6 +18,7 @@ use fastnotes_work::query::{today, Mine, TaskView};
 use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, Source, Waiting};
 
 use crate::desk::{explain, title_of, Desk};
+use crate::vaults::Home;
 
 /// A row of the page.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,7 +120,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             return Page::default();
         };
         let work = self.library().work();
-        let found = today(None, work, work.owner(), day, &HashSet::new());
+        let team = self.vaults().team.as_ref().map(|team| team.work());
+        let me = self.vaults().me(Home::Team);
+        let found = today(team, work, me, day, &HashSet::new());
         let mut page = Page::default();
         for meeting in found.meetings {
             let at = Source {
@@ -143,9 +146,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             page.late += usize::from(task.overdue);
             page.items.push(self.item(task, day));
         }
-        let mine = |who: Option<_>| who.is_none_or(|who| who == work.owner());
         let tasks = work.notes().flat_map(|note| &note.tasks);
-        let open = tasks.filter(|t| !t.done && mine(t.assignee)).count();
+        let own = |who: Option<_>| who.is_none_or(|who| who == work.owner());
+        let mine = tasks.filter(|t| !t.done && own(t.assignee));
+        let theirs = team.into_iter().flat_map(|team| team.notes());
+        let theirs = theirs.flat_map(|note| &note.tasks);
+        let theirs = theirs.filter(|t| !t.done && t.assignee == Some(me));
+        let open = mine.count() + theirs.count();
         let shown = page.items.iter().filter(|item| item.task).count();
         page.later = open.saturating_sub(shown);
         name_items(page.items.iter_mut().map(|item| (0, item)));
@@ -153,26 +160,34 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     }
 
     fn item(&self, task: TaskView, today: Date) -> Item {
-        let place = self.library().note(task.source.note);
+        let place = self.vaults().note(task.source.note);
         // A note that only holds tasks says nothing about them.
         let place = place.filter(|note| note.kind != NoteKind::Work);
         task_item(task, place.map(title_of), today)
     }
 
-    /// What a typed line would add, in words, before it is added.
-    pub fn preview(&self, line: &str) -> Result<String, DayError> {
+    /// What a typed line would add to a vault, in words, before it is added.
+    pub fn preview(&self, home: Home, line: &str) -> Result<String, DayError> {
         let day = self.today().ok_or(Error::new(ErrorKind::Overflow))?;
-        let task = self.read(line, day)?;
-        Ok(match task.due {
-            Some(Due::Undecided) => "Enter 新增，日期待定".into(),
-            Some(due) => format!("Enter 新增，期限 {}", day_words(due, day)),
-            None => "Enter 新增，沒有期限".into(),
-        })
+        let task = self.read(home, line, day)?;
+        let due = match task.due {
+            Some(Due::Undecided) => "日期待定".into(),
+            Some(due) => format!("期限 {}", day_words(due, day)),
+            None => "沒有期限".into(),
+        };
+        let who = match self.vaults().note(task.assignee) {
+            Some(person) if home == Home::Team => format!("負責人 {}，", title_of(person)),
+            _ => String::new(),
+        };
+        Ok(format!("Enter 新增，{who}{due}"))
     }
 
-    fn read(&self, line: &str, day: Date) -> Result<NewTask, DayError> {
-        let me = self.library().work().owner();
-        match input::parse(line, Place::Top, day, me, &[])? {
+    fn read(&self, home: Home, line: &str, day: Date) -> Result<NewTask, DayError> {
+        let members = match home {
+            Home::Mine => Vec::new(),
+            Home::Team => self.vaults().members(),
+        };
+        match input::parse(line, Place::Top, day, self.vaults().me(home), &members)? {
             Parsed::Task(task) => Ok(task),
             // Only a meeting has other lines.
             _ => Err(InputError::EmptyTitle.into()),
@@ -181,22 +196,38 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// Adds a task to the note for the tasks of this month, which is made if there is
     /// none, and tells where it is. Save the open note first.
-    pub fn add_task(&mut self, line: &str) -> Result<Source, DayError> {
+    ///
+    /// Each person has such a note of their own in the team space, so that two who add
+    /// something do not change the same one.
+    pub fn add_task(&mut self, home: Home, line: &str) -> Result<Source, DayError> {
         self.all_saved()?;
         let ms = self.now_ms();
         let day = self.day_of(ms).ok_or(Error::new(ErrorKind::Overflow))?;
-        let task = self.read(line, day)?;
+        let task = self.read(home, line, day)?;
         let name = self.line_name()?;
-        let line = input::write_own(&task.title, task.due, name);
+        let me = self.vaults().me(home);
+        let (line, title) = match home {
+            Home::Mine => (
+                input::write_own(&task.title, task.due, name),
+                format!("{} 年 {} 月的工作", day.year(), day.month()),
+            ),
+            Home::Team => {
+                let who = self.vaults().note(me).map(title_of).unwrap_or_default();
+                let title = format!("{who} {} 年 {} 月新增的工作", day.year(), day.month());
+                (input::write(&Parsed::Task(task), name, me), title)
+            }
+        };
         let month = |note: &Note| {
             let made = self.day_of(note.created_ms).map(Date::in_month);
-            note.kind == NoteKind::Work && made == Some(day.in_month())
+            let mine = home == Home::Mine || note.title == title;
+            note.kind == NoteKind::Work && made == Some(day.in_month()) && mine
         };
-        let mut notes = self.library().objects().filter_map(|(id, object, _)| {
+        let mut notes = self.vaults().objects().filter_map(|(id, object)| {
             let Object::Note(note) = object else {
                 return None;
             };
-            month(note).then(|| (id, note.clone()))
+            let here = month(note) && self.vaults().home(id) == Some(home);
+            here.then(|| (id, note.clone()))
         });
         // The line has to read as a task where it is put; in a note whose end is an open
         // block of code, for one, it would not.
@@ -210,13 +241,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             None => {
                 let mut note = Box::new(Note::new(ms));
                 note.kind = NoteKind::Work;
-                note.title = format!("{} 年 {} 月的工作", day.year(), day.month());
+                note.title = title;
                 let id = self.note_id()?;
                 let at = put(&mut note, id, &line, name).ok_or(ActionError::WouldReread)?;
                 (at, note)
             }
         };
-        self.step(at.note, Object::Note(note))?;
+        self.step(home, at.note, Object::Note(note))?;
         Ok(at)
     }
 
@@ -234,7 +265,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let day = self.today().ok_or(Error::new(ErrorKind::Overflow))?;
         let action = action(deed, day)?;
         let mut note = self
-            .library()
+            .vaults()
             .note(at.note)
             .ok_or(ActionError::NoSuchNote)?
             .clone();
@@ -254,16 +285,19 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             }
         };
         let document = Document::parse(note.text.clone())?;
-        let me = self.library().work().owner();
-        let mut alone = PersonalSnapshot::new(me);
-        alone.replace(NoteWork::read(
-            at.note,
-            note.kind.clone(),
-            &note.title,
-            &document,
-        ));
+        let home = self.vaults().home(at.note);
+        let home = home.ok_or(ActionError::NoSuchNote)?;
+        let me = self.vaults().me(home);
+        let read = NoteWork::read(at.note, note.kind.clone(), &note.title, &document);
+        let mut mine = PersonalSnapshot::new(me);
+        let team = self.vaults().team.as_ref().filter(|_| home == Home::Team);
+        let team = team.map(|team| team.work_with(read.clone(), &document));
+        mine.replace(read);
         let request = Request {
-            space: Space::Personal(&alone),
+            space: match &team {
+                Some(team) => Space::Team(team),
+                None => Space::Personal(&mine),
+            },
             note: at.note,
             document: &document,
             target: Target {
@@ -275,7 +309,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             name: self.line_name()?,
         };
         note.text = act(&request, &action)?.after;
-        self.step(at.note, Object::Note(Box::new(note)))?;
+        self.step(home, at.note, Object::Note(Box::new(note)))?;
         Ok(())
     }
 }
@@ -429,7 +463,7 @@ pub fn explain_day(error: &DayError) -> String {
         DayError::Save(error) => explain(error),
         DayError::Input(error) => match error {
             InputError::Unknown { name, .. } => {
-                return format!("個人筆記裡沒有「{name}」，不必寫 @ 就是自己的工作")
+                return format!("沒有「{name}」這位同事；不寫 @ 就是自己的工作")
             }
             InputError::Ambiguous { .. } => "這個名字不只一個人",
             InputError::SeveralPeople => "一次只能寫一個人",
@@ -458,6 +492,7 @@ pub fn explain_day(error: &DayError) -> String {
             ActionError::NoSuchNote | ActionError::NoSuchTask | ActionError::Stale => {
                 "找不到這件工作，它所在的筆記已經改過"
             }
+            ActionError::Denied(_) => "只有負責人和主管可以修改這件工作",
             _ => "這件工作寫在特殊的位置，請直接在筆記裡修改",
         },
     };

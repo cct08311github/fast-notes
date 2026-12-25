@@ -222,10 +222,8 @@ fn short(day: Date, today: Date) -> String {
 }
 
 /// One project: its open tasks, its timeline, its documents and what is finished.
-pub fn project_page(team: &TeamSnapshot, id: Id, today: Date) -> Vec<Part> {
-    let Some(view) = project(team, id, today) else {
-        return Vec::new();
-    };
+pub fn project_page(team: &TeamSnapshot, id: Id, today: Date) -> Option<Vec<Part>> {
+    let view = project(team, id, today)?;
     let events = view.timeline.iter().map(|event| {
         let kind = match event.kind {
             EventKind::Decision => "決議",
@@ -240,12 +238,12 @@ pub fn project_page(team: &TeamSnapshot, id: Id, today: Date) -> Vec<Part> {
     let documents =
         documents.map(|note| row(top(note.id), &note.title, String::new(), String::new()));
     let documents = documents.collect();
-    page(vec![
+    Some(page(vec![
         Part::new("未結工作", rows(team, view.tasks.open, today)),
         Part::new("時間軸", events),
         Part::new("相關文件", documents),
         Part::new("已完成", rows(team, view.tasks.done, today)),
-    ])
+    ]))
 }
 
 /// A report before it is written: one row for each subject in its section.

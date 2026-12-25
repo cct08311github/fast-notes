@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Anchor, Document};
-use fastnotes_work::{NoteWork, PersonalSnapshot, TeamSnapshot};
+use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, TeamSnapshot};
 use zeroize::Zeroizing;
 
 use crate::cbor::{In, Out};
@@ -113,6 +113,30 @@ impl Team {
             me,
         }
     }
+
+    /// Only the people and this note, in which I vouch for what is mine.
+    pub(crate) fn with(&self, note: NoteWork, document: &Document) -> TeamSnapshot {
+        let mut alone = Team::new(self.work.manager(), self.me);
+        let people = self.work.notes();
+        let people = people.filter(|note| matches!(note.kind, NoteKind::Person { .. }));
+        for person in people {
+            alone.work.replace(person.clone(), HashMap::new());
+        }
+        let mine = self.mine(note.id, document);
+        alone.show(note, document, &mine);
+        alone.work
+    }
+
+    /// What I vouch for. No version of another person is there yet that one of these
+    /// logs could be from.
+    fn mine(&self, id: Id, document: &Document) -> Vec<Print> {
+        let logs = prints(id, document).into_iter();
+        let mine = logs.filter(|log| log.by == self.me);
+        let mut mine: Vec<Print> = mine.map(|log| log.print).collect();
+        mine.sort_unstable();
+        mine.dedup();
+        mine
+    }
 }
 
 impl Shelf for Team {
@@ -129,15 +153,8 @@ impl Shelf for Team {
         if matches!(object, Object::Space(_)) {
             return Err(TooLong);
         }
-        // No version of another person is there that one of these could be from.
-        let mine = document.map(|document| prints(id, document));
-        let mine = mine.unwrap_or_default().into_iter();
-        let mut mine: Vec<Print> = mine
-            .filter(|log| log.by == self.me)
-            .map(|log| log.print)
-            .collect();
-        mine.sort_unstable();
-        mine.dedup();
+        let mine = document.map(|document| self.mine(id, document));
+        let mine = mine.unwrap_or_default();
         if mine.len() > MAX_PRINTS {
             return Err(TooLong);
         }
@@ -224,7 +241,7 @@ fn prints(id: Id, document: &Document) -> Vec<Vouch> {
     }
     let alone = |anchor: &Anchor| names.get(anchor) == Some(&1);
     // The kind and the title do not change what the logs are.
-    let read = NoteWork::read(id, fastnotes_work::NoteKind::Plain, "", document);
+    let read = NoteWork::read(id, NoteKind::Plain, "", document);
     let below = read.tasks.iter().filter_map(|task| {
         let name = task.at.anchor.filter(alone)?;
         Some(task.logs.iter().map(move |log| (Some(name), log)))

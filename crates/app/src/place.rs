@@ -4,32 +4,36 @@
 use std::path::{Path, PathBuf};
 
 use fastnotes_core::id::Id;
-use fastnotes_note::library::Library;
-use fastnotes_note::Personal;
+use fastnotes_note::library::{new_id, Library, SaveError};
+use fastnotes_note::{Personal, Space, Team};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, SystemClock, SystemRng};
 use fastnotes_vault::header::{
-    check_password, check_recovery, new_personal, open_with_password, open_with_recovery, Header,
-    HeaderPaths,
+    check_password, check_recovery, new_personal, new_team, open_team, open_with_password,
+    open_with_recovery, Header, HeaderPaths,
 };
-use fastnotes_vault::keys::Argon2Params;
+use fastnotes_vault::keys::{Argon2Params, MasterKey};
 use fastnotes_vault::open::{self, create, Layout};
 use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::recovery::RecoveryKey;
 use fastnotes_vault::{Error, ErrorKind};
 use zeroize::Zeroizing;
 
+use crate::vaults::Vaults;
+
 /// The folders of the program.
 #[derive(Clone, Debug)]
 pub struct Place {
     vault: PathBuf,
+    /// One folder for each team space, named like its vault.
+    spaces: PathBuf,
     anchors: PathBuf,
     /// Bytes of memory of this computer.
     memory: u64,
 }
 
 /// The notes of this computer, held for this program alone.
-pub type Notes = Library<RealDisk>;
+pub type Notes = Vaults<RealDisk>;
 
 /// What unlocks the vault.
 pub enum Secret {
@@ -44,6 +48,7 @@ impl Place {
     pub fn new(root: &Path, memory: u64) -> Self {
         Place {
             vault: root.join("vault"),
+            spaces: root.join("spaces"),
             anchors: root.join("anchors"),
             memory,
         }
@@ -78,7 +83,7 @@ impl Place {
         let now = SystemClock.now_ms();
         create(&mut RealDisk, &layout, &unlocked, now, &mut SystemRng)?;
         let library = Library::open(RealDisk, lock, layout, unlocked, Personal::new(Id(vault)))?;
-        Ok((library, recovery.text()))
+        Ok((Vaults::alone(library), recovery.text()))
     }
 
     /// Whether a secret opens a vault that is still open, with the header it was opened
@@ -99,8 +104,84 @@ impl Place {
         };
         let (layout, unlocked) = open::unlock(&mut RealDisk, &self.vault, &self.anchors, open)?;
         let me = Id(unlocked.header.vault());
-        Library::open(RealDisk, lock, layout, unlocked, Personal::new(me))
+        let mine = Library::open(RealDisk, lock, layout, unlocked, Personal::new(me))?;
+        let mut vaults = Vaults::alone(mine);
+        let known: Vec<Space> = vaults.mine.spaces().cloned().collect();
+        // One that does not open keeps nobody from the personal notes.
+        for space in &known {
+            match self.open_space(space) {
+                Ok(team) if vaults.team.is_none() => vaults.team = Some(team),
+                Ok(_) => {}
+                Err(_) => vaults.trouble = Some("團隊空間無法開啟，檔案沒有更動，請從備份還原"),
+            }
+        }
+        if self.unknown_space(&known) {
+            let words = "有一個團隊空間的資料夾找不到金鑰，裡面可能有還沒送出的修改，請不要刪除";
+            vaults.trouble = vaults.trouble.or(Some(words));
+        }
+        Ok(vaults)
     }
+
+    fn open_space(&self, space: &Space) -> Result<Library<RealDisk, Team>, Error> {
+        let root = self.spaces.join(folder(&space.vault));
+        let layout = Layout::new(&root, &self.anchors, &space.vault);
+        let lock = RealDisk.lock(&layout.lock)?;
+        let key = MasterKey::from_stored(space.key.clone());
+        let unlocked = open_team(&mut RealDisk, &layout.header, key)?;
+        if unlocked.header.vault() != space.vault {
+            return Err(ErrorKind::Damaged.into());
+        }
+        // So far only who made a space is in it.
+        let shelf = Team::new(space.me, space.me);
+        Library::open(RealDisk, lock, layout, unlocked, shelf)
+    }
+
+    /// Whether there is a vault below the spaces that no key was kept for.
+    fn unknown_space(&self, known: &[Space]) -> bool {
+        let Ok(folders) = std::fs::read_dir(&self.spaces) else {
+            return false;
+        };
+        let known: Vec<String> = known.iter().map(|space| folder(&space.vault)).collect();
+        folders.flatten().any(|found| {
+            let name = found.file_name();
+            let kept = known.iter().any(|folder| name == folder.as_str());
+            // Making it may have stopped before there was anything in it.
+            !kept && found.path().join("vault.hdr").exists()
+        })
+    }
+
+    /// Makes a team space with this user as its manager, and keeps its key in the
+    /// personal vault, which has to be open for writing.
+    pub fn found_space(
+        &self,
+        mine: &mut Library<RealDisk>,
+    ) -> Result<Library<RealDisk, Team>, SaveError> {
+        // A space whose key could not be kept is of no use.
+        if !mine.writes() {
+            return Err(Error::new(ErrorKind::ReadOnly).into());
+        }
+        let unlocked = new_team(&mut SystemRng)?;
+        let space = Space {
+            vault: unlocked.header.vault(),
+            key: unlocked.key.stored(),
+            me: new_id(&mut SystemRng)?,
+        };
+        let root = self.spaces.join(folder(&space.vault));
+        std::fs::create_dir_all(&root).map_err(|_| Error::new(ErrorKind::Io))?;
+        let layout = Layout::new(&root, &self.anchors, &space.vault);
+        let lock = RealDisk.lock(&layout.lock)?;
+        let now = SystemClock.now_ms();
+        create(&mut RealDisk, &layout, &unlocked, now, &mut SystemRng)?;
+        let shelf = Team::new(space.me, space.me);
+        let mut team = Library::open(RealDisk, lock, layout, unlocked, shelf)?;
+        team.start_writing(false, &SystemClock)?;
+        mine.keep_space(space, &SystemClock, &mut SystemRng)?;
+        Ok(team)
+    }
+}
+
+fn folder(vault: &[u8; 16]) -> String {
+    Id(*vault).to_string()
 }
 
 fn is_empty_dir(path: &Path) -> bool {

@@ -5,6 +5,7 @@ mod common;
 
 use common::{desk, write, HOUR, NOW};
 use fastnotes_app::day::{explain_day, DayError, Deed, Item};
+use fastnotes_app::vaults::Home;
 use fastnotes_work::action::ActionError;
 use fastnotes_work::NoteKind;
 
@@ -16,11 +17,11 @@ fn row<'a>(items: &'a [Item], title: &str) -> &'a Item {
 fn a_typed_line_becomes_a_task_in_the_note_of_the_month() {
     let (mut desk, hands) = desk();
     assert_eq!(
-        desk.preview("寄報告 1/2").unwrap(),
+        desk.preview(Home::Mine, "寄報告 1/2").unwrap(),
         "Enter 新增，期限 1/2 週五"
     );
-    let first = desk.add_task("寄報告 1/2").unwrap();
-    let second = desk.add_task("看 *提案*").unwrap();
+    let first = desk.add_task(Home::Mine, "寄報告 1/2").unwrap();
+    let second = desk.add_task(Home::Mine, "看 *提案*").unwrap();
     assert_eq!((first.note, second.line), (second.note, 1));
     let note = desk.library().note(first.note).unwrap();
     assert_eq!(
@@ -48,27 +49,27 @@ fn a_typed_line_becomes_a_task_in_the_note_of_the_month() {
     );
 
     // Far away, so it is only counted.
-    desk.add_task("年會 3/1").unwrap();
+    desk.add_task(Home::Mine, "年會 3/1").unwrap();
     assert_eq!((desk.page().items.len(), desk.page().later), (2, 1));
 
     hands.0.set(NOW + 31 * 24 * HOUR);
     assert_eq!(desk.page().late, 1);
     assert_eq!(row(&desk.page().items, "寄報告").when, "逾期 30 天");
-    let next = desk.add_task("二月的事").unwrap();
+    let next = desk.add_task(Home::Mine, "二月的事").unwrap();
     assert_ne!(next.note, first.note);
 }
 
 #[test]
 fn a_task_is_not_lost_in_a_note_with_an_open_block_of_code() {
     let (mut desk, _) = desk();
-    let first = desk.add_task("甲").unwrap();
+    let first = desk.add_task(Home::Mine, "甲").unwrap();
     desk.open(first.note).unwrap();
     let now = std::time::Instant::now();
     desk.touched(now);
     let note = desk.library().note(first.note).unwrap().clone();
     desk.save(&note.title, &format!("{}```\n", note.text), now)
         .unwrap();
-    let second = desk.add_task("乙").unwrap();
+    let second = desk.add_task(Home::Mine, "乙").unwrap();
     assert_ne!(first.note, second.note);
     assert_eq!(desk.page().items.len(), 2);
 }
@@ -76,7 +77,7 @@ fn a_task_is_not_lost_in_a_note_with_an_open_block_of_code() {
 #[test]
 fn what_is_done_to_a_task_is_logged_and_can_be_taken_back() {
     let (mut desk, hands) = desk();
-    let at = desk.add_task("寄報告 1/1").unwrap();
+    let at = desk.add_task(Home::Mine, "寄報告 1/1").unwrap();
     let key = desk.page().items[0].key;
     desk.act(at, Deed::Report("寫到 40%")).unwrap();
     desk.act(at, Deed::Wait("內控單位 規格")).unwrap();
@@ -100,7 +101,7 @@ fn what_is_done_to_a_task_is_logged_and_can_be_taken_back() {
 #[test]
 fn a_change_after_an_action_ends_the_chance_to_take_it_back() {
     let (mut desk, _) = desk();
-    let at = desk.add_task("寄報告").unwrap();
+    let at = desk.add_task(Home::Mine, "寄報告").unwrap();
     desk.act(at, Deed::Finish).unwrap();
     desk.open(at.note).unwrap();
     let now = std::time::Instant::now();
@@ -134,7 +135,7 @@ fn a_task_written_by_hand_is_named_when_it_is_acted_on() {
 #[test]
 fn what_cannot_be_done_is_explained_and_changes_nothing() {
     let (mut desk, _) = desk();
-    let at = desk.add_task("寄報告 1/5").unwrap();
+    let at = desk.add_task(Home::Mine, "寄報告 1/5").unwrap();
     let before = desk.library().note(at.note).unwrap().clone();
     for (deed, words) in [
         (
@@ -149,7 +150,7 @@ fn what_cannot_be_done_is_explained_and_changes_nothing() {
         assert_eq!(explain_day(&desk.act(at, deed).unwrap_err()), words);
     }
     assert_eq!(desk.library().note(at.note).unwrap(), &before);
-    let typed = desk.preview("甲 @小明").unwrap_err();
+    let typed = desk.preview(Home::Mine, "甲 @小明").unwrap_err();
     assert!(explain_day(&typed).contains("小明"));
     desk.act(at, Deed::Finish).unwrap();
     let again = desk.act(at, Deed::Finish).unwrap_err();
@@ -170,7 +171,7 @@ fn a_line_put_in_above_does_not_pass_the_key_to_another_task() {
         desk.act(at, Deed::Finish).is_err(),
         "not over unsaved changes"
     );
-    assert!(desk.add_task("丙").is_err());
+    assert!(desk.add_task(Home::Mine, "丙").is_err());
     let text = "開頭\n新的一行\n- [ ] 甲\n- [ ] 乙\n";
     desk.save("專案甲", text, now).unwrap();
     assert!(desk.page().items.iter().all(|item| item.key != chosen));
