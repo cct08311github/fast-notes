@@ -1,0 +1,145 @@
+//! What notes were before: older versions of the open one, and notes that were deleted.
+//! Bringing one back stores it as a new version, so that nothing is lost by it.
+
+use fastnotes_core::id::Id;
+use fastnotes_core::merge::compare;
+use fastnotes_core::syntax::Document;
+use fastnotes_note::library::{Older, SaveError};
+use fastnotes_note::{Note, Object};
+use fastnotes_vault::compact::thin;
+use fastnotes_vault::disk::Disk;
+use fastnotes_vault::env::{Clock, Rng};
+use fastnotes_vault::{Error, ErrorKind};
+
+use crate::desk::{title_of, Desk};
+use crate::vaults::Home;
+
+/// A note as it was.
+pub struct Past {
+    /// Which note.
+    pub id: Id,
+    /// Which vault it is in.
+    pub home: Home,
+    /// When it was stored like this, or deleted, in UTC milliseconds.
+    pub time_ms: u64,
+    /// What it was.
+    pub note: Note,
+}
+
+/// Older states of notes, the newest first.
+pub struct Pasts {
+    /// The note whose they are; without it they are the notes that were deleted.
+    pub of: Option<Id>,
+    /// The states.
+    pub rows: Vec<Past>,
+    /// False if a part of the history cannot be read.
+    pub whole: bool,
+}
+
+fn notes(older: Vec<Older>, home: Home) -> Vec<Past> {
+    let notes = older.into_iter().filter_map(|older| match older.object {
+        Object::Note(note) => Some(Past {
+            id: older.id,
+            home,
+            time_ms: older.time_ms,
+            note: *note,
+        }),
+        _ => None,
+    });
+    notes.collect()
+}
+
+impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
+    /// What the open note was before. Of versions from about the same time there is only
+    /// the last one.
+    pub fn versions(&mut self) -> Result<Pasts, Error> {
+        let open = self.open_note().zip(self.home());
+        let (id, home) = open.ok_or(Error::new(ErrorKind::NotFound))?;
+        let (older, whole) = self.vaults_mut().older(home, id)?;
+        let mut rows = notes(older, home);
+        // From the oldest on, so that the last one of the same time is kept.
+        rows.reverse();
+        let times: Vec<u64> = rows.iter().map(|past| past.time_ms).collect();
+        let mut kept = thin(&times, self.now_ms()).into_iter();
+        let now = self.vaults().note(id);
+        rows.retain(|past| kept.next() == Some(true) && Some(&past.note) != now);
+        rows.reverse();
+        Ok(Pasts {
+            of: Some(id),
+            rows,
+            whole,
+        })
+    }
+
+    /// The notes that were deleted, as they were then.
+    pub fn deleted(&mut self) -> Result<Pasts, Error> {
+        let (mut rows, mut whole) = (Vec::new(), true);
+        for home in [Home::Mine, Home::Team] {
+            if home == Home::Mine || self.has_team() {
+                let (older, all) = self.vaults_mut().deleted(home)?;
+                rows.append(&mut notes(older, home));
+                whole &= all;
+            }
+        }
+        rows.sort_by_key(|past| std::cmp::Reverse(past.time_ms));
+        Ok(Pasts {
+            of: None,
+            rows,
+            whole,
+        })
+    }
+
+    /// The two lines that stand for it in a list.
+    pub fn tell_past(&self, past: &Past, deleted: bool) -> (String, String) {
+        let (title, time) = (title_of(&past.note), self.time(past.time_ms));
+        match deleted {
+            true => {
+                let team = match past.home {
+                    Home::Team => "團隊　",
+                    Home::Mine => "",
+                };
+                (title, format!("{team}{time} 刪除"))
+            }
+            false => {
+                let shown = Document::parse(past.note.text.clone());
+                let shown = shown.map(|document| document.visible_text().text);
+                let shown = shown.unwrap_or_default();
+                let count = shown.chars().filter(|c| !c.is_whitespace());
+                (time, format!("{title}，{} 個字", count.count()))
+            }
+        }
+    }
+
+    /// How a version differs from the note as it is now.
+    pub fn tell_change(&self, past: &Past) -> String {
+        let Some(now) = self.vaults().note(past.id) else {
+            return String::new();
+        };
+        let mut words = Vec::new();
+        if now.title != past.note.title {
+            words.push("標題不同".to_string());
+        }
+        // Only a text over the limit cannot be compared, and none of these is.
+        let (more, less) = compare(&now.text, &past.note.text).unwrap_or_default();
+        if more > 0 {
+            words.push(format!("多 {more} 行"));
+        }
+        if less > 0 {
+            words.push(format!("少 {less} 行"));
+        }
+        if words.is_empty() {
+            words.push("內容相同，種類或標籤不同".to_string());
+        }
+        format!("和現在比：{}", words.join("、"))
+    }
+
+    /// Makes a note what it was. Nothing may wait to be stored, and
+    /// [`Desk::undo`] takes it back.
+    pub fn bring_back(&mut self, past: &Past) -> Result<(), SaveError> {
+        if self.unsaved() {
+            return Err(Error::new(ErrorKind::Cancelled).into());
+        }
+        let object = Object::Note(Box::new(past.note.clone()));
+        self.step(past.home, past.id, object)
+    }
+}

@@ -343,6 +343,7 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     // Taking the other note in, and taking that back.
     frame.key(VK_R, true);
     frame.key(VK_TAB, false);
+    frame.key(VK_TAB, false);
     frame.key(VK_RETURN, false);
     frame.write(8, "採購");
     frame.picture("32-merge");
@@ -352,6 +353,26 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     frame.key(VK_F6, false);
     frame.key(VK_Z, true);
     assert!(text().ends_with("]]"));
+
+    // What the note was before, which is only looked at until it is brought back.
+    let whole = text();
+    frame.key(VK_H, true);
+    let old = text();
+    assert!(old != whole, "{old}");
+    frame.picture("34-older");
+    frame.key(VK_F6, false);
+    frame.type_note("沒有用");
+    assert_eq!(text(), old);
+    frame.key(VK_H, true);
+    assert_eq!((text(), frame.read(3)), (whole.clone(), "週會紀錄".into()));
+    frame.key(VK_H, true);
+    frame.key(VK_RETURN, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(text(), old);
+    frame.picture("35-brought-back");
+    frame.key(VK_F6, false);
+    frame.key(VK_Z, true);
+    assert_eq!(text(), whole);
     frame.key(VK_F, true);
     frame.write(2, "時程");
     frame.key(VK_RETURN, false);
@@ -361,6 +382,12 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     frame.key(VK_DELETE, false);
     assert_ne!(frame.read(3), "週會紀錄");
     frame.picture("7-deleted");
+    // Later it is found among those that were deleted.
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(text(), whole);
+    frame.picture("36-gone");
+    frame.key(VK_ESCAPE, false);
     frame.key(VK_Z, true);
     assert_eq!(frame.read(3), "週會紀錄");
 }

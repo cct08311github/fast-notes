@@ -4,7 +4,7 @@
 mod common;
 
 use common::{rounds, Rng};
-use fastnotes_core::merge::{merge, Merged, Part};
+use fastnotes_core::merge::{compare, merge, Merged, Part};
 
 fn text(base: &str, first: &str, second: &str) -> String {
     let merged = merge(base, first, second).unwrap();
@@ -58,6 +58,16 @@ fn lines_added_at_the_same_place_are_all_kept() {
         "頭\n甲\n乙\n尾"
     );
     assert_eq!(text("", "甲", "甲"), "甲");
+}
+
+#[test]
+fn differences_are_counted_by_line() {
+    let count = |a, b| compare(a, b).unwrap();
+    assert_eq!(count("a\nb\nc", "a\nb\nc"), (0, 0));
+    assert_eq!(count("a\nb\nc", "a\nx\ny\nc"), (2, 1));
+    assert_eq!(count("", "a"), (1, 1));
+    // A named line that went elsewhere is still there.
+    assert_eq!(count("- [ ] a ^k\nb\nc", "b\nc\n- [ ] a ^k"), (0, 0));
 }
 
 #[test]

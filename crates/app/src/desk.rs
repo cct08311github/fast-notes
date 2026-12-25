@@ -130,6 +130,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         &self.vaults
     }
 
+    pub(crate) fn vaults_mut(&mut self) -> &mut Vaults<D> {
+        &mut self.vaults
+    }
+
     /// What the user should hear about the vaults, before anything is written to them.
     pub fn warning(&self) -> Option<String> {
         let mine = &self.vaults.mine;
@@ -258,6 +262,21 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             }
             (Some(day), _) => format!("{}/{}/{}", day.year(), day.month(), day.day()),
             _ => String::new(),
+        }
+    }
+
+    /// The day and the minute of a time.
+    pub(crate) fn time(&self, ms: u64) -> String {
+        let (day, minute) = local(ms, self.zone_ms);
+        let (today, _) = local(self.clock.now_ms(), self.zone_ms);
+        let time = format!("{:02}:{:02}", minute / 60, minute % 60);
+        match (date_of(day), date_of(today)) {
+            _ if day == today => format!("今天 {time}"),
+            (Some(day), Some(today)) if day.year() == today.year() => {
+                format!("{}/{} {time}", day.month(), day.day())
+            }
+            (Some(day), _) => format!("{}/{}/{} {time}", day.year(), day.month(), day.day()),
+            _ => time,
         }
     }
 

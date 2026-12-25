@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use fastnotes_vault::checkpoint::{Checkpoint, Listed};
-use fastnotes_vault::compact::{self, read_history, thin, worthwhile, Task};
+use fastnotes_vault::compact::{self, read_history, read_older, thin, worthwhile, Task};
 use fastnotes_vault::disk::{Disk, Fault, MemDisk};
 use fastnotes_vault::env::{Clock, CountingRng, Rng, SystemRng};
 use fastnotes_vault::header::{new_team, open_team, Unlocked};
@@ -654,6 +654,16 @@ fn compacting_keeps_the_content_and_the_history() {
     let old = read_history(&mut disk, &l, &u, &done.opened.checkpoint).unwrap();
     assert_eq!(old.len(), 1);
     assert_eq!(*old[0].content, b"three");
+    let (all, whole) = read_older(&mut disk, &l, &u).unwrap();
+    assert!(whole && all.len() == 1);
+    let hist = disk.list(&l.hist).unwrap().remove(0);
+    let bytes = disk.bytes(&hist).unwrap().to_vec();
+    let mut bad = bytes.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    disk.put(&hist, bad);
+    let (all, whole) = read_older(&mut disk, &l, &u).unwrap();
+    assert!(!whole && all.is_empty());
+    disk.put(&hist, bytes);
     // The generation before stays until the vault is opened anew.
     let mut opened = done.opened;
     let count = live(&mut disk, &l).len();

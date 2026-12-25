@@ -127,6 +127,22 @@ pub fn read_history<D: Disk>(
     Ok(out)
 }
 
+/// Every state that is not the present one, the oldest first within each object, and
+/// whether that is all: damage in `hist/` leaves out what is there.
+pub fn read_older<D: Disk>(
+    disk: &mut D,
+    layout: &Layout,
+    unlocked: &Unlocked,
+) -> Result<(Vec<Record>, bool)> {
+    let mut replaced = Vec::new();
+    let opened = read(disk, layout, unlocked, Some(&mut replaced))?;
+    let history = read_history(disk, layout, unlocked, &opened.checkpoint);
+    let whole = history.is_ok();
+    let mut all = history.unwrap_or_default();
+    all.append(&mut replaced);
+    Ok((all, whole))
+}
+
 struct Job<'a, D: Disk, R: Rng> {
     disk: &'a mut D,
     layout: &'a Layout,

@@ -20,7 +20,7 @@ use fastnotes_note::library::SaveError;
 use fastnotes_vault::env::{SystemClock, SystemRng};
 use fastnotes_vault::header::Header;
 use fastnotes_vault::real_disk::RealDisk;
-use fastnotes_vault::ErrorKind;
+use fastnotes_vault::{Error, ErrorKind};
 use fastnotes_work::Source;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
@@ -32,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow, SWP_NOAC
 use super::day::{Day, Wish};
 use super::edits::Edit;
 use super::kind::{Ask, Kind};
+use super::past::{self, PastPane};
 use super::relate::{self, Relate};
 use super::save::{simplified, Choice};
 use crate::board::Part;
@@ -44,6 +45,7 @@ use crate::export::{
 };
 use crate::kind::explain_kind;
 use crate::paragraph::Names;
+use crate::past::Pasts;
 use crate::place::{self, Place};
 use crate::relate::{explain_merge, Related};
 use crate::team::{person_line, Board};
@@ -114,10 +116,16 @@ enum Stop {
     Postpone,
     Search,
     List,
+    /// What was deleted.
+    Gone,
     Lock,
+    Past,
+    Take,
+    Back,
     Title,
     Relate,
     RelateLine,
+    Older,
     Merge,
     Related,
     Kind,
@@ -127,7 +135,7 @@ enum Stop {
     Note,
 }
 
-const STOPS: [Stop; 34] = [
+const STOPS: [Stop; 39] = [
     Stop::Tab(0),
     Stop::Tab(1),
     Stop::Tab(2),
@@ -151,10 +159,15 @@ const STOPS: [Stop; 34] = [
     Stop::Table,
     Stop::Search,
     Stop::List,
+    Stop::Gone,
     Stop::Lock,
+    Stop::Past,
+    Stop::Take,
+    Stop::Back,
     Stop::Title,
     Stop::Relate,
     Stop::RelateLine,
+    Stop::Older,
     Stop::Merge,
     Stop::Related,
     Stop::Kind,
@@ -265,11 +278,15 @@ pub struct Work {
     search: Field,
     list: List,
     new: Button,
+    gone: Button,
     lock: Button,
     export: Button,
     delete: Button,
     kind: Kind,
     relate: Relate,
+    /// Shown in place of the open note; then none is open, so that nothing of it can
+    /// be taken for a change.
+    past: PastPane,
     /// The last of the title, the words and the text that was taken note of.
     title: String,
     words: String,
@@ -310,11 +327,13 @@ impl Work {
             search,
             list,
             new: Button::icon_only(Icon::Plus, "新增筆記"),
+            gone: Button::new("已刪除", ButtonKind::Normal),
             lock: Button::new("鎖定", ButtonKind::Normal),
             export: Button::new("匯出", ButtonKind::Normal),
             delete: Button::icon_only(Icon::Trash, "刪除筆記"),
             kind: Kind::new(panes.kind),
             relate: Relate::new(panes.relate),
+            past: PastPane::new(),
             title: String::new(),
             words: String::new(),
             version: 0,
@@ -631,6 +650,7 @@ impl Work {
             Ask::Type => self.focus(Stop::RelateLine),
             Ask::Rows => self.focus(Stop::Related),
             Ask::Merge => self.open_relate(!self.relate.merging()),
+            Ask::Past => self.look_back(now),
             Ask::Pick(Related::Other(id)) if self.relate.merging() => self.merge(id, now),
             Ask::Pick(Related::Other(id)) => {
                 let name = self.desk.names().get(&id).cloned().unwrap_or_default();
@@ -684,6 +704,114 @@ impl Work {
                 self.focus(Stop::Note);
             }
             Err(error) => self.toast.show(explain_merge(&error), None, now),
+        }
+    }
+
+    /// Shows older versions of the open note, or goes back to the note.
+    pub fn look_back(&mut self, now: Instant) {
+        if self.past.is_open() {
+            return self.come_back(now);
+        }
+        if self.desk.open_note().is_none() || !self.leave(now) {
+            return;
+        }
+        let title = self
+            .desk
+            .open_note()
+            .and_then(|id| self.desk.vaults().note(id));
+        let title = title.map(|note| format!("舊版本：{}", title_of(note)));
+        let pasts = self.desk.versions();
+        self.show_past(
+            pasts,
+            title.unwrap_or_default(),
+            "這則筆記還沒有舊版本",
+            now,
+        );
+    }
+
+    /// Shows the notes that were deleted.
+    fn show_gone(&mut self, now: Instant) {
+        if self.leave(now) {
+            let pasts = self.desk.deleted();
+            self.show_past(pasts, "已刪除的筆記".into(), "沒有已刪除的筆記", now);
+        }
+    }
+
+    fn show_past(&mut self, pasts: Result<Pasts, Error>, title: String, none: &str, now: Instant) {
+        let pasts = match pasts {
+            Ok(pasts) => pasts,
+            Err(error) => return self.toast.show(explain_store(error.kind), None, now),
+        };
+        if pasts.rows.is_empty() {
+            let words = match pasts.whole {
+                true => none,
+                false => "歷史檔有缺損，讀不出來",
+            };
+            return self.toast.show(words, None, now);
+        }
+        let deleted = pasts.of.is_none();
+        let rows = pasts.rows.iter();
+        let told = rows
+            .map(|past| self.desk.tell_past(past, deleted))
+            .collect();
+        self.desk.abandon();
+        self.close_page();
+        self.past.open(pasts, told, title);
+        self.look_at_past(now);
+        self.focus(Stop::Past);
+    }
+
+    /// Shows the text of the chosen version.
+    fn look_at_past(&mut self, now: Instant) {
+        let Some(past) = self.past.chosen() else {
+            return;
+        };
+        let words = self.desk.tell_change(past);
+        let names = self.desk.names().clone();
+        if window::replace(past.note.text.clone(), names, true) {
+            self.past.tell(words);
+        } else {
+            self.close_page();
+            self.toast.show("這個版本無法顯示", None, now);
+        }
+        self.version = window::with_view(|view| view.version).unwrap_or_default();
+    }
+
+    fn ask_past(&mut self, ask: Option<past::Ask>, now: Instant) {
+        match ask {
+            Some(past::Ask::Look) => {
+                self.focus(Stop::Past);
+                self.look_at_past(now);
+            }
+            Some(past::Ask::Leave) => self.come_back(now),
+            Some(past::Ask::Take) => {
+                let Some(past) = self.past.chosen().filter(|_| self.fixed.is_none()) else {
+                    return;
+                };
+                let id = past.id;
+                match self.desk.bring_back(past) {
+                    Ok(()) => {
+                        self.close_page();
+                        self.open(id, now);
+                        self.toast.show("已換回這個版本", Some("復原"), now);
+                        self.focus(Stop::Note);
+                    }
+                    Err(error) => self.toast.show(explain(&error), None, now),
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Goes from older versions back to the note.
+    fn come_back(&mut self, now: Instant) {
+        let of = self.past.close().and_then(|pasts| pasts.of);
+        self.close_page();
+        if let Some(id) = of {
+            self.open(id, now);
+            self.focus(Stop::Note);
+        } else {
+            self.focus(Stop::List);
         }
     }
 
@@ -943,6 +1071,7 @@ impl Work {
             return self.listed();
         }
         self.panes.title.set(&title);
+        self.past.close();
         self.kind.close();
         self.relate.close();
         // As the control has it, which may shorten it, so that this is no change.
@@ -955,6 +1084,7 @@ impl Work {
     fn close_page(&mut self) {
         window::replace(String::new(), Names::default(), true);
         self.panes.title.set("");
+        self.past.close();
         self.kind.close();
         self.relate.close();
         self.title.clear();
@@ -1211,7 +1341,12 @@ impl Work {
             (on(self.day.postpone.focus), Stop::Postpone),
             (on(self.new.focus), Stop::New),
             (on(self.list.focus), Stop::List),
+            (on(self.gone.focus), Stop::Gone),
             (on(self.lock.focus), Stop::Lock),
+            (on(self.past.list.focus), Stop::Past),
+            (on(self.past.take.focus), Stop::Take),
+            (on(self.past.back.focus), Stop::Back),
+            (on(self.relate.past.focus), Stop::Older),
             (on(self.kind.button.focus), Stop::Kind),
             (on(self.relate.button.focus), Stop::Relate),
             (on(self.relate.merge.focus), Stop::Merge),
@@ -1244,7 +1379,12 @@ impl Work {
         self.day.postpone.focus = of(Stop::Postpone);
         self.new.focus = of(Stop::New);
         self.list.focus = of(Stop::List);
+        self.gone.focus = of(Stop::Gone);
         self.lock.focus = of(Stop::Lock);
+        self.past.list.focus = of(Stop::Past);
+        self.past.take.focus = of(Stop::Take);
+        self.past.back.focus = of(Stop::Back);
+        self.relate.past.focus = of(Stop::Older);
         self.table.focus = of(Stop::Table);
         self.export.focus = of(Stop::Export);
         self.delete.focus = of(Stop::Delete);
@@ -1310,9 +1450,12 @@ impl Work {
             Stop::Delete => !self.delete.disabled && self.desk.open_note().is_some(),
             Stop::Kind => !self.kind.button.disabled && self.desk.open_note().is_some(),
             Stop::KindLine => self.kind.is_open(),
-            Stop::RelateLine | Stop::Merge | Stop::Related => self.relate.is_open(),
-            Stop::Title | Stop::Note | Stop::Relate => self.desk.open_note().is_some(),
-            Stop::Search | Stop::List => notes,
+            Stop::RelateLine | Stop::Older | Stop::Merge | Stop::Related => self.relate.is_open(),
+            Stop::Past | Stop::Back => self.past.is_open(),
+            Stop::Take => self.past.is_open() && self.fixed.is_none(),
+            Stop::Note => self.past.is_open() || self.desk.open_note().is_some(),
+            Stop::Title | Stop::Relate => self.desk.open_note().is_some(),
+            Stop::Search | Stop::List | Stop::Gone => notes,
             Stop::Lock => true,
         }
     }
@@ -1337,6 +1480,8 @@ impl Work {
         let foot = bounds.h - CONTROL - pad;
         let w = self.lock.width(m);
         self.lock.rect = Rect::new(wide - w - pad, foot, w, CONTROL);
+        let w = self.gone.width(m);
+        self.gone.rect = Rect::new(self.lock.rect.x - pad - w, foot, w, CONTROL);
         let page = Rect::new(0.0, under, wide, (foot - pad - under).max(0.0));
         let top = under + CONTROL + pad;
         let mut end = foot - pad;
@@ -1375,6 +1520,10 @@ impl Work {
         let w = (self.strip.right() - left - pad).max(1.0);
         self.kind_high = self.kind.place(left, STRIP + 1.0, w, scale, m)
             + self.relate.place(left, STRIP + 1.0, w, scale, m);
+        if self.past.is_open() {
+            self.past.take.disabled = self.fixed.is_some();
+            self.kind_high = self.past.place(self.strip, left, m);
+        }
         let under = STRIP + 1.0 + self.kind_high + told;
         self.page = Rect::new(wide, under, self.strip.w, (bounds.h - under).max(0.0));
 
@@ -1422,7 +1571,7 @@ impl Work {
         let r = self.page;
         // SAFETY: a window of this thread.
         unsafe {
-            if open {
+            if self.usable(Stop::Note) {
                 let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
                 let (w, h) = (px(r.w).max(1), px(r.h).max(1));
                 let _ = SetWindowPos(self.panes.note, None, px(r.x), px(r.y), w, h, flags);
@@ -1479,9 +1628,15 @@ impl Work {
             }
             (false, n) => format!("找到 {n} 則"),
         };
-        let foot = self.lock.rect;
+        let foot = match self.side {
+            Side::Notes => self.gone.rect,
+            _ => self.lock.rect,
+        };
         let words = Rect::new(3.0 * GAP, foot.y, (foot.x - 4.0 * GAP).max(1.0), foot.h);
         p.text(Text::new(words, &count, Font::Small, t.text_dim));
+        if self.side == Side::Notes {
+            self.gone.paint(p);
+        }
         self.lock.paint(p);
         p.fill(
             Rect::new(self.left.right() - 1.0, 0.0, 1.0, self.left.h),
@@ -1502,6 +1657,10 @@ impl Work {
                 let color = if bad { t.error } else { t.text_dim };
                 p.text(Text::new(place, &words, Font::Body, color));
             }
+        } else if self.past.is_open() {
+            p.fill(self.strip, 0.0, t.control);
+            p.hairline(self.strip.x, self.strip.bottom(), self.strip.w);
+            self.past.paint(p);
         } else {
             let w = (self.page.w - 8.0 * GAP).max(1.0);
             let y = (self.page.bottom() * 0.4).floor();
@@ -1589,7 +1748,14 @@ impl Work {
                 if self.new.event(event) {
                     self.begin(now);
                 }
+                if self.gone.event(event) {
+                    self.show_gone(now);
+                }
             }
+        }
+        if self.past.is_open() {
+            let ask = self.past.event(event);
+            self.ask_past(ask, now);
         }
         if self.desk.open_note().is_some() {
             match self.kind.event(event) {
@@ -1621,6 +1787,9 @@ impl Work {
             Side::Notes if self.list.rect().contains(x, y) => {
                 self.with_list(|list, rows| list.event(&event, rows));
             }
+            _ if self.past.is_open() && self.past.list.rect().contains(x, y) => {
+                self.past.rows(&event);
+            }
             _ if self.relate.is_open() && self.relate.list.rect().contains(x, y) => {
                 self.relate.rows_key(&event);
             }
@@ -1633,6 +1802,7 @@ impl Work {
         self.list.wheel = wheel_step();
         self.day.list.wheel = wheel_step();
         self.relate.list.wheel = wheel_step();
+        self.past.list.wheel = wheel_step();
     }
 
     /// Goes to the search.
@@ -1761,7 +1931,36 @@ impl Work {
                 }
                 (true, false)
             }
-            (Key::Escape, Some(Stop::RelateLine | Stop::Merge | Stop::Related)) => {
+            (Key::Escape, Some(Stop::Past | Stop::Take | Stop::Back)) => {
+                self.come_back(now);
+                (true, false)
+            }
+            (Key::Enter, Some(Stop::Past)) => {
+                self.focus(Stop::Take);
+                (true, false)
+            }
+            (_, Some(Stop::Past)) => {
+                let ask = self.past.rows(&Event::Key(key));
+                self.ask_past(ask, now);
+                (true, false)
+            }
+            (_, Some(Stop::Take)) => {
+                let ask = self.past.take.event(&Event::Key(key));
+                self.ask_past(ask.then_some(past::Ask::Take), now);
+                (true, false)
+            }
+            (_, Some(Stop::Back)) => {
+                let ask = self.past.back.event(&Event::Key(key));
+                self.ask_past(ask.then_some(past::Ask::Leave), now);
+                (true, false)
+            }
+            (_, Some(Stop::Gone)) => {
+                if self.gone.event(&Event::Key(key)) {
+                    self.show_gone(now);
+                }
+                (true, false)
+            }
+            (Key::Escape, Some(Stop::RelateLine | Stop::Older | Stop::Merge | Stop::Related)) => {
                 self.turn_relate(now);
                 (true, false)
             }
@@ -1869,6 +2068,12 @@ impl Work {
             (_, Some(Stop::Relate)) => {
                 if self.relate.button.event(&Event::Key(key)) {
                     self.turn_relate(now);
+                }
+                (true, false)
+            }
+            (_, Some(Stop::Older)) => {
+                if self.relate.past.event(&Event::Key(key)) {
+                    self.look_back(now);
                 }
                 (true, false)
             }

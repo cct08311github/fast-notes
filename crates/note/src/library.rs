@@ -2,12 +2,13 @@
 //! read for work management. What is saved is written to
 //! the store first and shown only once it is durable.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fastnotes_core::fold::fold_unit;
 use fastnotes_core::id::Id;
 use fastnotes_core::search::{Entry, Highlights, Index, Query, Results};
 use fastnotes_core::syntax::{Document, InlineKind, SyntaxError};
+use fastnotes_vault::compact::read_older;
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::header::{Copies, Header, Unlocked};
@@ -57,6 +58,17 @@ pub enum Change {
     Put(Id, Object),
     /// The object goes; its older versions stay in the history.
     Delete(Id),
+}
+
+/// An object as it was.
+pub struct Older {
+    /// The object.
+    pub id: Id,
+    /// When it was stored like this, or for a deleted one when that was, in UTC
+    /// milliseconds.
+    pub time_ms: u64,
+    /// What it was.
+    pub object: Object,
 }
 
 /// What is remembered of a record.
@@ -395,6 +407,49 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             let object = held.object.as_ref().filter(shown)?;
             Some((held.id, object, held.time_ms))
         })
+    }
+
+    /// What an object was before, the newest first, and whether that is all: false if a
+    /// part of the history is damaged. Reads the whole vault.
+    pub fn older(&mut self, id: Id) -> Result<(Vec<Older>, bool), Error> {
+        let at = self.shelf.record(id);
+        self.read_older(|record| (record == at).then_some(None))
+    }
+
+    /// The last state of every object that was deleted, with the time of that; see
+    /// [`Library::older`].
+    pub fn deleted(&mut self) -> Result<(Vec<Older>, bool), Error> {
+        let gone = self.held.iter().filter(|(at, held)| {
+            // What cannot be read is not known to be gone.
+            held.object.is_none() && !self.unreadable.contains(at)
+        });
+        let gone: BTreeMap<Id, u64> = gone.map(|(at, held)| (*at, held.time_ms)).collect();
+        let (mut older, whole) = self.read_older(|at| gone.get(&at).map(|time| Some(*time)))?;
+        let mut seen = BTreeSet::new();
+        older.retain(|older| seen.insert(older.id));
+        Ok((older, whole))
+    }
+
+    /// States of the wanted records, the newest of each first; a time given for one takes
+    /// the place of its own.
+    fn read_older(
+        &mut self,
+        wanted: impl Fn(Id) -> Option<Option<u64>>,
+    ) -> Result<(Vec<Older>, bool), Error> {
+        let (mut records, whole) = read_older(&mut self.disk, &self.layout, &self.unlocked)?;
+        records.retain(|r| r.kind == RecordKind::Put);
+        records.sort_by_key(|r| std::cmp::Reverse((r.object, r.object_generation)));
+        let read = records.iter().filter_map(|record| {
+            let at = Id(record.object);
+            let time = wanted(at)?;
+            let (id, object, _) = self.shelf.read(at, &record.content).ok()?;
+            shown(&&object).then_some(Older {
+                id,
+                time_ms: time.unwrap_or(record.time_ms),
+                object,
+            })
+        });
+        Ok((read.collect(), whole))
     }
 
     /// The notes that match, best first.

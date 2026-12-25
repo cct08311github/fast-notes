@@ -8,6 +8,7 @@ mod day;
 mod edits;
 mod gate;
 mod kind;
+mod past;
 mod relate;
 mod save;
 mod work;
@@ -487,6 +488,10 @@ impl App {
                     }
                     (true, VK_R) => {
                         work.turn_relate(now);
+                        true
+                    }
+                    (true, VK_H) => {
+                        work.look_back(now);
                         true
                     }
                     (true, VK_E) => {

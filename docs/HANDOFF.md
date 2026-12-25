@@ -31,6 +31,11 @@
   - 空白時按 Enter 只移到清單，不會直接動作（避免誤拿掉第一個標籤）。
   - 筆記清單的那一行現在把連結顯示成對方的名稱。
   - 只在 Linux 與 Wine 測過，還沒推去 Windows 檢查；未審。
+- **舊版本與已刪除的筆記**：Ctrl+H 或「關聯」裡的「舊版本」；左下角「已刪除」列出刪掉的筆記（核心在 `crates/app/src/past.rs`，畫面在 `win/frame/past.rs`，讀取在 `vault::compact::read_older` 與 `Library::older`、`deleted`）。
+  - 選一個版本就在下方顯示內容（不能修改）並說明和現在差幾行；「還原」把它存成新的版本，可復原，所以不會弄丟現在的內容。
+  - 看舊版本時沒有開啟中的筆記（`Desk` 的 page 是空的），所以畫面上的舊內容不會被當成修改存回去。改這裡時要保留這一點。
+  - 時間相近的版本只列最後一個，規則和整理時相同（`compact::thin`）。歷史檔缺損時仍列出讀得到的，並說明。
+  - 每次打開都在視窗執行緒讀完整個庫；大量筆記的耗時還沒量。只在 Linux 與 Wine 測過，未審。沒有逐行標示差異。
 - **逐段合併（給同步用）**：`crates/core/src/merge.rs` 由共同祖先與兩份修改算出合併結果或要人選的地方（team.md 第 6 節）。隨機測試 150 萬組通過；還沒接上任何畫面或同步，未審。
 - **匯出**：標題右邊的「匯出」或 Ctrl+E，把開啟中的筆記存成 Word、Word（轉成簡體字）、網頁、Markdown、純文字（`crates/app/src/export/`，存檔對話框在 `win/frame/save.rs`）。Word 檔由程式自己產生，不含作者資訊。
   - 簡體字由 Windows 逐字轉換，不改用詞。2026-12-25 的 Windows 檢查確認轉換正確（Wine 沒有這個功能）；產生的 Word 檔只用 LibreOffice 開過，**還沒用 Word 開過**。
@@ -39,7 +44,7 @@
 - **一次匯出多則**：「筆記」頁清單下方的「匯出全部 N 則」，有搜尋字時是「匯出找到的 N 則」，存成 Markdown（ZIP）或 JSON（`export/archive.rs`、`summary.rs` 的 `archive`）。敏感筆記不含。附件與歷史還沒匯出；沒有匯入。新增依賴 `serde_json`（原本只有測試用）。
 - 加 `--trial yes` 才會開啟原本的試作筆記；`--png`、`--measure` 照舊。正式版前要拿掉或限制這些參數。
 - 量測（Linux 雲端主機 4 核心，1 萬則、每則約 40 行，一次執行）：開啟並建立索引 0.36 秒、存一則中位數 0.18 毫秒、搜尋 3 毫秒。這台主機的強制寫入很快，不能當成公司電腦的成績。
-- 測試：在 Linux 執行 `cargo test --locked --workspace`，369 項通過、0 項失敗；兩個目標的 clippy 都通過。
+- 測試：在 Linux 執行 `cargo test --locked --workspace`，372 項通過、0 項失敗；兩個目標的 clippy 都通過。
 - GitHub 檢查 2026-12-25 10:14 起恢復，費用由使用者的每月上限支付。推送不再觸發檢查，改用標籤，規則見 AGENTS.md。
 - 不花檢查額度也能測主視窗：`scripts/wine-test.sh` 在 Linux 用 Wine 執行同一份測試，約 40 秒，圖放在 `.work/pics`。Wine 畫不出含工作或連結的筆記本文（整塊黑），輸入框的中文是方塊；這兩點以 Windows 檢查的圖為準。
 - 2026-12-25 的 Windows 檢查（55e9ae3）全部通過，看過圖：今天頁與含工作的筆記本文顯示正常。98fded3 只有 1 項失敗：存檔對話框沒有出現。推測是測試存圖的程式（`win/png.rs`）先把同一個執行緒設成多執行緒 COM，改成單執行緒後 12220d7 的檢查確認對話框正常。同一次檢查另有 1 項失敗（`the_day_…`，按 Enter 沒存進度）；推測是同時執行的測試各有視窗、對話框搶走鍵盤，已改成一次一個視窗，6f84025 的 Windows 檢查全部通過（圖還沒看；之後的年終草稿、合併、範本改寫還沒在 Windows 跑）。對話框打不開時畫面會寫出錯誤代碼。
@@ -51,7 +56,7 @@
 |---|---|
 | `crates/core/src/merge.rs` | 未審（第八輪審查中） |
 | `docs/team-format.md`（同步檔案格式） | 未審；審過才寫程式 |
-| `relate.rs`、`win/frame/relate.rs`、一次復原多個物件（`desk.rs`）、`vaults.rs` 的 `tag`、`tagged`、`follow`、`linked_from` | 未審 |
+| `relate.rs`、`win/frame/relate.rs`、一次復原多個物件（`desk.rs`）、`past.rs`、`win/frame/past.rs`、`read_older`、`merge::compare`、`vaults.rs` 的 `tag`、`tagged`、`follow`、`linked_from` | 未審 |
 | `format.md` 第 1 到 15.5 節、`team.md` | Fable 審過文件，意見已改；修正後未再送審 |
 | `format.md` 全文、`crates/vault`、`crates/note`（95e0993） | Fable 於 2026-12-25 完整審過，9 項（1 高、3 中、5 低），逐項處理見下表；bc6d7fb 的修正經 Fable 複查成立 |
 | `crates/app` 的筆記本文（6d1759e 以前） | 自家安全審查一次，找到的問題已修正 |
@@ -136,7 +141,7 @@ Fable 另外建議的整併還沒做：位元組讀取器有 4 份、`hex` 3 份
 1. 請 Fable 複查第七輪的修正，並審查逐段合併（`merge.rs`）與年終草稿。
 2. 報告草稿可選任意月份（現在只有本月與上月）。
 3. 團隊同步。格式已寫在 `docs/team-format.md`，送審通過後才寫程式；同時把 `Team::mine` 改成第四版規則。
-4. 歷史版本還原、匯入、附件；接 `fast-protocol`；鎖定時的快速記事、短密碼、救援。
+4. 匯入、附件；接 `fast-protocol`；鎖定時的快速記事、短密碼、救援。
 5. 還沒做的安全項目：未同步資料遺失的假磁碟測試（`docs/storage-tests.md` 第 2 節）、偵測網路磁碟與同步資料夾、從損壞檔案救援。
 6. 完整 1.0 並經 Fable 與 Gemini 審完，才請使用者測試。
 

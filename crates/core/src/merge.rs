@@ -72,6 +72,16 @@ pub fn merge(base: &str, first: &str, second: &str) -> Result<Merged, SyntaxErro
     Ok(Merged(parts))
 }
 
+/// How many lines `other` has that `text` does not, and the other way round. A line that
+/// was changed counts for both.
+pub fn compare(text: &str, other: &str) -> Result<(usize, usize), SyntaxError> {
+    let base = Lines::of(text)?;
+    let side = Side::of(&base, Lines::of(other)?);
+    let more = side.added.iter().map(Vec::len).sum::<usize>() - side.origin.len();
+    let kept = (0..base.text.len()).filter(|at| side.made(*at).is_some());
+    Ok((more, base.text.len() - kept.count()))
+}
+
 /// A text by its lines and the names that only one line has.
 struct Lines {
     text: Vec<String>,

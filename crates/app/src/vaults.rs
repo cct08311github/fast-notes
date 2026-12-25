@@ -3,7 +3,7 @@
 
 use fastnotes_core::id::Id;
 use fastnotes_core::search::{Highlights, Hit, Query, Results};
-use fastnotes_note::library::{Change, Library, SaveError};
+use fastnotes_note::library::{Change, Library, Older, SaveError};
 use fastnotes_note::{Note, Object, Shelf, Team};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
@@ -178,6 +178,24 @@ impl<D: Disk> Vaults<D> {
             (Home::Mine, _) => self.mine.save(changes, clock, rng),
             (Home::Team, Some(team)) => team.save(changes, clock, rng),
             (Home::Team, None) => Err(Error::new(ErrorKind::ReadOnly).into()),
+        }
+    }
+
+    /// What an object of a vault was before; see [`Library::older`].
+    pub fn older(&mut self, home: Home, id: Id) -> Result<(Vec<Older>, bool), Error> {
+        match (home, &mut self.team) {
+            (Home::Mine, _) => self.mine.older(id),
+            (Home::Team, Some(team)) => team.older(id),
+            (Home::Team, None) => Err(ErrorKind::ReadOnly.into()),
+        }
+    }
+
+    /// What was deleted from a vault; see [`Library::deleted`].
+    pub fn deleted(&mut self, home: Home) -> Result<(Vec<Older>, bool), Error> {
+        match (home, &mut self.team) {
+            (Home::Mine, _) => self.mine.deleted(),
+            (Home::Team, Some(team)) => team.deleted(),
+            (Home::Team, None) => Err(ErrorKind::ReadOnly.into()),
         }
     }
 

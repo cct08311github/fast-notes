@@ -22,6 +22,8 @@ pub enum Ask {
     Type,
     /// Pick a note to take in, or no longer.
     Merge,
+    /// Show what the note was before.
+    Past,
     /// Go to the rows.
     Rows,
     /// Do what the row says.
@@ -53,6 +55,8 @@ pub struct Relate {
     pub button: Button,
     /// Turns to picking a note to take in.
     pub merge: Button,
+    /// Goes to older versions.
+    pub past: Button,
     /// The rows.
     pub list: List,
     field: Field,
@@ -72,6 +76,7 @@ impl Relate {
             edit,
             button: Button::new("關聯", ButtonKind::Normal),
             merge: Button::new("併入另一則", ButtonKind::Normal),
+            past: Button::new("舊版本", ButtonKind::Normal),
             list,
             field: Field::new(""),
             open: false,
@@ -173,7 +178,10 @@ impl Relate {
         self.merge.rect = Rect::new(x + w - wide, top, wide, CONTROL);
         self.field.focused = self.edit.focused();
         self.field.filled = !self.typed.is_empty();
-        let line = (w - wide - 2.0 * GAP).max(1.0);
+        let next = self.past.width(m).min(w / 3.0);
+        let at = self.merge.rect.x - 2.0 * GAP - next;
+        self.past.rect = Rect::new(at, top, next, CONTROL);
+        let line = (at - x - 2.0 * GAP).max(1.0);
         let high = self.field.place(x, top, line, m);
         let edit = self.field.editing().then(|| self.field.edit_rect());
         self.edit.place(edit, scale);
@@ -188,6 +196,7 @@ impl Relate {
         self.button.paint(p);
         if self.open {
             self.field.paint(p);
+            self.past.paint(p);
             self.merge.paint(p);
             self.list.paint(p, &Told(&self.told));
         }
@@ -206,6 +215,9 @@ impl Relate {
         }
         if self.merge.event(event) {
             return Some(Ask::Merge);
+        }
+        if self.past.event(event) {
+            return Some(Ask::Past);
         }
         match self.list.event(event, &Told(&self.told)) {
             Some(ListAction::Selected(..)) => Some(Ask::Rows),
