@@ -12,6 +12,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$PWD/.work target=x86_64-pc-windows-gnu
 mkdir -p "$work/pics"
+# Files have Chinese names.
+export LC_ALL=C.UTF-8
 export WINEPREFIX=$work/wine WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml="
 # The server of Wine crashes without it.
 mkdir -p "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"

@@ -22,6 +22,24 @@ use zeroize::Zeroizing;
 use crate::desk::{explain_store, Desk};
 use crate::vaults::Vaults;
 
+/// How many templates are offered.
+const MOST_TEMPLATES: usize = 20;
+/// The templates there are at first.
+const TEMPLATES: [(&str, &[u8]); 3] = [
+    (
+        "週報.docx",
+        include_bytes!("../../../docs/templates/週報.docx"),
+    ),
+    (
+        "月報.docx",
+        include_bytes!("../../../docs/templates/月報.docx"),
+    ),
+    (
+        "會議紀錄.docx",
+        include_bytes!("../../../docs/templates/會議紀錄.docx"),
+    ),
+];
+
 /// The folders of the program.
 #[derive(Clone, Debug)]
 pub struct Place {
@@ -29,6 +47,8 @@ pub struct Place {
     /// One folder for each team space, named like its vault.
     spaces: PathBuf,
     anchors: PathBuf,
+    /// Word files of the user to export into.
+    templates: PathBuf,
     /// Bytes of memory of this computer.
     memory: u64,
 }
@@ -51,8 +71,33 @@ impl Place {
             vault: root.join("vault"),
             spaces: root.join("spaces"),
             anchors: root.join("anchors"),
+            templates: root.join("templates"),
             memory,
         }
+    }
+
+    /// The Word files that notes can be filled into, by name. The first time there are
+    /// some to begin with; after that the folder is the user's.
+    pub fn templates(&self) -> Vec<PathBuf> {
+        if std::fs::create_dir(&self.templates).is_ok() {
+            for (name, content) in TEMPLATES {
+                // Without them there is still the other way to export.
+                let _ = std::fs::write(self.templates.join(name), content);
+            }
+        }
+        let files = std::fs::read_dir(&self.templates).into_iter().flatten();
+        let files = files.flatten().map(|file| file.path());
+        let mut files: Vec<PathBuf> = files
+            .filter(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                // Word keeps a file of that kind next to one that is open.
+                let word = name.to_lowercase().ends_with(".docx");
+                word && !name.starts_with("~$") && path.is_file()
+            })
+            .collect();
+        files.sort();
+        files.truncate(MOST_TEMPLATES);
+        files
     }
 
     /// Whether there is anything of a vault here, whole or not.

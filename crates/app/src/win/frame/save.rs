@@ -18,38 +18,56 @@ use windows::Win32::UI::Shell::{
 
 use crate::export::Format;
 
-/// A kind of file as the dialog offers it, and whether it is in simplified characters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A kind of file as the dialog offers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
     /// The kind.
     pub format: Format,
+    /// The Word file to fill the note into, if there is one.
+    pub template: Option<PathBuf>,
     /// Whether the words are made simplified.
     pub simplified: bool,
 }
 
-const fn choice(format: Format, simplified: bool) -> Choice {
-    Choice { format, simplified }
+/// What is offered, with the names of the kinds.
+fn choices(templates: Vec<PathBuf>) -> Vec<(String, Choice)> {
+    let choice = |format, template, simplified| Choice {
+        format,
+        template,
+        simplified,
+    };
+    let both = |name: String, template: Option<PathBuf>| {
+        let simple = format!("{name}（轉成簡體字）");
+        [
+            (name, choice(Format::Word, template.clone(), false)),
+            (simple, choice(Format::Word, template, true)),
+        ]
+    };
+    let mut all: Vec<_> = both("Word".into(), None).into();
+    for path in templates {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        all.extend(both(format!("Word 範本：{name}"), Some(path)));
+    }
+    let others = [
+        ("網頁", Format::Html),
+        ("Markdown", Format::Markdown),
+        ("純文字", Format::Plain),
+    ];
+    all.extend(others.map(|(name, format)| (name.into(), choice(format, None, false))));
+    all
 }
 
-const CHOICES: [(PCWSTR, PCWSTR, Choice); 5] = [
-    (w!("Word"), w!("*.docx"), choice(Format::Word, false)),
-    (
-        w!("Word（轉成簡體字）"),
-        w!("*.docx"),
-        choice(Format::Word, true),
-    ),
-    (w!("網頁"), w!("*.html"), choice(Format::Html, false)),
-    (w!("Markdown"), w!("*.md"), choice(Format::Markdown, false)),
-    (w!("純文字"), w!("*.txt"), choice(Format::Plain, false)),
-];
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
 
 /// Asks for a place and a kind of file. The state must not be borrowed, as the window
 /// goes on getting messages meanwhile. `None` if the user thought better of it.
-pub fn ask(owner: HWND, name: &str) -> Option<(PathBuf, Choice)> {
+pub fn ask(owner: HWND, name: &str, templates: Vec<PathBuf>) -> Option<(PathBuf, Choice)> {
     // SAFETY: undone below if it succeeded, after everything made in between is gone.
     let started =
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-    let answer = show(owner, name);
+    let answer = show(owner, name, choices(templates));
     if started.is_ok() {
         // SAFETY: goes with the call above.
         unsafe { CoUninitialize() };
@@ -57,12 +75,18 @@ pub fn ask(owner: HWND, name: &str) -> Option<(PathBuf, Choice)> {
     answer.ok()
 }
 
-fn show(owner: HWND, name: &str) -> Result<(PathBuf, Choice)> {
-    let types = CHOICES.map(|(name, spec, _)| COMDLG_FILTERSPEC {
-        pszName: name,
-        pszSpec: spec,
+fn show(owner: HWND, name: &str, mut choices: Vec<(String, Choice)>) -> Result<(PathBuf, Choice)> {
+    let texts = choices.iter().map(|(name, choice)| {
+        let end = format!("*.{}", choice.format.extension());
+        (wide(name), wide(&end))
     });
-    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let texts: Vec<_> = texts.collect();
+    let types = texts.iter().map(|(name, end)| COMDLG_FILTERSPEC {
+        pszName: PCWSTR(name.as_ptr()),
+        pszSpec: PCWSTR(end.as_ptr()),
+    });
+    let types: Vec<_> = types.collect();
+    let name = wide(name);
     // SAFETY: the texts end with a zero and outlive the calls; the path is freed once.
     unsafe {
         let dialog: IFileSaveDialog =
@@ -84,9 +108,11 @@ fn show(owner: HWND, name: &str) -> Result<(PathBuf, Choice)> {
         let text = path.to_hstring();
         CoTaskMemFree(Some(path.0 as *const _));
         // Counted from one.
-        let chosen = CHOICES.get((chosen as usize).saturating_sub(1));
-        let chosen = chosen.map_or(choice(Format::Word, false), |c| c.2);
-        Ok((PathBuf::from(text.to_os_string()), chosen))
+        let chosen = (chosen as usize).saturating_sub(1).min(choices.len() - 1);
+        Ok((
+            PathBuf::from(text.to_os_string()),
+            choices.swap_remove(chosen).1,
+        ))
     }
 }
 

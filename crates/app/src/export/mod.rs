@@ -4,17 +4,22 @@
 mod html;
 mod markdown;
 mod plain;
+mod template;
 mod word;
+mod xml;
 mod zip;
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
+use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::Document;
 use fastnotes_note::Note;
+use fastnotes_work::{Block, NoteKind, NoteWork, Target};
 
+use crate::day::day_words;
 use crate::paragraph::{paragraph, Kind, Names, Paragraph, Run};
 
 /// A kind of file.
@@ -53,27 +58,34 @@ pub struct Manner<'a> {
     pub simplified: bool,
 }
 
+#[cfg(feature = "test-hooks")]
+pub use zip::{pack, unpack};
+
+pub use template::{explain as explain_template, TemplateError};
+
 /// A note ready to be written.
 struct Page {
     title: String,
     lines: Vec<Paragraph>,
 }
 
-/// The note as the content of a file.
-pub fn export(note: &Note, names: &Names, manner: Manner) -> Option<Vec<u8>> {
-    let document = Document::parse(note.text.clone()).ok()?;
+/// The note as it is shown.
+fn page(note: &Note, document: &Document, names: &Names) -> Option<Page> {
     let title = match note.title.trim() {
         "" => "未命名的筆記",
         title => title,
     };
-    // The same way through which the words of the text go.
-    let title = Document::parse(fastnotes_core::syntax::escape("", title)).ok()?;
-    let title = paragraph(&title, 0, false, names).text;
-    let lines = (0..document.lines().len()).map(|n| paragraph(&document, n, false, names));
-    let page = Page {
-        title,
+    let lines = (0..document.lines().len()).map(|n| paragraph(document, n, false, names));
+    Some(Page {
+        title: visible(title, names),
         lines: lines.collect(),
-    };
+    })
+}
+
+/// The note as the content of a file.
+pub fn export(note: &Note, names: &Names, manner: Manner) -> Option<Vec<u8>> {
+    let document = Document::parse(note.text.clone()).ok()?;
+    let page = page(note, &document, names)?;
     Some(match manner.format {
         Format::Word => word::write(&page, manner),
         Format::Html => html::write(&page, manner).into_bytes(),
@@ -81,6 +93,87 @@ pub fn export(note: &Note, names: &Names, manner: Manner) -> Option<Vec<u8>> {
         // With a mark, without which some programs take it for an old encoding.
         Format::Plain => format!("\u{feff}{}", plain::write(&page, manner)).into_bytes(),
     })
+}
+
+/// The note filled into a Word file of the user. The day is that of the note if it is a
+/// meeting, otherwise today.
+pub fn fill(
+    note: &Note,
+    names: &Names,
+    manner: Manner,
+    template: &[u8],
+    today: Date,
+) -> Result<Vec<u8>, TemplateError> {
+    let document = Document::parse(note.text.clone()).ok();
+    let document = document.ok_or(TemplateError::TooLarge)?;
+    let page = page(note, &document, names).ok_or(TemplateError::TooLarge)?;
+    let day = match &note.kind {
+        NoteKind::Meeting { date, .. } => *date,
+        _ => today,
+    };
+    let work = NoteWork::read(Id([0; 16]), note.kind.clone(), &note.title, &document);
+    let tasks = work.tasks.iter().map(|task| {
+        let words = page.lines.get(task.at.line);
+        let words = words.map(|line| line.text.trim()).unwrap_or_default();
+        // As shown, but for the fields, which have columns of their own.
+        let title = shown(&task.at, names);
+        let who = task.assignee.and_then(|who| names.get(&who));
+        vec![
+            ("內容", words.to_string()),
+            ("項目", title.clone()),
+            ("主題", title),
+            ("現況", if task.done { "完成" } else { "未完成" }.into()),
+            ("負責人", who.cloned().unwrap_or_default()),
+            (
+                "期限",
+                task.due.map_or_else(String::new, |due| day_words(due, day)),
+            ),
+        ]
+    });
+    let data = template::Data {
+        words: vec![
+            ("標題", page.title.clone()),
+            (
+                "日期",
+                format!("{}/{}/{}", day.year(), day.month(), day.day()),
+            ),
+        ],
+        tasks: tasks.collect(),
+    };
+    template::fill(template, &page, &data, manner)
+}
+
+/// Words that are no text of a note, the way through which that goes: characters that
+/// hide or reorder others become marks.
+fn visible(words: &str, names: &Names) -> String {
+    let line = Document::parse(fastnotes_core::syntax::escape("", words)).ok();
+    line.map_or_else(String::new, |line| paragraph(&line, 0, false, names).text)
+}
+
+/// Reads the file of a template.
+pub fn read_template(path: &Path) -> Result<Vec<u8>, TemplateError> {
+    let mut content = Vec::new();
+    let file = fs::File::open(path).map_err(|_| TemplateError::Unreadable)?;
+    // One byte more than is taken tells that it is too large.
+    let read = file
+        .take(template::LARGEST as u64 + 1)
+        .read_to_end(&mut content);
+    read.map_err(|_| TemplateError::Unreadable)?;
+    Ok(content)
+}
+
+/// The words of a line with names in place of ids.
+fn shown(block: &Block, names: &Names) -> String {
+    let mut out = String::new();
+    let mut from = 0;
+    for mark in &block.marks {
+        out.push_str(block.text.get(from..mark.at).unwrap_or_default());
+        from = mark.at + '\u{fffc}'.len_utf8();
+        let (Target::Person(id) | Target::Note(id) | Target::Tag(id)) = mark.target;
+        out.push_str(names.get(&id).map_or("", String::as_str));
+    }
+    out.push_str(block.text.get(from..).unwrap_or_default());
+    visible(out.trim(), names)
 }
 
 /// The pieces of a stretch of the shown text with their looks.

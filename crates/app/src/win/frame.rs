@@ -43,7 +43,7 @@ use zeroize::Zeroizing;
 
 use self::edits::Edit;
 use self::gate::{Answer, Ask, Gate, Notice, Then};
-use self::save::Choice;
+pub use self::save::Choice;
 use self::work::{Panes, Side, Work};
 use super::{current_theme, window};
 use crate::desk::explain_store;
@@ -693,13 +693,13 @@ fn export(hwnd: HWND) {
         return;
     }
     let open = with(|app| match &app.screen {
-        Screen::Work(work) => work.to_export(),
+        Screen::Work(work) => work.to_export().map(|open| (open, app.place.clone())),
         _ => None,
     });
-    let Some((id, name)) = open.flatten() else {
+    let Some(((id, name), place)) = open.flatten() else {
         return;
     };
-    if let Some((path, choice)) = save::ask(hwnd, &name) {
+    if let Some((path, choice)) = save::ask(hwnd, &name, place.templates()) {
         export_to(id, &path, choice);
     }
 }
@@ -997,13 +997,13 @@ pub fn controls() -> Option<[HWND; 8]> {
 
 /// Writes the open note to a file, for tests, without the dialog.
 #[cfg(feature = "test-hooks")]
-pub fn export_open(path: &Path, format: crate::export::Format, simplified: bool) {
+pub fn export_open(path: &Path, choice: Choice) {
     let open = with(|app| match &app.screen {
         Screen::Work(work) => work.to_export(),
         _ => None,
     });
     if let Some((id, _)) = open.flatten() {
-        export_to(id, path, Choice { format, simplified });
+        export_to(id, path, choice);
     }
 }
 

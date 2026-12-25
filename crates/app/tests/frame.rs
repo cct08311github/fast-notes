@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fastnotes_app::export::Format;
-use fastnotes_app::win::frame::{controls, create, dispatch, end, export_open, showing, stored};
+use fastnotes_app::win::frame::{
+    controls, create, dispatch, end, export_open, showing, stored, Choice,
+};
 use fastnotes_app::win::window::with_view;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
@@ -417,13 +419,18 @@ fn the_team_from_its_first_name_to_its_report() {
     assert!(text().contains("系統更換：訂測試日期"), "{}", text());
     assert_eq!(stored(), Some(1));
     frame.picture("25a-draft");
+    let choice = |format, template: Option<&str>, simplified| Choice {
+        format,
+        template: template.map(|name| root.join("templates").join(name)),
+        simplified,
+    };
     let file = root.join("out.txt");
-    export_open(&file, Format::Plain, false);
+    export_open(&file, choice(Format::Plain, None, false));
     let written = std::fs::read_to_string(&file).unwrap();
     assert!(written.contains("- 系統更換："), "{written}");
     // Wine cannot do this, and then nothing is written.
     let file = root.join("simple.txt");
-    export_open(&file, Format::Plain, true);
+    export_open(&file, choice(Format::Plain, None, true));
     match std::fs::read_to_string(&file) {
         Ok(written) => assert!(written.contains("- 系统更换："), "{written}"),
         Err(_) => assert!(std::env::var_os("WINEPREFIX").is_some()),
@@ -432,6 +439,10 @@ fn the_team_from_its_first_name_to_its_report() {
     let asked = close_dialog("匯出筆記（匯出的檔案不加密）");
     frame.key(VK_E, true);
     assert!(asked.join().unwrap());
+    // Asking put the first templates there.
+    let file = root.join("out.docx");
+    export_open(&file, choice(Format::Word, Some("週報.docx"), false));
+    assert!(std::fs::read(&file).unwrap().starts_with(b"PK"));
 
     frame.key(VK_1, true);
     assert_eq!(frame.read(5), "私人的事");

@@ -8,7 +8,7 @@ use std::path::Path;
 use common::{team_desk, write_in};
 use fastnotes_app::day::Deed;
 use fastnotes_app::draft::Draft;
-use fastnotes_app::export::{export, file_name, store, Format, Manner};
+use fastnotes_app::export::{export, file_name, store, unpack, Format, Manner};
 use fastnotes_app::paragraph::Names;
 use fastnotes_app::vaults::Home;
 use fastnotes_core::date::Date;
@@ -67,7 +67,9 @@ fn plain_text_is_for_any_program() {
 fn a_word_file_is_well_formed() {
     let file = written(Format::Word);
     assert!(file.starts_with(b"PK\x03\x04"));
-    let text = String::from_utf8_lossy(&file);
+    let parts = unpack(&file).unwrap();
+    let main = parts.iter().find(|(name, _)| name == "word/document.xml");
+    let text = std::str::from_utf8(&main.unwrap().1).unwrap();
     assert!(text.contains("<w:pStyle w:val=\"Heading1\"/>"));
     assert!(text.contains("a&lt;b") && text.contains("李&lt;美&gt;玲"));
     assert!(!text.contains("0101010101"));

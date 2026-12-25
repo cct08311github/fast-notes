@@ -13,7 +13,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 ## 建置與測試
 
 - `cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`（Linux 與 Windows 都可）。
-- `scripts/wine-test.sh`：在 Linux 用 Wine 測主視窗，不花 GitHub 檢查額度。只改文件的提交在訊息加 `[skip ci]`。
+- `scripts/wine-test.sh`：在 Linux 用 Wine 測主視窗，不花 GitHub 檢查額度。
 - 隨機測試用環境變數 `FASTNOTES_ROUNDS` 加大次數，搭配 `--release`。
 - 量測：`cargo run --release -p fastnotes-core --example syntax_speed`、`-p fastnotes-edit --example edit_speed`、`-p fastnotes-work --example query_speed`；筆記庫另需 `cargo run --release --config profile.release.debug-assertions=true -p fastnotes-note --example library_speed`。
 - `cargo deny check` 在 2026-12-25 用 0.19.4 跑過並通過；只能經代理連線時，要在 `deny.toml` 的副本加 `git-fetch-with-cli = true`。CI 還沒有這一項。
@@ -22,6 +22,10 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 
 ## 這個儲存庫要注意的事
 
+- GitHub 檢查要付費（上限由四個私人儲存庫共用），推送不會觸發，只在 PR 貼標籤時執行：`check` 只在 Windows 跑測試並留下畫面圖；`check-release` 跑全部。同一個標籤要再跑一次時，先移除再貼上。
+  - 一段功能做完，而且 Linux 測試、兩個目標的 clippy（`--target x86_64-pc-windows-gnu`）與 Wine 都通過，才貼一次 `check`。連續兩次失敗就先在本機查原因。
+  - 出版的那個提交一定要通過 `check-release`。
+  - 提交訊息不要寫 `[skip ci]`：最新提交有這幾個字時，貼標籤也不會執行。
 - 「今天」一律由參數傳入，程式不自己取時間；查詢只用 `NoteWork::read` 的結果。
 - 欄位只經 `Editor::apply` 修改；外來文字先用 `crates/core` 的 escape。
 - 畫面存取個人庫只經 `Library`；它先寫入磁碟，成功後才更新顯示、搜尋與工作清單。

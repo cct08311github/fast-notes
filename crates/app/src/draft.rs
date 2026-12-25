@@ -120,8 +120,8 @@ fn words(item: &Item) -> String {
     if let Some(progress) = item.progress.filter(|_| !item.done) {
         let to = progress.to.get();
         parts.push(match progress.from.map(|from| from.get()) {
-            Some(from) if from != to => format!("進度由 {from}% 升到 {to}%")
-                .replace("升到", if from < to { "升到" } else { "調整為" }),
+            Some(from) if from < to => format!("進度由 {from}% 升到 {to}%"),
+            Some(from) if from > to => format!("進度由 {from}% 調整為 {to}%"),
             _ => format!("進度 {to}%"),
         });
     }

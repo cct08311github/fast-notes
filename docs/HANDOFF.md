@@ -26,12 +26,13 @@
 - **週報月報草稿**：「團隊」的「週報」頁下方按本週、上週、本月、上月，產生一則個人筆記，直接在編輯器修改；同一期已有草稿時只開啟、不覆蓋（`crates/app/src/draft.rs`）。核心裡「沿用上期、移段」的功能（`Changes`）沒有接上畫面。
 - **匯出**：標題右邊的「匯出」或 Ctrl+E，把開啟中的筆記存成 Word、Word（轉成簡體字）、網頁、Markdown、純文字（`crates/app/src/export/`，存檔對話框在 `win/frame/save.rs`）。Word 檔由程式自己產生，不含作者資訊。
   - 簡體字由 Windows 逐字轉換，不改用詞。Wine 沒有這個功能，所以**簡體匯出還沒實際看過結果**；產生的 Word 檔只用 LibreOffice 開過，**還沒用 Word 開過**。
+- **Word 範本**：資料夾 `templates/` 裡的 .docx 會列在匯出的檔案類型。記號與安全規則見 `docs/exports.md` 第 3 節。讀範本用 `quick-xml` 與 `miniz_oxide`（都禁用 `unsafe`）；`cargo deny` 加入這兩個之後還沒重跑。
 - 加 `--trial yes` 才會開啟原本的試作筆記；`--png`、`--measure` 照舊。正式版前要拿掉或限制這些參數。
 - 量測（Linux 雲端主機 4 核心，1 萬則、每則約 40 行，一次執行）：開啟並建立索引 0.36 秒、存一則中位數 0.18 毫秒、搜尋 3 毫秒。這台主機的強制寫入很快，不能當成公司電腦的成績。
-- 測試：在 Linux 執行 `cargo test --locked --workspace`，346 項通過、0 項失敗；兩個目標的 clippy 都通過。
-- GitHub 檢查 2026-12-25 10:14 起恢復，費用由使用者的每月上限支付。合併幾次修改再推；只改文件的提交在訊息加 `[skip ci]`。
+- 測試：在 Linux 執行 `cargo test --locked --workspace`，351 項通過、0 項失敗；兩個目標的 clippy 都通過。
+- GitHub 檢查 2026-12-25 10:14 起恢復，費用由使用者的每月上限支付。推送不再觸發檢查，改用標籤，規則見 AGENTS.md。**改過的設定還沒實際跑過。**
 - 不花檢查額度也能測主視窗：`scripts/wine-test.sh` 在 Linux 用 Wine 執行同一份測試，約 40 秒，圖放在 `.work/pics`。Wine 畫不出含工作或連結的筆記本文（整塊黑），輸入框的中文是方塊；這兩點以 Windows 檢查的圖為準。
-- 2026-12-25 的 Windows 檢查（55e9ae3）全部通過，看過圖：今天頁與含工作的筆記本文顯示正常。之後的提交都用 `[skip ci]`，還沒在 Windows 跑。
+- 2026-12-25 的 Windows 檢查（55e9ae3）全部通過，看過圖：今天頁與含工作的筆記本文顯示正常。之後的提交還沒在 Windows 跑。
 - 主視窗的測試（`crates/app/tests/frame.rs`）在 Windows 檢查中操作真的視窗，並留下每個畫面的圖。圖在成品 `screen-trial` 的 `screens/`，也以 base64 印在「Keep the pictures of the main window」這一步的紀錄。
 
 ### 審查狀態
@@ -94,8 +95,8 @@ Fable 另外建議的整併還沒做：位元組讀取器有 4 份、`hex` 3 份
 
 ## 下一步
 
-1. 使用者自己的 Word 範本（`docs/exports.md` 第 3 節）、CSV／Excel／JSON 匯出、年終報告。
-2. 請 Fable 複查第五輪的修正與匯出。
+1. 請 Fable 複查第五輪的修正，並審查匯出與 Word 範本。
+2. 待辦總表匯出 Excel、CSV，整庫匯出 Markdown 與 JSON；年終報告。
 3. 團隊同步。先把「待送」版本的欄位寫進 `docs/format.md` 並送審，才能寫程式。
 4. 合併（要處理同名段落代號與舊連結轉向）、歷史版本還原、匯入匯出，以及關聯與標籤的畫面；接 `fast-protocol`；鎖定時的快速記事、短密碼、救援。
 5. 還沒做的安全項目：未同步資料遺失的假磁碟測試（`docs/storage-tests.md` 第 2 節）、偵測網路磁碟與同步資料夾、從損壞檔案救援。
@@ -123,6 +124,6 @@ Fable 另外建議的整併還沒做：位元組讀取器有 4 份、`hex` 3 份
 
 - 本機的 `main` 與 `local/search` 舊提交含私人信箱，不可直接推送。
 - 對外溝通用 fast-common 的 `fast-protocol`（`ecdac1a`），要處理 `capture`、`show_results`、`open_item`、`lock`、`show`。`show_results` 的回覆不可帶標題或筆數。
-- 三份暫用的 Word 範本在 `docs/templates/`；公司自己的月報格式，之後再請使用者提供空白版。
+- 三份 Word 範例在 `docs/templates/`，會編進程式；公司自己的月報格式，之後再請使用者提供空白版。
 - 可以操作的畫面示意在 `docs/preview/index.html`，內容是虛構的；使用者已看過並同意。
 - 驗收標準：經辦更新一件工作 10 秒內；主管一個畫面看到卡住與逾期；月報草稿小改就能交。

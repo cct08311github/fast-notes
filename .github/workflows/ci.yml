@@ -1,7 +1,11 @@
 name: ci
 
+# Minutes are paid for, so a pull request is checked only when it is given a label:
+# `check` runs the tests on Windows, `check-release` everything.
 on:
   pull_request:
+    types: [labeled]
+  workflow_dispatch:
   push:
     branches: [main]
 
@@ -9,15 +13,18 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.label.name }}
   cancel-in-progress: true
 
 jobs:
   check:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'check' || github.event.label.name == 'check-release'
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: ${{ fromJSON(github.event.label.name == 'check' && '["windows-latest"]' || '["windows-latest", "ubuntu-latest"]') }}
+    env:
+      FULL: ${{ github.event.label.name != 'check' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -28,10 +35,13 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup toolchain install
       - name: Add clippy and rustfmt
+        if: env.FULL == 'true'
         run: rustup component add clippy rustfmt
       - name: Check formatting
+        if: env.FULL == 'true'
         run: cargo fmt --all --check
       - name: Lint
+        if: env.FULL == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --workspace
@@ -40,7 +50,7 @@ jobs:
           FASTNOTES_PICTURES: ${{ runner.os == 'Windows' && format('{0}/out/screens', github.workspace) || '' }}
       # Which faces the headings get, kept in the log.
       - name: Show the fonts
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && env.FULL == 'true'
         run: cargo test --locked -p fastnotes-app --test fonts -- --nocapture
       # Also into the log, for those who can read that but not fetch the artifact.
       - name: Keep the pictures of the main window
@@ -57,11 +67,11 @@ jobs:
             Write-Output "picture $($file.BaseName) $([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($png)))"
           }
       - name: Build the screen trial
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && env.FULL == 'true'
         run: cargo build --locked --release -p fastnotes-app
       # The program has no console, so each run is waited for and its code checked.
       - name: Draw the sample
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && env.FULL == 'true'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
@@ -82,7 +92,7 @@ jobs:
           }
       # Times depend on the machine, so nothing here fails because of them.
       - name: Measure the screen trial
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && env.FULL == 'true'
         shell: pwsh
         run: |
           $run = Start-Process out/fastnotes-trial.exe -ArgumentList "--measure out/measure.txt" -Wait -PassThru -RedirectStandardError out/measure.err
@@ -95,4 +105,5 @@ jobs:
         with:
           name: screen-trial
           path: out/
-          if-no-files-found: error
+          # There are none if the tests were not built.
+          if-no-files-found: ${{ env.FULL == 'true' && 'error' || 'warn' }}

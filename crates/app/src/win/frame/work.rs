@@ -36,7 +36,7 @@ use crate::board::Part;
 use crate::day::{explain_day, DayError, Deed};
 use crate::desk::{explain, explain_store, title_of, Desk};
 use crate::draft::Draft;
-use crate::export::{export, file_name, store, Manner};
+use crate::export::{explain_template, export, file_name, fill, read_template, store, Manner};
 use crate::kind::explain_kind;
 use crate::paragraph::Names;
 use crate::place::{self, Place};
@@ -890,7 +890,20 @@ impl Work {
             simplified: choice.simplified,
         };
         let note = self.desk.vaults().note(id);
-        let content = note.and_then(|note| export(note, self.desk.names(), manner));
+        let names = self.desk.names();
+        let filled = note.zip(self.desk.today()).zip(choice.template.as_deref());
+        let content = match filled {
+            Some(((note, day), template)) => {
+                let content = read_template(template);
+                match content.and_then(|content| fill(note, names, manner, &content, day)) {
+                    Ok(content) => Some(content),
+                    Err(error) => {
+                        return self.toast.show(&explain_template(&error), None, now);
+                    }
+                }
+            }
+            None => note.and_then(|note| export(note, names, manner)),
+        };
         let name = new_id(&mut SystemRng);
         let stored = content
             .zip(name.ok())
