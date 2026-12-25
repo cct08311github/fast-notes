@@ -1,5 +1,6 @@
 //! What the encrypted store holds as the content of an object: notes, tags,
-//! templates and where a merged object went (`docs/format.md` §6, §15.9).
+//! templates and where a merged object went (`docs/format.md` §6, §15.9), and
+//! [`library::Library`], the personal vault as the windows use it.
 //!
 //! There is exactly one way to write a value. Reading writes it again and
 //! compares, so keys out of order, given twice, unknown, or holding what is
@@ -8,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod cbor;
+pub mod library;
 
 use fastnotes_core::date::{Date, Month};
 use fastnotes_core::id::Id;

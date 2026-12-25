@@ -8,7 +8,11 @@ publish = false
 [dependencies]
 fastnotes-core = { path = "../core" }
 fastnotes-work = { path = "../work" }
+fastnotes-vault = { path = "../vault" }
 zeroize = "=1.8.2"
+
+[dev-dependencies]
+fastnotes-vault = { path = "../vault", features = ["test-hooks"] }
 
 [lints.rust]
 missing_docs = "warn"

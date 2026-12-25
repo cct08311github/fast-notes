@@ -222,6 +222,7 @@ name = "fastnotes-note"
 version = "0.1.0"
 dependencies = [
  "fastnotes-core",
+ "fastnotes-vault",
  "fastnotes-work",
  "zeroize",
 ]
