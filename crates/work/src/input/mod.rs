@@ -11,7 +11,7 @@ pub use old::{split_report, OldReport, OldTopic};
 
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{escape, Anchor, Due, Fields, Percent};
+use fastnotes_core::syntax::{escape, Anchor, Due, Fields, LogKind, Percent};
 
 /// Where the line is typed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +227,19 @@ pub fn write_own(title: &str, due: Option<Due>, anchor: Anchor) -> String {
     };
     let marker = "- [ ] ";
     format!("{marker}{} {fields}", escape(marker, title))
+}
+
+/// The line that says why a goal was changed, at the outermost level of its note.
+pub fn write_reason(text: &str, on: Date, by: Id, anchor: Anchor) -> String {
+    let fields = Fields {
+        kind: Some(LogKind::Note),
+        on: Some(on),
+        by: Some(by),
+        anchor: Some(anchor),
+        ..Fields::default()
+    };
+    let marker = "- [!log] ";
+    format!("{marker}{} {fields}", escape(marker, text))
 }
 
 /// The line of a note that `parse` reads back as `entry`, named `anchor` and

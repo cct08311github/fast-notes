@@ -2,13 +2,14 @@
 
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
+use fastnotes_core::syntax::Document;
 use fastnotes_note::library::SaveError;
 use fastnotes_note::{Note, Object};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::{Error, ErrorKind};
-use fastnotes_work::input::{kind, kind_words, KindError};
-use fastnotes_work::NoteKind;
+use fastnotes_work::input::{self, kind, kind_words, KindError};
+use fastnotes_work::{NoteKind, NoteWork};
 
 use crate::desk::{explain, title_of, Desk};
 
@@ -39,12 +40,21 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         note.map_or(NoteKind::Plain, |note| note.kind.clone())
     }
 
-    fn goal(&self, title: &str) -> Option<Id> {
+    /// The goal of this title: the one the note belongs to already, or the only one.
+    fn goal(&self, title: &str, now: &NoteKind) -> Option<Id> {
         let notes = self.library().work().notes();
-        let mut goals = notes.filter(|note| matches!(note.kind, NoteKind::Goal { .. }));
-        goals
-            .find(|note| note.title.trim() == title)
-            .map(|note| note.id)
+        let named = notes.filter(|note| {
+            matches!(note.kind, NoteKind::Goal { .. }) && note.title.trim() == title
+        });
+        let named: Vec<Id> = named.map(|note| note.id).collect();
+        let kept = match now {
+            NoteKind::Focus { goal, .. } => goal.filter(|id| named.contains(id)),
+            _ => None,
+        };
+        kept.or(match named[..] {
+            [only] => Some(only),
+            _ => None,
+        })
     }
 
     fn words(&self, kind: &NoteKind, today: Date) -> String {
@@ -61,7 +71,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     fn read_kind(&self, line: &str) -> Result<(NoteKind, Date), SetError> {
         let day = self.today().ok_or(Error::new(ErrorKind::Overflow))?;
         let now = self.open_kind();
-        let read = kind(line, day, &now, |title| self.goal(title));
+        let read = kind(line, day, &now, |title| self.goal(title, &now));
         Ok((read.map_err(SetError::Line)?, day))
     }
 
@@ -76,15 +86,42 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let Some(id) = self.open_note().filter(|_| !self.unsaved()) else {
             return Err(Error::new(ErrorKind::Cancelled).into());
         };
-        let (kind, _) = self.read_kind(line)?;
+        let (kind, day) = self.read_kind(line)?;
         let mut note = match self.library().note(id) {
             Some(note) if note.kind == kind => return Ok(()),
             Some(note) => note.clone(),
             None => Note::new(self.now_ms()),
         };
+        let goals = [&note.kind, &kind].map(|kind| matches!(kind, NoteKind::Goal { .. }));
+        if goals == [true, true] {
+            // What a goal was before has to be found again later.
+            let me = self.library().work().owner();
+            let name = self.line_name()?;
+            let log = input::write_reason(&self.words(&kind, day), day, me, name);
+            note.text = with_log(&note, id, &log);
+        }
         note.kind = kind;
         self.step(id, Object::Note(Box::new(note)))?;
         Ok(())
+    }
+}
+
+/// The text with the line at its end, or at its start where the end is an open block of
+/// code, in which it would be plain words.
+fn with_log(note: &Note, id: Id, log: &str) -> String {
+    let read = |text: &str| {
+        let document = Document::parse(text.into()).ok()?;
+        let read = NoteWork::read(id, note.kind.clone(), &note.title, &document);
+        Some(read.loose_logs.len())
+    };
+    let gap = match note.text.is_empty() || note.text.ends_with('\n') {
+        true => "",
+        false => "\n",
+    };
+    let ended = format!("{}{gap}{log}\n", note.text);
+    match read(&ended) > read(&note.text) {
+        true => ended,
+        false => format!("{log}\n{}", note.text),
     }
 }
 
@@ -103,7 +140,7 @@ pub fn explain_kind(error: &SetError) -> String {
             }
             KindError::Extra { written } => return format!("這種筆記後面不能寫「{written}」"),
             KindError::NoSuchGoal { written } => {
-                return format!("沒有標題是「{written}」的目標，請先建立")
+                return format!("找不到「{written}」這個目標，或有好幾個同名；請先建立或改名")
             }
             KindError::Backwards => "結束不能早於開始",
             KindError::NoReason => "燈號後面請寫原因，例如：目標 2027 黃燈 廠商延後",

@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{Document, Inline, InlineKind, Line, LineKind, Marker, State, Style};
+use fastnotes_core::syntax::{
+    Document, Inline, InlineKind, Line, LineKind, LogKind, Marker, Repeat, State, Style,
+};
 use fastnotes_edit::SegmentStyle;
 
 /// Names of the people, notes and tags a text refers to.
@@ -527,8 +529,8 @@ impl Builder<'_> {
             "limit" => format!("期限 {value}"),
             "proj" => format!("專案 {value}"),
             "focus" => format!("重點 {value}"),
-            "rep" if value == "weekly" => "每週".to_string(),
-            "rep" => "每月".to_string(),
+            "rep" => Repeat::parse(&value).map_or(value, |every| repeat_word(every).into()),
+            "k" => LogKind::parse(&value).map_or(value, |kind| log_word(kind).into()),
             "done" => format!("完成 {value}"),
             "by" => format!("記錄 {value}"),
             "on" => format!("日期 {value}"),
@@ -540,6 +542,30 @@ impl Builder<'_> {
             _ => value,
         };
         (text, ChipKind::Field)
+    }
+}
+
+fn repeat_word(every: Repeat) -> &'static str {
+    match every {
+        Repeat::Weekly => "每週",
+        Repeat::Monthly => "每月",
+        Repeat::Quarterly => "每季",
+        Repeat::Halfyearly => "每半年",
+        Repeat::Yearly => "每年",
+    }
+}
+
+fn log_word(kind: LogKind) -> &'static str {
+    match kind {
+        LogKind::Note => "說明",
+        LogKind::Reply => "回覆",
+        LogKind::Wait => "等回覆",
+        LogKind::Help => "需要主管",
+        LogKind::Resume => "繼續",
+        LogKind::Due => "改期",
+        LogKind::Assign => "改派",
+        LogKind::Done => "完成",
+        LogKind::Reopen => "重新開啟",
     }
 }
 

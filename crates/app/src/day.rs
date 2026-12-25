@@ -148,14 +148,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let open = tasks.filter(|t| !t.done && mine(t.assignee)).count();
         let shown = page.items.iter().filter(|item| item.task).count();
         page.later = open.saturating_sub(shown);
-        let mut keys = HashSet::new();
-        for item in &mut page.items {
-            // Two lines of a note may have the same name, or none.
-            let named = item.at.anchor.map(|a| key(&(item.at.note, a.as_str())));
-            let line = key(&(item.at.note, item.at.line, item.task));
-            item.key = named.filter(|k| !keys.contains(k)).unwrap_or(line);
-            keys.insert(item.key);
-        }
+        name_items(page.items.iter_mut().map(|item| (0, item)));
         page
     }
 
@@ -163,32 +156,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let place = self.library().note(task.source.note);
         // A note that only holds tasks says nothing about them.
         let place = place.filter(|note| note.kind != NoteKind::Work);
-        let mut parts: Vec<String> = place.map(title_of).into_iter().collect();
-        if let Waiting::On { to, since } = &task.waiting {
-            parts.push(match since.map(|day| day.days_until(today)) {
-                Some(days) if days > 0 => format!("等 {to} 回覆，{days} 天"),
-                _ => format!("等 {to} 回覆"),
-            });
-        }
-        if let Some(progress) = task.progress {
-            parts.push(format!("{}%", progress.get()));
-        }
-        if let Some(due) = task.original_due.filter(|due| Some(*due) != task.due) {
-            parts.push(format!("原定 {}", day_words(due, today)));
-        }
-        if parts.is_empty() {
-            parts.push("還沒有進度".into());
-        }
-        Item {
-            key: 0,
-            at: task.source,
-            task: true,
-            when: when(&task, today),
-            title: task.text,
-            detail: parts.join("・"),
-            late: task.overdue,
-            waiting: matches!(task.waiting, Waiting::On { .. }),
-        }
+        task_item(task, place.map(title_of), today)
     }
 
     /// What a typed line would add, in words, before it is added.
@@ -214,7 +182,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// Adds a task to the note for the tasks of this month, which is made if there is
     /// none, and tells where it is. Save the open note first.
     pub fn add_task(&mut self, line: &str) -> Result<Source, DayError> {
-        debug_assert!(!self.unsaved(), "a task was added over unsaved changes");
+        self.all_saved()?;
         let ms = self.now_ms();
         let day = self.day_of(ms).ok_or(Error::new(ErrorKind::Overflow))?;
         let task = self.read(line, day)?;
@@ -252,9 +220,17 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         Ok(at)
     }
 
+    /// A change under what is not saved yet would be lost, or lose it.
+    fn all_saved(&self) -> Result<(), Error> {
+        match self.unsaved() {
+            true => Err(Error::new(ErrorKind::Cancelled)),
+            false => Ok(()),
+        }
+    }
+
     /// Does something to a task. Save the open note first, and show it again after.
     pub fn act(&mut self, at: Source, deed: Deed) -> Result<(), DayError> {
-        debug_assert!(!self.unsaved(), "a task was changed under unsaved changes");
+        self.all_saved()?;
         let day = self.today().ok_or(Error::new(ErrorKind::Overflow))?;
         let action = action(deed, day)?;
         let mut note = self
@@ -301,6 +277,61 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         note.text = act(&request, &action)?.after;
         self.step(at.note, Object::Note(Box::new(note)))?;
         Ok(())
+    }
+}
+
+/// A task as a row, with something said about where it is or whose.
+pub(crate) fn task_item(task: TaskView, place: Option<String>, today: Date) -> Item {
+    let mut parts: Vec<String> = place.into_iter().collect();
+    let since = |day: Option<Date>| match day.map(|day| day.days_until(today)) {
+        Some(days) if days > 0 => format!("，{days} 天"),
+        _ => String::new(),
+    };
+    match &task.waiting {
+        Waiting::On { to, since: day } => parts.push(format!("等 {to} 回覆{}", since(*day))),
+        Waiting::Manager { since: day } if task.manager_replied => {
+            parts.push(format!("主管已回覆{}", since(*day)));
+        }
+        Waiting::Manager { since: day } => parts.push(format!("需要主管{}", since(*day))),
+        Waiting::No => {}
+    }
+    if let Some(progress) = task.progress {
+        parts.push(format!("{}%", progress.get()));
+    }
+    if let Some(due) = task.original_due.filter(|due| Some(*due) != task.due) {
+        parts.push(format!("原定 {}", day_words(due, today)));
+    }
+    if parts.is_empty() {
+        parts.push("還沒有進度".into());
+    }
+    Item {
+        key: 0,
+        at: task.source,
+        task: true,
+        when: when(&task, today),
+        title: task.text,
+        detail: parts.join("・"),
+        late: task.overdue,
+        waiting: matches!(task.waiting, Waiting::On { .. }),
+    }
+}
+
+/// Gives every row a key of its own that stays when the lines around it change. A line
+/// without a name is known by its place and its words: were it the place alone, a line
+/// put in above would pass the key to another task. The number tells apart the parts of
+/// a page that may show the same task.
+pub(crate) fn name_items<'a>(items: impl Iterator<Item = (usize, &'a mut Item)>) {
+    let mut keys = HashSet::new();
+    for (part, item) in items {
+        // Two lines of a note may have the same name, or none.
+        let named = item
+            .at
+            .anchor
+            .map(|a| key(&(part, item.at.note, a.as_str())));
+        let words = (&item.title, &item.detail, &item.when);
+        let line = key(&(part, item.at.note, item.at.line, item.task, words));
+        item.key = named.filter(|k| !keys.contains(k)).unwrap_or(line);
+        keys.insert(item.key);
     }
 }
 

@@ -155,3 +155,23 @@ fn what_cannot_be_done_is_explained_and_changes_nothing() {
     let again = desk.act(at, Deed::Finish).unwrap_err();
     assert_eq!(again, DayError::Action(ActionError::AlreadyDone));
 }
+
+#[test]
+fn a_line_put_in_above_does_not_pass_the_key_to_another_task() {
+    let (mut desk, _) = desk();
+    let id = write(&mut desk, "專案甲", "開頭\n- [ ] 甲\n- [ ] 乙\n");
+    let key = |items: &[Item], title| row(items, title).key;
+    let chosen = key(&desk.page().items, "乙");
+    desk.open(id).unwrap();
+    let now = std::time::Instant::now();
+    desk.touched(now);
+    let at = desk.page().items[0].at;
+    assert!(
+        desk.act(at, Deed::Finish).is_err(),
+        "not over unsaved changes"
+    );
+    assert!(desk.add_task("丙").is_err());
+    let text = "開頭\n新的一行\n- [ ] 甲\n- [ ] 乙\n";
+    desk.save("專案甲", text, now).unwrap();
+    assert!(desk.page().items.iter().all(|item| item.key != chosen));
+}

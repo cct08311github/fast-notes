@@ -343,7 +343,8 @@ impl Work {
         // Storing may have moved the lines, or taken the task away.
         let task = self.day.task().filter(|item| item.key == chosen);
         let Some(at) = task.map(|item| item.at) else {
-            return;
+            let words = "這件工作剛剛有變動，請再選一次";
+            return self.toast.show(words, None, now);
         };
         match self.desk.act(at, deed) {
             Ok(()) => {
@@ -388,6 +389,7 @@ impl Work {
         match self.desk.set_kind(&line) {
             Ok(()) => {
                 self.kind.close();
+                self.reload();
                 self.listed();
                 self.toast.show("已改變筆記種類", Some("復原"), now);
                 self.focus(Stop::Note);
@@ -416,13 +418,19 @@ impl Work {
     /// Shows a stored note again after something was done to it outside the editor.
     fn changed(&mut self, at: Source) {
         if self.desk.open_note() == Some(at.note) {
-            if let Some(note) = self.desk.library().note(at.note) {
-                let (title, text) = (note.title.clone(), note.text.clone());
-                self.show(title, text);
-                window::go_to(at.line);
-            }
+            self.reload();
+            window::go_to(at.line);
         }
         self.listed();
+    }
+
+    /// Shows the open note again as it is stored now.
+    fn reload(&mut self) {
+        let open = self.desk.open_note();
+        if let Some(note) = open.and_then(|id| self.desk.library().note(id)) {
+            let (title, text) = (note.title.clone(), note.text.clone());
+            self.show(title, text);
+        }
     }
 
     /// Follows a character typed while the window itself has the keyboard: on a task

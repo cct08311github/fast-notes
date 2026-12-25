@@ -32,7 +32,7 @@ fn a_focus_belongs_to_a_goal_by_its_title() {
     let (mut desk, _) = desk();
     write(&mut desk, "降低人工作業", "");
     let error = desk.preview_kind("重點 降低人工作業").unwrap_err();
-    assert!(explain_kind(&error).contains("請先建立"));
+    assert!(explain_kind(&error).contains("請先建立或改名"));
     desk.set_kind("目標 2026").unwrap();
     write(&mut desk, "自動對帳", "");
     desk.set_kind("重點 1月 降低人工作業").unwrap();
@@ -53,4 +53,39 @@ fn a_new_note_can_be_given_a_kind_before_it_is_written() {
     assert!(desk.set_kind("一般").is_err());
     desk.save("系統更換", "", now).unwrap();
     assert_eq!(desk.kind_line(), "重大專案");
+}
+
+#[test]
+fn a_focus_stays_with_its_goal_among_others_of_the_same_title() {
+    let (mut desk, _) = desk();
+    let goal = write(&mut desk, "降低成本", "");
+    desk.set_kind("目標 2026").unwrap();
+    let focus = write(&mut desk, "自動對帳", "");
+    desk.set_kind("重點 1月 降低成本").unwrap();
+    for _ in 0..7 {
+        write(&mut desk, "降低成本", "");
+        desk.set_kind("目標 2027").unwrap();
+    }
+    desk.open(focus).unwrap();
+    desk.set_kind("重點 2月 降低成本").unwrap();
+    let kind = &desk.library().note(focus).unwrap().kind;
+    assert!(matches!(kind, NoteKind::Focus { goal: Some(id), .. } if *id == goal));
+    write(&mut desk, "另一個重點", "");
+    assert!(desk.set_kind("重點 1月 降低成本").is_err());
+}
+
+#[test]
+fn a_change_of_a_goal_leaves_a_line_that_says_why() {
+    for (text, first) in [("說明", false), ("```\n開著", true)] {
+        let (mut desk, _) = desk();
+        let id = write(&mut desk, "降低成本", text);
+        desk.set_kind("目標 2026").unwrap();
+        assert_eq!(desk.library().note(id).unwrap().text, text);
+        desk.set_kind("目標 2026 紅燈 廠商延後").unwrap();
+        let text = &desk.library().note(id).unwrap().text;
+        let line = text
+            .lines()
+            .position(|line| line.starts_with("- [!log] 目標 2026 紅燈 廠商延後 k:note on:"));
+        assert_eq!(line, Some(if first { 0 } else { 1 }), "{text}");
+    }
 }

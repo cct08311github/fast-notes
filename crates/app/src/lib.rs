@@ -1,7 +1,9 @@
 //! The screen of a note: what a line shows ([`paragraph`]) and where it is ([`flow`]).
-//! The notes behind it are found and saved by [`desk`], with the page of the day in [`day`], in the vault of [`place`].
+//! The notes behind it are found and saved by [`desk`], in the vault of [`place`]. The page
+//! of the day is in [`day`], the pages of the team in [`board`], what a note is in [`kind`].
 //! None of these knows about Windows; the `win` module draws them.
 
+pub mod board;
 pub mod day;
 pub mod desk;
 pub mod flow;
