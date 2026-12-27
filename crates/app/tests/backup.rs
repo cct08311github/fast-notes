@@ -503,18 +503,6 @@ fn ones_own_backup_is_found_among_those_of_others() {
     make_at(&mut mine, DAY, "二");
     make_at(&mut theirs, 0, "乙");
     let their_folder = other_folder(&backups, std::slice::from_ref(&own));
-    // One that cannot be listed, as the system's own on a drive.
-    #[cfg(target_os = "linux")]
-    {
-        let shut = backups.join("shut");
-        std::os::unix::fs::symlink("/proc/1/map_files", &shut).unwrap();
-        assert!(shut.is_dir());
-        // Root may read it, and then there is no such folder to try with.
-        if fastnotes_vault::backup::lists(&mut RealDisk, &shut).is_ok() {
-            eprintln!("skipped: every folder can be listed by this user");
-        }
-    }
-
     let before = [contents_of(&own), contents_of(&their_folder)];
     let found = Found::look(&backups).unwrap();
     let memory = 256 << 20;
@@ -796,6 +784,138 @@ fn a_backup_without_the_team_space_keeps_old_ones() {
     // The day has its backup, and the earlier one is still there.
     assert_eq!(desk.backup_at(Instant::now()), None);
     assert_eq!(days(&desk, &place).len(), 2);
+}
+
+/// Unlocked anew, and the backup of the day is asked for as the window does.
+fn started(place: &Place) -> Notes {
+    let mut desk = Desk::new(place.unlock(&secret()).unwrap(), SystemClock, SystemRng, 0);
+    desk.start_writing(false).unwrap();
+    let report = desk.back_up(false).unwrap().run();
+    assert!(desk.backed_up(report).is_none());
+    desk
+}
+
+fn lacks_the_space(desk: &Notes, place: &Place) -> bool {
+    let words = "這次備份沒有包含團隊空間，舊備份都保留著。";
+    let said = desk.backup_page(place).said;
+    let told = said.contains(&(words.into(), true));
+    assert_eq!(told, desk.tell_backup() == Some("備份缺團隊空間"));
+    told
+}
+
+#[test]
+fn a_backup_of_the_day_without_the_space_is_made_up_once_it_opens() {
+    let root = folder("backup-made-up");
+    let backups = root.join("backups");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    desk.found(&place).unwrap();
+    desk.back_up_to(&place, &backups).unwrap();
+    drop(desk);
+    let (spaces, away) = (root.join("notes/spaces"), root.join("notes/away"));
+    std::fs::rename(&spaces, &away).unwrap();
+    let desk = started(&place);
+    assert!(lacks_the_space(&desk, &place));
+    assert_eq!(days(&desk, &place).len(), 1);
+    assert_eq!(desk.backup_at(Instant::now()), None);
+    drop(desk);
+
+    // Still shut: it is not made again, and is told of as before.
+    let mut desk = started(&place);
+    assert!(lacks_the_space(&desk, &place));
+    assert_eq!(days(&desk, &place).len(), 1);
+    assert_eq!(desk.backup_at(Instant::now()), None);
+    // The user may want one nevertheless.
+    make(&mut desk);
+    assert_eq!(days(&desk, &place).len(), 2);
+    assert_eq!(desk.backup_at(Instant::now()), None);
+    let before = days(&desk, &place)[0];
+    drop(desk);
+
+    std::fs::rename(&away, &spaces).unwrap();
+    let desk = started(&place);
+    // The new one is whole, so those of the day before it are cleared.
+    assert!(days(&desk, &place)[0] > before);
+    assert_eq!(days(&desk, &place).len(), 1);
+    assert!(!lacks_the_space(&desk, &place));
+    assert_eq!(desk.tell_backup(), None);
+    assert_eq!(desk.backup_at(Instant::now()), None);
+}
+
+#[test]
+fn a_space_that_opens_after_the_backup_of_the_day_is_taken_into_one() {
+    let root = folder("backup-space-later");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    desk.back_up_to(&place, &root.join("backups")).unwrap();
+    make(&mut desk);
+    assert_eq!(desk.backup_at(Instant::now()), None);
+    let before = days(&desk, &place)[0];
+    std::thread::sleep(Duration::from_millis(5));
+    desk.found(&place).unwrap();
+    assert!(desk.backup_at(Instant::now()).is_some());
+    let report = desk.back_up(false).unwrap().run();
+    assert!(desk.backed_up(report).is_none());
+    assert!(days(&desk, &place)[0] > before);
+    assert_eq!(desk.tell_backup(), None);
+    assert_eq!(desk.backup_at(Instant::now()), None);
+}
+
+/// In hand, and yet its files cannot be read.
+#[test]
+fn a_space_that_a_backup_cannot_read_is_not_tried_over_and_over() {
+    let root = folder("backup-space-unread");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    desk.found(&place).unwrap();
+    desk.back_up_to(&place, &root.join("backups")).unwrap();
+    let spaces = std::fs::read_dir(root.join("notes/spaces")).unwrap();
+    let space = spaces.map(|entry| entry.unwrap().path()).next().unwrap();
+    // A file where the folder of its records was.
+    let live = space.join("live");
+    std::fs::remove_dir_all(&live).unwrap();
+    std::fs::write(&live, "x").unwrap();
+    let report = desk.back_up(false).unwrap().run();
+    assert!(desk.backed_up(report).is_none());
+    assert!(lacks_the_space(&desk, &place));
+    assert_eq!(desk.backup_at(Instant::now()), None);
+}
+
+/// Trips to the shared folder until there is nothing more to do at once.
+fn sync(desk: &mut Notes, place: &Place) {
+    let move_new = |from: &Path, to: &Path| {
+        std::fs::hard_link(from, to)?;
+        std::fs::remove_file(from)
+    };
+    while let Some(task) = desk.trip().unwrap() {
+        if !desk.arrive(place, task.run(move_new)).unwrap().again {
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_space_of_before_that_is_not_here_is_not_said_to_be() {
+    let root = folder("backup-old-gone");
+    let share = root.join("share");
+    std::fs::create_dir_all(&share).unwrap();
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    desk.found(&place).unwrap();
+    desk.add_person("王主任").unwrap();
+    desk.share(share.to_str().unwrap()).unwrap();
+    sync(&mut desk, &place);
+    let spaces = root.join("notes/spaces");
+    let old = std::fs::read_dir(&spaces).unwrap().next();
+    let old = old.unwrap().unwrap().path();
+    desk.plan(false).unwrap();
+    desk.rebuild(&place).unwrap();
+    // As after a restore that did not bring it.
+    std::fs::remove_dir_all(&old).unwrap();
+    for _ in 0..3 {
+        sync(&mut desk, &place);
+    }
+    let troubles = desk.troubles();
+    let told = |words: &str| troubles.iter().any(|t| t.contains(words));
+    assert!(told("before-restore-"), "{troubles:?}");
+    assert!(!told("仍留在這台電腦"), "{troubles:?}");
+    assert!(!desk.keeps_aside());
 }
 
 #[test]

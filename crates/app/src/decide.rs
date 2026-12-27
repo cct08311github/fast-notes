@@ -105,6 +105,19 @@ pub fn after_trip(taken: bool, there: bool) -> After {
     }
 }
 
+/// What a trip has to tell for a moment, and whether it may name anyone. A failure to
+/// take it in does not stand in the way of the rest.
+pub fn trip_words(failed: Option<&str>, news: Option<String>) -> Option<(String, bool)> {
+    match (failed, news) {
+        (Some(failed), Some(news)) => {
+            let failed = failed.trim_end_matches('。');
+            Some((format!("{failed}。{news}"), true))
+        }
+        (Some(failed), None) => Some((failed.into(), false)),
+        (None, news) => news.map(|news| (news, true)),
+    }
+}
+
 /// How often in a row drawing is asked for again after it failed.
 const REDRAWS: u8 = 3;
 
@@ -254,5 +267,25 @@ mod tests {
         assert_eq!(box_place(500.0, 0.0, 100.0), (400.0, 100.0));
         assert_eq!(box_place(80.0, 20.0, 100.0), (20.0, 60.0));
         assert_eq!(box_place(10.0, 20.0, 100.0), (10.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod news {
+    use super::trip_words;
+
+    #[test]
+    fn a_failure_does_not_hide_what_else_there_is_to_tell() {
+        let news = || Some("筆記刪了".to_string());
+        assert_eq!(trip_words(None, None), None);
+        assert_eq!(
+            trip_words(Some("沒收下。"), None),
+            Some(("沒收下。".into(), false))
+        );
+        assert_eq!(trip_words(None, news()), Some(("筆記刪了".into(), true)));
+        assert_eq!(
+            trip_words(Some("沒收下。"), news()),
+            Some(("沒收下。筆記刪了".into(), true))
+        );
     }
 }

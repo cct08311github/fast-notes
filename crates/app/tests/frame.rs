@@ -1243,6 +1243,13 @@ fn what_is_told_once_stays_after_locking() {
     frame.key(VK_S, true);
     assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
     assert!(says("有 2 則解不開"), "{:?}", told());
+    // With nothing left to store, locking lets go of the notes.
+    frame.key(VK_L, true);
+    assert_eq!(showing(), "password");
+    answer_password(&frame);
+    frame.until_shown("notes");
+    assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
+    assert!(says("有 2 則解不開"), "{:?}", told());
 }
 
 #[test]
@@ -1569,7 +1576,9 @@ fn a_short_password_does_not_outlast_a_change_that_did_not_open() {
 }
 
 fn within(inner: [f32; 4], outer: [f32; 4]) -> bool {
-    inner[1] >= outer[1] && inner[1] + inner[3] <= outer[1] + outer[3] && inner[2] <= outer[2]
+    let [x, y, w, h] = inner;
+    let [left, top, wide, high] = outer;
+    x >= left && x + w <= left + wide && y >= top && y + h <= top + high
 }
 
 #[test]

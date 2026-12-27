@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use fastnotes_app::desk::Desk;
-use fastnotes_app::jot::Collected;
+use fastnotes_app::jot::{Carried, Collected};
 use fastnotes_app::place::{Notes, Place, Secret};
 use fastnotes_note::Origin;
 use fastnotes_vault::env::{SystemClock, SystemRng};
@@ -130,8 +130,13 @@ fn what_could_not_be_taken_is_counted() {
         aside,
     };
     assert_eq!(open.collect_jots().unwrap(), counted(1, 0));
+    // What was not taken is where it was.
+    assert_eq!(std::fs::read(folder.join("00.fni")).unwrap(), b"no jotting");
     std::fs::remove_file(folder.join("bad")).unwrap();
     assert_eq!(open.collect_jots().unwrap(), counted(0, 1));
+    let aside = folder.join("bad").join("00.fni");
+    assert_eq!(std::fs::read(aside).unwrap(), b"no jotting");
+    assert!(!folder.join("00.fni").exists());
     assert_eq!(open.collect_jots().unwrap(), taken(0));
 }
 
@@ -150,4 +155,19 @@ fn it_is_told_what_came_of_it() {
     assert_eq!(told(0, 2, 0), (None, trouble(left)));
     assert_eq!(told(0, 0, 3), (None, trouble(aside)));
     assert_eq!(told(1, 2, 3), (taken, trouble(&format!("{left}；{aside}"))));
+}
+
+/// The window keeps this while the notes are locked and unlocked.
+#[test]
+fn what_was_put_aside_is_counted_on() {
+    let mut carried = Carried::default();
+    let jots = |aside| Collected {
+        aside,
+        ..Collected::default()
+    };
+    for (now, all) in [(1, 1), (0, 1), (2, 3)] {
+        let mut collected = jots(now);
+        carried.count(&mut collected);
+        assert_eq!(collected, jots(all));
+    }
 }

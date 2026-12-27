@@ -1,8 +1,10 @@
 //! The notes: at the left the page of the day, the list with its search, or the pages of
 //! the team; at the right the open note.
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::AtomicBool;
 #[cfg(feature = "test-hooks")]
@@ -48,7 +50,7 @@ use super::Dialog;
 use crate::backup::{explain_folder, explain_restore, FolderError, Report, Task};
 use crate::board::Part;
 use crate::day::{explain_day, DayError, Deed};
-use crate::decide::{after_trip, After, Sure};
+use crate::decide::{after_trip, trip_words, After, Sure};
 use crate::desk::{explain, explain_store, note, title_of, Desk};
 use crate::draft::Draft;
 use crate::export::{
@@ -57,7 +59,7 @@ use crate::export::{
 };
 use crate::files::{self, Picked};
 use crate::import;
-use crate::jot::Collected;
+use crate::jot::{Carried, Collected};
 use crate::kind::explain_kind;
 use crate::page::{Line, Of, Page};
 use crate::paragraph::clean;
@@ -314,10 +316,9 @@ pub struct Work {
     fixed: Option<&'static str>,
     /// What the user should know about the vault.
     warning: Option<String>,
-    /// What is told once and not found again, so that it is kept for the warning: what
-    /// a restore left behind, and how many jottings were put aside.
-    left_behind: Option<String>,
-    aside: usize,
+    /// What is told once and not found again, so that it is kept for the warning. The
+    /// window has it, as this goes away when the notes are locked.
+    carried: Rc<RefCell<Carried>>,
     /// What went wrong when saving last.
     trouble: Option<&'static str>,
     /// See [`Work::is_closed`].
@@ -379,7 +380,13 @@ pub struct Work {
 
 impl Work {
     /// The notes of an unlocked vault, not to be changed before [`Work::start`].
-    pub fn new(notes: place::Notes, place: Place, panes: Panes, zone_ms: i64) -> Work {
+    pub fn new(
+        notes: place::Notes,
+        place: Place,
+        panes: Panes,
+        zone_ms: i64,
+        carried: Rc<RefCell<Carried>>,
+    ) -> Work {
         let mut search = Field::new("搜尋筆記");
         search.icon = Some(Icon::Search);
         let mut list = List::two_line("沒有筆記");
@@ -390,8 +397,7 @@ impl Work {
             panes,
             fixed: Some("目前只能看，不能修改。"),
             warning: None,
-            left_behind: None,
-            aside: 0,
+            carried,
             trouble: None,
             closed: false,
             side: Side::Notes,
@@ -490,13 +496,12 @@ impl Work {
             }
         };
         let told = jots.words();
-        self.aside += jots.aside;
-        jots.aside = self.aside;
+        self.carried.borrow_mut().count(&mut jots);
         let lost = self.desk.vaults().unreadable();
         let lost = (lost > 0).then(|| format!("有 {lost} 筆內容無法讀取，檔案保留著沒有更動"));
         let said = self.desk.warning();
         self.warning = None;
-        let left = self.left_behind.clone();
+        let left = self.carried.borrow().left_behind.clone();
         let parts = [said, unread, jots.trouble(), lost, left];
         self.warn(parts.into_iter().flatten());
         told
@@ -504,7 +509,7 @@ impl Work {
 
     /// Warns of what a restore left behind, also after locking.
     pub fn left_behind(&mut self, words: String) {
-        self.left_behind = Some(words.clone());
+        self.carried.borrow_mut().left_behind = Some(words.clone());
         self.warn([words]);
     }
 
@@ -1060,10 +1065,15 @@ impl Work {
         let both = both.map(|(_, name)| format!("「{name}」兩人同時改到同一處，請選擇版本"));
         let news = news.or(both.take(1).next());
         let joined = arrival.joined.then(|| "已加入團隊空間".to_string());
-        if let Some(words) = failed {
-            self.toast.show(words, None, now);
-        } else if let Some(words) = joined.or(asks).or(new).or(news) {
-            self.toast.show_sensitive(&words, None, now);
+        let news = match failed {
+            // What happened to the open note comes first then.
+            Some(_) => news.or(joined).or(asks).or(new),
+            None => joined.or(asks).or(new).or(news),
+        };
+        match trip_words(failed, news) {
+            Some((words, true)) => self.toast.show_sensitive(&words, None, now),
+            Some((words, false)) => self.toast.show(&words, None, now),
+            None => {}
         }
         self.listed();
     }

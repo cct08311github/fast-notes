@@ -1273,6 +1273,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             name,
         });
         place.make_space(self.personal(), Id([0; 16]), Some(shared))?;
+        self.show_aside(place);
         Ok(())
     }
 
@@ -1410,13 +1411,21 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             let there = Exchange::open(&mut from, keys(&shared), shared.space)?;
             Ok::<_, Error>((from, there))
         };
+        // It may not be here, as after a restore that did not bring it.
+        let here = place.has_space(&old);
         let (mut from, there) = match open() {
             Ok(opened) => opened,
             Err(error) => {
                 note("Share", error.kind);
-                if hopeless(error.kind) {
+                if !here || hopeless(error.kind) {
+                    let vault = old.vault;
                     self.set_aside(old)?;
-                    let words = "換過來以前的內容打不開，沒送出的修改沒有帶過來。舊的檔案仍留在這台電腦，不在備份裡，請不要刪除。";
+                    let words = if here {
+                        "換過來以前的內容打不開，沒送出的修改沒有帶過來。舊的檔案仍留在這台電腦，不在備份裡，請不要刪除。"
+                    } else {
+                        self.vaults_mut().aside.remove(&vault);
+                        "換過來以前的內容不在這台電腦的筆記資料夾裡，沒送出的修改沒有搬過來。如果做過還原，舊的檔案在 FastNotes 資料夾裡 before-restore- 開頭的資料夾，請不要刪除。"
+                    };
                     self.vaults_mut().sharing.left = Some(words.into());
                 } else {
                     self.vaults_mut().sharing.stuck |= !passing(error.kind);

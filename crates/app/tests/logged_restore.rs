@@ -11,7 +11,7 @@ use fastnotes_app::desk::Desk;
 use fastnotes_app::page::Of;
 use fastnotes_app::place::{Place, Secret};
 use fastnotes_app::vaults::Home;
-use fastnotes_vault::env::{SystemClock, SystemRng};
+use fastnotes_vault::env::{Clock, SystemClock, SystemRng};
 use fastnotes_vault::inbox::MAX_FILE;
 use fastnotes_vault::real_disk::RealDisk;
 use zeroize::Zeroizing;
@@ -42,14 +42,31 @@ fn ending(folder: &Path, end: &str) -> Vec<PathBuf> {
     found
 }
 
+/// The times of the backups that the page lists.
+fn times(desk: &Notes, place: &Place) -> Vec<u64> {
+    let rows = desk.backup_page(place).rows.into_iter();
+    let times = rows.filter_map(|row| match row.of {
+        Of::Day(time_ms) => Some(time_ms),
+        _ => None,
+    });
+    times.collect()
+}
+
 fn back_up(desk: &mut Notes, place: &Place) {
+    // The name of a list has the time in it.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let now = SystemClock.now_ms();
     let report = desk.back_up(true).unwrap().run();
     assert!(desk.backed_up(report).is_none());
     // Some of these are over damage on purpose, so only a failure is ruled out.
     let page = desk.backup_page(place);
     let failed = |(words, _): &(String, bool)| words.starts_with("上次沒有備份成功");
     assert!(!page.said.iter().any(failed), "{:?}", page.said);
-    assert!(page.rows.iter().any(|row| matches!(row.of, Of::Day(_))));
+    let made = times(desk, place);
+    assert!(
+        made.first().is_some_and(|time| *time >= now),
+        "{made:?} {now}"
+    );
 }
 
 fn move_new(from: &Path, to: &Path) -> io::Result<()> {

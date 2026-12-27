@@ -18,6 +18,7 @@ mod work;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -67,6 +68,7 @@ use crate::desk::{changed_but_shut, explain_store, maybe_changed, note, restored
 use crate::export::{ArchiveFormat, TableFormat};
 use crate::files::{self, Picked};
 use crate::import;
+use crate::jot::Carried;
 use crate::paragraph::Names;
 use crate::place::{Notes, Place, Restored, Secret};
 use crate::share::Brought;
@@ -189,6 +191,8 @@ struct App {
     /// Notes that were locked with something that could not be stored. They stay in
     /// memory behind the password.
     kept: Option<Box<Work>>,
+    /// What is still to be told of after locking, until the program ends.
+    carried: Rc<RefCell<Carried>>,
     /// What opens the notes with a short password, until the computer sleeps.
     quick: Option<Held>,
     /// Where something is jotted down while they are locked, once they were open.
@@ -740,7 +744,16 @@ impl App {
             return;
         };
         self.unlocked = Instant::now();
-        let new = |notes| Box::new(Work::new(notes, self.place.clone(), self.panes, zone_ms()));
+        // What was to be told of the notes that were here before is over.
+        if matches!(done, Ok(Done::Restored(..) | Done::Shut(..))) {
+            self.carried = Rc::default();
+        }
+        let carried = self.carried.clone();
+        let new = |notes| {
+            let (place, panes) = (self.place.clone(), self.panes);
+            let carried = carried.clone();
+            Box::new(Work::new(notes, place, panes, zone_ms(), carried))
+        };
         match done {
             Err(error) => self.refused(error),
             Ok(Done::Made(library, key)) => {
@@ -1757,6 +1770,7 @@ pub fn create(root: &Path) -> Result<HWND> {
         panes,
         screen: Screen::Busy(""),
         kept: None,
+        carried: Rc::default(),
         quick: None,
         inbox: None,
         late: false,

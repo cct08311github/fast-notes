@@ -2,6 +2,7 @@
 //! computer that has nothing (`docs/format.md` §9). A [`Task`] is run by a thread, as the
 //! folder may be slow, and what it brought is given to [`Desk::backed_up`].
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -46,6 +47,8 @@ const MOST_ENTRIES: usize = 10_000;
 const MOST_OTHERS: usize = 200;
 /// What is said when one of those limits kept something from being looked at.
 const NOT_ALL: &str = "這個資料夾裡的東西太多，沒有全部找完。請直接選你自己的備份資料夾。";
+/// What is said when there is a backup that the secret could not be tried on.
+const UNTRIED: &str = "有備份讀不出來或是較新版本做的，沒辦法用這個密碼試，所以不能確定密碼不對。請更新程式，或選別的備份資料夾再試。";
 /// What [`lists_of`] gives as its failure then.
 const CUT: ErrorKind = ErrorKind::TooLarge;
 
@@ -58,6 +61,9 @@ pub(crate) struct Backing {
     unread: usize,
     /// The day on which one was made or found last.
     good: Option<Date>,
+    /// The team vaults that a backup was made with or found to have, so that one that
+    /// cannot be read is not tried over and over.
+    tried: BTreeSet<[u8; 16]>,
     /// What came of the last try.
     last: Option<Result<Done, ErrorKind>>,
     /// Not before this.
@@ -86,6 +92,7 @@ struct Day {
     /// The local day, as 20261225.
     day: u32,
     objects: u32,
+    vaults: Vec<[u8; 16]>,
 }
 
 /// Something to be done away from the window.
@@ -119,6 +126,8 @@ enum What {
 pub struct Report {
     /// The one that could have told the task to stop.
     stop: Arc<AtomicBool>,
+    /// The team vaults that were open.
+    held: Vec<[u8; 16]>,
     did: Did,
 }
 
@@ -158,26 +167,31 @@ impl Task {
     /// Does it.
     pub fn run(mut self) -> Report {
         let stop = self.disk.stop.clone();
+        let held = self.teams();
         let did = match self.what {
             What::Make {
                 date,
                 now_ms,
                 again,
-            } => {
-                let day = 10_000 * u32::from(date.year())
-                    + 100 * u32::from(date.month())
-                    + u32::from(date.day());
-                Did::Made(date, self.make(day, now_ms, again))
-            }
+            } => Did::Made(date, self.make(day_number(date), now_ms, again)),
             What::Read(ref list) => {
                 let list = list.clone();
                 Did::Read(self.read(&list).inspect_err(|error| lost(error)))
             }
         };
-        Report { stop, did }
+        Report { stop, held, did }
+    }
+
+    /// The open team vaults.
+    fn teams(&self) -> Vec<[u8; 16]> {
+        let teams = self.vaults.iter().skip(1);
+        teams
+            .map(|(_, unlocked, _)| unlocked.header.vault())
+            .collect()
     }
 
     fn make(&mut self, day: u32, now_ms: u64, again: bool) -> Result<(Option<Done>, Days), Error> {
+        let held = self.teams();
         let mut sources = self
             .vaults
             .iter()
@@ -190,7 +204,9 @@ impl Task {
         let teams: Vec<Source> = sources.collect();
         let folder = folder(&self.place, &personal.unlocked.header.vault());
         let days = days(&mut self.disk, &folder, personal.unlocked)?;
-        if !again && days.days.iter().any(|made| made.day == day) {
+        // One that lacks a space which is open now is made up for.
+        let newest = days.days.iter().find(|made| made.day == day);
+        if !again && newest.is_some_and(|made| held.iter().all(|v| made.vaults.contains(v))) {
             return Ok((None, days));
         }
         let (disk, place) = (&mut self.disk, &self.place);
@@ -286,8 +302,8 @@ fn days(disk: &mut impl Disk, folder: &Path, personal: &Unlocked) -> Result<Days
                 continue;
             }
         };
-        let objects = backup
-            .vaults()?
+        let vaults = backup.vaults()?;
+        let objects = vaults
             .iter()
             .fold(0, |sum: u32, (_, _, objects)| sum.saturating_add(*objects));
         days.push(Day {
@@ -295,10 +311,16 @@ fn days(disk: &mut impl Disk, folder: &Path, personal: &Unlocked) -> Result<Days
             time_ms: backup.time_ms,
             day: backup.day,
             objects,
+            vaults: vaults.into_iter().map(|(vault, ..)| vault).collect(),
         });
     }
     days.sort_by_key(|day| std::cmp::Reverse(day.time_ms));
     Ok(Days { days, unread })
+}
+
+/// A day as 20261225.
+fn day_number(date: Date) -> u32 {
+    10_000 * u32::from(date.year()) + 100 * u32::from(date.month()) + u32::from(date.day())
 }
 
 /// Why backups cannot be put into a folder.
@@ -333,7 +355,8 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
     /// When the next backup is to be made, if there is a folder for it.
     pub fn backup_at(&self, now: Instant) -> Option<Instant> {
         let backing = self.backing();
-        if backing.busy || self.backup_folder().is_empty() || backing.good == self.today() {
+        let done = backing.good == self.today() && !self.to_make_up();
+        if backing.busy || self.backup_folder().is_empty() || done {
             return None;
         }
         Some(backing.after.unwrap_or(now))
@@ -411,6 +434,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         backing.busy = false;
         match report.did {
             Did::Made(date, Ok((done, found))) => {
+                backing.tried.extend(report.held);
                 backing.good = Some(date);
                 (backing.days, backing.unread) = (found.days, found.unread);
                 if let Some(done) = done {
@@ -490,6 +514,28 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         (!self.backup_folder().is_empty()).then(|| last.map(|day| day.time_ms))
     }
 
+    /// Whether the newest backup is without a team space that belongs to it.
+    fn lacks_a_space(&self) -> bool {
+        let Some(newest) = self.backing().days.first() else {
+            return false;
+        };
+        let known: Vec<Space> = self.vaults().mine.spaces().cloned().collect();
+        let mut spaces = wanted(&known);
+        spaces.any(|space| !newest.vaults.contains(&space.vault))
+    }
+
+    /// Whether the backup of the day lacks a space that is open and was not tried yet.
+    fn to_make_up(&self) -> bool {
+        let Some(team) = &self.vaults().team else {
+            return false;
+        };
+        let vault = team.header().vault();
+        let today = self.today().map(day_number);
+        let newest = self.backing().days.iter().find(|d| Some(d.day) == today);
+        !self.backing().tried.contains(&vault)
+            && newest.is_some_and(|day| !day.vaults.contains(&vault))
+    }
+
     fn backup_folder(&self) -> String {
         self.vaults().mine.settings().backups
     }
@@ -530,16 +576,17 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             let words = format!("有 {unread} 份備份清單讀不出來，所以舊備份都先留著，沒有清理。");
             say(words, true);
         }
+        // Told from the list, so that it is told after the program was closed too.
+        if self.lacks_a_space() {
+            let words = "這次備份沒有包含團隊空間，舊備份都保留著。";
+            say(words.into(), true);
+        }
         if let Some(Ok(done)) = &backing.last {
             if done.raw {
                 say(
                     "筆記庫的檔案有問題，已原樣備份，較早的備份都保留著。".into(),
                     true,
                 );
-            }
-            if done.incomplete {
-                let words = "這次備份沒有包含團隊空間，舊備份都保留著。";
-                say(words.into(), true);
             }
             if done.damaged > 0 {
                 let damaged = done.damaged;
@@ -593,12 +640,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             return Some("還沒有備份");
         }
         let backing = self.backing();
+        let lacks = self.lacks_a_space();
         match &backing.last {
             Some(Err(_)) => Some("備份沒有成功"),
             Some(Ok(done)) if done.raw => Some("筆記庫的檔案有問題"),
             Some(Ok(done)) if done.repaired > 0 => Some("備份的磁碟可能有問題"),
-            Some(Ok(done)) if done.incomplete && done.damaged > 0 => Some("備份缺團隊空間和檔案"),
-            Some(Ok(done)) if done.incomplete => Some("備份缺團隊空間"),
+            Some(Ok(done)) if lacks && done.damaged > 0 => Some("備份缺團隊空間和檔案"),
+            _ if lacks => Some("備份缺團隊空間"),
             Some(Ok(done)) if done.damaged > 0 => Some("有檔案讀不到或損壞"),
             _ => (backing.unread > 0).then_some("有備份讀不出來"),
         }
@@ -780,6 +828,8 @@ pub struct Found {
     passed_over: bool,
     /// Whether the last search for another one left some untried.
     skipped: AtomicBool,
+    /// Whether it met one that cannot be read or tried.
+    untried: AtomicBool,
 }
 
 impl Found {
@@ -820,6 +870,7 @@ impl Found {
                         failure: None,
                         passed_over: false,
                         skipped: AtomicBool::new(false),
+                        untried: AtomicBool::new(false),
                     })
                 }
                 Err(error) => note("Restore", error.kind),
@@ -861,6 +912,8 @@ impl Found {
         let shown = self.lists.get(self.at);
         let mut skipped = folders.len() > MOST_FOLDERS;
         self.skipped.store(false, Ordering::Relaxed);
+        self.untried.store(false, Ordering::Relaxed);
+        let untried = || self.untried.store(true, Ordering::Relaxed);
         for (number, folder) in folders.into_iter().take(MOST_FOLDERS).enumerate() {
             let lists = self.lists.iter();
             let lists = lists.filter(|list| list.parent() == Some(folder));
@@ -874,6 +927,7 @@ impl Found {
             skipped |= lists.len().saturating_sub(from) > MOST_LISTS;
             for (at, list) in lists.iter().enumerate().skip(from).take(MOST_LISTS) {
                 let Ok(chosen) = Backup::read(&mut RealDisk, list) else {
+                    untried();
                     continue;
                 };
                 match tries.unlock(&chosen, most) {
@@ -886,14 +940,15 @@ impl Found {
                             failure,
                             passed_over: false,
                             skipped: AtomicBool::new(false),
+                            untried: AtomicBool::new(false),
                         });
                     }
                     Err(error) => match error.kind {
-                        ErrorKind::WrongSecretOrDamaged
-                        | ErrorKind::ParamsOutOfRange
+                        ErrorKind::WrongSecretOrDamaged => {}
+                        ErrorKind::ParamsOutOfRange
                         | ErrorKind::Damaged
                         | ErrorKind::NotFound
-                        | ErrorKind::NewerVersion => {}
+                        | ErrorKind::NewerVersion => untried(),
                         _ => return Err(error),
                     },
                 }
@@ -915,9 +970,12 @@ impl Found {
     pub fn why(&self, kind: ErrorKind) -> String {
         let cut = self.failure.is_some_and(|failure| failure.kind == CUT);
         let part = cut || self.skipped.load(Ordering::Relaxed);
-        match part && kind == ErrorKind::WrongSecretOrDamaged {
-            true => explain_refused(CUT, false),
-            false => explain_refused(kind, self.unlisted()),
+        // A newer one that was passed over could not be tried either.
+        let untried = self.passed_over || self.untried.load(Ordering::Relaxed);
+        match kind {
+            ErrorKind::WrongSecretOrDamaged if part => explain_refused(CUT, false),
+            ErrorKind::WrongSecretOrDamaged if untried => UNTRIED.into(),
+            _ => explain_refused(kind, self.unlisted()),
         }
     }
 
@@ -1185,6 +1243,31 @@ mod trying {
         let refused = place.another(&found, &secret).unwrap_err();
         assert_eq!(refused.kind, ErrorKind::WrongSecretOrDamaged);
         // One's own was never tried, so the secret may well be right.
+        assert_eq!(found.why(refused.kind), NOT_ALL);
+    }
+
+    #[test]
+    fn a_secret_is_not_said_to_be_wrong_beside_a_backup_that_cannot_be_read() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/another-unread");
+        let _ = std::fs::remove_dir_all(&root);
+        let good = list_of(&root, "第一個人的主密碼 一二三四");
+        let bad = good.with_file_name("20000101-0000000000000001.fnl");
+        std::fs::write(&bad, "x").unwrap();
+        let secret = Secret::Password(zeroize::Zeroizing::new("自己的主密碼 一二三四五六".into()));
+        // One that is tried after the one shown, and a newer one that was passed over.
+        for lists in [
+            vec![good.clone(), bad.clone()],
+            vec![bad.clone(), good.clone()],
+        ] {
+            let found = Found::newest(lists, None).unwrap();
+            let refused = found.opened_by(&secret, MEMORY).unwrap_err();
+            assert_eq!(found.why(refused.kind), UNTRIED);
+        }
+        // Not all found goes first.
+        let mut lists = vec![good.clone(); MOST_LISTS + 2];
+        lists.insert(1, bad);
+        let found = Found::newest(lists, None).unwrap();
+        let refused = found.opened_by(&secret, MEMORY).unwrap_err();
         assert_eq!(found.why(refused.kind), NOT_ALL);
     }
 

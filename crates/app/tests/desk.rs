@@ -276,7 +276,10 @@ fn a_note_that_was_taken_into_another_is_not_written_over() {
     let (mut desk, _) = desk();
     let other = write(&mut desk, "甲", "內容");
     let id = write(&mut desk, "乙", "");
+    let kept = |desk: &Desk<_, _, _>| desk.vaults().object(other).cloned();
     desk.merge(other).unwrap();
+    let merged = kept(&desk);
     assert!(desk.open(other).is_none());
     assert_eq!(desk.open_note(), Some(id));
+    assert_eq!(kept(&desk), merged);
 }

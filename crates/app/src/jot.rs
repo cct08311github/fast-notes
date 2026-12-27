@@ -21,6 +21,24 @@ pub struct Collected {
     pub aside: usize,
 }
 
+/// What a restore and the jottings left to be told of. It outlives locking, and goes
+/// when the program is closed.
+#[derive(Debug, Default)]
+pub struct Carried {
+    /// What a restore left behind.
+    pub left_behind: Option<String>,
+    /// How many jottings were put aside.
+    aside: usize,
+}
+
+impl Carried {
+    /// Adds those that were put aside before to what has just been collected.
+    pub fn count(&mut self, jots: &mut Collected) {
+        self.aside += jots.aside;
+        jots.aside = self.aside;
+    }
+}
+
 impl Collected {
     /// What to tell for a moment, if anything became a note.
     pub fn words(&self) -> Option<String> {
