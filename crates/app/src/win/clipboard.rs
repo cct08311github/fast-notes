@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
@@ -93,6 +93,22 @@ fn give(format: u32, bytes: &[u8]) -> Result<(), Fault> {
 /// Puts text on the clipboard of this computer. Windows is told not to send it
 /// to the user's other computers.
 pub fn write(owner: HWND, text: &str) -> Result<(), Fault> {
+    put(owner, text, &[w!("CanUploadToCloudClipboard")])
+}
+
+/// The same for text that is as good as a key: the history of the clipboard and programs
+/// that follow it are told to leave it alone, too.
+pub fn write_secret(owner: HWND, text: &str) -> Result<(), Fault> {
+    let formats = [
+        w!("CanUploadToCloudClipboard"),
+        w!("CanIncludeInClipboardHistory"),
+        w!("ExcludeClipboardContentFromMonitorProcessing"),
+    ];
+    put(owner, text, &formats)
+}
+
+/// Puts text there, with a zero in each of these formats.
+fn put(owner: HWND, text: &str, formats: &[PCWSTR]) -> Result<(), Fault> {
     // Other programs of Windows expect both bytes of a line break.
     let bytes: Vec<u8> = text
         .replace('\n', "\r\n")
@@ -101,15 +117,16 @@ pub fn write(owner: HWND, text: &str) -> Result<(), Fault> {
         .flat_map(u16::to_ne_bytes)
         .collect();
     let _open = Open::new(owner)?;
-    // SAFETY: it is open; the name is a static string.
-    let local_only = unsafe {
-        EmptyClipboard().map_err(|_| Fault::Busy)?;
-        RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"))
-    };
-    // Before the text, so that the text is never there without it.
-    if local_only == 0 {
-        return Err(Fault::Busy);
+    // SAFETY: it is open.
+    unsafe { EmptyClipboard() }.map_err(|_| Fault::Busy)?;
+    // Before the text, so that the text is never there without them.
+    for name in formats {
+        // SAFETY: the name is a static string.
+        let format = unsafe { RegisterClipboardFormatW(*name) };
+        if format == 0 {
+            return Err(Fault::Busy);
+        }
+        give(format, &0u32.to_ne_bytes())?;
     }
-    give(local_only, &0u32.to_ne_bytes())?;
     give(TEXT, &bytes)
 }

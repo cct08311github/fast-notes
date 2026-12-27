@@ -207,7 +207,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             _ if open.ended => ("邀請已過期，請重新邀請".into(), None),
             Asks::Nothing => {
                 let until = self.time(open.until_ms);
-                (format!("已邀請{kind}，等對方申請，{until} 前有效"), None)
+                (
+                    format!("已邀請{kind}，等對方申請，{until} 前有效。邀請等於鑰匙，請只交給本人"),
+                    None,
+                )
             }
             Asks::Unreadable => (
                 "收到不正確的申請，可能有人動過檔案。請取消後重新邀請".into(),

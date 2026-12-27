@@ -11,9 +11,9 @@ use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MB_ERR_INVALID_
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    DragFinish, DragQueryFileW, DragQueryPoint, FileOpenDialog, IFileOpenDialog,
-    FOS_ALLOWMULTISELECT, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, HDROP,
-    SIGDN_FILESYSPATH,
+    DragFinish, DragQueryFileW, DragQueryPoint, FileOpenDialog, IFileOpenDialog, IShellItem,
+    FOS_ALLOWMULTISELECT, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_PICKFOLDERS, HDROP, SIGDN_FILESYSPATH,
 };
 
 use super::save::asked;
@@ -34,8 +34,34 @@ pub fn ask_any(owner: HWND) -> Result<Option<Vec<PathBuf>>> {
     asked(|| show(owner, w!("加入檔案（加密存進筆記庫，原檔不動）"), &[]))
 }
 
+/// Asks for a folder.
+pub fn ask_folder(owner: HWND) -> Result<Option<PathBuf>> {
+    asked(|| {
+        let options = FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT;
+        // SAFETY: the title lives as long as the program.
+        unsafe {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetOptions(options)?;
+            dialog.SetTitle(w!("和同事共用的資料夾"))?;
+            dialog.Show(Some(owner))?;
+            path_of(&dialog.GetResult()?)
+        }
+    })
+}
+
+fn path_of(item: &IShellItem) -> Result<PathBuf> {
+    // SAFETY: the text is freed once, after it was copied.
+    unsafe {
+        let path = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let text = path.to_hstring();
+        CoTaskMemFree(Some(path.0 as *const _));
+        Ok(PathBuf::from(text.to_os_string()))
+    }
+}
+
 fn show(owner: HWND, title: PCWSTR, types: &[COMDLG_FILTERSPEC]) -> Result<Vec<PathBuf>> {
-    // SAFETY: the texts live as long as the program; each path is freed once.
+    // SAFETY: the texts live as long as the program.
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
@@ -50,10 +76,7 @@ fn show(owner: HWND, title: PCWSTR, types: &[COMDLG_FILTERSPEC]) -> Result<Vec<P
         let chosen = dialog.GetResults()?;
         let mut paths = Vec::new();
         for at in 0..chosen.GetCount()? {
-            let path = chosen.GetItemAt(at)?.GetDisplayName(SIGDN_FILESYSPATH)?;
-            let text = path.to_hstring();
-            CoTaskMemFree(Some(path.0 as *const _));
-            paths.push(PathBuf::from(text.to_os_string()));
+            paths.push(path_of(&chosen.GetItemAt(at)?)?);
         }
         Ok(paths)
     }

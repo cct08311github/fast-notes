@@ -1,6 +1,7 @@
 //! The thin layer over Windows: the only place with `unsafe`.
 
 pub mod clipboard;
+mod folder;
 pub mod frame;
 pub mod layout;
 mod measure;
