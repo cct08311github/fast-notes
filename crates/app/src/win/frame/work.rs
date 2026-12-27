@@ -895,6 +895,10 @@ impl Work {
                 let done = self.desk.replace_wrong();
                 done.map(|()| "好，正在換成正確的內容")
             }
+            Ask::Agree(Of::Aside) => {
+                let done = self.desk.put_away();
+                done.map(|()| "好，不再提示。舊的檔案仍在這台電腦")
+            }
             Ask::Agree(Of::Again) => {
                 let had = self.desk.open_note().is_some();
                 let done = self.desk.come_back(&self.place);

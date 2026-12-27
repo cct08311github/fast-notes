@@ -619,10 +619,14 @@ fn nothing_more_goes_into_a_space_that_another_took_the_place_of() {
         assert_eq!(folder.names(), before);
     }
     // The owner can still make another, which counts further, and those who saw the
-    // first go there.
+    // first go there. One who never saw it has to do so twice to count further.
     back.again();
     back.sync();
     let keep = [(member.seat(), Role::Editor)];
+    let owner = back.owner.as_ref().unwrap().stored();
+    build(&mut back, &keep).sync();
+    back.owner = Some(Signing::from_stored(owner));
+    back.sync();
     let mut again = build(&mut back, &keep);
     again.sync();
     let new = follow(&mut member);
@@ -772,4 +776,166 @@ fn no_seat_is_let_into_a_space_that_another_took_the_place_of() {
         panic!("{done:?}");
     };
     assert_eq!(error.kind, ErrorKind::ReadOnly);
+}
+
+/// The names and contents of all files of a space.
+fn files_of(folder: &Folder, space: Id) -> BTreeMap<PathBuf, Vec<u8>> {
+    let spot = Spot::Member(1).path(space);
+    let root = spot.parent().unwrap().parent().unwrap();
+    let files = &folder.0.borrow().files;
+    let there = files.iter().filter(|(path, _)| path.starts_with(root));
+    there
+        .map(|(path, file)| (path.clone(), file.clone()))
+        .collect()
+}
+
+#[test]
+fn the_first_trip_that_sees_a_successor_writes_nothing_into_the_space() {
+    for owner in [false, true] {
+        let (folder, mut all) = team(2);
+        everyone(&mut all);
+        let mut left = all.pop().unwrap();
+        let mut member = all.pop().unwrap();
+        let mut old = all.pop().unwrap();
+        // Made into a file with an attachment, and not in the folder yet.
+        member.attach(NOTE, "plan");
+        assert!(member.trip());
+        assert!(!member.exchange.is_uploaded());
+        if owner {
+            // Also what has the list to see to, and is to put back what is missing.
+            member.owner = Some(Signing::from_stored(old.owner.as_ref().unwrap().stored()));
+            folder.take(member.space, Spot::Member(1));
+            member.exchange.repair();
+        }
+        let mut new = build(&mut old, &[(member.seat(), Role::Editor)]);
+        new.sync();
+        let before = files_of(&folder, member.space);
+        member.sync();
+        member.again();
+        member.sync();
+        left.sync();
+        assert!(files_of(&folder, member.space) == before, "{owner}");
+        assert!(member.exchange.next().is_some());
+        member.owner = None;
+        let moved = follow(&mut member);
+        let mut team = vec![new, moved];
+        everyone(&mut team);
+        same(&team);
+        assert!(team[0].library.note(NOTE).is_some());
+        assert!(team[0].has_all_files());
+    }
+}
+
+#[test]
+fn a_retired_seat_takes_in_what_its_other_computer_writes_later() {
+    let (folder, mut all) = team(1);
+    everyone(&mut all);
+    let mut old = all.remove(0);
+    let mut new = build(&mut old, &seats(&all));
+    new.sync();
+    let list = new.exchange.list(&new.library).unwrap();
+    let keys = copy(&new.keys);
+    let mut other = Computer::begun(&folder, new.me, keys, new.space, &list, true);
+    other.sync();
+    assert!(other.exchange.received().is_whole());
+    new.write(MADE, "later\n");
+    new.sync();
+    other.sync();
+    assert_eq!(other.text(MADE), Some("later\n"));
+    assert_eq!(other.exchange.troubles(), [Trouble::Copied]);
+}
+
+#[test]
+fn which_space_was_seen_is_kept_besides_its_count() {
+    let (folder, mut all) = team(1);
+    all[0].write(NOTE, "one\n");
+    everyone(&mut all);
+    let mut back = all[0].copied();
+    let mut old = all.remove(0);
+    let mut member = all.remove(0);
+    let owner = old.owner.as_ref().unwrap().stored();
+    back.owner = Some(Signing::from_stored(owner.clone()));
+    let keep = [(member.seat(), Role::Editor)];
+    let mut first = build(&mut old, &keep);
+    first.sync();
+    member.sync();
+    let seen = first.space;
+    assert_eq!(member.exchange.next().unwrap().space(), seen);
+
+    // Another one with the same count, after the one that was seen is gone.
+    let files = remove_space(&folder, seen);
+    let mut same_count = build(&mut back, &keep);
+    same_count.sync();
+    member.again();
+    member.sync();
+    assert!(member.exchange.next().is_none());
+    assert!(member.exchange.troubles().contains(&Trouble::ChangedNext));
+    assert!(!member.exchange.writes());
+
+    // The one that was seen is back.
+    remove_space(&folder, same_count.space);
+    folder.0.borrow_mut().files.extend(files);
+    member.sync();
+    assert_eq!(member.exchange.next().unwrap().space(), seen);
+
+    // A higher count.
+    back.owner = Some(Signing::from_stored(owner.clone()));
+    back.again();
+    back.sync();
+    let mut higher = build(&mut back, &keep);
+    higher.sync();
+    member.sync();
+    assert_eq!(member.exchange.next().unwrap().space(), higher.space);
+    assert_eq!(member.exchange.next().unwrap().count(), 2);
+
+    // A lower one, once the higher is gone.
+    remove_space(&folder, higher.space);
+    member.again();
+    member.sync();
+    assert!(member.exchange.next().is_none());
+    assert!(member.exchange.troubles().contains(&Trouble::Replaced));
+}
+
+#[test]
+fn what_could_be_read_counts_although_nothing_could_be_written() {
+    let (folder, mut all) = team(1);
+    everyone(&mut all);
+    all[1].write(NOTE, "mine\n");
+    assert!(all[1].trip());
+    let from = all[0].seat();
+    all[1].exchange.load.insert(from, (5, 5));
+    folder.0.borrow_mut().read_only = true;
+    all[1].trip();
+    assert!(!all[1].exchange.is_uploaded());
+    assert_eq!(all[1].exchange.load.get(&from), None);
+}
+
+#[test]
+fn a_seat_may_be_in_the_list_although_admitting_it_failed() {
+    use fastnotes_vault::disk::Fault;
+    let mut stored = false;
+    for at in 0..40 {
+        let (_, mut all) = team(0);
+        let one = &mut all[0];
+        let new = keys();
+        let who = admission(&new, Role::Owner, one.me, "Ann");
+        let owner = one.owner.take().unwrap();
+        one.disk.0.borrow_mut().fail_at(at, Fault::Once);
+        let done = one
+            .exchange
+            .admit(&mut one.library, &owner, &who, &SystemClock, &mut SystemRng);
+        one.disk.0.borrow_mut().heal();
+        if done.is_ok() {
+            continue;
+        }
+        one.again();
+        stored |= one
+            .exchange
+            .received()
+            .roster()
+            .seat(new.public().id())
+            .is_some();
+    }
+    // So that who asked for it must look again before the keys are given up.
+    assert!(stored);
 }

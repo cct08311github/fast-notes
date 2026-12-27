@@ -72,6 +72,8 @@ pub enum Trouble {
     TwoNext,
     /// That one was made from something else than what this space has.
     OtherNext,
+    /// The one there is now is not the one of that count that was seen.
+    ChangedNext,
     /// This space takes the place of another, but part of it cannot be read here, so that
     /// nobody else can go on in it.
     Unbuilt,
@@ -339,6 +341,7 @@ impl Exchange {
         }
         let mut state = self.state.clone();
         state.replaced = before.state.replaced;
+        state.replaced_by = before.state.replaced_by;
         let record = write(Entry::State(state.clone()));
         library.receive(Vec::new(), vec![record], clock, rng)?;
         (self.state, self.started) = (state, self.started.max(before.state.replaced));
@@ -774,13 +777,19 @@ impl Exchange {
             .filter(|seat| self.received.stopped(*seat).is_some() || held(seat))
             .collect();
         skip.extend(self.much());
-        // Its own files are in this vault, but for one that was retired from the start:
-        // there the copy of the space is this seat's, and not all of it is here yet.
-        if !self.state.retired || self.received.is_whole() {
+        // Its own files are in this vault, but for one that was retired from the start,
+        // which never sends: what another computer writes for the seat comes to it as
+        // from anyone, the copy of the space first.
+        let sent_none = self.state.retired && self.state.uploaded == 0;
+        if !self.state.retired || self.received.is_whole() && !sent_none {
             skip.insert(seat);
         }
         let next = self.received.roster().seats.iter();
-        let (fill, look, stalled) = self.to_repair(library)?;
+        let (mut fill, look, stalled) = self.to_repair(library)?;
+        let replaced = self.is_replaced();
+        if replaced {
+            fill.clear();
+        }
         Ok(Some(Errand {
             roster: roster.clone(),
             key,
@@ -804,6 +813,7 @@ impl Exchange {
             damaged,
             stalled,
             only_next: false,
+            replaced,
         }))
     }
 
@@ -928,7 +938,7 @@ impl Exchange {
         if self.wanted().next().is_none() {
             self.brought = (0, 0);
         }
-        if found.failed.is_none() && !found.more {
+        if !found.unread && !found.more {
             // Everybody was asked for all they have.
             let much: BTreeSet<Id> = self.much().collect();
             self.load.retain(|seat, _| much.contains(seat));
@@ -941,6 +951,10 @@ impl Exchange {
             library.receive(Vec::new(), vec![state], clock, rng)?;
         }
         self.merge(library)?;
+        // Nothing is put back into a space that another has taken the place of.
+        if self.is_replaced() {
+            self.repair.iter_mut().for_each(Repair::drop_fill);
+        }
         let went_on = self.originals.len() > files || entered > known || brought || carried;
         let repairs = self.repair.as_ref().is_some_and(|repair| repair.left() > 0);
         let repairs = repairs && !found.stalled;

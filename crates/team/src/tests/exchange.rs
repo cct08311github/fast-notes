@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use fastnotes_core::id::Id;
-use fastnotes_note::library::{Change, Library};
+use fastnotes_core::syntax::MAX_BYTES;
+use fastnotes_note::library::{Change, Library, SaveError};
 use fastnotes_note::{Note, Object, Team};
 use fastnotes_vault::disk::{Disk, MemDisk};
 use fastnotes_vault::env::{SystemClock, SystemRng};
@@ -215,6 +216,18 @@ fn opened(disk: &Kept, layout: &Layout, master: &[u8; 32], me: Id) -> Library<Ke
 
 impl Computer {
     fn new(folder: &Folder, me: Id, keys: SeatKeys, space: Id, list: &[Vec<u8>]) -> Self {
+        Computer::begun(folder, me, keys, space, list, false)
+    }
+
+    /// The same, for a seat that another computer may be using if `retired`.
+    fn begun(
+        folder: &Folder,
+        me: Id,
+        keys: SeatKeys,
+        space: Id,
+        list: &[Vec<u8>],
+        retired: bool,
+    ) -> Self {
         let mut disk = Kept::default();
         let unlocked = new_team(&mut SystemRng).unwrap();
         let vault = unlocked.header.vault();
@@ -223,7 +236,11 @@ impl Computer {
         let master = unlocked.key.stored();
         let mut library = opened(&disk, &layout, &master, me);
         let env = (&SystemClock, &mut SystemRng);
-        let exchange = Exchange::begin(&mut library, copy(&keys), space, list, env).unwrap();
+        let begin = match retired {
+            true => Exchange::begin_retired,
+            false => Exchange::begin,
+        };
+        let exchange = begin(&mut library, copy(&keys), space, list, env).unwrap();
         Computer {
             disk,
             layout,
@@ -501,6 +518,26 @@ fn what_is_not_sent_yet_goes_with_what_comes() {
     everyone(&mut all);
     same(&all);
     assert_eq!(all[0].library.states(NOTE).len(), 1);
+}
+
+#[test]
+fn what_no_longer_fits_while_there_are_two_versions_says_so() {
+    let (_, mut all) = team(1);
+    all[0].write(NOTE, "base\n");
+    everyone(&mut all);
+    // What is shown is the line of the seat that comes first.
+    let long = usize::from(all[0].seat() < all[1].seat());
+    let line = "a".repeat(MAX_BYTES - 100) + "\n";
+    all[long].write(NOTE, &line);
+    all[1 - long].write(NOTE, "short\n");
+    everyone(&mut all);
+    let one = &mut all[long];
+    let mut note = one.library.note(NOTE).unwrap().clone();
+    assert_eq!(note.text, "short\n");
+    note.text += &"b".repeat(200);
+    let change = Change::Put(NOTE, Object::Note(Box::new(note)));
+    let saved = one.library.save(vec![change], &SystemClock, &mut SystemRng);
+    assert_eq!(saved, Err(SaveError::TwoVersions));
 }
 
 /// Every one if there is time for it.

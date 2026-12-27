@@ -80,6 +80,11 @@ impl Repair {
         self.fill.extend(wrong);
     }
 
+    /// Gives up putting anything there.
+    pub(crate) fn drop_fill(&mut self) {
+        self.fill.clear();
+    }
+
     pub(crate) fn to_look(&self) -> impl Iterator<Item = &Spot> {
         self.look.iter().take(LOOK)
     }

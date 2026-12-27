@@ -28,7 +28,8 @@ pub struct Next {
 }
 
 impl Next {
-    fn read(space: Id, list: Vec<Vec<u8>>, before: &Roster) -> Option<Self> {
+    /// The space with this list, if it is finished and was made from the one with `before`.
+    pub(crate) fn read(space: Id, list: Vec<Vec<u8>>, before: &Roster) -> Option<Self> {
         let mut entries = list.iter();
         let mut roster = Roster::begin(space, entries.next()?).ok()?;
         for entry in entries {
@@ -105,7 +106,7 @@ impl Exchange {
         let known =
             |seat: &Id| next.roster.seat(*seat).is_none() || self.received.stopped(*seat).is_some();
         let split = next.split_from(&self.received);
-        (only && split.iter().all(known)).then_some(next)
+        (only && !self.is_another(next) && split.iter().all(known)).then_some(next)
     }
 
     /// The seats of which something else is in it than here.
@@ -120,6 +121,13 @@ impl Exchange {
         let count = count.filter(|count| *count >= self.state.replaced)?;
         let mut all = self.next.iter().filter(|next| next.count() == count);
         Some((all.next()?, all.next().is_none()))
+    }
+
+    /// Whether it has the count of one that was seen and is not that one. Only the owner
+    /// can say which of them is right.
+    fn is_another(&self, next: &Next) -> bool {
+        let seen = self.state.replaced_by;
+        next.count() == self.state.replaced && seen.is_some_and(|seen| seen != next.space())
     }
 
     /// Whether this computer has a seat in it.
@@ -157,16 +165,27 @@ impl Exchange {
             .filter_map(|(space, list)| Next::read(space, list, before));
         self.next = next.collect();
         // Once seen, it has taken the place of this one, whether it stays or not.
-        let seen = self.next.iter().map(Next::count).max();
-        self.state.replaced = self.state.replaced.max(seen.unwrap_or(0));
+        let newest = self
+            .newest()
+            .map(|(next, only)| (next.count(), next.space(), only));
+        if let Some((count, space, only)) = newest {
+            if count > self.state.replaced {
+                self.state.replaced_by = None;
+                self.state.replaced = count;
+            }
+            if only && self.state.replaced_by.is_none() {
+                self.state.replaced_by = Some(space);
+            }
+        }
     }
 
     pub(super) fn next_trouble(&self) -> Option<Trouble> {
-        let Some((_, only)) = self.newest() else {
+        let Some((newest, only)) = self.newest() else {
             return (self.state.replaced > 0).then_some(Trouble::Replaced);
         };
         match self.next() {
             _ if !only => Some(Trouble::TwoNext),
+            _ if self.is_another(newest) => Some(Trouble::ChangedNext),
             None => Some(Trouble::OtherNext),
             Some(next) => (!self.is_in(next)).then_some(Trouble::Out),
         }

@@ -12,6 +12,7 @@ use fastnotes_vault::attachment::file_len;
 use fastnotes_vault::env::Rng;
 
 use crate::change::{self, Attached, MAX_NUMBER};
+use crate::exchange::Next;
 use crate::invite::{self, Invite};
 use crate::repair::Filled;
 use crate::roster::{self, Roster};
@@ -201,6 +202,8 @@ pub struct Errand {
     pub(crate) stalled: bool,
     /// Whether to look for nothing but a space that takes the place of this one.
     pub(crate) only_next: bool,
+    /// Whether such a space was ever seen, so that nothing is written into this one.
+    pub(crate) replaced: bool,
 }
 
 /// What an errand brought back. Nothing in it is to be trusted.
@@ -255,6 +258,8 @@ pub struct Found {
     pub(crate) more: bool,
     /// What stopped it before the end.
     pub(crate) failed: Option<io::ErrorKind>,
+    /// Whether that kept something from being read, and not only from being written.
+    pub(crate) unread: bool,
 }
 
 /// What is where a file should be.
@@ -298,6 +303,7 @@ impl Errand {
             damaged: Vec::new(),
             stalled: false,
             only_next: true,
+            replaced: false,
         }
     }
 
@@ -319,6 +325,7 @@ impl Errand {
         // wrote still comes.
         let mut unwritten = None;
         let read = self.go(share, rng, &mut found, &mut unwritten);
+        found.unread = read.is_err();
         found.failed = unwritten.or(read.err().map(|e| e.kind()));
         found
     }
@@ -330,9 +337,18 @@ impl Errand {
         found: &mut Found,
         unwritten: &mut Option<io::ErrorKind>,
     ) -> io::Result<()> {
-        found.next = Some(self.spaces(share)?);
+        let next = self.spaces(share)?;
+        // Seen on this very trip counts as well: from then on nothing is written here.
+        let takes_over =
+            |(space, list): &(Id, Vec<_>)| Next::read(*space, list.clone(), &self.roster).is_some();
+        self.replaced |= next.iter().any(takes_over);
+        found.next = Some(next);
         if self.only_next {
             return Ok(());
+        }
+        if self.replaced {
+            self.put.clear();
+            self.fill.clear();
         }
         self.members(share, rng, found, unwritten)?;
         if found.split {
@@ -380,7 +396,7 @@ impl Errand {
                 _ => {}
             }
         }
-        found.clear = self.own.is_some() && !found.copied;
+        found.clear = self.own.is_some() && !found.copied && !self.replaced;
         self.changes(share, found)?;
         self.forks(share, found)?;
         if let Err(error) = match unwritten {
@@ -442,6 +458,9 @@ impl Errand {
         found.split = hash.is_some_and(|hash| hash != *self.roster.last());
         if hash.is_none() {
             found.gone |= self.entries.is_empty();
+            if self.replaced {
+                self.entries.clear();
+            }
             for (number, entry) in (1..).zip(std::mem::take(&mut self.entries)) {
                 let spot = Spot::Member(number);
                 match self.put(share, rng, &spot, &entry, found) {
@@ -477,7 +496,7 @@ impl Errand {
             }
             let bucket = folder.join(bucket);
             for name in share.names(&bucket)? {
-                if is_left(&name, |of| number(of, 20).is_some()) {
+                if !self.replaced && is_left(&name, |of| number(of, 20).is_some()) {
                     // This is not writing now. Whoever puts back what is missing here
                     // tries again.
                     let _ = share.remove(&bucket.join(&name));

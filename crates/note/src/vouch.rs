@@ -204,12 +204,21 @@ impl Mine {
                 *count = count.saturating_sub(1);
             }
         }
+        // Past the most names that are kept, one line stands for any of them, so that
+        // the user cannot have taken away any that were there.
+        let unnamed = lines
+            .get("")
+            .is_some_and(|lines| lines.values().any(|count| *count > 0));
         // What the user made adds no name, and takes one away only with its last line.
         let foreign = lines.iter().filter(|(name, lines)| {
             let there = lines.values().any(|count| *count > 0);
             there && (!own || self.foreign.contains(*name))
         });
-        self.foreign = foreign.map(|(name, _)| name.clone()).collect();
+        let mut foreign: BTreeSet<String> = foreign.map(|(name, _)| name.clone()).collect();
+        if own && unnamed {
+            foreign.append(&mut self.foreign);
+        }
+        self.foreign = foreign;
         let vouches = vouched.iter().map(|vouch| (vouch.log, vouch.words));
         self.known.extend(vouches);
         self.vouched = vouched.to_vec();
@@ -550,6 +559,29 @@ mod tests {
         assert_eq!(valid(&text, &next), []);
         let next = mine.next(&logs(&text), ME, Cause::Written);
         assert_eq!(valid(&text, &next), [("a".into(), false)]);
+    }
+
+    /// A name of another that no longer fits among those that are kept still counts.
+    #[test]
+    fn names_past_the_most_that_are_kept_do_not_free_a_hidden_log() {
+        let (mut mine, text) = said();
+        let task = "- [ ] 選廠商 ^t\n";
+        let log = text.replace(task, "");
+        // With `a` and `t` as many names as are kept.
+        let names: Vec<String> = (0..MAX_VOUCHED - 2).map(|n| format!("^n{n}")).collect();
+        let lines = names.chunks(MAX_SIGNS).map(|some| some.join(" ") + "\n");
+        let fill: String = lines.collect();
+        let fenced = format!("{fill}```\n{log}```\n");
+        let others = format!("{text}{fenced}");
+        let vouched = mine.vouched.clone();
+        show(&mut mine, &others, &vouched, false);
+        // I take out the line that shows, and add one more name before the other.
+        let without = format!("{task}{fill}- 又 ^z\n```\n{log}```\n");
+        let next = mine.next(&logs(&without), ME, Cause::Written);
+        show(&mut mine, &without, &next, true);
+        let out = format!("{task}{log}");
+        let next = mine.next(&logs(&out), ME, Cause::Written);
+        assert_eq!(valid(&out, &next), []);
     }
 
     #[test]

@@ -3,6 +3,8 @@
 
 use std::ops::Range;
 
+use std::collections::BTreeSet;
+
 use fastnotes_core::id::Id;
 use fastnotes_core::search::{Hit, Query, Results};
 use fastnotes_note::library::{Change, Library, Older, SaveError};
@@ -40,6 +42,9 @@ pub struct Vaults<D: Disk> {
     /// Vaults of spaces that a restore could not bring back. Their spaces are passed
     /// over, so that the user can join or found one anew.
     pub(crate) lost: Vec<[u8; 16]>,
+
+    /// The vaults of spaces before this one that are out of use and are there.
+    pub(crate) aside: BTreeSet<[u8; 16]>,
 }
 
 impl<D: Disk> Vaults<D> {
@@ -51,6 +56,8 @@ impl<D: Disk> Vaults<D> {
             trouble: None,
             sharing: Sharing::default(),
             lost: Vec::new(),
+
+            aside: BTreeSet::new(),
         }
     }
 

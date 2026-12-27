@@ -10,6 +10,7 @@ use fastnotes_work::{NoteKind, NoteWork, Signed, TeamSnapshot};
 use zeroize::Zeroizing;
 
 use crate::cbor::{In, Out};
+use crate::library::SaveError;
 use crate::merge::{join, redone, Joined, Open, Pick};
 use crate::shelf::{sealed, Made, Shelf, Shown, Taken, Write};
 use crate::vouch::{read_vouched, vouched_bytes, written, Cause, Mine, Vouch, Written};
@@ -387,7 +388,7 @@ impl Team {
 
     /// While something is to be chosen, what is shown may hold what others wrote. So what
     /// the user did to it is done to their own state. `None` if it is stored as it is.
-    fn on_own(&self, made: &Made) -> Result<Option<Object>, TooLong> {
+    fn on_own(&self, made: &Made) -> Result<Option<Object>, SaveError> {
         let (Some(Object::Note(new)), Some(Object::Note(before))) = (made.object, made.before)
         else {
             return Ok(None);
@@ -412,7 +413,11 @@ impl Team {
         let Some(Object::Note(own)) = settled.as_ref().or(own) else {
             return Ok(None);
         };
-        let note = redone(before, new, own).ok_or(TooLong)?;
+        let Some(note) = redone(before, new, own) else {
+            // What is shown would fit, unless it is too long by itself.
+            made.object.map(Object::to_bytes).transpose()?;
+            return Err(SaveError::TwoVersions);
+        };
         Ok(Some(Object::Note(Box::new(note))))
     }
 
@@ -582,10 +587,10 @@ impl Shelf for Team {
         Some((joined.object, time?))
     }
 
-    fn write(&self, made: &Made) -> Result<Vec<Write<Stored>>, TooLong> {
+    fn write(&self, made: &Made) -> Result<Vec<Write<Stored>>, SaveError> {
         let id = made.id;
         if made.object.is_some_and(Object::is_inner) {
-            return Err(TooLong);
+            return Err(SaveError::TooLong);
         }
         let vouched = match made.object {
             Some(object) => {

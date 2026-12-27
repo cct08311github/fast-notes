@@ -33,7 +33,7 @@ use crate::desk::{explain, note, Desk};
 use crate::files::size;
 use crate::paragraph::{clean, hostile};
 use crate::place::Place;
-use crate::vaults::{Home, Vaults};
+use crate::vaults::{is_archived, Home, Vaults};
 
 /// How long an invitation is good for, in milliseconds.
 const GOOD_FOR: u64 = 7 * 24 * 60 * 60 * 1000;
@@ -215,7 +215,7 @@ pub fn explain_share(error: &ShareError) -> &'static str {
         ShareError::ShortList => "有同事看過比較新的成員名單，這裡還缺一部分，先不能核准。請對方選「檢查共用資料夾」補回；補不回來時請重建團隊空間。",
         ShareError::Busy => "上一次的內容還在搬，請等一下再試。",
         ShareError::Uncollected => "有些內容還沒收齊。重建後這些還沒收到的內容不會帶過去，仍留在他們的電腦。確定要重建，請再按一次。",
-        ShareError::Behind => "有一筆比較新的成員名單還沒收到。現在接手，那筆之後加入的人要重新邀請。再按一次就接手。",
+        ShareError::Behind => "有一筆比較新的成員名單還沒收到。請先請對方選「檢查共用資料夾」補回。現在接手，那筆之後加入的人要重新邀請，已經收過原本名單的電腦也可能停止同步，要由新的主管重新邀請。仍要接手請再按一次。",
         ShareError::PlanLost => "成員名單已在別台電腦改過，這台不能重建了，剛才的選擇已取消。要改由這台管理，請按「由這台接手」。",
         ShareError::Replaced => "這個團隊空間已經重建過，舊的空間不能再核准成員。請確認共用資料夾；救不回來時，請重建團隊空間後再邀請。",
         ShareError::GoOn => "團隊空間已經重建過，請先按「換過去」。沒有這個按鈕時，代表重建好的空間裡沒有這台電腦：請主管重新邀請，主管自己則改用「另建團隊空間」。",
@@ -452,6 +452,7 @@ fn share_with(space: Id, keys: &SeatKeys, folder: String) -> Shared {
         invites: Vec::new(),
         asking: None,
         instead: None,
+        noted: false,
     }
 }
 
@@ -545,6 +546,34 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if let Some(space) = space {
             self.keep_space(space)?;
         }
+        Ok(())
+    }
+
+    /// The vaults that are kept out of use and that the user has not been done with.
+    fn unnoted(&self) -> impl Iterator<Item = &Space> {
+        let vaults = self.vaults();
+        let spaces = vaults.mine.spaces().filter(|space| is_archived(space));
+        spaces.filter(|space| {
+            let noted = space.shared.as_ref().is_some_and(|shared| shared.noted);
+            !noted && vaults.aside.contains(&space.vault)
+        })
+    }
+
+    /// Whether there is such a vault to tell of.
+    pub fn keeps_aside(&self) -> bool {
+        self.unnoted().next().is_some()
+    }
+
+    /// Puts away the notice about the vaults that are kept. They stay where they are.
+    pub fn put_away(&mut self) -> Result<(), ShareError> {
+        let spaces: Vec<Space> = self.unnoted().cloned().collect();
+        for mut space in spaces {
+            if let Some(shared) = &mut space.shared {
+                shared.noted = true;
+            }
+            self.keep_space(space)?;
+        }
+        self.vaults_mut().sharing.left = None;
         Ok(())
     }
 
@@ -956,8 +985,15 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let Some((team, exchange)) = both else {
             return Ok(Arrival::default());
         };
-        let (changed, more) = exchange.take(team, found, clock, rng)?;
-        let sent = exchange.send(team, clock, rng)?;
+        let taken = exchange.take(team, found, clock, rng);
+        let stored = taken.and_then(|(changed, more)| {
+            let sent = exchange.send(team, clock, rng)?;
+            Ok((changed, more, sent))
+        });
+        // What was brought may not all be here then.
+        let (changed, more, sent) = stored.inspect_err(|_| {
+            vaults.sharing.failed = Some(io::ErrorKind::Other);
+        })?;
         let now = clock.now_ms();
         let short = exchange.is_short();
         vaults.sharing.list_is(short);
@@ -1014,7 +1050,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             let words = "換過來以前沒送出的修改有些帶不過來，舊的檔案都保留著，請不要刪除。";
             said.push(words.into());
         }
-        said.extend(sharing.left.clone());
+        match &sharing.left {
+            Some(words) => said.push(words.clone()),
+            None if self.keeps_aside() => said.push(ASIDE.into()),
+            None => {}
+        }
         if let Some((team, exchange)) = self.vaults().team.as_ref().zip(sharing.exchange.as_ref()) {
             let kept = team.pending().count();
             if kept > 0 && !exchange.may_write() {
@@ -1072,6 +1112,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             Trouble::OtherNext => {
                 "重建的團隊空間和這裡的內容對不上，沒有換過去。請主管確認是不是本人重建的。".into()
             }
+            Trouble::ChangedNext => {
+                "現在看到的重建團隊空間和之前看到的不是同一個，沒有換過去，修改先留在這台電腦。請向主管確認；主管重建的沒錯時，請主管重新邀請。".into()
+            }
             Trouble::Unbuilt => "重建時有檔案讀不出來，還不能讓其他人換過來。請再重建一次。".into(),
             Trouble::Absent(n) => {
                 format!("有 {n} 個附件不在共用資料夾裡。等有的人同步後會自動補上，也可以請對方選「檢查共用資料夾」。")
@@ -1120,6 +1163,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     }
 }
 
+/// What is said as long as the vault of a space before is kept and the user has not put
+/// the notice away.
+const ASIDE: &str = "舊的團隊空間有內容沒有搬過來，檔案仍留在這台電腦，不在備份裡，請不要刪除。";
+
 /// Whether a vault that does not open for this reason never will by itself.
 fn hopeless(kind: ErrorKind) -> bool {
     matches!(
@@ -1164,6 +1211,7 @@ fn unreached(kind: io::ErrorKind) -> &'static str {
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
             "共用資料夾已滿，修改先留在這台電腦。"
         }
+        io::ErrorKind::Other => "上一次同步沒有完成，下一次會再試。",
         io::ErrorKind::InvalidInput => "共用資料夾裡有捷徑或連結，為了安全沒有使用。",
         io::ErrorKind::ArgumentListTooLong => {
             "共用資料夾裡有資料夾的檔案超過 10 萬個，已停止同步。請主管清掉不相關的檔案。"
@@ -1285,7 +1333,11 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         let list = match self.admit_own(&owner, &who) {
             Ok(list) => list,
             Err(error) => {
-                let _ = self.stop_asking(place);
+                // It may be stored although that failed, and then the keys are needed:
+                // without them nobody could use the seat.
+                if self.surely_unlisted(place, who.keys.id()) {
+                    let _ = self.stop_asking(place);
+                }
                 return Err(error);
             }
         };
@@ -1303,6 +1355,26 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         Ok(exchange.list(team)?)
     }
 
+    /// Reads the space anew from the disk, as what is in memory after an error may not be
+    /// what is stored, and says whether its list certainly has no such seat.
+    fn surely_unlisted(&mut self, place: &Place, seat: Id) -> bool {
+        let Some(space) = self.vaults().space().cloned() else {
+            return false;
+        };
+        self.leave_team();
+        let Ok(mut team) = place.open_space(&space) else {
+            return false;
+        };
+        // Without it the space is only read, as after unlocking.
+        let _ = team.start_writing(false, self.parts().1);
+        self.join(team);
+        if self.vaults_mut().open_exchange().is_err() {
+            return false;
+        }
+        let exchange = self.vaults().sharing.exchange.as_ref();
+        exchange.is_some_and(|exchange| exchange.received().roster().seat(seat).is_none())
+    }
+
     /// Keeps the vault of a space where it is, out of use. As it says that it took its
     /// own place, it is neither opened nor copied any more.
     fn set_aside(&mut self, mut space: Space) -> Result<(), SaveError> {
@@ -1310,7 +1382,10 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         if let Some(shared) = &mut space.shared {
             shared.instead = Some(vault);
         }
-        self.keep_space(space)
+        self.keep_space(space)?;
+        // It was just open, or did not open although it is there.
+        self.vaults_mut().aside.insert(vault);
+        Ok(())
     }
 
     /// Brings over what was not sent from the vault whose place this one has taken, once
@@ -1341,8 +1416,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
                 note("Share", error.kind);
                 if hopeless(error.kind) {
                     self.set_aside(old)?;
-                    let words =
-                        "換過來以前的內容打不開，沒送出的修改沒有帶過來，舊的檔案仍留在這台電腦。";
+                    let words = "換過來以前的內容打不開，沒送出的修改沒有帶過來。舊的檔案仍留在這台電腦，不在備份裡，請不要刪除。";
                     self.vaults_mut().sharing.left = Some(words.into());
                 } else {
                     self.vaults_mut().sharing.stuck |= !passing(error.kind);
@@ -1365,7 +1439,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             Ok(Over::Done(changed)) => {
                 self.set_aside(old)?;
                 let words = format!(
-                    "換過來以前有 {unread} 份修改讀不出來，沒有帶過去，舊的檔案仍留在這台電腦。"
+                    "換過來以前有 {unread} 份修改讀不出來，沒有帶過去。舊的檔案仍留在這台電腦，裡面可能還有沒搬完的內容，不在備份裡，請不要刪除。"
                 );
                 self.vaults_mut().sharing.left = Some(words);
                 Ok((changed, true))

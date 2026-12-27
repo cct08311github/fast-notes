@@ -51,6 +51,7 @@ impl Items for Told<'_> {
             Of::Apart => 7,
             Of::Next => 8,
             Of::Backup => 9,
+            Of::Aside => 10,
             Of::Day(time_ms) => time_ms,
         })
     }

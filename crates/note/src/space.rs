@@ -43,6 +43,8 @@ pub struct Shared {
     pub asking: Option<Asking>,
     /// The vault whose place this one takes. What was not sent from there comes here.
     pub instead: Option<[u8; 16]>,
+    /// The user has put away the notice that the vault is kept though it is not used.
+    pub noted: bool,
 }
 
 /// Someone who waits to be let in.
@@ -117,6 +119,7 @@ impl Space {
                 !shared.invites.is_empty(),
                 shared.asking.is_some(),
                 shared.instead.is_some(),
+                shared.noted,
             ];
             3 + optional.into_iter().filter(|there| *there).count()
         });
@@ -166,6 +169,10 @@ impl Space {
             out.uint(10);
             out.bytes(vault);
         }
+        if shared.noted {
+            out.uint(11);
+            out.bool(true);
+        }
     }
 
     /// Reads what is after the kind. That there is nothing else, and in no other order, is
@@ -194,6 +201,7 @@ impl Space {
             invites: Vec::new(),
             asking: None,
             instead: None,
+            noted: false,
         };
         for _ in 6..pairs {
             match input.uint()? {
@@ -222,6 +230,7 @@ impl Space {
                     });
                 }
                 10 => shared.instead = Some(id(input)?.0),
+                11 => shared.noted = input.bool()?,
                 _ => return Err(Damaged),
             }
         }

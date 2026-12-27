@@ -91,7 +91,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let to = to.filter(|to| self.vaults().note(*to).is_some());
         let to = to.take(MOST).map(Related::To);
         let files = note.files.iter().map(|file| Related::File(file.id));
-        let last = add.into_iter().chain([Related::Sensitive(note.sensitive)]);
+        // The team has no sensitive notes; one that carries the mark can lose it.
+        let marked = (home == Home::Mine || note.sensitive).then_some(note.sensitive);
+        let last = add.into_iter().chain(marked.map(Related::Sensitive));
         let notes = from.chain(to);
         tags.chain(files).chain(notes).chain(last).collect()
     }
@@ -155,6 +157,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             Related::Other(id) => (name(id), "Enter 在游標處插入連結"),
             Related::File(id) => self.tell_file(*id),
             Related::AddFile => ("加入檔案".into(), "加密存進筆記庫，也可以把檔案拖到內文"),
+            Related::Sensitive(true) if self.home() == Some(Home::Team) => (
+                "已標為敏感".into(),
+                "匯出時會略過；今天與總表照常列入，Enter 取消",
+            ),
             Related::Sensitive(true) => (
                 "已標為敏感".into(),
                 "不列入今天、總表，也不一起匯出，Enter 取消",

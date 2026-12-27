@@ -9,8 +9,9 @@ use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot};
 use zeroize::Zeroizing;
 
 use crate::library::attachments;
+use crate::library::SaveError;
 use crate::vouch::{Cause, Vouch};
-use crate::{Damaged, Object, TooLong};
+use crate::{Damaged, Object};
 
 /// A record to write.
 pub struct Write<T> {
@@ -114,7 +115,7 @@ pub trait Shelf: sealed::Sealed {
     fn state(&mut self, id: Id) -> Option<(Option<Object>, u64)>;
 
     /// The records that an act of the user changes.
-    fn write(&self, made: &Made) -> Result<Vec<Write<Self::Stored>>, TooLong>;
+    fn write(&self, made: &Made) -> Result<Vec<Write<Self::Stored>>, SaveError>;
 
     /// Puts in a note in place of what was read from it before. The tasks of a
     /// `sensitive` one are not for work management.
@@ -198,7 +199,7 @@ impl Shelf for Personal {
         None
     }
 
-    fn write(&self, made: &Made) -> Result<Vec<Write<Self::Stored>>, TooLong> {
+    fn write(&self, made: &Made) -> Result<Vec<Write<Self::Stored>>, SaveError> {
         debug_assert!(made
             .object
             .and_then(Object::fixed_id)

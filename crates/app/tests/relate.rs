@@ -160,3 +160,18 @@ fn many_notes_of_ones_own_do_not_push_out_those_of_the_team() {
     write_in(&mut desk, Home::Team, "清單", "");
     assert_eq!(titles(&desk, "甲案"), [desk.names()[&team].clone()]);
 }
+
+#[test]
+fn a_note_of_the_team_is_not_offered_to_be_marked_sensitive() {
+    let mut desk = team_desk();
+    write_in(&mut desk, Home::Team, "週會", "");
+    let offered = desk.related();
+    assert!(!offered.contains(&Related::Sensitive(false)), "{offered:?}");
+    // One that carries the mark can lose it, and is told what it does there.
+    desk.relate(&Related::Sensitive(false)).unwrap();
+    assert!(desk.related().contains(&Related::Sensitive(true)));
+    let (_, does) = desk.tell(&Related::Sensitive(true));
+    assert!(does.contains("照常列入"), "{does}");
+    write_in(&mut desk, Home::Mine, "我的", "");
+    assert!(desk.related().contains(&Related::Sensitive(false)));
+}

@@ -713,6 +713,9 @@ impl Place {
                 }
             }
         }
+        let kept = known.iter().filter(|space| is_archived(space));
+        let there = kept.filter(|space| has_vault(&self.spaces.join(folder(&space.vault))));
+        vaults.aside = there.map(|space| space.vault).collect();
         if self.unknown_space(&known) {
             let words = "有一個團隊空間的資料夾找不到金鑰，裡面可能有還沒送出的修改，請不要刪除";
             said.push(words.into());
@@ -877,6 +880,7 @@ fn archive(mine: &mut Library<RealDisk>, mut space: Space) -> Result<(), SaveErr
             invites: Vec::new(),
             asking: None,
             instead: None,
+            noted: false,
         });
     }
     if let Some(shared) = &mut space.shared {

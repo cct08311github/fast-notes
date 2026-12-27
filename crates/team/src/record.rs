@@ -36,6 +36,8 @@ pub(crate) struct State {
     /// The highest count of a finished space that took the place of this one, as far as
     /// one was ever seen. 0 for none.
     pub replaced: u64,
+    /// The id of the space that was seen with that count, if there was but one.
+    pub replaced_by: Option<Id>,
 }
 
 /// What is still to be done before others may go on in the copy of another space.
@@ -119,6 +121,7 @@ impl Entry {
                     state.moved.is_some(),
                     state.passed,
                     state.replaced > 0,
+                    state.replaced_by.is_some(),
                 ];
                 out.map(1 + there.into_iter().filter(|there| *there).count());
                 out.uint(0);
@@ -157,6 +160,10 @@ impl Entry {
                 if state.replaced > 0 {
                     out.uint(8);
                     out.uint(state.replaced);
+                }
+                if let Some(space) = &state.replaced_by {
+                    out.uint(9);
+                    out.bytes(&space.0);
                 }
             }
             Entry::Change(kept, original) => {
@@ -296,6 +303,7 @@ fn state(input: &mut In, pairs: usize) -> Result<State, Damaged> {
             }
             7 => state.passed = input.uint()? == 1,
             8 => state.replaced = input.uint()?,
+            9 => state.replaced_by = Some(Id(exactly(input.bytes()?)?)),
             _ => return Err(Damaged),
         }
     }

@@ -31,6 +31,8 @@ impl Line {
 /// What a row is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Of {
+    /// The vault of a space before, which is kept.
+    Aside,
     /// Someone who is in.
     Seat(Id),
     /// An invitation.

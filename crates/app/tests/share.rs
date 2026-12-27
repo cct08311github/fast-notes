@@ -12,7 +12,7 @@ use fastnotes_app::page::{Line, Of, Row};
 use fastnotes_app::place::{Place, Secret};
 use fastnotes_app::relate::Related;
 use fastnotes_app::share::page::Did;
-use fastnotes_app::share::{invited_to, Arrival, Asks, ShareError, Standing};
+use fastnotes_app::share::{explain_share, invited_to, Arrival, Asks, ShareError, Standing};
 use fastnotes_app::team::Board;
 use fastnotes_app::vaults::Home;
 use fastnotes_core::id::Id;
@@ -1607,6 +1607,9 @@ fn what_cannot_be_read_of_the_old_vault_stays_there_and_holds_nothing_up() {
             // The old vault is kept, and is not missed.
             assert_eq!(spaces(&at), 2);
         }
+        if round == 0 {
+            put_away(&mut other);
+        }
         other.again();
         other.sync();
         assert_eq!(other.desk().troubles(), [""; 0]);
@@ -1732,6 +1735,7 @@ fn an_old_vault_that_does_not_open_stays_there_and_holds_nothing_up() {
     );
     other.again();
     other.sync();
+    put_away(&mut other);
     assert_eq!(other.desk().troubles(), [""; 0]);
     assert_eq!(spaces(&at), 2);
 
@@ -1816,7 +1820,31 @@ fn a_manager_put_back_from_before_makes_the_space_anew_again_if_it_is_gone() {
         let place = manager.place.clone();
         manager.desk().rebuild(&place).unwrap();
         manager.sync();
-        go_on(&mut other);
+        if seen {
+            go_on(&mut other);
+        } else {
+            // It has the same count as the one that the other saw, and is not that one.
+            other.sync();
+            let troubles = other.desk().troubles();
+            assert!(
+                troubles.iter().any(|t| t.contains("不是同一個")),
+                "{troubles:?}"
+            );
+            assert!(row_of(&mut other, Of::Next).is_none());
+            // Being invited anew is the way there.
+            let handed = manager.desk().invite("李美玲", false).unwrap();
+            let place = other.place.clone();
+            other.desk().ask_in(&place, &handed).unwrap();
+            manager.sync();
+            other.sync();
+            manager.sync();
+            let asked = manager.desk().invites().into_iter();
+            let mut asked = asked.filter(|open| matches!(open.request, Asks::Someone(..)));
+            let invite = asked.next_back().unwrap().invite;
+            manager.desk().admit(invite).unwrap();
+            manager.sync();
+            other.sync();
+        }
         manager.sync();
         other.sync();
         assert_eq!(other.text(id), manager.text(id));
@@ -2053,4 +2081,43 @@ fn a_request_that_was_answered_after_the_backup_goes_on() {
     assert!(manager.desk().troubles().is_empty());
     assert_eq!(manager.text(sent).as_deref(), Some("一"));
     assert_eq!(manager.text(unsent).as_deref(), Some("二"));
+}
+
+/// Puts away the notice about the vault of before, which stays over locking until then.
+fn put_away(computer: &mut Computer) {
+    computer.again();
+    let troubles = computer.desk().troubles();
+    assert!(
+        troubles.iter().any(|t| t.contains("不在備份裡")),
+        "{troubles:?}"
+    );
+    assert!(row_of(computer, Of::Aside).is_some());
+    computer.desk().put_away().unwrap();
+    assert!(row_of(computer, Of::Aside).is_none());
+    computer.again();
+}
+
+#[test]
+fn taking_over_a_short_list_says_that_others_may_stop() {
+    let words = explain_share(&ShareError::Behind);
+    assert!(words.contains("檢查共用資料夾"), "{words}");
+    assert!(words.contains("停止同步"), "{words}");
+}
+
+#[test]
+fn what_was_brought_and_not_stored_is_missed_before_the_space_is_made_anew() {
+    let (root, mut manager) = shared("share-unstored");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    other.write("週會", "一\n");
+    other.sync();
+    let trip = manager.desk().trip().unwrap().unwrap();
+    let brought = trip.run(move_new);
+    let spaces = root.join("manager").join("spaces");
+    let aside = root.join("aside");
+    std::fs::rename(&spaces, &aside).unwrap();
+    std::fs::write(&spaces, "").unwrap();
+    let place = manager.place.clone();
+    assert!(manager.desk().arrive(&place, brought).is_err());
+    assert!(!manager.desk().troubles().is_empty());
+    assert_eq!(manager.desk().plan(false), Err(ShareError::NotYet));
 }

@@ -140,6 +140,16 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             }
             Standing::Broken => {}
         }
+        if self.keeps_aside() {
+            let row = Row {
+                of: Of::Aside,
+                title: "舊的團隊資料還留在這台電腦".into(),
+                detail: "裡面可能有還沒搬完的內容，而且不在備份裡，請不要刪除".into(),
+                agree: Some("知道了"),
+                take_back: None,
+            };
+            page.rows.push(row);
+        }
         page
     }
 
@@ -245,7 +255,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// What was found in the shared folder, and what can be done about it.
     fn folder_rows(&self) -> Vec<Row> {
-        let Some(exchange) = &self.vaults().sharing.exchange else {
+        // Nothing is put back into a space that another has taken the place of.
+        let exchange = self.vaults().sharing.exchange.as_ref();
+        let Some(exchange) = exchange.filter(|exchange| !exchange.is_replaced()) else {
             return Vec::new();
         };
         let repair = exchange.repaired();

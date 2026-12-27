@@ -767,6 +767,9 @@ pub fn explain(error: &SaveError) -> &'static str {
         SaveError::Taken => {
             "這則筆記已被併入別的筆記，剛打的字沒有存檔。請先複製下來，再貼到併入後的筆記。"
         }
+        SaveError::TwoVersions => {
+            "這則有兩個版本還沒選，這樣改會超過上限，還沒存檔。請先選好版本再改。"
+        }
         SaveError::Store(error) => explain_store(error.kind),
     }
 }

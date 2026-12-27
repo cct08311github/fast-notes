@@ -45,6 +45,15 @@ pub enum SaveError {
     Syntax(SyntaxError),
     /// The note was taken into another one, and writing it would undo that.
     Taken,
+    /// There are two versions of the note to choose between, and what was done to what is
+    /// shown does not fit into that of the user.
+    TwoVersions,
+}
+
+impl From<crate::TooLong> for SaveError {
+    fn from(_: crate::TooLong) -> Self {
+        SaveError::TooLong
+    }
 }
 
 impl std::fmt::Display for SaveError {
@@ -54,6 +63,7 @@ impl std::fmt::Display for SaveError {
             SaveError::TooLong => crate::TooLong.fmt(f),
             SaveError::Syntax(error) => error.fmt(f),
             SaveError::Taken => f.write_str("the note was taken into another one"),
+            SaveError::TwoVersions => f.write_str("there are two versions to choose between"),
         }
     }
 }
@@ -726,7 +736,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
                 cause,
                 before: self.held.get(&id).and_then(|held| held.object.as_ref()),
             };
-            let written = self.shelf.write(&made).map_err(|_| SaveError::TooLong)?;
+            let written = self.shelf.write(&made)?;
             writes.extend(written);
             let how = if chosen { Shown::Chosen } else { Shown::Made };
             shown.insert(id, (object, document, how));
