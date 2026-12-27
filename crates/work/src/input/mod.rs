@@ -209,7 +209,7 @@ pub fn progress(text: &str) -> Option<Percent> {
             continue;
         }
         // A sign, a decimal point or a thousands mark: not a whole number.
-        let signed = head.ends_with(['.', ',', '-', '−', '－', '﹣']);
+        let signed = head.ends_with(['.', ',', '-', '−', '﹣']) || full_width_sign(head);
         if found.is_some() || signed || ends_a_range(head) {
             return None;
         }
@@ -218,14 +218,28 @@ pub fn progress(text: &str) -> Option<Percent> {
     found
 }
 
-/// A number and a dash or the like, with or without blanks: the digits behind are the
-/// end of a range. Or a number and a wide point: they are its decimals.
+/// A full-width minus on the digits is a sign, unless it follows words directly.
+fn full_width_sign(head: &str) -> bool {
+    let before = head.strip_suffix('－');
+    before.is_some_and(|text| text.chars().next_back().is_none_or(char::is_whitespace))
+}
+
+/// What stands between the two ends of a range.
+const JOINS: [char; 10] = ['-', '−', '－', '﹣', '–', '—', '～', '~', '至', '到'];
+
+/// A number and one or more of [`JOINS`]: the digits behind are the end of a range.
+/// Not where the number is part of a name in Latin letters, as in `Q3 - 50%`.
+/// Or a number and a wide point: the digits are its decimals.
 fn ends_a_range(head: &str) -> bool {
-    let number = |text: &str| text.ends_with(char::is_numeric);
-    let joins = ['~', '～', '-', '–', '—', '－', '−'];
-    let range = head.trim_end().strip_suffix(joins);
-    range.is_some_and(|before| number(before.trim_end()))
-        || head.strip_suffix('．').is_some_and(number)
+    let number = |text: &str| text.ends_with(|c: char| c.is_numeric() || "%％".contains(c));
+    let trimmed = head.trim_end();
+    let left = trimmed.trim_end_matches(|c: char| c.is_whitespace() || JOINS.contains(&c));
+    if left.len() < trimmed.len() && number(left) {
+        let latin = |c: char| c.is_ascii_alphabetic() || matches!(c, 'Ａ'..='Ｚ' | 'ａ'..='ｚ');
+        let in_word = |&c: &char| latin(c) || c.is_numeric() || ".,．%％".contains(c);
+        return !left.chars().rev().take_while(in_word).any(latin);
+    }
+    head.strip_suffix('．').is_some_and(number)
 }
 
 /// The line of a task in the personal vault, where everything is its owner's, so that

@@ -453,3 +453,40 @@ fn a_range_or_a_decimal_is_no_percentage() {
     assert_eq!(found("進度——50%"), Some(50));
     assert_eq!(found("約～50%"), Some(50));
 }
+
+#[test]
+fn a_range_needs_a_number_on_both_sides() {
+    let found = |text: &str| progress(text).map(Percent::get);
+    for mark in ["-", "−", "－", "﹣", "–", "——", "～", "~", "至", "到"] {
+        for gap in ["", " "] {
+            let text = format!("40{gap}{mark}{gap}50%");
+            assert_eq!(found(&text), None, "{text}");
+        }
+    }
+    // A number on its own, whatever words come before it.
+    for text in [
+        "40% - 50%",
+        "40 - - 50%",
+        "階段 2 - 50%",
+        "階段2－50%",
+        "第3 至 50%",
+        "約 40 - 50%",
+        "安裝率 40 到 50%",
+        "（40 - 50%",
+        "Q3-50%",
+        "Q3 -50%",
+    ] {
+        assert_eq!(found(text), None, "{text}");
+    }
+    // A number that is part of a name in Latin letters, or no number at all.
+    for text in [
+        "Q3 - 50%",
+        "v2.1 - 50%",
+        "Q3 至 50%",
+        "Ｑ３－50%",
+        "進度－50%",
+        "已達到 50%",
+    ] {
+        assert_eq!(found(text), Some(50), "{text}");
+    }
+}

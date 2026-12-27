@@ -352,6 +352,24 @@ impl Editor {
         Ok(change)
     }
 
+    /// Like [`Editor::apply`], but only if `keep` accepts the text it would give.
+    /// Turned down, `None`, nothing changes: what was undone can still be redone.
+    pub fn apply_if(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        keep: impl FnOnce(&Document) -> bool,
+    ) -> Result<Option<Change>, EditorError> {
+        self.idle()?;
+        let text = incoming(text)?;
+        let mut trial = self.document.clone();
+        replace(&mut trial, range.clone(), &text)?;
+        if !keep(&trial) {
+            return Ok(None);
+        }
+        self.apply(range, &text).map(Some)
+    }
+
     /// Takes back the last step. With no step left the change is empty.
     pub fn undo(&mut self) -> Result<Change, EditorError> {
         self.idle()?;
@@ -364,13 +382,6 @@ impl Editor {
         let change = replace(&mut self.document, range, &step.removed)?;
         self.selection = step.before;
         self.history.undone();
-        Ok(change)
-    }
-
-    /// Undoes what was just applied and turned down: it is not there to be done again.
-    pub fn take_back(&mut self) -> Result<Change, EditorError> {
-        let change = self.undo()?;
-        self.history.forget_undone();
         Ok(change)
     }
 

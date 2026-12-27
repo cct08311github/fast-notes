@@ -623,3 +623,18 @@ fn finished_work_is_not_moved() {
     };
     assert_eq!(run(&case(&text), moved), Err(ActionError::AlreadyDone));
 }
+
+#[test]
+fn a_finish_without_a_day_says_nothing_about_who_finished() {
+    let text = format!(
+        "- [x] a @{a} by:{b} ^t1\n  - [!log] k:done ^d1",
+        a = person(ANN),
+        b = person(BOSS)
+    );
+    let mut found = case(&text);
+    found.signed = &[("d1", ANN)];
+    assert_eq!(
+        run(&found, reopen_without_reason()),
+        Err(ActionError::ReasonNeeded)
+    );
+}

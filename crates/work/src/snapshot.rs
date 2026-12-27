@@ -25,15 +25,33 @@ impl Notes {
         self.0.get(&note)?.tasks.get(task)
     }
 
+    /// The project that the headings put a line under: that of the nearest one
+    /// which links to a project. A link to anything else changes nothing.
+    fn heading_project<'a>(
+        &'a self,
+        note: &NoteWork,
+        heading: Option<usize>,
+    ) -> Option<&'a NoteWork> {
+        let above = |index: usize| note.headings.get(index);
+        let mut next = heading.and_then(above);
+        while let Some(heading) = next {
+            let found = heading.link.and_then(|id| self.0.get(&id));
+            if let Some(found) = found.filter(|n| matches!(n.kind, NoteKind::Project { .. })) {
+                return Some(found);
+            }
+            next = heading.parent.and_then(above);
+        }
+        None
+    }
+
     /// The project a task belongs to: the one it names, the note it is in, or
     /// the one the headings above it link to.
     fn topic_of<'a>(&'a self, note: &'a NoteWork, task: &Task) -> Option<&'a NoteWork> {
         let project = |found: &&NoteWork| matches!(found.kind, NoteKind::Project { .. });
         let named = task.project.and_then(|id| self.0.get(&id)).filter(project);
-        let heading = || note.headings.get(task.heading?)?.about;
         named
             .or_else(|| Some(note).filter(project))
-            .or_else(|| self.0.get(&heading()?).filter(project))
+            .or_else(|| self.heading_project(note, task.heading))
     }
 
     fn name_of(&self, target: Target) -> &str {
@@ -177,6 +195,15 @@ impl TeamSnapshot {
         let mut deciding = derive::deciding(task, &state, Some(self.manager), &author);
         state.reworded = deciding.any(reworded);
         state
+    }
+
+    /// The project that the headings put a line of `note` under.
+    pub(crate) fn heading_project<'a>(
+        &'a self,
+        note: &NoteWork,
+        heading: Option<usize>,
+    ) -> Option<&'a NoteWork> {
+        self.notes.heading_project(note, heading)
     }
 
     /// Who the manager is.

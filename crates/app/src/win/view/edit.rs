@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use fast_ui::input::Event;
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{InlineKind, SyntaxError, MAX_BYTES};
+use fastnotes_core::syntax::{Document, InlineKind, SyntaxError, MAX_BYTES};
 use fastnotes_edit::{Change, Direction, EditorError, Motion};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -413,8 +413,8 @@ impl View {
     /// they would not all be marks there.
     fn put_marks(&mut self, over: usize, marks: &str, count: usize) -> bool {
         let head = self.editor.selection().head;
-        let marked = |view: &View| {
-            let lines = view.editor.document().lines().iter();
+        let marked = |document: &Document| {
+            let lines = document.lines().iter();
             let all = lines.flat_map(|line| &line.inlines);
             let is_mark = |kind: &InlineKind| {
                 matches!(
@@ -424,17 +424,14 @@ impl View {
             };
             all.filter(|inline| is_mark(&inline.kind)).count()
         };
-        let before = marked(self);
-        let result = self.editor.apply(head - over..head, marks);
-        // Only what was just applied may be taken back: if it changed nothing, the last
-        // step is the user's own.
-        let applied = matches!(&result, Ok(change) if *change != Change::default());
-        if result.is_ok() && marked(self) != before + count {
-            if applied {
-                let _ = self.editor.take_back();
-            }
-            return false;
-        }
+        let wanted = marked(self.editor.document()) + count;
+        let result = self
+            .editor
+            .apply_if(head - over..head, marks, |new| marked(new) == wanted);
+        let result = match result {
+            Ok(None) => return false,
+            result => result.map(Option::unwrap_or_default),
+        };
         let done = result.is_ok();
         (self.upstream, self.wanted) = (false, None);
         self.done(result);

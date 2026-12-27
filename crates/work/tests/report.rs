@@ -587,3 +587,47 @@ fn words_about_unnamed_work_follow_it_when_lines_move() {
     next.0[0].text = Some("third".to_string());
     assert_eq!(said("x\n- [ ] a", &next).0, [Some("third".to_string())]);
 }
+
+#[test]
+fn words_about_unnamed_work_stay_when_what_it_links_to_is_renamed() {
+    let linked = number(9);
+    let snapshot = |title: &str| {
+        let mut team = TeamSnapshot::new(BOSS);
+        let body = format!("- [ ] ask [[n:{linked}]]");
+        for (id, title, body) in [(TOPIC, "w", body.as_str()), (linked, title, "")] {
+            let document = Document::parse(body.to_string()).unwrap();
+            let note = NoteWork::read(id, NoteKind::Work, title, &document);
+            team.replace(note, HashMap::new());
+        }
+        report(&team)
+    };
+    let mut saved = Changes::of(&snapshot("before"));
+    saved.0[0].text = Some("reworded".to_string());
+    let arranged = apply(&snapshot("after"), &saved);
+    let entry = &arranged.entries(Section::Progress)[0];
+    assert_eq!(texts(&entry.entry), ["ask after"]);
+    assert_eq!(entry.text.as_deref(), Some("reworded"));
+    assert!(arranged.unmatched().is_empty());
+}
+
+#[test]
+fn words_that_match_no_work_are_handed_back_and_kept() {
+    let alone = |body: &str| report(&team(body, &[]));
+    let words = |list: &[fastnotes_work::report::Change]| {
+        let words = list.iter().filter_map(|c| c.text.clone());
+        words.collect::<Vec<_>>()
+    };
+    let mut saved = Changes::of(&alone("- [ ] a\n- [ ] b"));
+    saved.0[0].text = Some("about a".to_string());
+    // Rewritten on its line, it is other work; `b` had nothing of the user.
+    let arranged = apply(&alone("- [ ] c\n- [ ] d"), &saved);
+    assert_eq!(words(arranged.unmatched()), ["about a"]);
+    let next = arranged.changes();
+    assert!(next.0.iter().all(|c| c.text.is_none()));
+    assert_eq!(words(&next.1), ["about a"]);
+    // They are not taken for work that says the same later.
+    let later = apply(&alone("- [ ] a"), &next);
+    assert!(later.entries(Section::Progress)[0].text.is_none());
+    assert_eq!(words(later.unmatched()), ["about a"]);
+    assert_eq!(words(&later.changes().1), ["about a"]);
+}

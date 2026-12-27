@@ -41,6 +41,7 @@ struct Long {
 pub struct Says {
     toast: Toast,
     /// The words the toast was given.
+    #[cfg(feature = "test-hooks")]
     short: String,
     fresh: Option<Fresh>,
     long: Option<Long>,
@@ -51,6 +52,7 @@ impl Default for Says {
     fn default() -> Says {
         Says {
             toast: Toast::default(),
+            #[cfg(feature = "test-hooks")]
             short: String::new(),
             fresh: None,
             long: None,
@@ -82,7 +84,10 @@ impl Says {
     }
 
     fn put(&mut self, words: &str, action: Option<&str>, secret: bool, now: Instant) {
-        self.short = words.to_string();
+        #[cfg(feature = "test-hooks")]
+        {
+            self.short = words.to_string();
+        }
         if secret {
             self.toast.show_sensitive(words, action, now);
         } else {
@@ -123,7 +128,10 @@ impl Says {
     /// Takes everything away.
     pub fn hide(&mut self) {
         self.toast.hide();
-        self.short = String::new();
+        #[cfg(feature = "test-hooks")]
+        {
+            self.short = String::new();
+        }
         (self.fresh, self.long) = (None, None);
     }
 
@@ -192,7 +200,10 @@ impl Says {
         let (rest, stay) = match &fresh.action {
             None => {
                 self.toast.hide();
-                self.short = String::new();
+                #[cfg(feature = "test-hooks")]
+                {
+                    self.short = String::new();
+                }
                 (fresh.words.as_str(), plain)
             }
             Some(label) => {
@@ -235,7 +246,10 @@ impl Says {
         self.toast.tick(now);
         if !self.toast.is_open() {
             self.fresh = None;
-            self.short = String::new();
+            #[cfg(feature = "test-hooks")]
+            {
+                self.short = String::new();
+            }
         }
         self.long = self.long.take().filter(|long| now < long.until);
     }

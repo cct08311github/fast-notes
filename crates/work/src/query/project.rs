@@ -145,15 +145,15 @@ pub fn project(team: &TeamSnapshot, id: Id, today: Date) -> Option<ProjectView> 
 }
 
 /// What `note` adds to the timeline of the project `id`: everything if it is
-/// that project, and otherwise what stands under a heading that links to it.
+/// that project, and otherwise what the headings put under it.
 fn events(team: &TeamSnapshot, note: &NoteWork, id: Id, found: &mut Vec<Event>) {
     // What is written in another project belongs to that one.
     if note.id != id && matches!(note.kind, NoteKind::Project { .. }) {
         return;
     }
     let here = |heading: Option<usize>| {
-        let link = heading.and_then(|h| note.headings.get(h)?.about);
-        note.id == id || link == Some(id)
+        let under = || team.heading_project(note, heading);
+        note.id == id || under().is_some_and(|project| project.id == id)
     };
     let held = match note.kind {
         NoteKind::Meeting { date, .. } => Some(date),

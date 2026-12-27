@@ -51,7 +51,7 @@ pub fn split_report(text: &str) -> OldReport {
 fn heading(line: &str) -> Option<(&str, &str)> {
     let mut near = line.char_indices().take(TITLE + 1);
     let (at, colon) = near.find(|&(at, c)| {
-        matches!(c, ':' | '：') && !between_digits(line, at, c) && !before_slashes(line, at, c)
+        matches!(c, ':' | '：') && !between_digits(line, at, c) && !in_address(line, at, c)
     })?;
     let title = line.get(..at)?.trim();
     let rest = line.get(at + colon.len_utf8()..)?.trim();
@@ -68,10 +68,15 @@ fn between_digits(line: &str, at: usize, colon: char) -> bool {
     before.is_some_and(digit) && after.is_some_and(digit)
 }
 
-/// `http://` and the like: part of an address.
-fn before_slashes(line: &str, at: usize, colon: char) -> bool {
+/// A half width colon of `http://` and the like, or behind it up to the next blank.
+fn in_address(line: &str, at: usize, colon: char) -> bool {
     let rest = line.get(at + colon.len_utf8()..);
-    rest.is_some_and(|rest| rest.starts_with("//"))
+    let before = line.get(..at).unwrap_or_default();
+    let word = before
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
+    colon == ':' && (rest.is_some_and(|rest| rest.starts_with("//")) || word.contains("://"))
 }
 
 /// The line without the bullets and numbers in front of it.

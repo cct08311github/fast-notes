@@ -24,7 +24,7 @@ use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Due, LogKind, Percent};
 
 use crate::derive::{last_day, LogState, TaskState, Waiting};
-use crate::note::{NoteKind, Task};
+use crate::note::{NoteKind, Target, Task};
 use crate::snapshot::TeamSnapshot;
 
 pub use crate::note::Source;
@@ -103,6 +103,16 @@ pub struct Progress {
     pub to: Percent,
 }
 
+/// A line as it is written: its words, and what its links stand for. Renaming
+/// what a link names changes neither.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Written {
+    /// Each link is one U+FFFC.
+    pub words: String,
+    /// What they stand for, in order.
+    pub links: Vec<Target>,
+}
+
 /// One task in a report.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -110,6 +120,8 @@ pub struct Item {
     pub source: Source,
     /// Its text as shown.
     pub text: String,
+    /// Its line, to know it by.
+    pub written: Written,
     /// Finished.
     pub done: bool,
     /// Its deadline.
@@ -263,6 +275,10 @@ fn item(
     Some(Item {
         source: task.at.source(note),
         text: team.named(&task.at),
+        written: Written {
+            words: task.at.text.clone(),
+            links: task.at.marks.iter().map(|mark| mark.target).collect(),
+        },
         done: task.done,
         due: task.due,
         overdue: state.overdue,

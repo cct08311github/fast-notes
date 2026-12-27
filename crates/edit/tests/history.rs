@@ -171,17 +171,25 @@ fn writing_the_same_over_a_selection_keeps_redo() {
 }
 
 #[test]
-fn what_is_taken_back_cannot_be_done_again() {
-    let mut note = fastnotes_edit::Editor::new("甲".to_string()).unwrap();
+fn an_edit_that_is_turned_down_keeps_redo() {
+    let mut note = editor("甲");
+    note.move_caret(Motion::TextEnd, false).unwrap();
     note.insert("乙").unwrap();
-    let kept = note.text().to_string();
-    note.select(0, 0).unwrap();
-    note.insert("丙").unwrap();
-    note.take_back().unwrap();
-    assert_eq!(note.text(), kept);
-    note.redo().unwrap();
-    assert_eq!(note.text(), kept);
-    // The step before is still there to be undone.
     note.undo().unwrap();
+    let selection = note.selection();
+    let turned_down = note.apply_if(0..0, "丙", |document| {
+        assert_eq!(document.text(), "丙甲");
+        false
+    });
+    assert_eq!(turned_down, Ok(None));
     assert_eq!(note.text(), "甲");
+    assert_eq!(note.selection(), selection);
+    note.redo().unwrap();
+    assert_eq!(note.text(), "甲乙");
+    // An accepted one is a step like any other.
+    let change = note.apply_if(0..0, "丙", |_| true).unwrap();
+    assert!(change.is_some());
+    assert_eq!(note.text(), "丙甲乙");
+    note.undo().unwrap();
+    assert_eq!(note.text(), "甲乙");
 }

@@ -528,3 +528,21 @@ fn headings_below_a_link_belong_to_it() {
     let agenda = meeting(&team, id(1), today()).unwrap().agenda;
     assert_eq!(agenda[1].link, None);
 }
+
+#[test]
+fn a_heading_that_links_to_no_project_leaves_the_one_above() {
+    let link = |n| format!("[[n:{}]]", id(n));
+    let body = format!(
+        "# {p}\n## with {other}\n- [!decision] under\n- [ ] act",
+        p = link(7),
+        other = link(9),
+    );
+    let team = team_of(vec![
+        meet(1, "2026-12-17", "s", &body),
+        note(7, NoteKind::Project { major: false }, "P", ""),
+        note(9, NoteKind::Work, "w", ""),
+    ]);
+    let view = project(&team, id(7), today()).unwrap();
+    assert_eq!(view.timeline.len(), 1);
+    assert_eq!(texts(&view.tasks.open), ["act"]);
+}

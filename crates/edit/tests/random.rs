@@ -231,7 +231,8 @@ impl Model {
     /// Books a successful edit that leads from `before` to the model text.
     fn edited(&mut self, before: State, change: Change, expected: String) {
         assert_eq!(self.editor.text(), expected, "from {before:?}");
-        if change != Change::default() {
+        // Writing what was there already is no step.
+        if expected != before.0 {
             self.past.push(before);
             self.future.clear();
         }
@@ -270,8 +271,10 @@ impl Model {
                 }
                 let new = normalised(new);
                 let plain = replaced(&before.0, before.1, &new);
+                let old = before.0.clone();
                 self.check_edit(before, change, &new, plain);
-                self.typing = typing;
+                // It also ends the run of typing.
+                self.typing = typing && self.text != old;
             }
             Err(error) => {
                 self.typing = self.typing && typing;

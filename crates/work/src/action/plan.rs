@@ -140,7 +140,9 @@ fn reopen(
     change.text = flat(reason);
     let mut logs = found.task.logs.iter().rev();
     let last = logs.find(|log| matches!(log.kind, Some(LogKind::Done | LogKind::Reopen)));
-    let finish = last.filter(|log| log.kind == Some(LogKind::Done) && log.on == found.task.done_on);
+    let finish = last.filter(|log| {
+        log.kind == Some(LogKind::Done) && log.on.is_some() && log.on == found.task.done_on
+    });
     let finisher = finish.and_then(|log| author(request, log).ok());
     let team = matches!(request.space, Space::Team(_));
     if team && finisher != Some(request.person) && change.text.is_empty() {

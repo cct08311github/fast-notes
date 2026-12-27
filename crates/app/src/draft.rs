@@ -296,6 +296,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fastnotes_work::report::Written;
     use fastnotes_work::Source;
 
     #[test]
@@ -321,6 +322,10 @@ mod tests {
                 anchor: None,
             },
             text: "工作".into(),
+            written: Written {
+                words: "工作".into(),
+                links: Vec::new(),
+            },
             done: false,
             due: None,
             waiting: Waiting::Manager { since: None },

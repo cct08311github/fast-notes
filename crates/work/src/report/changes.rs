@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::Anchor;
 
-use super::{Item, Report, Section, Source, TopicEntry};
+use super::{Item, Report, Section, Source, TopicEntry, Written};
 
 /// What an entry is about, the same from one period to the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,9 +49,11 @@ pub struct Change {
     pub seen: Vec<Item>,
 }
 
-/// The stored value of one report.
+/// The stored value of one report: what is remembered of its entries, and
+/// apart from that the words and moves of the user that no work was found for.
+/// Those are never matched again, and stay until the caller takes them out.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Changes(pub Vec<Change>);
+pub struct Changes(pub Vec<Change>, pub Vec<Change>);
 
 impl Changes {
     /// A report as it stands before the user changes anything.
@@ -70,10 +72,10 @@ impl Changes {
 }
 
 /// The work of one note in one section that says the same.
-type Said<'a> = (Id, Section, &'a str);
+type Said<'a> = (Id, Section, &'a Written);
 
 /// A line number may name another task in the next period, so work known only
-/// by its line is told by its text, and among those that say the same by the
+/// by its line is told by what is written, and among those that say the same by the
 /// order of their lines.
 #[derive(Default)]
 struct Lines<'a> {
@@ -82,11 +84,11 @@ struct Lines<'a> {
     /// The lines of the entries of this period with this text, in order.
     entries: HashMap<Said<'a>, Vec<usize>>,
     /// What each line holds now.
-    held: HashMap<(Id, usize), &'a str>,
+    held: HashMap<(Id, usize), &'a Written>,
 }
 
-fn said(change: &Change) -> Option<&str> {
-    change.seen.first().map(|item| item.text.as_str())
+fn said(change: &Change) -> Option<&Written> {
+    change.seen.first().map(|item| &item.written)
 }
 
 impl<'a> Lines<'a> {
@@ -103,11 +105,11 @@ impl<'a> Lines<'a> {
             for entry in report.entries(section) {
                 for item in &entry.items {
                     let at = (item.source.note, item.source.line);
-                    lines.held.insert(at, &item.text);
+                    lines.held.insert(at, &item.written);
                 }
                 if let (Some(Key::Line(note, line)), Some(item)) = (key(entry), entry.items.first())
                 {
-                    let key = (note, section, item.text.as_str());
+                    let key = (note, section, &item.written);
                     lines.entries.entry(key).or_default().push(line);
                 }
             }
@@ -125,7 +127,7 @@ impl<'a> Lines<'a> {
 
     /// The record of an entry known by its line. Only if there are as many
     /// records as entries with its text is it known which belongs to which.
-    fn record(&self, note: Id, line: usize, section: Section, text: &str) -> Option<usize> {
+    fn record(&self, note: Id, line: usize, section: Section, text: &Written) -> Option<usize> {
         let key = (note, section, text);
         let (records, entries) = (self.records.get(&key)?, self.entries.get(&key)?);
         let at = entries.iter().position(|&entry| entry == line)?;
@@ -234,9 +236,16 @@ pub struct Arranged {
     placed: Vec<Placed>,
     /// What is remembered about entries that did not occur this time.
     dormant: Vec<Change>,
+    unmatched: Vec<Change>,
 }
 
 impl Arranged {
+    /// What the user wrote or moved that no work was found for, of this period
+    /// and of those before. The user decides what becomes of it.
+    pub fn unmatched(&self) -> &[Change] {
+        &self.unmatched
+    }
+
     /// The entries shown in a section: those seen or placed before in that
     /// order, then the new ones in the order of the report.
     pub fn entries(&self, section: Section) -> Vec<&Placed> {
@@ -261,7 +270,8 @@ impl Arranged {
             .collect();
         records.sort_by_key(|(at, _)| *at);
         let records = records.into_iter().map(|(_, change)| change);
-        Changes(records.chain(self.dormant.iter().cloned()).collect())
+        let records = records.chain(self.dormant.iter().cloned()).collect();
+        Changes(records, self.unmatched.clone())
     }
 }
 
@@ -333,7 +343,9 @@ pub fn apply(report: &Report, changes: &Changes) -> Arranged {
         };
         occurred.insert((key, computed));
         let found = match (key, entry.items.first()) {
-            (Key::Line(note, line), Some(item)) => lines.record(note, line, computed, &item.text),
+            (Key::Line(note, line), Some(item)) => {
+                lines.record(note, line, computed, &item.written)
+            }
             _ => records.get(&(key, computed)).copied(),
         };
         used.extend(found);
@@ -378,11 +390,21 @@ pub fn apply(report: &Report, changes: &Changes) -> Arranged {
         });
     }
     groups.sort_by_key(|group| group.at);
-    let dormant = changes.0.iter().enumerate().filter(|(number, c)| {
-        !used.contains(number) && !occurred.contains(&(c.key, c.section)) && !lines.stale(c)
-    });
+    let mut unmatched = changes.1.clone();
+    let mut dormant = Vec::new();
+    for (number, change) in changes.0.iter().enumerate() {
+        if used.contains(&number) {
+            continue;
+        }
+        if !occurred.contains(&(change.key, change.section)) && !lines.stale(change) {
+            dormant.push(change.clone());
+        } else if change.text.is_some() || change.moved.is_some() {
+            unmatched.push(change.clone());
+        }
+    }
     Arranged {
         placed: groups.into_iter().filter_map(place).collect(),
-        dormant: dormant.map(|(_, c)| c.clone()).collect(),
+        dormant,
+        unmatched,
     }
 }

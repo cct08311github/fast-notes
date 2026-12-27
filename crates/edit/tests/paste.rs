@@ -227,6 +227,13 @@ fn random_pastes_add_no_mark_and_undo_restores() {
                 assert!(has <= had, "{text:?} became {:?}", note.text());
                 let (had, has) = (delimiters(before.document()), delimiters(note.document()));
                 assert!(has <= had, "{text:?} became {:?}", note.text());
+                // Writing what was there already is no step: nothing to undo,
+                // and the selection stays collapsed.
+                if note.text() == text {
+                    assert_eq!(note.selection(), Selection::caret(range.end));
+                    assert_eq!(note.undo().unwrap(), Default::default());
+                    return;
+                }
                 note.undo().unwrap();
             }
             Err(error) => {
@@ -251,6 +258,17 @@ fn pasted(text: &str, at: usize, new: &str) -> Result<String, EditorError> {
     note.paste(new)?;
     check_state(&note, false);
     Ok(note.text().to_string())
+}
+
+#[test]
+fn pasting_what_is_selected_is_no_step() {
+    let mut note = editor("abc def", 0);
+    note.select(7, 4).unwrap();
+    note.paste("def").unwrap();
+    assert_eq!(note.text(), "abc def");
+    assert_eq!(note.selection(), Selection::caret(7));
+    assert_eq!(note.undo().unwrap(), Default::default());
+    assert_eq!(note.selection(), Selection::caret(7));
 }
 
 #[test]
