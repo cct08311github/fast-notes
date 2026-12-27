@@ -31,8 +31,6 @@ pub enum Over {
 struct Known {
     /// Its files with their hashes, or only the number of the last if the space is another.
     files: Result<HashMap<u64, Hash>, u64>,
-    /// Who is in this space, if it is a guess, as nobody says which of its files they have.
-    guessed: Option<BTreeSet<Id>>,
     /// What the versions that it may have written from are called here.
     versions: HashMap<VersionId, VersionId>,
 }
@@ -249,21 +247,19 @@ impl Exchange {
             let versions = from.versions().filter(known);
             return Ok(Known {
                 files: Ok(files.collect()),
-                guessed: None,
                 versions: versions.map(|id| (id, id)).collect(),
             });
         }
-        let people = || roster.seats.iter().map(|seat| seat.person).collect();
         let done = roster.done.as_ref();
         let direct = roster
             .origin
             .is_some_and(|origin| origin.space == from.key.space);
         let Some((done, builder)) = done.zip(roster.builder()).filter(|_| direct) else {
-            // There was another space between them. What a computer of the owner has seen
-            // need not be what that one was made from.
+            // There was another space between them, and nobody can say what that one was
+            // made from. Nor does it help that someone has changed a note since, as they may
+            // come without it. So the user chooses rather than that something is lost.
             return Ok(Known {
                 files: Err(0),
-                guessed: Some(people()),
                 versions: HashMap::new(),
             });
         };
@@ -297,7 +293,6 @@ impl Exchange {
         };
         Ok(Known {
             files: Err(last),
-            guessed: split.contains(&seat).then(people),
             versions,
         })
     }
@@ -352,18 +347,6 @@ impl Exchange {
                 ..pending.clone()
             };
             left.insert(id, pending);
-        }
-        if let Some(people) = &others.guessed {
-            // Whoever has changed it since had it, and brings theirs if they come along.
-            let roster = self.received.roster();
-            let comes = |id: Id| roster.seat(id).is_some_and(|s| people.contains(&s.person));
-            let own = |version: Option<VersionId>| {
-                version.is_none_or(|id| id.seat == seat || !comes(id.seat))
-            };
-            left.retain(|id, _| {
-                let states = library.states(*id);
-                states.into_iter().any(|(version, _)| own(version))
-            });
         }
         // Who deleted what nobody else has leaves nothing to say.
         left.retain(|_, pending| pending.object.is_some() || !pending.parents.is_empty());

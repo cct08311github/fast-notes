@@ -122,7 +122,7 @@ pub fn explain_share(error: &ShareError) -> &'static str {
         ShareError::NotYet => "要先連上共用資料夾，才能這樣做。",
         ShareError::NoRequest => "這份邀請已經過期，或對方還沒有送出申請。",
         ShareError::Seated => "這台電腦已經在這個團隊空間裡，不用重新加入。",
-        ShareError::ShortList => "有同事看過比較新的成員名單，這裡還缺一部分，先不能核准。請對方選「檢查共用資料夾」補回。",
+        ShareError::ShortList => "有同事看過比較新的成員名單，這裡還缺一部分，先不能核准。請對方選「檢查共用資料夾」補回；補不回來時請重建團隊空間。",
         ShareError::Busy => "上一次的內容還在搬，請等一下再試。",
     }
 }
@@ -651,12 +651,17 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         Ok(())
     }
 
+    /// Whether all that is in the shared folder came the last time.
+    fn has_reached(&self) -> Result<(), ShareError> {
+        let sharing = &self.vaults().sharing;
+        let reached = sharing.reached_ms.is_some() && sharing.failed.is_none();
+        reached.then_some(()).ok_or(ShareError::NotYet)
+    }
+
     /// Whether the list of members ends here for certain, so that it can go on.
     fn may_admit(&self) -> Result<(), ShareError> {
+        self.has_reached()?;
         let sharing = &self.vaults().sharing;
-        if sharing.reached_ms.is_none() || sharing.failed.is_some() {
-            return Err(ShareError::NotYet);
-        }
         let short = sharing.exchange.as_ref().is_some_and(Exchange::is_short);
         (!short).then_some(()).ok_or(ShareError::ShortList)
     }
@@ -905,11 +910,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 format!("有 {n} 個附件不在共用資料夾裡。等有的人同步後會自動補上，也可以請對方選「檢查共用資料夾」。")
             }
             Trouble::Passed => {
-                "成員名單在別台電腦改過，這台先不能邀請或重建。要改由這台管理，請按「共用」裡的「由這台接手」。".into()
+                "成員名單在別台電腦改過，或這台是還原來的，先不能邀請或重建。要改由這台管理，請按「共用」裡的「由這台接手」。".into()
             }
-            Trouble::ShortList => {
-                "有同事看過比較新的成員名單，這裡還缺一部分。請對方選「檢查共用資料夾」補回。".into()
-            }
+            Trouble::ShortList(seat) => format!(
+                "{}看過比較新的成員名單，這裡還缺一部分，先不能核准。請對方選「檢查共用資料夾」補回；補不回來時請重建團隊空間。",
+                of(seat)
+            ),
             Trouble::Broken => {
                 "這台電腦有還沒送出的檔案損壞，之後的修改送不出去。請從每日備份還原，再重新加入。"
                     .into()
@@ -1026,7 +1032,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             return Err(Error::new(ErrorKind::Cancelled).into());
         }
         let owner = self.vaults().owner().ok_or(ShareError::NotOwner)?;
-        self.may_admit()?;
+        self.has_reached()?;
         if !self.may_come_back() {
             return Err(ShareError::Seated);
         }

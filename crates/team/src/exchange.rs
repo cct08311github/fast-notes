@@ -80,8 +80,8 @@ pub enum Trouble {
     Broken,
     /// Another computer with the key of the list has let someone in.
     Passed,
-    /// Someone has seen more of the list than is in the folder.
-    ShortList,
+    /// This seat has seen more of the list than is in the folder.
+    ShortList(Id),
 }
 
 /// What is known of the exchange. It lives next to the open vault.
@@ -274,8 +274,14 @@ impl Exchange {
     /// Whether someone has seen more of the list than is here. If it went on from here, there
     /// would be two.
     pub fn is_short(&self) -> bool {
-        let mut waits = self.waits.values();
-        waits.any(|wait| matches!(wait, Wait::Roster(_)))
+        self.short().is_some()
+    }
+
+    /// One who has seen more of the list, or says so.
+    fn short(&self) -> Option<Id> {
+        let mut waits = self.waits.iter();
+        let wait = waits.find(|(_, wait)| matches!(wait, Wait::Roster(_)));
+        wait.map(|(seat, _)| *seat)
     }
 
     /// Whether everything that this seat sent is in the folder.
@@ -327,9 +333,7 @@ impl Exchange {
         if self.state.passed {
             troubles.push(Trouble::Passed);
         }
-        if self.is_short() {
-            troubles.push(Trouble::ShortList);
-        }
+        troubles.extend(self.short().map(Trouble::ShortList));
         troubles.extend(self.next_trouble());
         if self.is_building() && self.repair.as_ref().is_some_and(|r| r.lost() > 0) {
             troubles.push(Trouble::Unbuilt);
@@ -718,6 +722,8 @@ impl Exchange {
             }
         }
         if !writes.is_empty() {
+            // With it, as the entries are not new the next time.
+            writes.push(write(Entry::State(self.state.clone())));
             library.receive(Vec::new(), writes, clock, rng)?;
             self.tell(library);
         }
@@ -1130,7 +1136,9 @@ impl Exchange {
         clock: &impl Clock,
         rng: &mut impl Rng,
     ) -> Result<(), SaveError> {
-        if self.state.halted || self.is_building() || self.is_short() {
+        // Nobody may keep the owner's own computer from coming, not by what they say either.
+        let short = who.role != Role::Owner && self.is_short();
+        if self.state.halted || self.is_building() || short {
             return Err(Error::new(ErrorKind::ReadOnly).into());
         }
         let roster = self.received.roster();
