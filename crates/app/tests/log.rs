@@ -74,6 +74,11 @@ fn a_plain_end_is_not_noted() {
     }
 }
 
+/// Whether the program is marked as running. Nobody else can read the mark while it is.
+fn marked(logs: &Path) -> bool {
+    std::fs::metadata(logs.join("running")).is_ok_and(|about| about.len() > 0)
+}
+
 /// The window of the program, once there is one.
 fn window(program: &Running) -> Option<HWND> {
     let mut last = None;
@@ -96,8 +101,7 @@ fn the_end_of_the_session_is_a_plain_end() {
     let folder = empty("log-session");
     let logs = folder.join("FastNotes").join("Logs");
     let mut first = start(&folder);
-    let marked = || std::fs::read(logs.join("running")).is_ok_and(|mark| !mark.is_empty());
-    until(&mut first, "no log was started", marked);
+    until(&mut first, "no log was started", || marked(&logs));
     let begun = Instant::now();
     let window = loop {
         match window(&first) {
@@ -108,7 +112,7 @@ fn the_end_of_the_session_is_a_plain_end() {
     };
     // SAFETY: only numbers are handed over.
     unsafe { PostMessageW(Some(window), WM_ENDSESSION, WPARAM(1), LPARAM(0)) }.unwrap();
-    until(&mut first, "the end was not marked", || !marked());
+    until(&mut first, "the end was not marked", || !marked(&logs));
     // Windows ends the program right after this.
     drop(first);
     close(start(&folder));
@@ -122,11 +126,7 @@ fn an_end_by_force_is_noted() {
     let read = |name: &str| std::fs::read_to_string(logs.join(name)).unwrap_or_default();
 
     let mut first = start(&folder);
-    // Nobody else can read it while the program runs.
-    let mark = logs.join("running");
-    until(&mut first, "no log was started", || {
-        std::fs::metadata(&mark).is_ok_and(|about| about.len() > 0)
-    });
+    until(&mut first, "no log was started", || marked(&logs));
     assert_eq!(read("errors.log"), "");
     drop(first);
 
