@@ -1376,21 +1376,24 @@ impl Work {
                 };
                 let (id, chosen) = (past.id, past.is_choice());
                 match self.desk.bring_back(past) {
-                    Ok(()) if self.desk.vaults().note(id).is_none() => {
+                    Ok(_) if self.desk.vaults().note(id).is_none() => {
                         self.past.close();
                         self.close_page();
                         self.listed();
                         self.toast.show("已刪除", Some("復原"), now);
                         self.focus(Stop::List);
                     }
-                    Ok(()) => {
+                    Ok(lost) => {
                         self.close_page();
                         self.open(id, now);
                         let words = match chosen {
-                            true => "已使用這個版本",
-                            false => "已換回這個版本",
+                            true => "已使用這個版本".into(),
+                            false if lost == 0 => "已換回這個版本".into(),
+                            false => format!(
+                                "已取回筆記，但有 {lost} 個附件在備份裡讀不到或已損壞，可以改用別天的備份"
+                            ),
                         };
-                        self.toast.show(words, Some("復原"), now);
+                        self.toast.show(&words, Some("復原"), now);
                         self.focus(Stop::Note);
                     }
                     // Something else came while the user was choosing.

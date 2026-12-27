@@ -93,6 +93,8 @@ pub struct Desk<D: Disk, C, R> {
     last: Option<Step>,
     names: Names,
     marked: Option<Instant>,
+    /// Older header copies were replaced when writing began.
+    renewed: bool,
     backing: Backing,
     tidying: Tidying,
 }
@@ -112,6 +114,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             last: None,
             names: Names::default(),
             marked: None,
+            renewed: false,
             backing: Backing::begin(),
             tidying: Tidying::default(),
         };
@@ -172,9 +175,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     pub fn warning(&self) -> Option<String> {
         let mine = &self.vaults.mine;
         let mut said: Vec<String> = Vec::new();
-        said.extend(trouble(mine.findings(), mine.copies()).map(String::from));
+        let told = trouble(mine.findings(), mine.copies(), self.renewed);
+        said.extend(told.map(String::from));
         if let Some(team) = &self.vaults.team {
-            let team = trouble(team.findings(), team.copies());
+            let team = trouble(team.findings(), team.copies(), false);
             said.extend(team.map(|words| format!("團隊空間：{words}")));
         }
         said.extend(self.vaults.trouble.clone());
@@ -214,7 +218,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// Prepares for saving; see [`Library::start_writing`]. A team space that cannot be
     /// written to is no reason to lock the personal notes.
     pub fn start_writing(&mut self, confirmed: bool) -> Result<(), Error> {
+        let put_back = self.vaults.mine.copies().folder_behind;
         self.vaults.mine.start_writing(confirmed, &self.clock)?;
+        // Writing the copies anew clears the flag; the user is still to hear of it.
+        self.renewed |= put_back && !self.vaults.mine.copies().folder_behind;
         self.marked = Some(Instant::now());
         if let Some(team) = &mut self.vaults.team {
             let started = team.start_writing(confirmed, &self.clock);
@@ -865,7 +872,14 @@ fn unexpected(kind: ErrorKind) -> Option<&'static str> {
 }
 
 /// What was found out about one vault, in words.
-fn trouble(findings: &Findings, copies: &Copies) -> impl Iterator<Item = &'static str> {
+/// `renewed` says that older copies of the header in the vault folder were replaced.
+fn trouble(
+    findings: &Findings,
+    copies: &Copies,
+    renewed: bool,
+) -> impl Iterator<Item = &'static str> {
+    // Those are neither damaged nor left by a change of the password that was cut short.
+    let put_back = copies.folder_behind || renewed;
     let newer = findings.read_only.contains(&Reason::NewerHeader);
     let known = matches!(
         findings.mark,
@@ -886,12 +900,20 @@ fn trouble(findings: &Findings, copies: &Copies) -> impl Iterator<Item = &'stati
             "部分較早的版本遺失，目前的筆記不受影響",
         ),
         (
-            copies.damaged || copies.only_outside,
+            copies.damaged || (copies.only_outside && !put_back),
             "筆記庫開頭的檔案有損壞，已改用備用的那一份，請儘快備份",
         ),
         (
-            copies.behind || copies.old_password,
+            (copies.behind && !put_back) || copies.old_password,
             "上次更改主密碼沒有完成，更改前的主密碼還打得開，請鎖定後重新更改一次",
+        ),
+        (
+            copies.folder_behind,
+            "筆記庫裡的密碼資料比這台電腦記得的舊，可能被換回以前的狀態。還沒換成較新的，原來的舊密碼目前仍打得開",
+        ),
+        (
+            renewed,
+            "筆記庫裡的密碼資料比這台電腦記得的舊，可能被換回以前的狀態。已換成較新的，原來的舊密碼不能再用",
         ),
         (findings.torn, "最後一次修改沒有寫完，殘留的部分已另外保存"),
     ];

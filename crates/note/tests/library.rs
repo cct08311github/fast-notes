@@ -3,7 +3,9 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 
 use common::Shared;
 use fastnotes_core::date::Date;
@@ -524,4 +526,83 @@ fn a_purge_that_fails_anywhere_loses_nothing_saved_after_it() {
         }
     }
     assert!(as_before > 0 && unusable > 4, "{as_before} {unusable}");
+}
+
+/// A disk on which the folders of attachments cannot be synced for a while.
+struct Unsynced(Shared, Rc<Cell<bool>>);
+
+impl Disk for Unsynced {
+    type File = <MemDisk as Disk>::File;
+    type Lock = ();
+
+    fn lock(&mut self, path: &Path) -> fastnotes_vault::Result<()> {
+        self.0.lock(path)
+    }
+    fn create_new(&mut self, path: &Path) -> fastnotes_vault::Result<Self::File> {
+        self.0.create_new(path)
+    }
+    fn open(&mut self, path: &Path) -> fastnotes_vault::Result<Self::File> {
+        self.0.open(path)
+    }
+    fn read_at(
+        &mut self,
+        f: &Self::File,
+        at: u64,
+        out: &mut [u8],
+    ) -> fastnotes_vault::Result<usize> {
+        self.0.read_at(f, at, out)
+    }
+    fn write_at(&mut self, f: &Self::File, at: u64, data: &[u8]) -> fastnotes_vault::Result<()> {
+        self.0.write_at(f, at, data)
+    }
+    fn len(&mut self, f: &Self::File) -> fastnotes_vault::Result<u64> {
+        self.0.len(f)
+    }
+    fn sync_file(&mut self, f: &Self::File) -> fastnotes_vault::Result<()> {
+        self.0.sync_file(f)
+    }
+    fn sync_dir(&mut self, dir: &Path) -> fastnotes_vault::Result<()> {
+        if self.1.get() && dir.starts_with(&layout().attachments) {
+            return Err(ErrorKind::Io.into());
+        }
+        self.0.sync_dir(dir)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> fastnotes_vault::Result<()> {
+        self.0.rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> fastnotes_vault::Result<()> {
+        self.0.remove(path)
+    }
+    fn create_dir(&mut self, dir: &Path) -> fastnotes_vault::Result<()> {
+        self.0.create_dir(dir)
+    }
+    fn list(&mut self, dir: &Path) -> fastnotes_vault::Result<Vec<std::path::PathBuf>> {
+        self.0.list(dir)
+    }
+}
+
+#[test]
+fn what_was_removed_and_not_synced_is_let_go_once_the_folder_is() {
+    let unsynced = Rc::new(Cell::new(false));
+    let disk = Unsynced(Shared::new(new_vault()), unsynced.clone());
+    let unlocked = new_team(&mut CountingRng(0)).unwrap();
+    let mut library = Library::open(disk, (), layout(), unlocked, Personal::new(ME)).unwrap();
+    library.start_writing(false, &Fixed).unwrap();
+    let mut rng = Seeded(2);
+    let file = library.keep_file("a", &mut &b"one"[..], &mut rng).unwrap();
+    let text = format!("[a](a:{})", file.id);
+    for (id, text) in [(A, ""), (B, text.as_str()), (TAG, "")] {
+        let put = vec![Change::Put(id, note("甲", text))];
+        library.save(put, &Fixed, &mut rng).unwrap();
+        library
+            .save(vec![Change::Delete(id)], &Fixed, &mut rng)
+            .unwrap();
+    }
+    unsynced.set(true);
+    assert_eq!(library.purge(&[B], &Fixed, &mut rng).unwrap(), 1);
+    library.compact(&Fixed, &mut rng, &never).unwrap();
+    assert_eq!(library.purge(&[A], &Fixed, &mut rng).unwrap(), 1);
+    unsynced.set(false);
+    library.compact(&Fixed, &mut rng, &never).unwrap();
+    assert_eq!(library.purge(&[TAG], &Fixed, &mut rng).unwrap(), 0);
 }

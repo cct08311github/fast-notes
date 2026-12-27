@@ -40,6 +40,10 @@ const MOST_FOLDERS: usize = 20;
 const MOST_LISTS: usize = 40;
 const DERIVED_HERE: usize = 3;
 const MOST_DERIVED: usize = 20;
+/// How much is looked through below a picked folder, which may be a whole drive: entries,
+/// and folders that are not named as a vault's. Those of one program and place are few.
+const MOST_ENTRIES: usize = 10_000;
+const MOST_OTHERS: usize = 200;
 
 /// How the backups are doing.
 #[derive(Debug, Default)]
@@ -95,8 +99,13 @@ pub struct Task {
 
 #[derive(Debug)]
 enum What {
-    /// Make a backup, even if there is one of the day already.
-    Make { day: u32, now_ms: u64, again: bool },
+    /// Make a backup, even if there is one of the day already. `date` is the day it
+    /// began, which is the one it counts for.
+    Make {
+        date: Date,
+        now_ms: u64,
+        again: bool,
+    },
     /// Read what the notes were.
     Read(PathBuf),
 }
@@ -111,7 +120,7 @@ pub struct Report {
 
 #[derive(Debug)]
 enum Did {
-    Made(Result<(Option<Done>, Days), Error>),
+    Made(Date, Result<(Option<Done>, Days), Error>),
     Read(Result<Then, Error>),
 }
 
@@ -146,7 +155,16 @@ impl Task {
     pub fn run(mut self) -> Report {
         let stop = self.disk.stop.clone();
         let did = match self.what {
-            What::Make { day, now_ms, again } => Did::Made(self.make(day, now_ms, again)),
+            What::Make {
+                date,
+                now_ms,
+                again,
+            } => {
+                let day = 10_000 * u32::from(date.year())
+                    + 100 * u32::from(date.month())
+                    + u32::from(date.day());
+                Did::Made(date, self.make(day, now_ms, again))
+            }
             What::Read(ref list) => {
                 let list = list.clone();
                 Did::Read(self.read(&list).inspect_err(|error| lost(error)))
@@ -319,11 +337,13 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
 
     /// Begins to make one. `again` says that the user wants it now.
     pub fn back_up(&mut self, again: bool) -> Option<Task> {
-        let day = self.today()?;
-        let day =
-            10_000 * u32::from(day.year()) + 100 * u32::from(day.month()) + u32::from(day.day());
+        let date = self.today()?;
         let now_ms = self.now_ms();
-        self.task(What::Make { day, now_ms, again })
+        self.task(What::Make {
+            date,
+            now_ms,
+            again,
+        })
     }
 
     /// Begins to read what the notes were at that time.
@@ -383,12 +403,12 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         if !Arc::ptr_eq(current, &report.stop) || report.stop.load(Ordering::Relaxed) {
             return None;
         }
-        let today = self.today();
         let backing = self.backing_mut();
         backing.busy = false;
         match report.did {
-            Did::Made(Ok((done, found))) => {
-                (backing.good, backing.days, backing.unread) = (today, found.days, found.unread);
+            Did::Made(date, Ok((done, found))) => {
+                backing.good = Some(date);
+                (backing.days, backing.unread) = (found.days, found.unread);
                 if let Some(done) = done {
                     if done.repaired > 0 || done.damaged > 0 {
                         note("Backup", ErrorKind::Damaged);
@@ -402,7 +422,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
                 }
                 None
             }
-            Did::Made(Err(error)) => {
+            Did::Made(_, Err(error)) => {
                 note("Backup", error.kind);
                 backing.last = Some(Err(error.kind));
                 backing.after = Some(Instant::now() + AGAIN);
@@ -519,7 +539,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             }
             if done.damaged > 0 {
                 let damaged = done.damaged;
-                let words = format!("有 {damaged} 個附件已損壞或不見，舊備份都保留著。");
+                let words = format!("有 {damaged} 個檔案讀不到或已損壞，舊備份都保留著。");
                 say(words, true);
             }
             if done.no_lock {
@@ -566,9 +586,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             Some(Err(_)) => Some("備份沒有成功"),
             Some(Ok(done)) if done.raw => Some("筆記庫的檔案有問題"),
             Some(Ok(done)) if done.repaired > 0 => Some("備份的磁碟可能有問題"),
-            Some(Ok(done)) if done.incomplete && done.damaged > 0 => Some("備份缺團隊空間和附件"),
+            Some(Ok(done)) if done.incomplete && done.damaged > 0 => Some("備份缺團隊空間和檔案"),
             Some(Ok(done)) if done.incomplete => Some("備份缺團隊空間"),
-            Some(Ok(done)) if done.damaged > 0 => Some("有附件損壞或不見"),
+            Some(Ok(done)) if done.damaged > 0 => Some("有檔案讀不到或損壞"),
             _ => (backing.unread > 0).then_some("有備份讀不出來"),
         }
     }
@@ -645,16 +665,30 @@ impl Backing {
 
 impl Copy {
     /// Copies the files of a note back into the vault, unless they are there.
-    pub(crate) fn files<D: Disk>(&self, note: &Note, mine: &mut Library<D>) -> Result<(), Error> {
+    /// Gives how many of those that the backup lists cannot be got out of it.
+    pub(crate) fn files<D: Disk>(
+        &self,
+        note: &Note,
+        mine: &mut Library<D>,
+    ) -> Result<usize, Error> {
+        let mut lost = 0;
         for file in &note.files {
             let from = (&mut RealDisk, &*self.folder);
-            match mine.take_file((&self.backup, 0), from, file.id) {
+            let Err(error) = mine.take_file((&self.backup, 0), from, file.id) else {
+                continue;
+            };
+            let (from, folder) = (&mut RealDisk, &*self.folder);
+            match self.backup.attachment_held(from, folder, 0, &file.id.0)? {
                 // It was missing then, too.
-                Err(error) if error.kind == ErrorKind::NotFound => {}
-                other => other?,
+                None if error.kind == ErrorKind::NotFound => {}
+                Some(false) => {
+                    crate::desk::note("Restore", error.kind);
+                    lost += 1;
+                }
+                _ => return Err(error),
             }
         }
-        Ok(())
+        Ok(lost)
     }
 }
 
@@ -676,9 +710,14 @@ fn lists_of(
         }
     };
     add(list(place)?);
-    for entry in below {
+    let mut others = 0;
+    for entry in below.take(MOST_ENTRIES) {
         match entry {
             Ok(folder) if folder.is_dir() => {
+                others += usize::from(!of_a_vault(&folder));
+                if others > MOST_OTHERS && !of_a_vault(&folder) {
+                    continue;
+                }
                 // One that cannot be listed, such as one of the system's own on a drive,
                 // does not make a folder without backups one that cannot be read. That of
                 // a vault does.
@@ -712,6 +751,8 @@ pub struct Found {
     chosen: Backup,
     /// What could not be listed while looking.
     failure: Option<Error>,
+    /// Whether one that is newer by its name could not be read, so this one stands in.
+    passed_over: bool,
 }
 
 impl Found {
@@ -728,7 +769,11 @@ impl Found {
     /// them, that is told rather than that there are none.
     fn newest(lists: Vec<PathBuf>, failure: Option<Error>) -> Result<Found, Error> {
         match Found::from(lists, 0) {
-            Ok(found) => Ok(Found { failure, ..found }),
+            Ok(found) => Ok(Found {
+                failure,
+                passed_over: found.at > 0,
+                ..found
+            }),
             Err(error) => Err(match failure {
                 Some(failure) if error.kind == ErrorKind::NotFound => failure,
                 _ => error,
@@ -746,6 +791,7 @@ impl Found {
                         chosen,
                         lists,
                         failure: None,
+                        passed_over: false,
                     })
                 }
                 Err(error) => note("Restore", error.kind),
@@ -807,6 +853,7 @@ impl Found {
                             chosen,
                             lists,
                             failure,
+                            passed_over: false,
                         });
                     }
                     Err(error) => match error.kind {
@@ -863,7 +910,11 @@ impl Found {
         let objects = vaults.iter().map(|(_, _, objects)| *objects);
         let objects = objects.fold(0, u32::saturating_add);
         let time = full_time(self.chosen.time_ms, zone_ms);
-        format!("這份備份是 {time} 存的，有 {objects} 筆內容")
+        let told = format!("這份備份是 {time} 存的，有 {objects} 筆內容");
+        match self.passed_over {
+            true => format!("較新的備份讀不出來，改用較早的一份。{told}"),
+            false => told,
+        }
     }
 
     pub(crate) fn backup(&self) -> (&Backup, &Path) {
@@ -1136,6 +1187,25 @@ mod listing {
             lists_of(place, below.into_iter(), |folder| list(place, folder)).unwrap();
         assert_eq!(lists.len(), 1);
         assert!(failure.is_none());
+    }
+
+    #[test]
+    fn only_so_many_folders_that_are_no_vaults_are_listed() {
+        let place = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = place.join("../../target/tmp/listing-many");
+        std::fs::create_dir_all(root.join(VAULT)).unwrap();
+        let other = place.join("tests");
+        let below = std::iter::repeat_n(other, MOST_OTHERS + 5);
+        let below = below.chain([root.join(VAULT)]).map(Ok);
+        let mut listed = Vec::new();
+        lists_of(place, below, |folder| {
+            listed.push(folder.to_path_buf());
+            Ok(Vec::new())
+        })
+        .unwrap();
+        // With the picked one itself and the vault's.
+        assert_eq!(listed.len(), MOST_OTHERS + 2);
+        assert_eq!(listed.last(), Some(&root.join(VAULT)));
     }
 
     #[test]

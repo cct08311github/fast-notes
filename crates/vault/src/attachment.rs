@@ -195,7 +195,7 @@ impl<F> Attachment<F> {
         stored: &Stored,
     ) -> Result<Self> {
         let damaged = || Error::new(ErrorKind::Damaged);
-        let file = disk.open(&path(layout, &stored.id))?;
+        let file = disk.open_to_read(&path(layout, &stored.id))?;
         let mut bytes = [0u8; HEADER];
         if disk.read_at(&file, 0, &mut bytes)? != HEADER {
             return Err(damaged());
@@ -494,7 +494,7 @@ pub fn put<D: Disk>(disk: &mut D, layout: &Layout, id: &Id, file: &[u8]) -> Resu
 
 /// The whole file of an attachment of this clear length, as it is on the disk.
 pub fn get<D: Disk>(disk: &mut D, layout: &Layout, stored: &Stored) -> Result<Vec<u8>> {
-    let file = disk.open(&path(layout, &stored.id))?;
+    let file = disk.open_to_read(&path(layout, &stored.id))?;
     let len = file_len(stored.len);
     if stored.len > MAX_LEN || disk.len(&file)? != len {
         return Err(ErrorKind::Damaged.into());

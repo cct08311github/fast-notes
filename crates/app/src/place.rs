@@ -224,7 +224,8 @@ impl Place {
         }
         std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
-        let had = !self.is_empty()?;
+        // Spaces can be left without a vault, and are moved aside with it.
+        let had = !self.is_empty()? || (self.spaces.exists() && !is_empty_dir(&self.spaces));
         let there = self.next();
         remove_all(&there.root)?;
         for folder in there.parts() {

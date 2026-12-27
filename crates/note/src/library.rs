@@ -802,7 +802,14 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             return Ok(false);
         }
         let disk = &mut self.disk;
-        self.left.retain(|path| disk.remove(path).is_err());
+        self.left.retain(|path| {
+            let gone = match disk.remove(path) {
+                Ok(()) => true,
+                // Removed before, but that was never made durable.
+                Err(error) => error.kind == ErrorKind::NotFound,
+            };
+            !(gone && path.parent().is_some_and(|dir| disk.sync_dir(dir).is_ok()))
+        });
         let current = self.places.values().map(|place| place.len).sum();
         let Some(task) = due(&mut self.disk, &self.layout, &self.opened, current)? else {
             return Ok(false);

@@ -1323,7 +1323,7 @@ fn a_backup_checks_the_files_of_a_shared_space() {
     let mut bytes = std::fs::read(&here).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(&here, bytes).unwrap();
-    assert_eq!(told_of_backup(&mut manager), Some("有附件損壞或不見"));
+    assert_eq!(told_of_backup(&mut manager), Some("有檔案讀不到或損壞"));
     // A team vault may lack files that are still on their way.
     std::fs::remove_file(&here).unwrap();
     assert_eq!(told_of_backup(&mut manager), None);

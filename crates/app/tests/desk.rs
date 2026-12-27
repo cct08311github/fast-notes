@@ -240,3 +240,33 @@ fn a_team_space_is_made_and_opens_with_the_personal_notes() {
     assert!(desk.found(&place).is_err() && desk.vaults().shut());
     assert!(!space.join("vault.hdr").exists());
 }
+
+#[test]
+fn older_headers_in_the_vault_folder_are_told_of_before_and_after_they_are_replaced() {
+    let root = folder("headers-put-back");
+    let place = Place::new(&root, 256 << 20);
+    let (first, password) = ("夠長的主密碼 一二三四五六", "另一個夠長的主密碼 七八九十");
+    place.create(first).unwrap();
+    let typed = |text: &str| Secret::Password(Zeroizing::new(text.into()));
+    let copies = ["vault/vault.hdr", "vault/vault.hdr2"].map(|name| root.join(name));
+    let old = std::fs::read(&copies[0]).unwrap();
+    let mut vault = place.open(&typed(first)).unwrap();
+    place.change_password(&mut vault, password).unwrap();
+    drop(vault);
+    for copy in &copies {
+        std::fs::write(copy, &old).unwrap();
+    }
+    let opened = place.unlock(&typed(password)).unwrap();
+    let mut desk = Desk::new(opened, fastnotes_vault::env::SystemClock, SystemRng, 0);
+    let warning = desk.warning().unwrap();
+    assert!(warning.contains("還沒換成較新的"), "{warning}");
+    let wrong = |words: &str| words.contains("沒有完成") || words.contains("損壞");
+    assert!(!wrong(&warning), "{warning}");
+    desk.start_writing(true).unwrap();
+    let warning = desk.warning().unwrap();
+    assert!(
+        warning.contains("已換成較新的，原來的舊密碼不能再用"),
+        "{warning}"
+    );
+    assert!(!wrong(&warning), "{warning}");
+}

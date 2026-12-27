@@ -815,14 +815,105 @@ fn a_backup_tells_of_a_file_that_is_gone_or_damaged() {
         }
         let before = days(&desk, &place).len();
         make(&mut desk);
-        assert_eq!(desk.tell_backup(), Some("有附件損壞或不見"));
+        assert_eq!(desk.tell_backup(), Some("有檔案讀不到或損壞"));
         assert_eq!(days(&desk, &place).len(), before + 1);
         let said = desk.backup_page(&place).said;
-        let words = "有 1 個附件已損壞或不見，舊備份都保留著。";
+        let words = "有 1 個檔案讀不到或已損壞，舊備份都保留著。";
         assert!(said.contains(&(words.into(), true)), "{said:?}");
     }
 
     std::fs::write(&file, whole).unwrap();
     make(&mut desk);
     assert_eq!((desk.tell_backup(), days(&desk, &place).len()), (None, 1));
+}
+
+#[test]
+fn an_attachment_that_the_backup_lists_and_cannot_give_is_counted() {
+    let root = folder("backup-lost-file");
+    let backups = root.join("backups");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    let id = write(&mut desk, Home::Mine, "有附件", "原來的內容\n");
+    let bytes = Zeroizing::new("附件".as_bytes().to_vec());
+    desk.attach(&[("a.txt".into(), bytes)]).unwrap();
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    let then = days(&desk, &place)[0];
+    desk.open(id).unwrap();
+    type_in(&mut desk, "有附件", "弄壞了\n");
+
+    let held = files(&root.join("notes/vault/att")).pop().unwrap();
+    let whole = std::fs::read(&held).unwrap();
+    let pool = files(&backups).into_iter();
+    let kept: Vec<PathBuf> = pool
+        .filter(|path| std::fs::read(path).unwrap() == whole)
+        .collect();
+    assert_eq!(kept.len(), 1);
+    std::fs::remove_file(&held).unwrap();
+    std::fs::remove_file(&kept[0]).unwrap();
+
+    let past = look(&mut desk, then).rows.pop().unwrap();
+    assert_eq!(desk.bring_back(&past).unwrap(), 1);
+    assert!(text(&desk, id).unwrap().starts_with("原來的內容"));
+}
+
+/// A clock that is set by hand.
+struct At(Rc<Cell<u64>>);
+
+impl Clock for At {
+    fn now_ms(&self) -> u64 {
+        self.0.get()
+    }
+}
+
+#[test]
+fn a_backup_that_ends_after_midnight_counts_for_the_day_it_began() {
+    let root = folder("backup-midnight");
+    let place = Place::new(&root.join("notes"), 256 << 20);
+    let (made, _) = place.create(PASSWORD).unwrap();
+    // A minute before the end of a day, in the zone of the desk.
+    let day = 24 * 60 * 60 * 1000;
+    let now = SystemClock.now_ms() / day * day + day - 60_000;
+    let time = Rc::new(Cell::new(now));
+    let mut desk = Desk::new(made, At(time.clone()), SystemRng, 0);
+    desk.start_writing(false).unwrap();
+    desk.back_up_to(&place, &root.join("backups")).unwrap();
+    let report = desk.back_up(false).unwrap().run();
+    time.set(now + 120_000);
+    desk.backed_up(report);
+    assert!(desk.backup_at(Instant::now()).is_some());
+}
+
+#[test]
+fn a_backup_that_stands_in_for_a_newer_one_is_told_as_such() {
+    let root = folder("backup-stand-in");
+    let backups = root.join("backups");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    let found = Found::look(&backups).unwrap();
+    assert!(found.tell(0).starts_with("這份備份是"));
+    let list = only_list(&backups);
+    let newest = list.with_file_name("29991231-00ffffffffffffff.fnl");
+    std::fs::write(newest, "x").unwrap();
+    let found = Found::look(&backups).unwrap();
+    let words = "較新的備份讀不出來，改用較早的一份。這份備份是";
+    assert!(found.tell(0).starts_with(words), "{}", found.tell(0));
+}
+
+#[test]
+fn spaces_left_without_a_vault_are_told_of_when_moved_aside() {
+    let root = folder("backup-left-spaces");
+    let backups = root.join("backups");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    drop(desk);
+    let left = root.join("new/spaces/left");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("file"), "x").unwrap();
+    let new = Place::new(&root.join("new"), 256 << 20);
+    let found = Found::look(&backups).unwrap();
+    let restored = new.restore(&found, &secret()).unwrap();
+    let old = restored.old.unwrap();
+    assert!(old.join("spaces/left/file").is_file());
 }

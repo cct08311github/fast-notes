@@ -180,7 +180,7 @@ fn unlock_at<D: Disk>(
 
 /// The vault id a file claims at this offset.
 fn claimed<D: Disk>(disk: &mut D, path: &Path, magic: &[u8; 4], at: usize) -> Result<Id> {
-    let file = disk.open(path)?;
+    let file = disk.open_to_read(path)?;
     let mut bytes = [0u8; 32];
     let n = disk.read_at(&file, 0, &mut bytes)?;
     let read = bytes.get(..n).unwrap_or_default();
@@ -364,7 +364,7 @@ impl<D: Disk> Opening<'_, D> {
                     }
                 }
                 Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::NewerVersion) => {
-                    let file = self.disk.open(&path)?;
+                    let file = self.disk.open_to_read(&path)?;
                     // The header is on disk before any record is written, so
                     // only a file without records can lack one innocently.
                     if self.disk.len(&file)? <= RECORDS_START {
@@ -498,14 +498,21 @@ impl<D: Disk> Opening<'_, D> {
         let path = file.path.clone();
         if file.header.kind != SegmentKind::Base {
             match self.loose(index)? {
-                Loose::Commits(c) if c.last_transaction >= checkpoint => {
-                    self.reason(Reason::OlderGeneration);
+                Loose::Commits(c) => {
+                    if c.last_transaction >= checkpoint {
+                        self.reason(Reason::OlderGeneration);
+                    }
+                    // What follows the damage may be nowhere else.
+                    if matches!(c.tail, Tail::Middle(_)) {
+                        self.tidy.stray.push(path);
+                        return Ok(());
+                    }
                 }
                 Loose::Damaged => {
                     self.tidy.stray.push(path);
                     return Ok(());
                 }
-                Loose::Commits(_) | Loose::Empty => {}
+                Loose::Empty => {}
             }
         }
         self.tidy.older.push(path);
@@ -524,7 +531,27 @@ pub(crate) fn read<D: Disk>(
     disk: &mut D,
     layout: &Layout,
     unlocked: &Unlocked,
+    replaced: Option<&mut Vec<Record>>,
+) -> Result<Opened> {
+    read_as(disk, layout, unlocked, replaced, false)
+}
+
+/// As [`open`], for a backup: a file of older versions that cannot be read only makes the
+/// history incomplete, so that the rest can still be copied.
+pub(crate) fn open_for_backup<D: Disk>(
+    disk: &mut D,
+    layout: &Layout,
+    unlocked: &Unlocked,
+) -> Result<Opened> {
+    read_as(disk, layout, unlocked, None, true)
+}
+
+fn read_as<D: Disk>(
+    disk: &mut D,
+    layout: &Layout,
+    unlocked: &Unlocked,
     mut replaced: Option<&mut Vec<Record>>,
+    tolerant: bool,
 ) -> Result<Opened> {
     let vault = unlocked.header.vault();
     let anchors = layout.mark.parent().unwrap_or(Path::new("."));
@@ -724,9 +751,11 @@ pub(crate) fn read<D: Disk>(
     let mut history_incomplete = false;
     for listed in &start.list.history {
         let path = layout.hist.join(file_name(&listed.segment));
-        match o.disk.open(&path) {
-            Ok(file) => history_incomplete |= o.disk.len(&file)? < listed.len,
+        let len = o.disk.open_to_read(&path).and_then(|f| o.disk.len(&f));
+        match len {
+            Ok(len) => history_incomplete |= len < listed.len,
             Err(e) if e.kind == ErrorKind::NotFound => history_incomplete = true,
+            Err(e) if tolerant && e.kind == ErrorKind::Io => history_incomplete = true,
             Err(e) => return Err(e),
         }
     }
@@ -779,6 +808,7 @@ impl Opened {
     pub fn needs_confirmation(&self, unlocked: &Unlocked) -> bool {
         matches!(self.findings.mark, MarkCheck::Older | MarkCheck::Replaced)
             || unlocked.copies.outside_ahead
+            || unlocked.copies.folder_behind
     }
 
     /// Makes what was adopted durable, puts aside what was not, and returns the
@@ -808,6 +838,7 @@ impl Opened {
 
         if self.tidy.torn.is_some() || !self.tidy.stray.is_empty() {
             disk.create_dir(&layout.recovered)?;
+            disk.sync_dir(&layout.root)?;
         }
         if let Some(path) = self.tidy.torn.take() {
             save_tail(disk, layout, &path, &self.position, now_ms)?;
@@ -876,21 +907,28 @@ fn save_tail<D: Disk>(
 ) -> Result<()> {
     let name = file_name(&position.segment);
     let same = format!("-{}-{:x}.tail", name.trim_end_matches(".fns"), position.len);
-    let kept = disk.list(&layout.recovered)?;
-    if kept.iter().any(|p| {
-        p.file_name()
-            .is_some_and(|n| n.to_string_lossy().ends_with(&same))
-    }) {
+    // Written under another name first, so that half a copy does not count as saved.
+    let unfinished = format!("{same}.new");
+    let mut saved = false;
+    for p in disk.list(&layout.recovered)? {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        if name.ends_with(&unfinished) {
+            disk.remove(&p)?;
+        }
+        saved |= name.ends_with(&same);
+    }
+    if saved {
         return Ok(());
     }
-    let file = disk.open(path)?;
+    let file = disk.open_to_read(path)?;
     let len = disk.len(&file)?;
     let mut head = [0u8; FILE_HEADER_LEN + 8];
     let (header, offset) = head.split_at_mut(FILE_HEADER_LEN);
     disk.read_at(&file, 0, header)?;
     offset.copy_from_slice(&position.len.to_le_bytes());
     let to = layout.recovered.join(format!("{now_ms:016x}{same}"));
-    let out = disk.create_new(&to)?;
+    let new = layout.recovered.join(format!("{now_ms:016x}{unfinished}"));
+    let out = disk.create_new(&new)?;
     let copied = (|| {
         disk.write_at(&out, 0, &head)?;
         let mut chunk = vec![0u8; 1 << 20];
@@ -905,11 +943,12 @@ fn save_tail<D: Disk>(
             at += n as u64;
         }
         disk.sync_file(&out)?;
+        disk.rename(&new, &to)?;
         disk.sync_dir(&layout.recovered)
     })();
     if copied.is_err() {
         drop(out);
-        // Otherwise the half copy would count as saved next time.
+        let _ = disk.remove(&new);
         let _ = disk.remove(&to);
     }
     copied

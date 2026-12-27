@@ -304,6 +304,11 @@ pub struct Copies {
     pub behind: bool,
     /// The vault was opened with that older password.
     pub old_password: bool,
+    /// Both copies in the vault folder are older than the outside one that was opened:
+    /// the folder may have been put back to an earlier state.
+    pub folder_behind: bool,
+    /// A copy is missing or cannot be used, and can be written again.
+    pub lacking: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -450,7 +455,7 @@ pub struct HeaderPaths {
 
 /// The header in one file; reads at most one byte more than a header has.
 fn read_copy<D: Disk>(disk: &mut D, path: &Path) -> Result<Header> {
-    let file = disk.open(path)?;
+    let file = disk.open_to_read(path)?;
     let mut bytes = [0u8; HEADER_LEN + 1];
     let n = disk.read_at(&file, 0, &mut bytes)?;
     Header::parse(bytes.get(..n).unwrap_or_default())
@@ -501,6 +506,20 @@ fn choose<D: Disk>(
     {
         failure = *e;
     }
+    // A copy that cannot be read might be the newest one: then none is written anew.
+    let unreadable = found.iter().any(|c| {
+        matches!(c, Err(e) if !matches!(
+            e.kind,
+            ErrorKind::NotFound | ErrorKind::Damaged | ErrorKind::NewerVersion
+        ))
+    });
+    let missing = found
+        .iter()
+        .any(|c| matches!(c, Err(e) if matches!(e.kind, ErrorKind::NotFound | ErrorKind::Damaged)));
+    let parsed: Vec<Header> = found.iter().flatten().cloned().collect();
+    let lacking =
+        |key: &MasterKey| !unreadable && (missing || parsed.iter().any(|h| h.verify(key).is_err()));
+    let mut short_of_memory = None;
     let [first, second, outside] = found;
     let mut inside = Vec::new();
     for copy in [first, second] {
@@ -521,6 +540,8 @@ fn choose<D: Disk>(
                 break;
             }
             Err(e) if refused(&e) => failure = e,
+            // Another copy may ask for less.
+            Err(e) if e.kind == ErrorKind::OutOfMemory => short_of_memory = Some(e),
             Err(e) => return Err(e),
         }
     }
@@ -543,14 +564,22 @@ fn choose<D: Disk>(
             copies.outside_ahead = outside.generation > header.generation;
             copies.behind |= outside.generation < header.generation;
         }
+        copies.lacking = lacking(&key);
         return Ok(Unlocked {
             header,
             key,
             copies,
         });
     }
-    let header = outside.ok_or(failure)?;
-    let key = open(&header).and_then(|key| header.verify(&key).map(|()| key))?;
+    let header = outside.ok_or(short_of_memory.unwrap_or(failure))?;
+    let key = open(&header)
+        .and_then(|key| header.verify(&key).map(|()| key))
+        .map_err(|e| match short_of_memory {
+            // Trying again with more memory may open a copy in the folder.
+            Some(short) if refused(&e) => short,
+            _ => e,
+        })?;
+    copies.lacking = lacking(&key);
     // A change of the password that stopped before the outside copy: the old one opens
     // that alone, while the vault folder has the new header.
     let newer = |h: &&Header| h.generation > header.generation && h.verify(&key).is_ok();
@@ -565,6 +594,9 @@ fn choose<D: Disk>(
         });
     }
     copies.only_outside = true;
+    let older = |h: &Header| h.generation < header.generation && h.verify(&key).is_ok();
+    copies.behind = inside.iter().any(older);
+    copies.folder_behind = inside.len() == 2 && inside.iter().all(older);
     Ok(Unlocked {
         header,
         key,
@@ -803,20 +835,26 @@ fn rewrite<D: Disk>(disk: &mut D, paths: &HeaderPaths, unlocked: &Unlocked) -> R
 }
 
 /// Ends a change of the password that was cut short: the older copies become like the one
-/// that was chosen, so that the password from before opens nothing here. Not when it was
-/// that password that was typed, as the user may not know that there is a new one.
+/// that was chosen, so that the password from before opens nothing here. Missing and
+/// damaged copies are written again the same way. Not when it was the older password that
+/// was typed, as the user may not know that there is a new one.
 pub fn catch_up<D: Disk>(disk: &mut D, paths: &HeaderPaths, unlocked: &mut Unlocked) -> Result<()> {
     let copies = unlocked.copies;
-    if !copies.behind || copies.old_password || copies.newer_version || copies.outside_ahead {
+    let due = copies.behind || copies.lacking;
+    if !due || copies.old_password || copies.newer_version || copies.outside_ahead {
         return Ok(());
     }
     // The caller goes on without it. What the disk did not do was noted there.
-    rewrite(disk, paths, unlocked).inspect_err(|error| {
-        if error.kind != ErrorKind::Io {
-            fast_log::error("Header", "CatchUp");
-        }
-    })?;
+    disk.create_dir(paths.outside.parent().unwrap_or(Path::new(".")))
+        .and_then(|()| rewrite(disk, paths, unlocked))
+        .inspect_err(|error| {
+            if error.kind != ErrorKind::Io {
+                fast_log::error("Header", "CatchUp");
+            }
+        })?;
     unlocked.copies.behind = false;
+    unlocked.copies.folder_behind = false;
+    unlocked.copies.lacking = false;
     Ok(())
 }
 
@@ -880,4 +918,47 @@ pub fn change_password<D: Disk>(
     unlocked.header = next.header;
     unlocked.copies = next.copies;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::disk::MemDisk;
+    use crate::env::SystemRng;
+
+    #[test]
+    fn a_copy_that_asks_for_too_much_memory_leaves_the_others() {
+        let mut disk = MemDisk::default();
+        let paths = HeaderPaths {
+            first: "1".into(),
+            second: "2".into(),
+            outside: "3".into(),
+        };
+        let mut unlocked = new_team(&mut SystemRng).unwrap();
+        write_new(&mut disk, &paths, &unlocked).unwrap();
+        unlocked.header.generation = 2;
+        unlocked.header.seal(&unlocked.key).unwrap();
+        disk.put(&paths.first, unlocked.header.to_bytes());
+        let key = &unlocked.key;
+        // The newest copy is the one that cannot be derived here.
+        let open = |short: u64| {
+            move |header: &Header| match header.generation {
+                g if g >= short => Err(ErrorKind::OutOfMemory.into()),
+                _ => Ok(MasterKey(key.0.clone())),
+            }
+        };
+        let chosen = choose(&mut disk, &paths, open(2)).unwrap();
+        assert!(chosen.copies.old_password);
+        let none = choose(&mut disk, &paths, open(0)).unwrap_err();
+        assert_eq!(none.kind, ErrorKind::OutOfMemory);
+        let refused = choose(&mut disk, &paths, |header: &Header| {
+            Err(match header.generation {
+                2 => ErrorKind::OutOfMemory,
+                _ => ErrorKind::WrongSecretOrDamaged,
+            }
+            .into())
+        });
+        assert_eq!(refused.unwrap_err().kind, ErrorKind::OutOfMemory);
+    }
 }

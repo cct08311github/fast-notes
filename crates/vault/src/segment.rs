@@ -692,8 +692,15 @@ impl<D: Disk> Source<'_, D> {
                 .map(|(i, _)| at + i as u64)
                 .collect();
             for offset in found {
-                let Ok((_, len)) = self.length_at(offset) else {
-                    continue;
+                // Trying a candidate costs its prefix even when the length is wrong.
+                let Some(left) = budget.checked_sub(PREFIX as u64) else {
+                    return Ok(true);
+                };
+                budget = left;
+                let len = match self.length_at(offset) {
+                    Ok((_, len)) => len,
+                    Err(e) if e.kind == ErrorKind::Damaged => continue,
+                    Err(e) => return Err(e),
                 };
                 let Some(left) = budget.checked_sub(u64::from(len)) else {
                     return Ok(true);
@@ -726,10 +733,18 @@ fn read_header<D: Disk>(
 ) -> Result<(SegmentHeader, [u8; FILE_HEADER_LEN])> {
     let mut found = None;
     let mut newer = false;
+    let mut failed = None;
     for at in [0, SECOND_COPY] {
         let mut bytes = [0u8; FILE_HEADER_LEN];
-        if disk.read_at(file, at, &mut bytes)? != bytes.len() {
-            continue;
+        match disk.read_at(file, at, &mut bytes) {
+            Ok(read) if read == bytes.len() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+            // The other copy may still hold.
+            Err(e) => {
+                failed.get_or_insert(e);
+                continue;
+            }
         }
         match SegmentHeader::parse(&bytes, mk, vault) {
             Ok(header) => match found {
@@ -743,11 +758,12 @@ fn read_header<D: Disk>(
             Err(e) => newer |= e.kind == ErrorKind::NewerVersion,
         }
     }
-    found.ok_or(Error::new(if newer {
+    // What could not be read may be fine the next time, so it is told before the rest.
+    found.ok_or(failed.unwrap_or(Error::new(if newer {
         ErrorKind::NewerVersion
     } else {
         ErrorKind::Damaged
-    }))
+    })))
 }
 
 /// The file header of a segment, and the length of the file.
@@ -757,7 +773,7 @@ pub fn read_segment_header<D: Disk>(
     mk: &MasterKey,
     vault: &Id,
 ) -> Result<(SegmentHeader, u64)> {
-    let file = disk.open(path)?;
+    let file = disk.open_to_read(path)?;
     let (header, _) = read_header(disk, &file, mk, vault)?;
     Ok((header, disk.len(&file)?))
 }
@@ -771,7 +787,7 @@ pub fn first_transaction<D: Disk>(
     mk: &MasterKey,
     vault: &Id,
 ) -> Result<Option<u64>> {
-    let file = disk.open(path)?;
+    let file = disk.open_to_read(path)?;
     let (header, header_bytes) = read_header(disk, &file, mk, vault)?;
     let mut source = Source {
         end: disk.len(&file)?,
@@ -800,7 +816,7 @@ pub fn read_segment<D: Disk>(
     previous_transaction: u64,
     committed: Option<u64>,
 ) -> Result<SegmentContent> {
-    let file = disk.open(path)?;
+    let file = disk.open_to_read(path)?;
     let (header, header_bytes) = read_header(disk, &file, mk, vault)?;
     let len = disk.len(&file)?;
     let mut source = Source {

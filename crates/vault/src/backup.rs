@@ -13,7 +13,7 @@ use crate::error::disk_failed;
 use crate::header::{self, Header, HeaderPaths, Kind, Unlocked, HEADER_LEN};
 use crate::keys::{sub_key, MasterKey, Purpose};
 use crate::mark::MARK_LEN;
-use crate::open::{open, save_mark, Layout, MarkCheck};
+use crate::open::{open, open_for_backup, save_mark, Layout, MarkCheck};
 use crate::recovery::RecoveryKey;
 use crate::segment::{file_name, Chain};
 use crate::{Error, ErrorKind, Id, Result, FORMAT_VERSION};
@@ -117,8 +117,9 @@ pub struct Done {
     /// Files in the pool found damaged and written anew. The day does not
     /// count as backed up without a word to the user.
     pub repaired: usize,
-    /// Attachments that are damaged, and were copied as they are, or that are needed
-    /// and not there. Nothing is cleared then.
+    /// Files that are damaged or cannot be read: attachments that were copied as they
+    /// are though damaged, or are needed and not found, and attachments and files of
+    /// older versions that could not be read and are left out. Nothing is cleared then.
     pub damaged: usize,
     /// Not all that should be in it was given, so nothing was cleared.
     pub incomplete: bool,
@@ -295,6 +296,27 @@ fn place_new<D: Disk>(
     disk.sync_dir(path.parent().unwrap_or(Path::new(".")))
 }
 
+/// Why a vault or a file of it was not copied.
+enum Fail {
+    /// It could not be read where it is.
+    Source(Error),
+    /// Anything else, such as the backup folder not being writable.
+    Other(Error),
+}
+
+impl Fail {
+    fn error(self) -> Error {
+        match self {
+            Fail::Source(e) | Fail::Other(e) => e,
+        }
+    }
+
+    /// Whether only the thing being read is lost, and the rest can go on.
+    fn unreadable(&self) -> bool {
+        matches!(self, Fail::Source(e) if e.kind != ErrorKind::Cancelled)
+    }
+}
+
 /// Brings one file into the pool, or checks the one that is there.
 fn store<D: Disk>(
     disk: &mut D,
@@ -303,32 +325,52 @@ fn store<D: Disk>(
     len: u64,
     mut check: Option<&mut Check<'_>>,
     done: &mut Done,
-) -> Result<Hash> {
-    let file = disk.open(from)?;
+) -> std::result::Result<Hash, Fail> {
+    let file = disk.open_to_read(from).map_err(Fail::Source)?;
     let hash = pass(disk, &file, len, |_, _, piece| {
         if let Some(check) = &mut check {
             check.feed(piece);
         }
         Ok(())
-    })?;
+    })
+    .map_err(Fail::Source)?;
     let to = pool_file(folder, &hash);
-    match holds(disk, &to, len, &hash)? {
+    match holds(disk, &to, len, &hash).map_err(Fail::Other)? {
         Some(true) => return Ok(hash),
         Some(false) => {
-            disk.rename(&to, &to.with_extension("bad"))?;
+            disk.rename(&to, &to.with_extension("bad"))
+                .map_err(Fail::Other)?;
             done.repaired += 1;
         }
         None => {}
     }
-    disk.create_dir(&pool_folder(folder, &hash))?;
+    let dir = pool_folder(folder, &hash);
+    disk.create_dir(&dir).map_err(Fail::Other)?;
+    sync_parent(disk, &dir).map_err(Fail::Other)?;
+    sync_parent(disk, &folder.join("pool")).map_err(Fail::Other)?;
+    // Which side failed, the reading or the writing.
+    let mut source = false;
     place_new(disk, &to, len, &hash, |disk, out| {
-        pass(disk, &file, len, |disk, at, piece| {
+        let mut writing = false;
+        let copied = pass(disk, &file, len, |disk, at, piece| {
             disk.write_at(out, at, piece)
-        })
-        .map(|_| ())
+                .inspect_err(|_| writing = true)
+        });
+        source = copied.is_err() && !writing;
+        copied.map(|_| ())
+    })
+    .map_err(|e| match source {
+        true => Fail::Source(e),
+        false => Fail::Other(e),
     })?;
     done.copied += 1;
     Ok(hash)
+}
+
+/// Makes the name of `path` durable in the folder that holds it.
+fn sync_parent<D: Disk>(disk: &mut D, path: &Path) -> Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    disk.sync_dir(parent.unwrap_or(Path::new(".")))
 }
 
 /// The id in a name like `<32 hex digits>.<extension>`.
@@ -353,48 +395,59 @@ fn part<D: Disk>(
     source: &Source<'_>,
     now_ms: u64,
     done: &mut Done,
-) -> Result<(VaultPart, bool)> {
+) -> std::result::Result<(VaultPart, bool), Fail> {
     let layout = source.layout;
-    let opened = match open(disk, layout, source.unlocked) {
+    let opened = match open_for_backup(disk, layout, source.unlocked) {
         Ok(opened) => Some(opened),
         Err(e) if matches!(e.kind, ErrorKind::Unusable | ErrorKind::NewerVersion) => None,
-        Err(e) => return Err(e),
+        Err(e) => return Err(Fail::Source(e)),
     };
     let mut files: Vec<(FileKind, Id, PathBuf, u64)> = Vec::new();
-    let sound = opened
-        .as_ref()
-        .filter(|o| o.findings.read_only.is_empty() && !o.findings.history_incomplete);
-    let mut calm = false;
-    if let Some(o) = sound {
-        calm = o.clock_agrees(now_ms)
-            && !matches!(o.findings.mark, MarkCheck::Older | MarkCheck::Replaced);
+    // What is committed can be told apart from what is being written.
+    let writable = opened.as_ref().filter(|o| o.findings.read_only.is_empty());
+    let sound = writable.filter(|o| !o.findings.history_incomplete);
+    let calm = sound.is_some_and(|o| {
+        o.clock_agrees(now_ms) && !matches!(o.findings.mark, MarkCheck::Older | MarkCheck::Replaced)
+    });
+    done.raw |= sound.is_none();
+    let mut as_they_are = Vec::new();
+    if let Some(o) = writable {
         for (path, len) in &o.tidy.adopted {
-            let id = named(path, "fns").ok_or(ErrorKind::Damaged)?;
+            let damaged = || Fail::Source(ErrorKind::Damaged.into());
+            let id = named(path, "fns").ok_or_else(damaged)?;
             files.push((FileKind::Live, id, path.clone(), *len));
         }
+    } else {
+        as_they_are.push((FileKind::Live, layout.live.clone()));
+    }
+    if let Some(o) = sound {
         for listed in &o.checkpoint.history {
             let path = layout.hist.join(file_name(&listed.segment));
             files.push((FileKind::History, listed.segment, path, listed.len));
         }
     } else {
-        done.raw = true;
-        for (kind, dir) in [
-            (FileKind::Live, &layout.live),
-            (FileKind::History, &layout.hist),
-        ] {
-            for path in disk.list(dir)? {
-                if let Some(id) = named(&path, "fns") {
-                    let file = disk.open(&path)?;
-                    files.push((kind, id, path, disk.len(&file)?));
-                }
-            }
-        }
+        as_they_are.push((FileKind::History, layout.hist.clone()));
     }
     for prefix in 0..=u8::MAX {
-        for path in disk.list(&layout.attachments.join(format!("{prefix:02x}")))? {
-            if let Some(id) = named(&path, "fna") {
-                let file = disk.open(&path)?;
-                files.push((FileKind::Attachment, id, path, disk.len(&file)?));
+        let dir = layout.attachments.join(format!("{prefix:02x}"));
+        as_they_are.push((FileKind::Attachment, dir));
+    }
+    let mut unlisted = BTreeSet::new();
+    for (kind, dir) in as_they_are {
+        let extension = match kind {
+            FileKind::Attachment => "fna",
+            _ => "fns",
+        };
+        for path in disk.list(&dir).map_err(Fail::Source)? {
+            let Some(id) = named(&path, extension) else {
+                continue;
+            };
+            match disk.open_to_read(&path).and_then(|file| disk.len(&file)) {
+                Ok(len) => files.push((kind, id, path, len)),
+                Err(e) => {
+                    skip(kind, Fail::Source(e), done)?;
+                    unlisted.insert(id);
+                }
             }
         }
     }
@@ -402,14 +455,22 @@ fn part<D: Disk>(
     let known = source.attachments;
     if sound.is_some() {
         let there = files.iter().filter(|file| file.0 == FileKind::Attachment);
-        let there: BTreeSet<Id> = there.map(|file| file.1).collect();
+        let mut there: BTreeSet<Id> = there.map(|file| file.1).collect();
+        // Those are counted already.
+        there.append(&mut unlisted);
         done.damaged += known.needed.difference(&there).count();
     }
     for (kind, id, path, len) in files {
         // A vault that is copied as it is keeps old backups anyway.
         let mut check = (kind == FileKind::Attachment && sound.is_some())
             .then(|| Check::new(source.unlocked, known.keys.get(&id), id, len));
-        let hash = store(disk, folder, &path, len, check.as_mut(), done)?;
+        let hash = match store(disk, folder, &path, len, check.as_mut(), done) {
+            Ok(hash) => hash,
+            Err(fail) => {
+                skip(kind, fail, done)?;
+                continue;
+            }
+        };
         done.damaged += usize::from(check.is_some_and(|check| !check.sound()));
         entries.push(Entry {
             kind,
@@ -423,7 +484,7 @@ fn part<D: Disk>(
         .header
         .to_bytes()
         .try_into()
-        .map_err(|_| Error::new(ErrorKind::Damaged))?;
+        .map_err(|_| Fail::Other(ErrorKind::Damaged.into()))?;
     let part = VaultPart {
         header,
         transaction: opened.as_ref().map_or(0, |o| o.position.transaction),
@@ -436,8 +497,18 @@ fn part<D: Disk>(
     Ok((part, calm))
 }
 
+/// Leaves out a file that cannot be read, if the vault can come back without it.
+fn skip(kind: FileKind, fail: Fail, done: &mut Done) -> std::result::Result<(), Fail> {
+    if kind == FileKind::Live || !fail.unreadable() {
+        return Err(fail);
+    }
+    done.damaged += 1;
+    Ok(())
+}
+
 /// Makes a backup of the personal vault and the team vaults that belong to it.
 /// Committing may go on meanwhile; compacting and changing the password not.
+/// A team vault that cannot be read is left out, as with `incomplete`.
 /// `day` is the local day as 20261225. `incomplete` says that a vault which belongs to
 /// the backup is not among them; what is given is backed up, and nothing is cleared.
 #[allow(clippy::too_many_arguments)]
@@ -453,6 +524,10 @@ pub fn back_up<D: Disk>(
     let vault = personal.unlocked.header.vault();
     let folder = folder(place, &vault);
     disk.create_dir(&folder)?;
+    // Only a folder without backups can be new.
+    if lists(disk, &folder)?.is_empty() {
+        sync_parent(disk, &folder)?;
+    }
     // Another computer at it at the same time would have its files taken for leftovers.
     let lock = match disk.lock(&folder.join("backup.lock")) {
         Ok(lock) => Some(lock),
@@ -469,12 +544,19 @@ pub fn back_up<D: Disk>(
     // The personal vault holds the keys of the others, so it is read last and
     // written first.
     let mut parts = Vec::new();
-    for source in teams.iter().chain([personal]) {
-        let (part, well) = part(disk, &folder, source, now_ms, &mut done)?;
-        calm &= well;
-        parts.push(part);
+    for source in teams {
+        match part(disk, &folder, source, now_ms, &mut done) {
+            Ok((part, well)) => {
+                calm &= well;
+                parts.push(part);
+            }
+            Err(fail) if fail.unreadable() => done.incomplete = true,
+            Err(fail) => return Err(fail.error()),
+        }
     }
-    parts.rotate_right(1);
+    let (part, well) = part(disk, &folder, personal, now_ms, &mut done).map_err(Fail::error)?;
+    calm &= well;
+    parts.insert(0, part);
     let mut body = Vec::new();
     body.extend_from_slice(MAGIC);
     body.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -511,16 +593,17 @@ pub fn back_up<D: Disk>(
     place_new(disk, &list, body.len() as u64, &hash, |disk, out| {
         disk.write_at(out, 0, &body)
     })?;
-    let whole = done.repaired == 0 && done.damaged == 0 && !incomplete;
+    let whole = done.repaired == 0 && done.damaged == 0 && !done.incomplete;
     if lock.is_some() && calm && whole {
-        done.cleared = clear(disk, &folder, personal.unlocked)?;
+        done.cleared = clear(disk, &folder, personal.unlocked, &list)?;
     }
     Ok(done)
 }
 
 /// Deletes lists that are past their time and pool files no list names; false,
-/// with nothing deleted, if any list cannot be read and verified.
-fn clear<D: Disk>(disk: &mut D, folder: &Path, unlocked: &Unlocked) -> Result<bool> {
+/// with nothing deleted, if any list cannot be read and verified. `made`, the one just
+/// written, stays whatever the clock said.
+fn clear<D: Disk>(disk: &mut D, folder: &Path, unlocked: &Unlocked, made: &Path) -> Result<bool> {
     let mut last_of_day: BTreeMap<u32, (u64, PathBuf)> = BTreeMap::new();
     let mut all = Vec::new();
     for path in lists(disk, folder)? {
@@ -538,12 +621,14 @@ fn clear<D: Disk>(disk: &mut D, folder: &Path, unlocked: &Unlocked) -> Result<bo
         }
         all.push((path, backup));
     }
-    let kept: BTreeSet<&PathBuf> = last_of_day
+    let made = made.to_path_buf();
+    let mut kept: BTreeSet<&PathBuf> = last_of_day
         .values()
         .rev()
         .take(DAYS)
         .map(|(_, path)| path)
         .collect();
+    kept.insert(&made);
     let mut named = BTreeSet::new();
     for (path, backup) in &all {
         if kept.contains(path) {
@@ -778,6 +863,17 @@ impl Backup {
                 copy(from, folder, file, to, &path)?;
                 made.push(path);
             }
+            // The new names must last, the folders' own included.
+            let own = [&*layout.root, &*layout.live, &*layout.hist, outside];
+            let dirs = own
+                .into_iter()
+                .chain(made.iter().filter_map(|p| p.parent()));
+            let parents: BTreeSet<&Path> = dirs.filter_map(Path::parent).collect();
+            for parent in parents {
+                if !parent.as_os_str().is_empty() {
+                    to.sync_dir(parent)?;
+                }
+            }
             // Every vault that opens has at least its first transaction.
             let position = if part.transaction == 0 {
                 None
@@ -809,8 +905,34 @@ impl Backup {
         restored
     }
 
+    /// Whether the list has this attachment, and if so whether the pool still holds it
+    /// whole. One that cannot be read counts as not whole.
+    pub fn attachment_held<S: Disk>(
+        &self,
+        from: &mut S,
+        folder: &Path,
+        index: usize,
+        id: &Id,
+    ) -> Result<Option<bool>> {
+        let Some(file) = self.attachment(index, id) else {
+            return Ok(None);
+        };
+        match holds(from, &pool_file(folder, &file.hash), file.len, &file.hash) {
+            Err(e) if e.kind == ErrorKind::Cancelled => Err(e),
+            held => Ok(Some(matches!(held, Ok(Some(true))))),
+        }
+    }
+
+    fn attachment(&self, index: usize, id: &Id) -> Option<&Entry> {
+        let files = &self.parts.get(index)?.files;
+        files
+            .iter()
+            .find(|f| f.kind == FileKind::Attachment && f.id == *id)
+    }
+
     /// Copies one attachment to where the vault in use expects it, for a note
-    /// taken back from this backup.
+    /// taken back from this backup. A file
+    /// there that is not what the list says is kept under another name.
     pub fn restore_attachment<S: Disk, T: Disk>(
         &self,
         from: &mut S,
@@ -821,18 +943,57 @@ impl Backup {
         layout: &Layout,
     ) -> Result<()> {
         let file = self
-            .parts
-            .get(index)
-            .and_then(|p| {
-                p.files
-                    .iter()
-                    .find(|f| f.kind == FileKind::Attachment && f.id == *id)
-            })
+            .attachment(index, id)
             .ok_or(Error::new(ErrorKind::NotFound))?;
-        match copy(from, folder, file, to, &file.place(layout)) {
-            Err(e) if e.kind == ErrorKind::Exists => Ok(()),
-            other => other,
+        let path = file.place(layout);
+        match holds(to, &path, file.len, &file.hash)? {
+            Some(true) => Ok(()),
+            None => bring_back(from, folder, file, to, &path),
+            Some(false) => {
+                let aside = unused(to, &path)?;
+                to.rename(&path, &aside)?;
+                sync_parent(to, &path)?;
+                let brought = bring_back(from, folder, file, to, &path);
+                if brought.is_err() {
+                    // The first failure is the one to tell of.
+                    let _ = to.rename(&aside, &path);
+                    let _ = sync_parent(to, &path);
+                }
+                brought
+            }
         }
+    }
+}
+
+/// [`copy`] into a vault in use, whose folders for attachments may be new.
+fn bring_back<S: Disk, T: Disk>(
+    from: &mut S,
+    folder: &Path,
+    entry: &Entry,
+    to: &mut T,
+    path: &Path,
+) -> Result<()> {
+    copy(from, folder, entry, to, path)?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    sync_parent(to, dir)?;
+    match dir.parent() {
+        Some(above) => sync_parent(to, above),
+        None => Ok(()),
+    }
+}
+
+/// A name next to `path` that no file has, to keep what is at `path`.
+fn unused<D: Disk>(disk: &mut D, path: &Path) -> Result<PathBuf> {
+    let mut aside = path.with_extension("bad");
+    let mut number = 1u32;
+    loop {
+        match disk.open_to_read(&aside) {
+            Ok(_) => {}
+            Err(e) if e.kind == ErrorKind::NotFound => return Ok(aside),
+            Err(e) => return Err(e),
+        }
+        aside = path.with_extension(format!("bad{number}"));
+        number = number.checked_add(1).ok_or(ErrorKind::Overflow)?;
     }
 }
 

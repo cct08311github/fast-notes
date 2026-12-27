@@ -69,7 +69,7 @@ pub fn due<D: Disk>(
     let mut files = disk.list(&layout.live)?;
     files.retain(|path| !opened.tidy.older.contains(path));
     for path in files {
-        let file = disk.open(&path)?;
+        let file = disk.open_to_read(&path)?;
         live = live.saturating_add(disk.len(&file)?);
     }
     let history = &opened.checkpoint.history;
@@ -146,7 +146,8 @@ fn read_listed<D: Disk>(
 }
 
 /// Every state that is not the present one, the oldest first within each object, and
-/// whether that is all: a damaged file in `hist/` leaves out what is in it.
+/// whether that is all: a damaged or missing file in `hist/` leaves out what is in it.
+/// Other errors may pass, so they are returned.
 pub fn read_older<D: Disk>(
     disk: &mut D,
     layout: &Layout,
@@ -159,7 +160,8 @@ pub fn read_older<D: Disk>(
     for listed in &opened.checkpoint.history {
         match read_listed(disk, layout, unlocked, listed) {
             Ok(mut records) => all.append(&mut records),
-            Err(_) => whole = false,
+            Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::NotFound) => whole = false,
+            Err(e) => return Err(e),
         }
     }
     all.append(&mut replaced);
@@ -435,9 +437,18 @@ pub fn compact<D: Disk>(
                 gone.extend(attachment::copies(disk, layout, &id).map_err(unknown)?);
             }
         }
+        let mut removed: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
         for path in gone {
-            if disk.remove(&path).is_err() {
-                left_behind.push(path);
+            match (disk.remove(&path), path.parent()) {
+                (Ok(()), Some(dir)) => removed.entry(dir.to_path_buf()).or_default().push(path),
+                (Ok(()), None) => {}
+                (Err(_), _) => left_behind.push(path),
+            }
+        }
+        // Until the folder is synced a removed file can come back.
+        for (dir, paths) in removed {
+            if disk.sync_dir(&dir).is_err() {
+                left_behind.extend(paths);
             }
         }
     }

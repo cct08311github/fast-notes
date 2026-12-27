@@ -77,7 +77,7 @@ impl Mark {
 
     /// Reads the mark. Only a failing disk is an error.
     pub fn read<D: Disk>(disk: &mut D, path: &Path, mk: &MasterKey, vault: &Id) -> Result<Stored> {
-        let file = match disk.open(path) {
+        let file = match disk.open_to_read(path) {
             Ok(file) => file,
             Err(e) if e.kind == ErrorKind::NotFound => return Ok(Stored::Missing),
             Err(e) => return Err(e),

@@ -539,7 +539,7 @@ fn debug_and_errors_hold_no_secrets() {
         format!("{unlocked:?}"),
         "Unlocked { header: Header, key: MasterKey, copies: Copies { newer_version: false, \
          only_outside: false, outside_ahead: false, damaged: false, \
-         behind: false, old_password: false } }"
+         behind: false, old_password: false, folder_behind: false, lacking: false } }"
     );
     let error = open_with_password(&mut disk, &paths(), OTHER, RAM).unwrap_err();
     assert_eq!(error.to_string(), "WrongSecretOrDamaged");

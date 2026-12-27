@@ -215,14 +215,16 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// Makes a note what it was, or what was chosen. That fails with
     /// [`ErrorKind::NotFound`] if there are other versions by now, which the user has not
     /// seen. Nothing may wait to be stored, and
-    /// [`Desk::undo`] takes it back.
-    pub fn bring_back(&mut self, past: &Past) -> Result<(), SaveError> {
+    /// [`Desk::undo`] takes it back. Gives how many of its files could not be got out of
+    /// the backup it is from; the note is brought back all the same.
+    pub fn bring_back(&mut self, past: &Past) -> Result<usize, SaveError> {
         if self.unsaved() {
             return Err(Error::new(ErrorKind::Cancelled).into());
         }
-        if let (How::Kept(copy), Home::Mine) = (&past.how, past.home) {
-            copy.files(&past.note, &mut self.vaults_mut().mine)?;
-        }
+        let lost = match (&past.how, past.home) {
+            (How::Kept(copy), Home::Mine) => copy.files(&past.note, &mut self.vaults_mut().mine)?,
+            _ => 0,
+        };
         let vouched = match &past.how {
             How::Older(vouched) | How::Deleted(vouched) => vouched.clone(),
             _ => Vec::new(),
@@ -242,6 +244,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 None => Change::Delete(past.id),
             },
         };
-        self.steps(past.home, vec![change])
+        self.steps(past.home, vec![change])?;
+        Ok(lost)
     }
 }
