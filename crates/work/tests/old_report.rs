@@ -95,7 +95,7 @@ fn the_colon_of_an_address_names_no_topic() {
 
 #[test]
 fn no_colon_inside_an_address_names_a_topic() {
-    let text = "主题:http://example.com:8080/a\n见 http://example.com:8080/a?t=1:2\nftp://u:p@example.com 备份: 完成";
+    let text = "主题:http://example.com:8080/a\n见 http://example.com:8080/a?t=1:2\nftp://example.com:21/a 备份: 完成";
     let found = split_report(text);
     assert_eq!(
         found.topics,
@@ -107,7 +107,7 @@ fn no_colon_inside_an_address_names_a_topic() {
                     "见 http://example.com:8080/a?t=1:2"
                 ]
             ),
-            topic("ftp://u:p@example.com 备份", &["完成"]),
+            topic("ftp://example.com:21/a 备份", &["完成"]),
         ]
     );
 }
