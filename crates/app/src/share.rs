@@ -27,7 +27,7 @@ use fastnotes_vault::{Error, ErrorKind};
 use fastnotes_work::input::Member;
 use zeroize::Zeroizing;
 
-use crate::desk::{explain, Desk};
+use crate::desk::{explain, note, Desk};
 use crate::files::size;
 use crate::place::Place;
 use crate::vaults::{Home, Vaults};
@@ -1109,7 +1109,10 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
                 self.vaults_mut().sharing.stuck = true;
                 Ok((changed, true))
             }
-            Err(_) => {
+            Err(error) => {
+                if let SaveError::Store(error) = error {
+                    note("Share", error.kind);
+                }
                 self.vaults_mut().sharing.stuck = true;
                 Ok(nothing())
             }

@@ -194,6 +194,23 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         }
     }
 
+    /// Whether something in the files of the notes is damaged or could not be read.
+    pub fn damaged(&self) -> bool {
+        let damaged = |findings: &Findings, copies: &Copies| {
+            let read_only = findings.read_only.iter();
+            read_only.into_iter().any(|why| *why != Reason::NewerHeader)
+                || findings.torn
+                || findings.history_incomplete
+                || copies.damaged
+                || copies.only_outside
+        };
+        let mine = &self.vaults.mine;
+        let team = self.vaults.team.as_ref();
+        self.vaults.unreadable() > 0
+            || damaged(mine.findings(), mine.copies())
+            || team.is_some_and(|team| damaged(team.findings(), team.copies()))
+    }
+
     /// Prepares for saving; see [`Library::start_writing`]. A team space that cannot be
     /// written to is no reason to lock the personal notes.
     pub fn start_writing(&mut self, confirmed: bool) -> Result<(), Error> {
@@ -201,7 +218,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         self.marked = Some(Instant::now());
         if let Some(team) = &mut self.vaults.team {
             let started = team.start_writing(confirmed, &self.clock);
-            if started.is_err() {
+            if let Err(error) = started {
+                note("Team", error.kind);
                 self.vaults.trouble = Some("團隊空間目前只能閱讀".into());
             }
         }
@@ -731,9 +749,7 @@ pub fn explain(error: &SaveError) -> &'static str {
 /// The same for the store.
 #[track_caller]
 pub fn explain_store(kind: ErrorKind) -> &'static str {
-    if let Some(name) = unexpected(kind) {
-        fast_log::error("Store", name);
-    }
+    note("Store", kind);
     match kind {
         ErrorKind::WrongSecretOrDamaged => "密碼不對，或筆記庫的開頭已損壞。",
         ErrorKind::BadRecoveryKey => "復原金鑰不完整或打錯字。",
@@ -751,6 +767,14 @@ pub fn explain_store(kind: ErrorKind) -> &'static str {
         }
         ErrorKind::Io => "讀寫磁碟失敗，請確認磁碟空間與權限。",
         _ => "發生問題，沒有更動任何筆記。",
+    }
+}
+
+/// Notes in the log, under this stage, an error that is more than the user's own doing.
+#[track_caller]
+pub(crate) fn note(stage: &'static str, kind: ErrorKind) {
+    if let Some(name) = unexpected(kind) {
+        fast_log::error(stage, name);
     }
 }
 

@@ -20,7 +20,9 @@ impl Held {
     pub fn new(mut quick: Quick) -> Option<Held> {
         let bytes = quick.bytes().as_mut_ptr().cast();
         // SAFETY: the array has that length, which is a multiple of 16.
-        unsafe { CryptProtectMemory(bytes, LEN as u32, CRYPTPROTECTMEMORY_SAME_PROCESS) }.ok()?;
+        unsafe { CryptProtectMemory(bytes, LEN as u32, CRYPTPROTECTMEMORY_SAME_PROCESS) }
+            .inspect_err(|error| fast_log::error("Quick", error.code().0))
+            .ok()?;
         Some(Held {
             hidden: quick,
             left: TRIES,
@@ -32,7 +34,9 @@ impl Held {
         let mut quick = self.hidden.clone();
         let bytes = quick.bytes().as_mut_ptr().cast();
         // SAFETY: as above, and it was encrypted with the same setting.
-        unsafe { CryptUnprotectMemory(bytes, LEN as u32, CRYPTPROTECTMEMORY_SAME_PROCESS) }.ok()?;
+        unsafe { CryptUnprotectMemory(bytes, LEN as u32, CRYPTPROTECTMEMORY_SAME_PROCESS) }
+            .inspect_err(|error| fast_log::error("Quick", error.code().0))
+            .ok()?;
         Some(quick)
     }
 

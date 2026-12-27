@@ -12,7 +12,7 @@ use fastnotes_work::query::TaskView;
 use fastnotes_work::Waiting;
 
 use crate::day::day_words;
-use crate::desk::{title_of, Desk};
+use crate::desk::{note, title_of, Desk};
 use crate::export::{write_archive, ArchiveFormat, Attached, Cell, Kept, Table};
 use crate::files::LARGEST;
 use crate::vaults::Home;
@@ -74,7 +74,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 continue;
             }
             let bytes = room.checked_sub(file.len).and_then(|left| {
-                let bytes = self.vaults_mut().read_file(home, &file).ok()?;
+                let bytes = self.vaults_mut().read_file(home, &file);
+                let bytes = bytes.inspect_err(|error| note("Export", error.kind)).ok()?;
                 room = left;
                 Some(bytes)
             });

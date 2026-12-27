@@ -6,7 +6,7 @@
 
 ## 現況
 
-- **錯誤日誌**（2026-12-27，分支 `claude/project-thread-pj7jzu`，PR 目標是工作分支）：錯誤、崩潰與不正常結束記在 `%LOCALAPPDATA%\FastNotes\Logs\`，不含筆記內容、檔名與密碼。用 fast-common 的 `fast-log`（固定用 `3778f46`），格式與「不記什麼」見它的 `log/SPEC.md`。新增會失敗的動作時，在轉成使用者訊息的地方呼叫 `fast_log::error("階段", …)`；筆記庫的磁碟錯誤已由 `crates/vault` 的 `disk_failed` 記過，不要再記；密碼錯誤、取消不記。連不上團隊資料夾記成 `Share`，加入失敗記成 `Join`。`frames` 要用同一次 `check-release` 留下的 `symbols` 才看得懂。Linux 與 Windows 測試通過；共用的 `fast-log` 經 Fable 與 Gemini 審過，這裡的接線只由 Gemini 審過。
+- **錯誤日誌**（2026-12-27，分支 `claude/project-thread-pj7jzu`，PR 目標是工作分支）：錯誤、崩潰與不正常結束記在 `%LOCALAPPDATA%\FastNotes\Logs\`，不含筆記內容、檔名與密碼。用 fast-common 的 `fast-log`（固定用 `3778f46`），格式與「不記什麼」見它的 `log/SPEC.md`。新增會失敗的動作時，在轉成使用者訊息的地方呼叫 `fast_log::error("階段", …)`；筆記庫的磁碟錯誤已由 `crates/vault` 的 `disk_failed` 記過，不要再記；密碼錯誤、取消不記。連不上團隊資料夾記成 `Share`，加入失敗記成 `Join`。`frames` 要用同一次 `check-release` 留下的 `symbols` 才看得懂。Linux 與 Windows 測試通過；共用的 `fast-log` 經 Fable 與 Gemini 審過，這裡的接線由 Gemini 審過，Claude 另做過安全審查；之後的修正待複查。當機由 `win/crash.rs` 自己記錄並結束程式，不可再呼叫 `fast_log::catch_crashes`。
 - 全部進度都在工作分支並已推送。`main` 只有說明與規格，請從工作分支開始。
 - 完成：規格、文字語法、編輯模型、工作管理核心（含重複工作、權限、週報、月報與年終）、記憶體內搜尋。
 - **「格式混排編輯」的 Windows 試作通過，畫面決定繼續用 Rust**（`crates/app`）。量測與已知限制見 `docs/screen-trial.md`。真實的注音選字與目標電腦還沒測。

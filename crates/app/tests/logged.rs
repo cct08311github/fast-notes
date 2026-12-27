@@ -2,17 +2,21 @@
 //! and without a name. One test, as a program has one log.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
+use fastnotes_app::backup::{self, explain_restore};
 use fastnotes_app::desk::{explain_store, Desk};
 use fastnotes_app::export::{read_template, store};
 use fastnotes_app::place::{Place, Secret};
-use fastnotes_app::{backup, files, import};
+use fastnotes_app::{files, import};
 use fastnotes_core::id::Id;
-use fastnotes_vault::disk::Disk;
+use fastnotes_vault::disk::{Disk, MemDisk};
 use fastnotes_vault::env::{SystemClock, SystemRng};
+use fastnotes_vault::header::new_team;
+use fastnotes_vault::open::{self, Layout};
 use fastnotes_vault::real_disk::RealDisk;
-use fastnotes_vault::ErrorKind;
+use fastnotes_vault::{attachment, ErrorKind, Result};
 use zeroize::Zeroizing;
 
 const PASSWORD: &str = "夠長的主密碼 一二三四五六";
@@ -25,6 +29,65 @@ fn computer(root: &Path) -> (Place, Notes) {
     let mut desk = Desk::new(made, SystemClock, SystemRng, 0);
     desk.start_writing(false).unwrap();
     (place, desk)
+}
+
+/// A disk that gives back something else than was written.
+#[derive(Default)]
+struct Changing(MemDisk);
+
+impl Disk for Changing {
+    type File = <MemDisk as Disk>::File;
+    type Lock = <MemDisk as Disk>::Lock;
+
+    fn lock(&mut self, path: &Path) -> Result<Self::Lock> {
+        self.0.lock(path)
+    }
+    fn create_new(&mut self, path: &Path) -> Result<Self::File> {
+        self.0.create_new(path)
+    }
+    fn open(&mut self, path: &Path) -> Result<Self::File> {
+        self.0.open(path)
+    }
+    fn read_at(&mut self, file: &Self::File, offset: u64, out: &mut [u8]) -> Result<usize> {
+        let read = self.0.read_at(file, offset, out)?;
+        if let Some(first) = out.first_mut() {
+            *first ^= 1;
+        }
+        Ok(read)
+    }
+    fn write_at(&mut self, file: &Self::File, offset: u64, data: &[u8]) -> Result<()> {
+        self.0.write_at(file, offset, data)
+    }
+    fn len(&mut self, file: &Self::File) -> Result<u64> {
+        self.0.len(file)
+    }
+    fn sync_file(&mut self, file: &Self::File) -> Result<()> {
+        self.0.sync_file(file)
+    }
+    fn sync_dir(&mut self, dir: &Path) -> Result<()> {
+        self.0.sync_dir(dir)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        self.0.rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> Result<()> {
+        self.0.remove(path)
+    }
+    fn create_dir(&mut self, dir: &Path) -> Result<()> {
+        self.0.create_dir(dir)
+    }
+    fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>> {
+        self.0.list(dir)
+    }
+}
+
+/// A file that cannot be read.
+struct Failing;
+
+impl Read for Failing {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }
 }
 
 fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -43,7 +106,9 @@ fn each_error_is_noted_once_and_without_a_name() {
     // The stages and files of the lines since the last time.
     let mut noted = || {
         let text = std::fs::read_to_string(&log).unwrap();
-        assert!(!text.contains("secret"), "{text}");
+        for name in ["secret", "王主任", "李美玲", PASSWORD] {
+            assert!(!text.contains(name), "{text}");
+        }
         let new = text.get(seen..).unwrap().to_string();
         seen = text.len();
         let word = |line: &str, name: &str| {
@@ -115,4 +180,38 @@ fn each_error_is_noted_once_and_without_a_name() {
     assert_eq!(noted(), ["Share app/share.rs"]);
     other.trip().unwrap().unwrap().run(move_new);
     assert_eq!(noted(), ["Join app/share.rs"]);
+
+    explain_restore(ErrorKind::WrongSecretOrDamaged);
+    assert_eq!(noted(), [""; 0]);
+    explain_restore(ErrorKind::Damaged);
+    assert_eq!(noted(), ["Restore logged.rs"]);
+    explain_restore(ErrorKind::NotFound);
+    assert_eq!(noted(), ["Restore logged.rs"]);
+
+    // A backup whose folder has given way to a file. The disk notes why.
+    let folder = root.join("secret-backups");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (place, mut desk) = computer(&root.join("backed"));
+    desk.back_up_to(&place, &folder).unwrap();
+    std::fs::remove_dir(&folder).unwrap();
+    std::fs::write(&folder, b"in the way").unwrap();
+    let report = desk.back_up(true).unwrap().run();
+    assert!(desk.backed_up(report).is_none());
+    assert_eq!(noted(), ["Disk vault/real_disk.rs"]);
+
+    // A disk that does not give back what was written.
+    let team = new_team(&mut SystemRng).unwrap();
+    let layout = Layout::new(
+        Path::new("vault"),
+        Path::new("anchors"),
+        &team.header.vault(),
+    );
+    let mut disk = Changing::default();
+    let error = open::create(&mut disk, &layout, &team, 0, &mut SystemRng).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Io);
+    assert_eq!(noted(), ["Disk vault/header.rs"]);
+    let mut disk = MemDisk::default();
+    let added = attachment::add(&mut disk, &layout, &team, &mut Failing, &mut SystemRng);
+    assert_eq!(added.unwrap_err().kind, ErrorKind::Io);
+    assert_eq!(noted(), ["Disk vault/attachment.rs"]);
 }

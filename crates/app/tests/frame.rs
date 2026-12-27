@@ -13,7 +13,8 @@ use fastnotes_app::share::Standing;
 use fastnotes_app::win::clipboard;
 use fastnotes_app::win::frame::{
     back_up_into, backing, controls, create, dispatch, drop_files, end, export_file, export_listed,
-    export_open, export_tasks, import_files, restore_out_of, sharing, showing, stored, Choice,
+    export_open, export_tasks, import_files, restore_out_of, settled, sharing, showing, stored,
+    Choice,
 };
 use fastnotes_app::win::window::with_view;
 use fastnotes_core::id::Id;
@@ -1003,6 +1004,7 @@ fn what_cannot_be_stored_is_locked_all_the_same() {
         assert!(!visible.as_bool(), "control {control}");
     }
     frame.picture("15-kept");
+    assert_eq!(settled(), Some(false));
     for password in ["not the password", PASSWORD] {
         frame.write(0, password);
         frame.focus(frame.control(0));
@@ -1023,6 +1025,9 @@ fn what_cannot_be_stored_is_locked_all_the_same() {
     frame.key(VK_RETURN, false);
     frame.until_shown("notes");
     assert_eq!((stored(), frame.read(3)), (Some(1), "短標題".into()));
+    assert_eq!(settled(), Some(true));
+    frame.key(VK_L, true);
+    assert_eq!((showing(), settled()), ("password", Some(true)));
 }
 
 #[test]

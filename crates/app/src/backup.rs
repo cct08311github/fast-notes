@@ -20,7 +20,7 @@ use fastnotes_vault::open::Layout;
 use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::{Error, ErrorKind};
 
-use crate::desk::{explain_store, full_time, Desk};
+use crate::desk::{explain_store, full_time, note, Desk};
 use crate::page::{Of, Page, Row};
 use crate::past::{How, Past, Pasts};
 use crate::place::Place;
@@ -217,11 +217,15 @@ fn notes<S: Shelf>(from: &Library<MemDisk, S>, home: Home) -> Vec<(Id, Home, u64
 fn days(disk: &mut impl Disk, folder: &Path, personal: &Unlocked) -> Result<Vec<Day>, Error> {
     let mut days = Vec::new();
     for list in lists(disk, folder)? {
-        let backup = match Backup::read(disk, &list) {
-            Ok(backup) if backup.verify(personal).is_ok() => backup,
+        let read = Backup::read(disk, &list);
+        let backup = match read.and_then(|backup| backup.verify(personal).map(|()| backup)) {
+            Ok(backup) => backup,
             Err(error) if error.kind == ErrorKind::Cancelled => return Err(error),
             // One that is damaged is kept, but nothing can be done with it.
-            _ => continue,
+            Err(error) => {
+                note("Backup", error.kind);
+                continue;
+            }
         };
         let objects = backup
             .vaults()?
@@ -330,6 +334,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
                 None
             }
             Did::Made(Err(error)) => {
+                note("Backup", error.kind);
                 backing.last = Some(Err(error.kind));
                 backing.after = Some(Instant::now() + AGAIN);
                 None
@@ -474,11 +479,16 @@ pub fn explain_folder(error: &FolderError) -> &'static str {
 }
 
 /// Why nothing came back from a backup.
+#[track_caller]
 pub fn explain_restore(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::WrongSecretOrDamaged => "密碼不對。要用備份當時的主密碼，改過密碼的請試舊的。",
-        ErrorKind::NotFound => "找不到可用或更早的備份，沒有更動任何檔案。",
+        ErrorKind::NotFound => {
+            note("Restore", kind);
+            "找不到可用或更早的備份，沒有更動任何檔案。"
+        }
         ErrorKind::Damaged | ErrorKind::Unusable | ErrorKind::Exists => {
+            note("Restore", kind);
             "這份備份有缺損，沒有更動任何檔案。可以試更早的一份。"
         }
         _ => explain_store(kind),
@@ -549,8 +559,9 @@ impl Found {
     /// The first from this one on that can be read.
     fn from(lists: Vec<PathBuf>, at: usize) -> Result<Found, Error> {
         for (at, list) in lists.iter().enumerate().skip(at) {
-            if let Ok(chosen) = Backup::read(&mut RealDisk, list) {
-                return Ok(Found { at, chosen, lists });
+            match Backup::read(&mut RealDisk, list) {
+                Ok(chosen) => return Ok(Found { at, chosen, lists }),
+                Err(error) => note("Restore", error.kind),
             }
         }
         Err(ErrorKind::NotFound.into())

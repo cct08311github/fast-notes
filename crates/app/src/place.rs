@@ -24,7 +24,7 @@ use fastnotes_vault::{Error, ErrorKind};
 use zeroize::Zeroizing;
 
 use crate::backup::Found;
-use crate::desk::{explain_store, Desk};
+use crate::desk::{explain_store, note, Desk};
 use crate::vaults::Vaults;
 
 /// Held while a backup is restored.
@@ -203,13 +203,20 @@ impl Place {
     fn keep_jots(&self, there: &Place) {
         let to = there.vault.join("inbox");
         let files = std::fs::read_dir(self.vault.join("inbox"));
+        if let Err(error) = &files {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                fast_log::error("Restore", error);
+            }
+        }
         let files = files.into_iter().flatten().flatten();
         for file in files
             .filter(|file| file.file_type().is_ok_and(|kind| kind.is_file()))
             .take(MOST)
         {
             let _ = std::fs::create_dir_all(&to);
-            let _ = std::fs::copy(file.path(), to.join(file.file_name()));
+            if let Err(error) = std::fs::copy(file.path(), to.join(file.file_name())) {
+                fast_log::error("Restore", &error);
+            }
         }
     }
 
@@ -385,7 +392,8 @@ impl Place {
             match self.open_space(space) {
                 Ok(team) if vaults.team.is_none() => {
                     vaults.team = Some(team);
-                    if vaults.open_exchange().is_err() {
+                    if let Err(error) = vaults.open_exchange() {
+                        note("Team", error.kind);
                         said.push("團隊空間的同步紀錄有問題，目前只能閱讀".into());
                     }
                 }

@@ -132,12 +132,25 @@ impl Gathered {
                 return self.failed(name, "無法讀取資料夾");
             }
         };
-        let mut entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        let mut found = Vec::new();
+        let mut failed = false;
+        for entry in entries {
+            match entry {
+                Ok(entry) => found.push(entry.path()),
+                Err(error) => {
+                    fast_log::error("Import", &error);
+                    failed = true;
+                }
+            }
+        }
         // The order of the disk is any.
-        entries.sort();
-        for path in entries {
+        found.sort();
+        for path in found {
             let file = path.file_name().unwrap_or_default().to_string_lossy();
             self.add(&path, &format!("{name}/{file}"), depth + 1);
+        }
+        if failed {
+            self.failed(name, "無法讀取資料夾裡的部分項目");
         }
     }
 

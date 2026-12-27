@@ -108,6 +108,8 @@ fn the_end_of_the_session_is_a_plain_end() {
             Some(window) => break window,
             None => std::thread::sleep(Duration::from_millis(20)),
         }
+        let ended = first.0.try_wait().unwrap();
+        assert!(ended.is_none(), "no window, ended with {ended:?}");
         assert!(begun.elapsed() < Duration::from_secs(30), "no window");
     };
     // SAFETY: only numbers are handed over.

@@ -4,7 +4,7 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,8 @@ use fastnotes_app::win::crash::leave_no_copy;
 use windows::Win32::System::Diagnostics::Debug::{RaiseException, SetErrorMode, THREAD_ERROR_MODE};
 
 const HOW: &str = "FASTNOTES_BREAK";
+/// Where the program below keeps its log, if it has one.
+const LOG: &str = "FASTNOTES_BREAK_LOG";
 
 /// Not a test: what the test below starts as a program of its own.
 #[test]
@@ -27,10 +29,24 @@ fn breaks() {
         // What started this may have forbidden it, which is handed down.
         // SAFETY: a number only.
         true => drop(unsafe { SetErrorMode(THREAD_ERROR_MODE(0)) }),
-        false => leave_no_copy(),
+        false => {
+            if how == "again" {
+                // Stands for an error within what notes the panic.
+                // SAFETY: no pointers; nobody handles it.
+                std::panic::set_hook(Box::new(|_| unsafe {
+                    RaiseException(0xC000_0005, 1, None)
+                }));
+            }
+            leave_no_copy();
+        }
+    }
+    if let Some(folder) = std::env::var_os(LOG) {
+        if !fast_log::start(&PathBuf::from(folder), "1.2.3") {
+            std::process::exit(3);
+        }
     }
     match how {
-        "panic" => panic!("on purpose"),
+        "panic" | "again" => panic!("on purpose"),
         "thread" => {
             let _ = std::thread::spawn(|| panic!("on purpose")).join();
             // The whole program has ended by now.
@@ -42,16 +58,32 @@ fn breaks() {
 }
 
 /// The exit code, and how many copies there are of the memory of that program.
-fn broken(how: &str) -> (i32, usize) {
+fn broken(how: &str, log: Option<&Path>) -> (i32, usize) {
     let mut run = Command::new(std::env::current_exe().unwrap());
     run.args(["breaks", "--exact", "--nocapture"]).env(HOW, how);
+    match log {
+        Some(folder) => run.env(LOG, folder),
+        None => run.env_remove(LOG),
+    };
     let mut run = run
         .stderr(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
     let id = format!(".{}.dmp", run.id());
-    let code = run.wait().unwrap().code().unwrap();
+    let start = Instant::now();
+    let ended = loop {
+        if let Some(ended) = run.try_wait().unwrap() {
+            break ended;
+        }
+        if start.elapsed() >= Duration::from_secs(30) {
+            let _ = run.kill();
+            let _ = run.wait();
+            panic!("{how}: the program did not end within 30 s");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let code = ended.code().unwrap();
     let Some(folder) = std::env::var_os("FASTNOTES_DUMPS").filter(|f| !f.is_empty()) else {
         return (code, 0);
     };
@@ -75,13 +107,41 @@ fn broken(how: &str) -> (i32, usize) {
 fn no_copy_of_the_memory_is_left() {
     // First that the machine would write one, or the rest says nothing.
     if std::env::var_os("FASTNOTES_DUMPS").is_some_and(|f| !f.is_empty()) {
-        assert_eq!(broken("open-fault").1, 1);
+        assert_eq!(broken("open-fault", None).1, 1);
     }
     for (how, code) in [
         ("panic", 101),
         ("thread", 101),
         ("fault", 0xC000_0005_u32 as i32),
     ] {
-        assert_eq!(broken(how), (code, 0), "{how}");
+        assert_eq!(broken(how, None), (code, 0), "{how}");
+    }
+}
+
+#[test]
+fn a_crash_is_noted_in_one_line() {
+    let fault = 0xC000_0005_u32 as i32;
+    for (how, code, stage) in [
+        ("panic", 101, "Panic"),
+        ("thread", 101, "Panic"),
+        ("fault", fault, "Fault"),
+        // Another error while the first one is noted.
+        ("again", 101, "Panic"),
+    ] {
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("crash-{how}"));
+        if folder.exists() {
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+        assert_eq!(broken(how, Some(&folder)), (code, 0), "{how}");
+        let log = std::fs::read_to_string(folder.join("Logs").join("errors.log")).unwrap();
+        assert_eq!(log.lines().count(), 1, "{how}: {log}");
+        assert!(
+            log.contains(&format!("kind=crash stage={stage}")),
+            "{how}: {log}"
+        );
+        if stage == "Fault" {
+            assert!(log.contains("code=0xC0000005"), "{how}: {log}");
+        }
+        assert!(!log.contains("on purpose"), "{how}: {log}");
     }
 }
