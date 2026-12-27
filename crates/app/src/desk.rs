@@ -194,6 +194,23 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         }
     }
 
+    /// Whether something in the files of the notes is damaged or could not be read.
+    pub fn damaged(&self) -> bool {
+        let damaged = |findings: &Findings, copies: &Copies| {
+            let read_only = findings.read_only.iter();
+            read_only.into_iter().any(|why| *why != Reason::NewerHeader)
+                || findings.torn
+                || findings.history_incomplete
+                || copies.damaged
+                || copies.only_outside
+        };
+        let mine = &self.vaults.mine;
+        let team = self.vaults.team.as_ref();
+        self.vaults.unreadable() > 0
+            || damaged(mine.findings(), mine.copies())
+            || team.is_some_and(|team| damaged(team.findings(), team.copies()))
+    }
+
     /// Prepares for saving; see [`Library::start_writing`]. A team space that cannot be
     /// written to is no reason to lock the personal notes.
     pub fn start_writing(&mut self, confirmed: bool) -> Result<(), Error> {
@@ -201,7 +218,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         self.marked = Some(Instant::now());
         if let Some(team) = &mut self.vaults.team {
             let started = team.start_writing(confirmed, &self.clock);
-            if started.is_err() {
+            if let Err(error) = started {
+                note("Team", error.kind);
                 self.vaults.trouble = Some("團隊空間目前只能閱讀".into());
             }
         }
@@ -717,7 +735,9 @@ fn name_of(object: &Object) -> Option<String> {
     }
 }
 
-/// What went wrong and what to do, for the user.
+/// What went wrong and what to do, for the user. Whoever explains an error of the store
+/// notes it in the log as well.
+#[track_caller]
 pub fn explain(error: &SaveError) -> &'static str {
     match error {
         SaveError::TooLong => "標題或內容太長，這則筆記還沒存檔。請縮短標題或拆成兩則。",
@@ -727,7 +747,42 @@ pub fn explain(error: &SaveError) -> &'static str {
 }
 
 /// The same for the store.
+#[track_caller]
 pub fn explain_store(kind: ErrorKind) -> &'static str {
+    note("Store", kind);
+    store_words(kind)
+}
+
+/// Why the notes did not open after something was changed. The words of [`explain_store`]
+/// cannot all be used, as some say that nothing was.
+#[track_caller]
+pub fn explain_unopened(kind: ErrorKind) -> &'static str {
+    note("Store", kind);
+    match kind {
+        ErrorKind::Exists => "筆記庫的資料夾裡有不該有的檔案。",
+        ErrorKind::NotFound => "找不到筆記庫的檔案，可能沒有建立完成，或檔案被移走。",
+        ErrorKind::WrongSecretOrDamaged
+        | ErrorKind::BadRecoveryKey
+        | ErrorKind::PasswordTooShort
+        | ErrorKind::Locked
+        | ErrorKind::ReadOnly
+        | ErrorKind::NewerVersion
+        | ErrorKind::OutOfMemory
+        | ErrorKind::Unusable
+        | ErrorKind::Damaged
+        | ErrorKind::Io => store_words(kind),
+        _ => "發生問題。",
+    }
+}
+
+/// What to say when the master password was changed and the notes then did not open.
+#[track_caller]
+pub fn changed_but_shut(kind: ErrorKind) -> String {
+    let why = explain_unopened(kind);
+    format!("主密碼已更改，但筆記沒有打開：{why}")
+}
+
+fn store_words(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::WrongSecretOrDamaged => "密碼不對，或筆記庫的開頭已損壞。",
         ErrorKind::BadRecoveryKey => "復原金鑰不完整或打錯字。",
@@ -746,6 +801,40 @@ pub fn explain_store(kind: ErrorKind) -> &'static str {
         ErrorKind::Io => "讀寫磁碟失敗，請確認磁碟空間與權限。",
         _ => "發生問題，沒有更動任何筆記。",
     }
+}
+
+/// Notes in the log, under this stage, an error that is more than the user's own doing.
+#[track_caller]
+pub(crate) fn note(stage: &'static str, kind: ErrorKind) {
+    if let Some(name) = unexpected(kind) {
+        fast_log::error(stage, name);
+    }
+}
+
+/// The name of an error that is more than a mistyped password or a second window. Whatever
+/// says [`ErrorKind::Io`] has noted it already, with the number of the system.
+fn unexpected(kind: ErrorKind) -> Option<&'static str> {
+    Some(match kind {
+        ErrorKind::WrongSecretOrDamaged
+        | ErrorKind::BadRecoveryKey
+        | ErrorKind::PasswordTooShort
+        | ErrorKind::Locked
+        | ErrorKind::Cancelled
+        | ErrorKind::Io => return None,
+        ErrorKind::Exists => "Exists",
+        ErrorKind::NotFound => "NotFound",
+        ErrorKind::Random => "Random",
+        ErrorKind::ParamsOutOfRange => "ParamsOutOfRange",
+        ErrorKind::OutOfMemory => "OutOfMemory",
+        ErrorKind::NewerVersion => "NewerVersion",
+        ErrorKind::Damaged => "Damaged",
+        ErrorKind::TooLarge => "TooLarge",
+        ErrorKind::Unusable => "Unusable",
+        ErrorKind::ReadOnly => "ReadOnly",
+        ErrorKind::Unconfirmed => "Unconfirmed",
+        ErrorKind::Overflow => "Overflow",
+        _ => "Other",
+    })
 }
 
 /// What was found out about one vault, in words.
@@ -780,4 +869,53 @@ fn trouble(findings: &Findings, copies: &Copies) -> impl Iterator<Item = &'stati
         (findings.torn, "最後一次修改沒有寫完，殘留的部分已另外保存"),
     ];
     parts.into_iter().filter(|part| part.0).map(|part| part.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_password_is_not_told_with_nothing_changed() {
+        for kind in [
+            ErrorKind::WrongSecretOrDamaged,
+            ErrorKind::BadRecoveryKey,
+            ErrorKind::PasswordTooShort,
+            ErrorKind::Locked,
+            ErrorKind::ReadOnly,
+            ErrorKind::NewerVersion,
+            ErrorKind::OutOfMemory,
+            ErrorKind::Unusable,
+            ErrorKind::Damaged,
+            ErrorKind::Exists,
+            ErrorKind::NotFound,
+            ErrorKind::Io,
+            ErrorKind::Random,
+            ErrorKind::Cancelled,
+            ErrorKind::TooLarge,
+        ] {
+            let words = changed_but_shut(kind);
+            assert!(
+                words.starts_with("主密碼已更改，但筆記沒有打開："),
+                "{words}"
+            );
+            assert!(!words.contains("沒有更動"), "{kind:?}: {words}");
+        }
+    }
+
+    #[test]
+    fn what_the_user_did_or_was_noted_before_is_not_noted() {
+        for kind in [
+            ErrorKind::WrongSecretOrDamaged,
+            ErrorKind::BadRecoveryKey,
+            ErrorKind::PasswordTooShort,
+            ErrorKind::Locked,
+            ErrorKind::Cancelled,
+            // Noted where it happened.
+            ErrorKind::Io,
+        ] {
+            assert_eq!(unexpected(kind), None, "{kind:?}");
+        }
+        assert_eq!(unexpected(ErrorKind::Damaged), Some("Damaged"));
+    }
 }

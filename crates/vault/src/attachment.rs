@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::disk::Disk;
 use crate::env::Rng;
+use crate::error::disk_failed;
 use crate::header::Unlocked;
 use crate::keys::{sub_key, Purpose};
 use crate::open::Layout;
@@ -91,7 +92,7 @@ fn fill(source: &mut dyn Read, out: &mut [u8]) -> Result<usize> {
             Ok(0) => break,
             Ok(n) => done = done.saturating_add(n),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return Err(ErrorKind::Io.into()),
+            Err(e) => return Err(disk_failed(&e)),
         }
     }
     Ok(done.min(out.len()))

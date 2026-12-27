@@ -1280,6 +1280,11 @@ impl Found {
         self.failed
     }
 
+    /// How many attachments of this seat are damaged or gone here.
+    pub fn damaged(&self) -> usize {
+        self.damaged.len()
+    }
+
     /// How many files were in the way of those of this seat and have another name now.
     pub fn aside(&self) -> usize {
         self.aside

@@ -10,6 +10,7 @@ name = "fastnotes-trial"
 path = "src/main.rs"
 
 [dependencies]
+fast-log = { workspace = true }
 fastnotes-core = { path = "../core" }
 fastnotes-edit = { path = "../edit" }
 fastnotes-note = { path = "../note" }

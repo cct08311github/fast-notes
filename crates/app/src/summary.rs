@@ -13,7 +13,7 @@ use fastnotes_work::Waiting;
 use zeroize::Zeroizing;
 
 use crate::day::day_words;
-use crate::desk::{title_of, Desk};
+use crate::desk::{note, title_of, Desk};
 use crate::export::{write_archive, ArchiveFormat, Attached, Cell, Kept, Table};
 use crate::files::LARGEST;
 use crate::vaults::Home;
@@ -95,7 +95,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let files = notes.flat_map(|(home, note)| note.files.iter().map(move |f| (home, f)));
         let files: Vec<(Home, File)> = files.map(|(home, file)| (home, file.clone())).collect();
         gather(files, LARGEST as u64, |home, file| {
-            self.vaults_mut().read_file(home, file).ok()
+            let bytes = self.vaults_mut().read_file(home, file);
+            bytes.inspect_err(|error| note("Export", error.kind)).ok()
         })
     }
 

@@ -21,7 +21,7 @@ use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::recovery::RecoveryKey;
 use fastnotes_vault::{Error, ErrorKind};
 
-use crate::desk::{explain_store, full_time, Desk};
+use crate::desk::{explain_store, full_time, note, Desk};
 use crate::page::{Of, Page, Row};
 use crate::past::{How, Past, Pasts};
 use crate::place::{Place, Secret};
@@ -144,7 +144,7 @@ impl Task {
             What::Make { day, now_ms, again } => Did::Made(self.make(day, now_ms, again)),
             What::Read(ref list) => {
                 let list = list.clone();
-                Did::Read(self.read(&list))
+                Did::Read(self.read(&list).inspect_err(|error| lost(error)))
             }
         };
         Report { stop, did }
@@ -242,12 +242,14 @@ fn days(disk: &mut impl Disk, folder: &Path, personal: &Unlocked) -> Result<Days
     let mut days = Vec::new();
     let mut unread = 0;
     for list in lists(disk, folder)? {
-        let backup = match Backup::read(disk, &list) {
-            Ok(backup) if backup.verify(personal).is_ok() => backup,
+        let read = Backup::read(disk, &list);
+        let backup = match read.and_then(|backup| backup.verify(personal).map(|()| backup)) {
+            Ok(backup) => backup,
             Err(error) if error.kind == ErrorKind::Cancelled => return Err(error),
             // One that is damaged is kept, but nothing can be done with it.
-            _ => {
+            Err(error) => {
                 unread += 1;
+                note("Backup", error.kind);
                 continue;
             }
         };
@@ -356,6 +358,12 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             Did::Made(Ok((done, found))) => {
                 (backing.good, backing.days, backing.unread) = (today, found.days, found.unread);
                 if let Some(done) = done {
+                    if done.repaired > 0 {
+                        note("Backup", ErrorKind::Damaged);
+                    }
+                    if done.raw {
+                        note("Backup", ErrorKind::Unusable);
+                    }
                     backing.last = Some(Ok(done));
                 } else if backing.last.as_ref().is_some_and(Result::is_err) {
                     backing.last = None;
@@ -363,6 +371,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
                 None
             }
             Did::Made(Err(error)) => {
+                note("Backup", error.kind);
                 backing.last = Some(Err(error.kind));
                 backing.after = Some(Instant::now() + AGAIN);
                 None
@@ -530,14 +539,28 @@ pub fn explain_folder(error: &FolderError) -> &'static str {
     }
 }
 
+/// Notes that something is not there while a backup that was chosen is read or restored:
+/// a file of it, or of what was copied from it. Other errors are noted by whoever explains
+/// them.
+#[track_caller]
+pub(crate) fn lost(error: &Error) {
+    if error.kind == ErrorKind::NotFound {
+        note("Restore", error.kind);
+    }
+}
+
 /// Why nothing came back from a backup.
+#[track_caller]
 pub fn explain_restore(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::WrongSecretOrDamaged => {
             "這份備份不是用這個密碼建立的。要用備份當時的主密碼，改過密碼的請試舊的。"
         }
+        // No backups there, or none earlier, which is no error. [`lost`] notes a file
+        // that is gone from the one that was chosen.
         ErrorKind::NotFound => "找不到可用或更早的備份，沒有更動任何檔案。",
         ErrorKind::Damaged | ErrorKind::Unusable | ErrorKind::Exists => {
+            note("Restore", kind);
             "這份備份有缺損，沒有更動任何檔案。可以試更早的一份。"
         }
         _ => explain_store(kind),
@@ -578,6 +601,39 @@ impl Copy {
     }
 }
 
+/// The lists in a folder and in those below it, the newest first, and the last error on
+/// the way; what could be listed is kept.
+fn lists_of(
+    place: &Path,
+    below: impl Iterator<Item = std::io::Result<PathBuf>>,
+    mut list: impl FnMut(&Path) -> Result<Vec<PathBuf>, Error>,
+) -> Result<(Vec<PathBuf>, Option<Error>), Error> {
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    let mut failure = None;
+    let mut add = |lists: Vec<PathBuf>| {
+        for list in lists {
+            // Named by the day and then by the time.
+            let name = list.file_stem().unwrap_or_default().to_string_lossy();
+            let time = name.split_once('-').map(|(_, time)| time.to_string());
+            found.extend(time.map(|time| (time, list.clone())));
+        }
+    };
+    add(list(place)?);
+    for entry in below {
+        match entry {
+            Ok(folder) if folder.is_dir() => match list(&folder) {
+                Ok(lists) => add(lists),
+                // Such as one of the system's own on a drive. The disk has noted it.
+                Err(error) => failure = Some(error),
+            },
+            Ok(_) => {}
+            Err(error) => failure = Some(crate::place::failed(error)),
+        }
+    }
+    found.sort_by(|a, b| b.cmp(a));
+    Ok((found.into_iter().map(|(_, list)| list).collect(), failure))
+}
+
 /// The backups in a folder that the user picked, the newest first.
 #[derive(Debug)]
 pub struct Found {
@@ -589,34 +645,28 @@ pub struct Found {
 impl Found {
     /// Looks in a folder that was set for backups, or in that of one vault below it.
     pub fn look(place: &Path) -> Result<Found, Error> {
-        let below = std::fs::read_dir(place).map_err(|_| Error::new(ErrorKind::Io))?;
-        let below = below.flatten().map(|entry| entry.path());
-        let below = below.filter(|path| path.is_dir());
-        let mut found: Vec<(String, PathBuf)> = Vec::new();
-        for folder in std::iter::once(place.to_path_buf()).chain(below) {
-            let lists = match lists(&mut RealDisk, &folder) {
-                Ok(lists) => lists,
-                Err(error) if folder == place => return Err(error),
-                // Such as one of the system's own on a drive.
-                Err(_) => continue,
-            };
-            for list in lists {
-                // Named by the day and then by the time.
-                let name = list.file_stem().unwrap_or_default().to_string_lossy();
-                let time = name.split_once('-').map(|(_, time)| time.to_string());
-                found.extend(time.map(|time| (time, list.clone())));
-            }
-        }
-        found.sort_by(|a, b| b.cmp(a));
-        let lists: Vec<PathBuf> = found.into_iter().map(|(_, list)| list).collect();
-        Found::from(lists, 0)
+        let below = std::fs::read_dir(place).map_err(|e| crate::place::failed(e))?;
+        let below = below.map(|entry| entry.map(|entry| entry.path()));
+        let list = |folder: &Path| lists(&mut RealDisk, folder);
+        let (lists, failure) = lists_of(place, below, list)?;
+        Found::newest(lists, failure)
+    }
+
+    /// The newest that can be read. If none can and there was an error on the way to
+    /// them, that is told rather than that there are none.
+    fn newest(lists: Vec<PathBuf>, failure: Option<Error>) -> Result<Found, Error> {
+        Found::from(lists, 0).map_err(|error| match failure {
+            Some(failure) if error.kind == ErrorKind::NotFound => failure,
+            _ => error,
+        })
     }
 
     /// The first from this one on that can be read.
     fn from(lists: Vec<PathBuf>, at: usize) -> Result<Found, Error> {
         for (at, list) in lists.iter().enumerate().skip(at) {
-            if let Ok(chosen) = Backup::read(&mut RealDisk, list) {
-                return Ok(Found { at, chosen, lists });
+            match Backup::read(&mut RealDisk, list) {
+                Ok(chosen) => return Ok(Found { at, chosen, lists }),
+                Err(error) => note("Restore", error.kind),
             }
         }
         Err(ErrorKind::NotFound.into())
@@ -812,5 +862,40 @@ mod tests {
         let (whole, reads) = open(usize::MAX);
         assert_eq!(whole, Ok(()));
         assert_eq!(open(reads), (Err(ErrorKind::Cancelled), reads));
+    }
+}
+
+#[cfg(test)]
+mod listing {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn an_error_while_listing_keeps_the_rest_and_is_not_no_backups() {
+        let place = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let below = [
+            Err(std::io::ErrorKind::PermissionDenied.into()),
+            Ok(place.join("src")),
+            Ok(place.join("tests")),
+        ];
+        let (lists, failure) = lists_of(place, below.into_iter(), |folder| {
+            if folder.ends_with("src") {
+                return Err(ErrorKind::Io.into());
+            }
+            let day = folder.join("20261227-0000000000000001.fnl");
+            Ok(if folder == place {
+                Vec::new()
+            } else {
+                vec![day]
+            })
+        })
+        .unwrap();
+        assert_eq!(lists.len(), 1);
+        assert_eq!(failure.map(|error| error.kind), Some(ErrorKind::Io));
+
+        let told = |failure| Found::newest(Vec::new(), failure).unwrap_err().kind;
+        assert_eq!(told(Some(ErrorKind::Io.into())), ErrorKind::Io);
+        assert_eq!(told(None), ErrorKind::NotFound);
     }
 }

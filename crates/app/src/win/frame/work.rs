@@ -44,10 +44,10 @@ use super::relate::{self, Relate};
 use super::save::{simplified, Choice};
 use super::sheet::{self, SheetPane};
 use super::Dialog;
-use crate::backup::{explain_folder, explain_restore, Report, Task};
+use crate::backup::{explain_folder, explain_restore, FolderError, Report, Task};
 use crate::board::Part;
 use crate::day::{explain_day, DayError, Deed};
-use crate::desk::{explain, explain_store, title_of, Desk};
+use crate::desk::{explain, explain_store, note, title_of, Desk};
 use crate::draft::Draft;
 use crate::export::{
     explain_template, export, file_name, fill, read_template, risky, store, template_day,
@@ -443,6 +443,9 @@ impl Work {
             }
         }
         let jots = self.jots();
+        if self.desk.damaged() {
+            note("Open", ErrorKind::Damaged);
+        }
         let fixed = self.fixed.is_some();
         self.panes.search.set("");
         self.new.disabled = fixed;
@@ -474,7 +477,8 @@ impl Work {
     fn jots(&mut self) -> Option<String> {
         let (mut jots, unread) = match self.desk.collect_jots() {
             Ok(jots) => (jots, None),
-            Err(_) => {
+            Err(error) => {
+                note("Jot", error.kind);
                 let words = "鎖定時記下的內容讀不出來，下次解鎖會再試";
                 (Collected::default(), Some(words.into()))
             }
@@ -742,7 +746,12 @@ impl Work {
     pub fn take_backups(&mut self, path: &Path, now: Instant) {
         let words = match self.desk.back_up_to(&self.place, path) {
             Ok(()) => "好，現在開始第一次備份",
-            Err(error) => explain_folder(&error),
+            Err(error) => {
+                if error == FolderError::Unreachable {
+                    fast_log::error("Backup", "Unreachable");
+                }
+                explain_folder(&error)
+            }
         };
         self.listed();
         self.toast.show(words, None, now);
@@ -760,6 +769,7 @@ impl Work {
     /// False if something was in the way that will be over.
     pub fn tidy(&mut self, cancel: &dyn Fn() -> bool) -> bool {
         self.desk.tidy_up(cancel).unwrap_or_else(|error| {
+            note("Tidy", error.kind);
             self.trouble = Some(explain_tidy(error.kind));
             self.closed = error.kind == ErrorKind::Unusable;
             true
@@ -975,7 +985,10 @@ impl Work {
     /// What to do there now.
     pub fn trip(&mut self, now: Instant) -> Option<Trip> {
         (self.landed, self.hurry) = (Some(now), false);
-        self.desk.trip().ok().flatten()
+        self.desk.trip().unwrap_or_else(|error| {
+            note("Share", error.kind);
+            None
+        })
     }
 
     /// A trip came back.
@@ -1313,6 +1326,9 @@ impl Work {
             Ok(pasts) => pasts,
             Err(error) => return self.toast.show(explain_store(error.kind), None, now),
         };
+        if !pasts.whole {
+            note("Past", ErrorKind::Damaged);
+        }
         if pasts.rows.is_empty() {
             let words = match pasts.whole {
                 true => none,
@@ -1339,6 +1355,7 @@ impl Work {
         if window::replace(past.note.text.clone(), names, true) {
             self.past.tell(words);
         } else {
+            fast_log::error("Show", "Replace");
             self.close_page();
             self.toast.show("這個版本無法顯示", None, now);
         }
@@ -1397,7 +1414,10 @@ impl Work {
         let done = self.desk.wipe(past);
         self.closed |= matches!(&done, Err(error) if error.kind == ErrorKind::Unusable);
         let words = match done {
-            Err(error) => return self.toast.show(explain_wipe(error.kind), None, now),
+            Err(error) => {
+                note("Wipe", error.kind);
+                return self.toast.show(explain_wipe(error.kind), None, now);
+            }
             Ok(0) => "已永久刪除",
             Ok(_) => "已刪除，但有檔案正被其他程式使用；解鎖期間會自動再清",
         };
@@ -1714,6 +1734,7 @@ impl Work {
     fn show(&mut self, title: String, text: String) {
         let names = self.desk.names().clone();
         if !window::replace(text, names, self.locked()) {
+            fast_log::error("Show", "Replace");
             self.desk.abandon();
             self.close_page();
             return self.listed();
@@ -1946,9 +1967,18 @@ impl Work {
                 self.put(path, Some(std::mem::take(&mut *bytes)), now);
                 return;
             }
-            Err(_) if team => "這個檔案在這台電腦上損壞了，會重新下載",
-            Err(error) if error.kind == ErrorKind::NotFound => "找不到這個檔案，可能要從備份還原",
-            Err(error) if error.kind == ErrorKind::Damaged => "這個檔案損壞了，請從備份還原",
+            Err(error) if team => {
+                note("File", error.kind);
+                "這個檔案在這台電腦上損壞了，會重新下載"
+            }
+            Err(error) if error.kind == ErrorKind::NotFound => {
+                note("File", error.kind);
+                "找不到這個檔案，可能要從備份還原"
+            }
+            Err(error) if error.kind == ErrorKind::Damaged => {
+                note("File", error.kind);
+                "這個檔案損壞了，請從備份還原"
+            }
             Err(error) => explain_store(error.kind),
         };
         self.toast.show(words, None, now);
@@ -2001,6 +2031,12 @@ impl Work {
     /// Puts what is to be written where the user said, and tells how that went.
     fn put(&mut self, path: &Path, content: Option<Vec<u8>>, now: Instant) -> bool {
         let name = new_id(&mut SystemRng);
+        if let Err(error) = &name {
+            note("Export", error.kind);
+        }
+        if content.is_none() {
+            fast_log::error("Export", "NoContent");
+        }
         let stored = content
             .zip(name.ok())
             .map(|(c, name)| store(path, &c, name));
@@ -2023,6 +2059,7 @@ impl Work {
     /// Writes a note to a file.
     pub fn export(&mut self, id: Id, path: &Path, choice: Choice, now: Instant) {
         if choice.simplified && simplified("國") != "国" {
+            fast_log::error("Export", "Simplified");
             let words = "這台電腦無法轉成簡體字，沒有匯出";
             return self.toast.show(words, None, now);
         }

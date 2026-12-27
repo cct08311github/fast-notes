@@ -171,15 +171,21 @@ pub fn template_day(
     }
 }
 
+#[track_caller]
+fn unreadable(error: std::io::Error) -> TemplateError {
+    fast_log::error("Template", &error);
+    TemplateError::Unreadable
+}
+
 /// Reads the file of a template.
 pub fn read_template(path: &Path) -> Result<Vec<u8>, TemplateError> {
     let mut content = Vec::new();
-    let file = fs::File::open(path).map_err(|_| TemplateError::Unreadable)?;
+    let file = fs::File::open(path).map_err(|e| unreadable(e))?;
     // One byte more than is taken tells that it is too large.
     let read = file
         .take(template::LARGEST as u64 + 1)
         .read_to_end(&mut content);
-    read.map_err(|_| TemplateError::Unreadable)?;
+    read.map_err(|e| unreadable(e))?;
     Ok(content)
 }
 
@@ -253,14 +259,16 @@ pub fn file_name(title: &str) -> String {
 /// is either the old one or complete. The id makes the name of the first one.
 pub fn store(path: &Path, content: &[u8], id: Id) -> std::io::Result<()> {
     let beside = path.with_file_name(format!("{id}.tmp"));
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&beside)?;
+        .open(&beside);
+    let mut file = file.inspect_err(|error| fast_log::error("Export", error))?;
     let written = file.write_all(content).and_then(|()| file.sync_all());
     drop(file);
     let done = written.and_then(|()| fs::rename(&beside, path));
-    if done.is_err() {
+    if let Err(error) = &done {
+        fast_log::error("Export", error);
         // It was made just now under a name that nobody else has.
         let _ = fs::remove_file(&beside);
     }

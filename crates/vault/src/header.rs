@@ -8,6 +8,7 @@ use sha2::Sha256;
 
 use crate::disk::Disk;
 use crate::env::Rng;
+use crate::error::disk_failed;
 use crate::keys::{self, Argon2Params, MasterKey, Password, Purpose, Secret};
 use crate::quick::Quick;
 use crate::recovery::RecoveryKey;
@@ -693,7 +694,7 @@ fn write_copy<D: Disk>(disk: &mut D, path: &Path, bytes: &[u8]) -> Result<()> {
     let mut back = [0u8; HEADER_LEN + 1];
     let n = disk.read_at(&file, 0, &mut back)?;
     if back.get(..n) != Some(bytes) {
-        return Err(ErrorKind::Io.into());
+        return Err(disk_failed("ReadBack"));
     }
     Ok(())
 }
@@ -733,7 +734,12 @@ pub fn catch_up<D: Disk>(disk: &mut D, paths: &HeaderPaths, unlocked: &mut Unloc
     if !copies.behind || copies.old_password || copies.newer_version || copies.outside_ahead {
         return Ok(());
     }
-    rewrite(disk, paths, unlocked)?;
+    // The caller goes on without it. What the disk did not do was noted there.
+    rewrite(disk, paths, unlocked).inspect_err(|error| {
+        if error.kind != ErrorKind::Io {
+            fast_log::error("Header", "CatchUp");
+        }
+    })?;
     unlocked.copies.behind = false;
     Ok(())
 }

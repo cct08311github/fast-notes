@@ -419,6 +419,7 @@ impl<F> Segment<F> {
         rng: &mut impl Rng,
     ) -> Result<u64> {
         if self.broken {
+            // What broke it was noted then.
             return Err(ErrorKind::Io.into());
         }
         let number = self

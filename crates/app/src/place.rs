@@ -24,8 +24,8 @@ use fastnotes_vault::recovery::RecoveryKey;
 use fastnotes_vault::{Error, ErrorKind};
 use zeroize::Zeroizing;
 
-use crate::backup::Found;
-use crate::desk::{explain_store, Desk};
+use crate::backup::{lost, Found};
+use crate::desk::{explain_store, note, Desk};
 use crate::vaults::Vaults;
 
 /// Held while a backup is restored.
@@ -98,8 +98,10 @@ pub enum Secret {
     Quick(Quick, Zeroizing<String>),
 }
 
-fn io(_: std::io::Error) -> Error {
-    Error::new(ErrorKind::Io)
+#[track_caller]
+pub(crate) fn failed(error: std::io::Error) -> Error {
+    fast_log::error("Place", &error);
+    ErrorKind::Io.into()
 }
 
 /// Copies one jotting. It is not taken along as it is on the disk, as it could be read-only.
@@ -120,9 +122,10 @@ fn bring(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Removes a folder of this program that may not be there.
+#[track_caller]
 fn remove_all(folder: &Path) -> Result<(), Error> {
     match std::fs::remove_dir_all(folder) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(io(error)),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(error)),
         _ => Ok(()),
     }
 }
@@ -192,18 +195,24 @@ impl Place {
     /// Puts what is in a backup in the place of what is here. Until all of it is copied and
     /// checked, nothing changes.
     pub fn restore(&self, found: &Found, secret: &Secret) -> Result<Restored, Error> {
+        self.put_back(found, secret)
+            .inspect_err(|error| lost(error))
+    }
+
+    /// What [`Place::restore`] does.
+    fn put_back(&self, found: &Found, secret: &Secret) -> Result<Restored, Error> {
         // One that stopped half way is ended first, as its copy is about to be removed.
         self.settle()?;
         let (backup, from) = found.backup();
         let own = found.unlock(secret, self.memory)?;
-        std::fs::create_dir_all(&self.vault).map_err(io)?;
+        std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
         let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
         let had = !self.is_empty()?;
         let there = self.next();
         remove_all(&there.root)?;
         for folder in there.parts() {
-            std::fs::create_dir_all(folder).map_err(io)?;
+            std::fs::create_dir_all(folder).map_err(|e| failed(e))?;
         }
         let vault = own.header.vault();
         let layout = Layout::new(&there.vault, &there.anchors, &vault);
@@ -225,11 +234,11 @@ impl Place {
         let old = format!("{ASIDE}{}", SystemClock.now_ms());
         // Under its name only once all of it is written.
         let part = there.root.join("whole.tmp");
-        let mut whole = File::create(&part).map_err(io)?;
-        whole.write_all(old.as_bytes()).map_err(io)?;
-        whole.sync_all().map_err(io)?;
+        let mut whole = File::create(&part).map_err(|e| failed(e))?;
+        whole.write_all(old.as_bytes()).map_err(|e| failed(e))?;
+        whole.sync_all().map_err(|e| failed(e))?;
         drop(whole);
-        std::fs::rename(&part, there.root.join(WHOLE)).map_err(io)?;
+        std::fs::rename(&part, there.root.join(WHOLE)).map_err(|e| failed(e))?;
         RealDisk.sync_dir(&there.root)?;
         self.swap()?;
         let old = had.then(|| self.root.join(old));
@@ -243,27 +252,41 @@ impl Place {
         let to = there.vault.join("inbox");
         let files = match std::fs::read_dir(self.vault.join("inbox")) {
             Ok(files) => files,
-            Err(error) => return usize::from(error.kind() != std::io::ErrorKind::NotFound),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
+            Err(error) => {
+                fast_log::error("Restore", &error);
+                return 1;
+            }
         };
         let (mut brought, mut left) = (0, 0);
         for file in files {
             // One that cannot even be looked at may be one of them.
-            let Ok((file, kind)) = file.and_then(|file| file.file_type().map(|kind| (file, kind)))
-            else {
-                left += 1;
-                continue;
+            let looked = file.and_then(|file| file.file_type().map(|kind| (file, kind)));
+            let (file, kind) = match looked {
+                Ok(looked) => looked,
+                Err(error) => {
+                    fast_log::error("Restore", &error);
+                    left += 1;
+                    continue;
+                }
             };
             let path = file.path();
             if !kind.is_file() || path.extension().is_none_or(|end| end != "fni") {
                 continue;
             }
-            let kept = brought < MOST
-                && std::fs::create_dir_all(&to)
-                    .and_then(|()| bring(&path, &to.join(file.file_name())))
-                    .is_ok();
+            if brought >= MOST {
+                fast_log::error("Restore", "TooMany");
+                left += 1;
+                continue;
+            }
+            let kept = std::fs::create_dir_all(&to)
+                .and_then(|()| bring(&path, &to.join(file.file_name())));
             match kept {
-                true => brought += 1,
-                false => left += 1,
+                Ok(()) => brought += 1,
+                Err(error) => {
+                    fast_log::error("Restore", &error);
+                    left += 1;
+                }
             }
         }
         if brought > 0 {
@@ -278,7 +301,7 @@ impl Place {
     /// backup are whole, but not all in their place. Goes before all else. Gives whether
     /// there was something to go on with.
     pub fn settle(&self) -> Result<bool, Error> {
-        if !self.marked().map_err(io)? {
+        if !self.marked().map_err(|e| failed(e))? {
             return Ok(false);
         }
         let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
@@ -287,7 +310,8 @@ impl Place {
 
     /// Whether a restore is still to be gone on with.
     pub fn unfinished(&self) -> bool {
-        self.marked().unwrap_or(false)
+        let marked = self.marked().map_err(|e| failed(e));
+        marked.unwrap_or(false)
     }
 
     /// Whether [`WHOLE`] is there. Only an ordinary file is that.
@@ -325,19 +349,22 @@ impl Place {
         let whole = there.root.join(WHOLE);
         // Longer than any mark of this program, and no more than that.
         let mut mark = Vec::new();
-        let file = File::open(&whole).map_err(io)?;
-        file.take(64).read_to_end(&mut mark).map_err(io)?;
+        let file = File::open(&whole).map_err(|e| failed(e))?;
+        file.take(64)
+            .read_to_end(&mut mark)
+            .map_err(|e| failed(e))?;
         let Some(old) = aside(&mark) else {
+            note("Restore", ErrorKind::Damaged);
             // It must not keep the program from starting.
             let _ = std::fs::remove_file(&whole);
             return Ok(false);
         };
         let old = Place::new(&self.root.join(old), self.memory);
-        std::fs::create_dir_all(&old.root).map_err(io)?;
+        std::fs::create_dir_all(&old.root).map_err(|e| failed(e))?;
         let mut moves: Vec<(&PathBuf, &PathBuf)> = Vec::new();
         for ((new, here), old) in there.parts().into_iter().zip(self.parts()).zip(old.parts()) {
-            if new.try_exists().map_err(io)? {
-                if here.try_exists().map_err(io)? {
+            if new.try_exists().map_err(|e| failed(e))? {
+                if here.try_exists().map_err(|e| failed(e))? {
                     moves.insert(0, (here, old));
                 }
                 moves.push((new, here));
@@ -354,7 +381,7 @@ impl Place {
                 if back && self.vault.exists() && there.vault.exists() {
                     let _ = std::fs::remove_file(&whole);
                 }
-                return Err(io(error));
+                return Err(failed(error));
             }
         }
         // It is empty by now, and does no harm.
@@ -373,13 +400,13 @@ impl Place {
                 })
             })),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Err(_) => Err(ErrorKind::Io.into()),
+            Err(error) => Err(failed(error)),
         }
     }
 
     /// Makes a new vault. The recovery key is given out this once.
     pub fn create(&self, password: &str) -> Result<(Notes, Zeroizing<String>), Error> {
-        std::fs::create_dir_all(&self.vault).map_err(|_| Error::new(ErrorKind::Io))?;
+        std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
         if !self.is_empty()? {
             return Err(ErrorKind::Exists.into());
@@ -475,7 +502,8 @@ impl Place {
             match self.open_space(space) {
                 Ok(team) if vaults.team.is_none() => {
                     vaults.team = Some(team);
-                    if vaults.open_exchange().is_err() {
+                    if let Err(error) = vaults.open_exchange() {
+                        note("Team", error.kind);
                         said.push("團隊空間的同步紀錄有問題，目前只能閱讀".into());
                     }
                 }
@@ -571,13 +599,13 @@ impl Place {
             shared,
         };
         let root = self.spaces.join(folder(&space.vault));
-        std::fs::create_dir_all(&root).map_err(|_| Error::new(ErrorKind::Io))?;
+        std::fs::create_dir_all(&root).map_err(|e| failed(e))?;
         let layout = Layout::new(&root, &self.anchors, &space.vault);
         let _lock = RealDisk.lock(&layout.lock)?;
         let making = root.join(MAKING);
         File::create_new(&making)
             .and_then(|file| file.sync_all())
-            .map_err(io)?;
+            .map_err(|e| failed(e))?;
         RealDisk.sync_dir(&root)?;
         let now = SystemClock.now_ms();
         create(&mut RealDisk, &layout, &unlocked, now, &mut SystemRng)?;

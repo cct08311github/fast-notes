@@ -62,7 +62,7 @@ pub use self::save::Choice;
 use self::work::{Panes, Side, Work};
 use super::{current_theme, folder, window};
 use crate::backup::{explain_restore, Found, Report};
-use crate::desk::explain_store;
+use crate::desk::{changed_but_shut, explain_store, note};
 use crate::export::{ArchiveFormat, TableFormat};
 use crate::files::{self, Picked};
 use crate::import;
@@ -390,7 +390,10 @@ impl App {
             target.BeginDraw();
             let drawn = self.renderer.draw(&target, &shapes);
             // A lost device: the next frame makes a new target.
-            if target.EndDraw(None, None).is_err() {
+            if let Err(error) = target.EndDraw(None, None) {
+                if error.code() != D2DERR_RECREATE_TARGET {
+                    fast_log::error("Draw", error.code().0);
+                }
                 self.target = None;
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
@@ -762,7 +765,13 @@ impl App {
                 // Not if the computer slept meanwhile: its memory may be on the disk.
                 let quick = quick.filter(|_| !self.late);
                 let chosen = quick.is_some();
-                let quick = quick.and_then(|quick| Held::new(quick.ok()?));
+                let quick = quick.and_then(|quick| match quick {
+                    Ok(quick) => Held::new(quick),
+                    Err(error) => {
+                        note("Quick", error.kind);
+                        None
+                    }
+                });
                 let lost = chosen && quick.is_none();
                 match &mut self.quick {
                     Some(held) if self.asked == Ask::Quick => held.right(),
@@ -782,8 +791,7 @@ impl App {
                 }
             }
             Ok(Done::Changed(Err(error))) => {
-                let why = explain_store(error.kind);
-                let words = format!("主密碼已更改，但筆記沒有打開：{why}");
+                let words = changed_but_shut(error.kind);
                 self.ask(Ask::Password, Some(&words));
             }
             Ok(Done::Unsure(error)) => {
@@ -891,6 +899,12 @@ impl App {
             other => self.screen = other,
         }
         false
+    }
+
+    /// Whether ending now cuts nothing off: there is no note that could not be stored, and
+    /// no thread is at making or restoring notes or changing the password.
+    fn settled(&self) -> bool {
+        self.kept.is_none() && !matches!(self.screen, Screen::Busy(_))
     }
 
     /// Stores and closes the notes. If they cannot be stored they are kept behind the
@@ -1447,7 +1461,9 @@ fn gather(paths: Vec<PathBuf>, what: For) {
     });
 }
 
+#[track_caller]
 fn no_dialog(error: &windows::core::Error) {
+    fast_log::error("Dialog", error.code().0);
     let words = format!("無法開啟選檔視窗（{:08X}）", error.code().0);
     #[cfg(feature = "test-hooks")]
     eprintln!("{words} {error}");
@@ -1588,7 +1604,16 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_LOCK => drop(update(App::lock)),
         WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => drop(update(App::sleep)),
         // The session ends in a moment: there is no time to ask.
-        WM_ENDSESSION if wparam.0 != 0 => drop(update(App::sleep)),
+        WM_ENDSESSION if wparam.0 != 0 => {
+            let settled = update(|app| {
+                app.sleep();
+                app.settled()
+            });
+            // With something cut off this is no plain end.
+            if settled == Some(true) {
+                fast_log::end();
+            }
+        }
         WM_CLOSE => {
             close(hwnd);
             return LRESULT(0);
@@ -1726,8 +1751,11 @@ pub fn open() -> std::result::Result<(), String> {
     let root = root
         .filter(|path| path.is_absolute())
         .ok_or("LOCALAPPDATA is not set")?;
+    let root = root.join("FastNotes");
+    // Without it the notes work as well. Crashes are noted by what `leave_no_copy` set.
+    fast_log::start(&root, env!("CARGO_PKG_VERSION"));
     let run = || -> Result<()> {
-        let hwnd = create(&root.join("FastNotes"))?;
+        let hwnd = create(&root)?;
         // SAFETY: a window of this thread, and `message` outlives the calls.
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
@@ -1739,7 +1767,12 @@ pub fn open() -> std::result::Result<(), String> {
         end();
         Ok(())
     };
-    run().map_err(|e| e.to_string())
+    let result = run();
+    if let Err(error) = &result {
+        fast_log::error("Window", error.code().0);
+    }
+    fast_log::end();
+    result.map_err(|e| e.to_string())
 }
 
 /// What the window shows, for tests.
@@ -1764,6 +1797,12 @@ pub fn showing() -> &'static str {
         Screen::Work(_) => "notes",
     };
     with(name).unwrap_or("nothing")
+}
+
+/// Whether the end of the session now would be a plain end, for tests.
+#[cfg(feature = "test-hooks")]
+pub fn settled() -> Option<bool> {
+    with(|app| app.settled())
 }
 
 /// The controls of the window for tests: two for secrets, search, title, note, a new

@@ -68,6 +68,14 @@ impl Error {
     }
 }
 
+/// The disk did not do its part. Noted here, where the reason is still known: it goes no
+/// further, and whoever is told of [`ErrorKind::Io`] need not note it again.
+#[track_caller]
+pub(crate) fn disk_failed(cause: impl Into<fast_log::Cause>) -> Error {
+    fast_log::error("Disk", cause);
+    ErrorKind::Io.into()
+}
+
 impl From<ErrorKind> for Error {
     fn from(kind: ErrorKind) -> Self {
         Error::new(kind)
