@@ -151,6 +151,16 @@ impl Trip {
                 Back::Enter(enter(share, &invite, &keys, &name, &mut SystemRng))
             }
         };
+        // The folder of a team is often out of reach; the log counts what repeats.
+        match &back {
+            Back::Round(found) => {
+                if let Some(kind) = found.failed() {
+                    fast_log::error("Share", kind);
+                }
+            }
+            Back::Enter(Err(error)) => fast_log::error("Join", error),
+            Back::Enter(Ok(_)) => {}
+        }
         Brought { of: self.of, back }
     }
 }
