@@ -11,11 +11,12 @@ use fastnotes_work::{Light, NoteKind};
 use serde_json::Value;
 
 use super::markdown::Page;
-use super::{blank, several, too_many_lines, Body, Found, Source, LARGEST};
+use super::{blank, limited, too_many_lines, Body, Found, Source, LARGEST};
 use crate::export::{plain, source};
 
-/// How many values a file may have, as each takes far more room than its characters.
-const VALUES: usize = 4_000_000;
+/// How much room reading a file may take, as its values take far more than their
+/// characters.
+const MEMORY: usize = 512 << 20;
 
 /// Why a file is not taken for its size.
 const TOO_LARGE: &str = "檔案太大，請分幾次匯出";
@@ -47,8 +48,7 @@ pub fn read(
     room: &mut Room,
 ) -> Result<Vec<Found>, &'static str> {
     const OTHER: &str = "不是這個程式匯出的 JSON";
-    let values = bytes.iter().filter(|b| b"[{,".contains(b)).count();
-    if values > VALUES {
+    if needed(bytes) > MEMORY {
         return Err(TOO_LARGE);
     }
     let whole: Value = serde_json::from_slice(bytes).map_err(|_| OTHER)?;
@@ -70,7 +70,9 @@ pub fn read(
     let notes = notes.iter();
     let notes = notes.map(|note| {
         let (mut found, tags) = one(file, note, now).ok_or(OTHER)?;
-        found.tags = tags_of(&tags, &named, room).ok_or(TOO_LARGE)?;
+        let (tags, cut) = tags_of(&tags, &named, room).ok_or(TOO_LARGE)?;
+        found.tags = tags;
+        found.cut += cut;
         let written = note["text"].as_str().ok_or(OTHER)?;
         found.body = if written.len() > MAX_BYTES || too_many_lines(written) {
             // Left as it is, to be refused where all texts are looked at, which counts
@@ -86,6 +88,34 @@ pub fn read(
     notes.collect()
 }
 
+/// About how much room the values of a text of JSON take, rather too much than too
+/// little: an object or a list holds room for several as soon as it holds one.
+fn needed(bytes: &[u8]) -> usize {
+    let (mut room, mut string, mut skip) = (bytes.len(), false, false);
+    for byte in bytes {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        let more = match byte {
+            b'\\' if string => {
+                skip = true;
+                0
+            }
+            b'"' => {
+                string = !string;
+                usize::from(string) * 32
+            }
+            _ if string => 0,
+            b'{' => 700,
+            b'[' => 170,
+            b',' => 128,
+            _ => 0,
+        };
+        room = room.saturating_add(more);
+    }
+    room
+}
+
 /// A name no longer than one may be. What this program wrote is not.
 fn cut(name: &str) -> &str {
     let mut end = name.len().min(MAX_NAME);
@@ -95,20 +125,27 @@ fn cut(name: &str) -> &str {
     name.get(..end).unwrap_or_default()
 }
 
-/// The names of these tags, or none if there is no room for them.
-fn tags_of(ids: &[String], named: &HashMap<Id, String>, room: &mut Room) -> Option<Vec<String>> {
+/// The names of these tags and how many more there were than a note may have, or none
+/// if there is no room for them.
+fn tags_of(
+    ids: &[String],
+    named: &HashMap<Id, String>,
+    room: &mut Room,
+) -> Option<(Vec<String>, usize)> {
     let mut tags = Vec::new();
+    let mut cut = 0;
     let names = ids.iter().filter_map(|id| named.get(&Id::parse(id)?));
     for name in names.filter(|name| !name.trim().is_empty()) {
         if tags.len() >= MAX_ITEMS / 2 {
-            break;
+            cut += 1;
+            continue;
         }
         if !room.take(name.len()) {
             return None;
         }
         tags.push(name.clone());
     }
-    Some(several(tags))
+    Some((limited(tags).0, cut))
 }
 
 /// A note without its text and tags, and the ids of the tags.
@@ -127,7 +164,8 @@ fn one(file: &Source, read: &Value, now: u64) -> Option<(Found, Vec<String>)> {
         all.map(|one| one.as_str().map(String::from))
             .collect::<Option<Vec<_>>>()
     };
-    note.aliases = several(words(&read["aliases"])?);
+    let (aliases, cut) = limited(words(&read["aliases"])?);
+    note.aliases = aliases;
     let tags = words(&read["tags"])?;
     read["text"].as_str()?;
     let found = Found {
@@ -136,6 +174,8 @@ fn one(file: &Source, read: &Value, now: u64) -> Option<(Found, Vec<String>)> {
         id: Some(Id::parse(read["id"].as_str()?)?),
         note,
         tags: Vec::new(),
+        cut,
+        changed: false,
         body: Body::Ready,
     };
     Some((found, tags))
@@ -282,6 +322,20 @@ mod tests {
         let mut room = Room(100);
         assert!(read(&source, &bytes, 2, &mut room).is_ok());
         assert_eq!(room.0, 100 - 3 * "名".len());
+    }
+
+    #[test]
+    fn many_small_values_are_refused_by_the_room_they_take() {
+        let text = format!("[{}0]", "{\"\":0},".repeat(700_000));
+        let (source, _) = file(0, "", &[], "名");
+        let read = read(&source, text.as_bytes(), 2, &mut Room::default());
+        assert_eq!(read.err(), Some(TOO_LARGE));
+    }
+
+    #[test]
+    fn marks_within_texts_take_no_room_of_their_own() {
+        let text = format!("\"{}\\\"{{\"", "{[,".repeat(100));
+        assert_eq!(needed(text.as_bytes()), text.len() + 32);
     }
 
     #[test]

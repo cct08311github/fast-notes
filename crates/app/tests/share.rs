@@ -6,9 +6,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use fastnotes_app::desk::Desk;
+use fastnotes_app::desk::{explain, Desk};
 use fastnotes_app::page::{Line, Of, Row};
 use fastnotes_app::place::{Place, Secret};
+use fastnotes_app::relate::Related;
 use fastnotes_app::share::page::Did;
 use fastnotes_app::share::{invited_to, Arrival, Asks, ShareError, Standing};
 use fastnotes_app::team::Board;
@@ -625,6 +626,39 @@ fn nobody_chooses_over_what_they_have_not_seen() {
     let choices = manager.desk().choices().unwrap();
     let texts: String = choices.rows.iter().map(|r| r.note.text.as_str()).collect();
     assert!(texts.contains('丙') || manager.text(id).unwrap().contains('丙'));
+}
+
+#[test]
+fn what_a_colleague_took_into_another_note_is_not_written_over() {
+    let (root, mut manager) = shared("share-taken");
+    let mut other = join(&root, &mut manager, "李同事", false);
+    let into = manager.write("甲", "");
+    let taken = manager.write("乙", "內容");
+    manager.sync();
+    other.sync();
+    manager.desk().open(taken).unwrap();
+    other.desk().open(into).unwrap();
+    other.desk().merge(taken).unwrap();
+    other.sync();
+    manager.sync();
+    let related = manager.desk().relate(&Related::Sensitive(false));
+    assert_eq!(related, Err(SaveError::Taken));
+    let refused = manager.type_in("乙", "內容二");
+    assert_eq!(refused, Err(SaveError::Taken));
+    assert!(explain(&SaveError::Taken).starts_with("這則筆記已被併入別的筆記"));
+    assert_eq!(manager.desk().vaults().follow(taken), into);
+}
+
+#[test]
+fn a_choice_is_of_what_the_version_said_then() {
+    let (mut manager, _other, id) = both_changed("share-stale", "- [ ] 甲\n預算", "- [ ] 乙\n預算");
+    manager.desk().open(id).unwrap();
+    manager.type_in("週會", "- [ ] 甲二\n預算").unwrap();
+    let choices = manager.desk().choices().unwrap();
+    manager.desk().open(id).unwrap();
+    manager.type_in("週會", "- [ ] 甲三\n預算").unwrap();
+    let refused = manager.desk().bring_back(&choices.rows[1]);
+    assert_eq!(refused, Err(SaveError::Store(ErrorKind::NotFound.into())));
 }
 
 #[test]

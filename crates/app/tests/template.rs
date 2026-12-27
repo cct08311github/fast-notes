@@ -601,3 +601,137 @@ fn a_drawing_in_a_part_that_is_named_as_words_is_refused() {
         assert_eq!(result.unwrap_err(), TemplateError::Refused, "{types}");
     }
 }
+
+#[test]
+fn copies_are_counted_by_their_bytes() {
+    let mut long = note();
+    long.text = format!("# 甲\n{}", "- 乙\n".repeat(600));
+    // Few elements, each with a great deal in it.
+    let heavy = "A".repeat(1 << 20);
+    let block = format!("<w:p w:x=\"{heavy}\"><w:r><w:t>{{{{內容}}}}</w:t></w:r></w:p>");
+    let body = [p("{{#甲}}"), block, p("{{/甲}}")].concat();
+    let result = filled(&template(&body, &[]), &long);
+    assert_eq!(result.err(), Some(TemplateError::TooLarge));
+
+    let looks = format!("<w:b w:val=\"{heavy}\"/>");
+    let pieces = "<w:fldChar/>".repeat(600);
+    let body = format!("<w:p><w:r><w:rPr>{looks}</w:rPr>{pieces}</w:r></w:p>");
+    let result = filled(&template(&body, &[]), &note());
+    assert_eq!(result.err(), Some(TemplateError::TooLarge));
+}
+
+#[test]
+fn an_element_has_no_more_attributes_and_no_odder_names_than_word_writes() {
+    let many: String = (0..300).map(|n| format!(" w:a{n}=\"1\"")).collect();
+    for body in [
+        format!("<w:p{many}/>"),
+        "<w:p\"x/>".into(),
+        "<w:p a&lt=\"1\"/>".into(),
+    ] {
+        let result = filled(&template(&(p("{{標題}}") + &body), &[]), &note());
+        assert_eq!(result.err(), Some(TemplateError::Unreadable), "{body}");
+    }
+}
+
+#[test]
+fn rows_in_controls_are_filled_and_the_table_stays() {
+    let row = |text: &str| format!("<w:tr><w:tc>{}</w:tc></w:tr>", p(text));
+    let control =
+        |inside: &str| format!("<w:sdt><w:sdtPr/><w:sdtContent>{inside}</w:sdtContent></w:sdt>");
+    let custom = |inside: &str| format!("<w:customXml><w:customXmlPr/>{inside}</w:customXml>");
+    for rows in [
+        control(&[row("{{#本週完成}}"), row("{{內容}}"), row("{{/本週完成}}")].concat()),
+        custom(&row("{{標題}}")),
+        [
+            control(&row("{{#本週完成}}")),
+            control(&row("{{內容}}")),
+            custom(&row("{{/本週完成}}")),
+        ]
+        .concat(),
+    ] {
+        let body = format!("<w:tbl><w:tblPr/>{rows}</w:tbl>");
+        let xml = filled(&template(&body, &[]), &note()).unwrap();
+        let marks = ["{{#", "{{/", "{{內容}}"];
+        assert!(xml.contains("<w:tbl>"), "{xml}");
+        assert!(!marks.iter().any(|mark| xml.contains(mark)), "{xml}");
+    }
+    // A paragraph in a control at the end of a cell is its last one.
+    let cell = format!("<w:tc>{}</w:tc>", control(&p("{{標題}}")));
+    let body = format!("<w:tbl><w:tr>{cell}</w:tr></w:tbl>");
+    let xml = filled(&template(&body, &[]), &note()).unwrap();
+    assert!(xml.contains("</w:sdt></w:tc>"), "{xml}");
+}
+
+#[test]
+fn an_empty_header_or_footnote_is_still_one() {
+    for (part, root, inside) in [
+        ("word/header1.xml", "w:hdr", ""),
+        ("word/footnotes.xml", "w:footnotes", "w:footnote"),
+    ] {
+        let list = p("{{#沒有}}") + &p("甲") + &p("{{/沒有}}");
+        let list = match inside {
+            "" => list,
+            inside => format!("<{inside}>{list}</{inside}>"),
+        };
+        let xml = format!("<{root} xmlns:w=\"{WORDS}\">{list}</{root}>");
+        let file = template(&p("{{標題}}"), &[(part, &xml)]);
+        let all = whole(&file);
+        let at = all.find(part).unwrap();
+        let close = if inside.is_empty() { root } else { inside };
+        assert!(all[at..].contains(&format!("<w:p/></{close}>")), "{all}");
+    }
+}
+
+#[test]
+fn a_heading_of_any_length_names_its_list() {
+    let name = "很長的標題".repeat(12);
+    let mut long = note();
+    long.text = format!("# {name}\n- 內容在此\n");
+    let body = [
+        p(&format!("{{{{#{name}}}}}")),
+        p("{{內容}}"),
+        p(&format!("{{{{/{name}}}}}")),
+    ];
+    let xml = filled(&template(&body.concat(), &[]), &long).unwrap();
+    assert!(words(&xml).contains("內容在此"), "{xml}");
+}
+
+#[test]
+fn a_section_that_ends_with_a_mark_still_ends() {
+    let mark = |text: &str, wide: u32| {
+        format!(
+            "<w:p><w:pPr><w:sectPr><w:pgSz w:w=\"{wide}\"/></w:sectPr></w:pPr>\
+             <w:r><w:t>{text}</w:t></w:r></w:p>"
+        )
+    };
+    let body = [
+        mark("{{#沒有}}", 1),
+        p("甲"),
+        mark("{{/沒有}}", 2),
+        mark("{{內文}}", 3),
+    ];
+    let xml = filled(&template(&body.concat(), &[]), &note()).unwrap();
+    for wide in 1..=3 {
+        assert!(xml.contains(&format!("<w:pgSz w:w=\"{wide}\"/>")), "{xml}");
+    }
+}
+
+#[test]
+fn a_picture_is_what_its_name_says() {
+    for (end, named, good) in [
+        ("png", "image/png", true),
+        ("jpg", "image/jpeg", true),
+        ("png", "image/svg", false),
+        ("png", "image/jpeg", false),
+        ("xml", "image/png", false),
+    ] {
+        let types = format!(
+            "<Types><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.\
+             openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\
+             <Default Extension=\"{end}\" ContentType=\"{named}\"/></Types>"
+        );
+        let file = template(&p("{{標題}}"), &[("[Content_Types].xml", &types)]);
+        let result = filled(&file, &note());
+        assert_eq!(result.is_ok(), good, "{end} {named}");
+    }
+}

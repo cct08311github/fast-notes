@@ -919,3 +919,291 @@ fn names_that_would_make_a_small_file_huge_are_refused() {
     let failed = [("a.json".into(), "檔案太大，請分幾次匯出")];
     assert_eq!((report.added, report.failed.as_slice()), (1, &failed[..]));
 }
+
+const OLD: &str = "0123456789abcdef0123456789abcdef";
+
+#[test]
+fn a_line_that_begins_with_very_many_blanks_takes_little_time() {
+    let text = format!(
+        "---\nid: {OLD}\n---\n\n{}x {}\n",
+        " ".repeat(3 << 20),
+        "`a` ".repeat(3_900)
+    );
+    let (mut desk, _) = desk();
+    let start = std::time::Instant::now();
+    let report = take(&mut desk, vec![file("頁.md", text)]);
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    assert_eq!(report.added, 1);
+}
+
+#[test]
+fn a_changed_file_of_the_same_name_and_day_is_taken_too() {
+    let (mut desk, _) = desk();
+    take(&mut desk, vec![file("頁.md", "甲")]);
+    let report = take(&mut desk, vec![file("頁.md", "乙")]);
+    assert_eq!((report.added, report.known, report.changed), (1, 0, 1));
+    assert!(report.note.is_some(), "the user is told");
+    let again = take(&mut desk, vec![file("頁.md", "乙")]);
+    assert_eq!((again.added, again.known, again.changed), (0, 1, 0));
+}
+
+#[test]
+fn nothing_leads_to_a_note_that_is_not_taken() {
+    let (mut desk, _) = desk();
+    let block = "64f0a1b2-1234-4abc-9def-0123456789ab";
+    let big = format!("- 甲\n  id:: {block}\n{}", "x\n".repeat(25_000));
+    let files = vec![
+        file("甲.md", format!("[[大]] [[大|那篇]] (({block})) [[乙]]")),
+        file("乙.md", "- [ ] 事 proj:[[大]] ![](圖.png)"),
+        file("大.md", format!("{big}![](圖.png) ![](另.png)")),
+        file("圖.png", [1]),
+        file("另.png", [2]),
+    ];
+    let report = take(&mut desk, files);
+    assert_eq!((report.added, report.failed.len()), (2, 1));
+    // The picture of the note that is not taken counts as not brought in.
+    assert_eq!(report.left, 1);
+    let all = notes(&desk);
+    let shown = |title: &str| {
+        let text = Document::parse(all[title].1.text.clone()).unwrap();
+        text.visible_text().text
+    };
+    assert_eq!(
+        shown("甲"),
+        format!("[[大]] [[大|那篇]] (({block})) \u{fffc}")
+    );
+    assert!(shown("乙").contains("proj:[[大]]"), "{}", shown("乙"));
+}
+
+#[test]
+fn a_tag_of_a_note_that_fails_only_later_is_not_made() {
+    let (mut desk, _) = desk();
+    // It fits only as long as the other can be led to.
+    let long = "名".repeat(300);
+    let line = format!("[[{long}]]\n");
+    let files = vec![
+        file("甲.md", format!("#孤 {}", line.repeat(4_620))),
+        file(&format!("{long}.md"), "x\n".repeat(25_000)),
+    ];
+    let report = take(&mut desk, files);
+    assert_eq!((report.added, report.failed.len()), (0, 2));
+    assert!(tags(&desk).is_empty());
+}
+
+#[test]
+fn an_address_elsewhere_is_no_link_to_a_note() {
+    let (mut desk, _) = desk();
+    let files = vec![
+        file(
+            "甲.md",
+            "[遠](https://a.example/乙.md) [他](obsidian:乙.md)",
+        ),
+        file("乙.md", "x"),
+    ];
+    take(&mut desk, files);
+    let text = &notes(&desk)["甲"].1.text;
+    assert!(!text.contains("[[n:"), "{text}");
+    assert!(text.contains("a.example/乙.md"));
+}
+
+#[test]
+fn nothing_said_at_the_start_of_a_file_is_lost() {
+    let text = one(
+        "---\nn: [1, true, a]\nempty:\nnested:\n  k: v\nnone: []\nkind: 甲\nspace: 乙\n\
+changed: 丙\ndate: someday\ntags:\n  - 好\n  sub: 丁\n---\n內文",
+    );
+    let shown = Document::parse(text).unwrap().visible_text().text;
+    for kept in [
+        "n: [1, true, a]",
+        "nested:",
+        "k: v",
+        "none: []",
+        "kind: 甲",
+        "space: 乙",
+        "changed: 丙",
+        "date: someday",
+        "sub: 丁",
+        "好",
+    ] {
+        assert!(shown.contains(kept), "{kept}: {shown}");
+    }
+    assert!(!shown.contains("empty"));
+
+    let (mut desk, _) = desk();
+    take(
+        &mut desk,
+        vec![file("頁.md", "---\ntags: [1, \"a,b\", 'c,d']\n---\n")],
+    );
+    let tags = tags(&desk);
+    for name in ["1", "a,b", "c,d"] {
+        assert!(tags.contains_key(name), "{tags:?}");
+    }
+
+    let own = one(&format!("---\nkind: 甲\nid: {OLD}\n---\n\n內文\n"));
+    assert_eq!(own, "內文");
+}
+
+#[test]
+fn a_comma_within_a_link_does_not_divide_tags() {
+    let (mut desk, _) = desk();
+    take(
+        &mut desk,
+        vec![file("頁.md", "tags:: [[甲, 乙]], 丙\n\n- x")],
+    );
+    let tags = tags(&desk);
+    assert_eq!(tags.len(), 2, "{tags:?}");
+    assert!(tags.contains_key("甲, 乙") && tags.contains_key("丙"));
+}
+
+#[test]
+fn notes_of_one_name_in_two_folders_are_not_mixed_up() {
+    let (mut desk, _) = desk();
+    let files = vec![
+        file("v/a/乙.md", "甲的"),
+        file("v/b/乙.md", "乙的"),
+        file("v/b/丙.md", "[[乙]] [x](乙.md)"),
+        file("v/丁.md", "[[b/乙]] [y](b/%E4%B9%99.md) [[c/乙]]"),
+    ];
+    take(&mut desk, files);
+    let all = desk.vaults().objects();
+    let second = all.filter_map(|(id, object)| match object {
+        Object::Note(note) if note.text == "乙的" => Some(id),
+        _ => None,
+    });
+    let second = second.collect::<Vec<_>>()[0];
+    let link = format!("[[n:{second}]]");
+    let all = notes(&desk);
+    assert_eq!(all["丙"].1.text, format!("{link} {link}"));
+    let from_top = &all["丁"].1.text;
+    assert!(
+        from_top.starts_with(&format!("{link} {link} ")),
+        "{from_top}"
+    );
+    // Which one `c/乙` would be is not known.
+    assert_eq!(from_top.matches("[[n:").count(), 2, "{from_top}");
+}
+
+#[test]
+fn chosen_files_and_folders_of_one_name_stay_apart() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("import-same-names");
+    let _ = std::fs::remove_dir_all(&root);
+    let put = |name: &str, content: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    put("1/夾/甲.md", "![](圖.png)");
+    put("1/夾/圖.png", "one");
+    put("2/夾/乙.md", "![](圖.png)");
+    put("2/夾/圖.png", "two!");
+    put("1/.私.md", "hidden");
+    put("1/舊.md.bak", "kept aside");
+    let chosen = ["1/夾", "2/夾", "1/.私.md", "1/舊.md.bak"].map(|name| root.join(name));
+    let files = gather(&chosen);
+    assert!(files.iter().any(|file| &*file.name == "夾 (2)/圖.png"));
+    let (mut desk, _) = desk();
+    let report = take(&mut desk, files);
+    assert_eq!((report.added, report.left), (4, 0));
+    let all = notes(&desk);
+    assert_eq!(all["甲"].1.files[0].len, 3);
+    assert_eq!(all["乙"].1.files[0].len, 4);
+    assert_eq!(all["舊"].1.text, "kept aside");
+}
+
+#[test]
+fn days_of_logseq_that_cannot_be_the_day_of_a_task_stay_as_words() {
+    let text = one(
+        "- TODO 甲\n  SCHEDULED: <2026-01-05 Mon>\n  DEADLINE: <2026-01-09 Fri>\n\
+- 乙\n  SCHEDULED: <2026-02-01 Sun>\n- TODO 丙\n  DEADLINE: <2026-03-01 Sun .+1w>\n",
+    );
+    let shown = Document::parse(text.clone()).unwrap().visible_text().text;
+    assert!(text.contains("due:2026-01-09"), "{text}");
+    for kept in ["排定：2026-01-05", "排定：2026-02-01", ".+1w"] {
+        assert!(shown.contains(kept), "{kept}: {shown}");
+    }
+}
+
+#[test]
+fn a_journal_keeps_its_day_under_another_title() {
+    let (mut desk, _) = desk();
+    take(
+        &mut desk,
+        vec![file("journals/2026_01_02.md", "title:: 開會\n\n- x")],
+    );
+    let note = &notes(&desk)["開會"].1;
+    assert_eq!(note.created_ms, 1_767_312_000_000);
+    assert_eq!(note.aliases, ["2026-01-02"]);
+}
+
+#[test]
+fn an_id_after_code_is_not_given_to_the_line_above() {
+    let block = "64f0a1b2-1234-4abc-9def-0123456789ab";
+    let text = one(&format!("- 上一行\n- ```\n  code\n  ```\n  id:: {block}\n"));
+    assert!(text.starts_with("- 上一行\n"), "{text}");
+}
+
+#[test]
+fn what_is_after_a_blank_in_an_address_is_not_lost() {
+    let text = one("[甲](my notes.txt) [乙](https://a.example \"標題\")");
+    let shown = Document::parse(text).unwrap().visible_text().text;
+    assert_eq!(shown, "甲（my notes.txt） 乙（https://a.example）");
+}
+
+#[test]
+fn a_log_without_an_end_is_words() {
+    let text = one(
+        "- 甲\n  :LOGBOOK:\n  要留\n  :LOGBOOK:\n  也留\n- 乙\n  :LOGBOOK:\n  CLOCK\n  :END:\n",
+    );
+    assert!(text.contains("要留") && text.contains("也留"), "{text}");
+    assert!(!text.contains("CLOCK"));
+}
+
+#[test]
+fn tags_beyond_what_a_note_may_have_are_told_of() {
+    let (mut desk, _) = desk();
+    let tags: Vec<String> = (0..5_003).map(|n| format!("t{n}")).collect();
+    let text = format!("---\ntags: [{}]\n---\nx", tags.join(", "));
+    let report = take(&mut desk, vec![file("頁.md", text)]);
+    assert_eq!((report.added, report.cut), (1, 3));
+    assert!(report.note.is_some());
+}
+
+#[test]
+fn a_title_has_no_end_of_line() {
+    let (mut desk, _) = desk();
+    take(
+        &mut desk,
+        vec![file("頁.md", "---\ntitle: \"甲\\r乙\"\n---\nx")],
+    );
+    assert!(notes(&desk).contains_key("甲 乙"));
+}
+
+#[test]
+fn what_another_program_would_fetch_is_not_left_live() {
+    let (mut desk, _) = desk();
+    let text = "<img src=//a.example/x> ![圖](http://a.example/y) `<i>` x <3\n\
+```\n<b>\n```\n` 落單\n`<u>` <!-- c -->\n![[http://a.example/z]](w)";
+    write(&mut desk, "網", text);
+    let mut zip = kept(&desk, ArchiveFormat::Markdown);
+    let mut room = Room {
+        files: 9,
+        bytes: 1 << 20,
+    };
+    let out = String::from_utf8(unpack_any(&zip, &mut room).unwrap().remove(0).1).unwrap();
+    for kept in [
+        "\\<img src=//a.example/x>",
+        "!\\[圖](http://a.example/y)",
+        "`<i>` x <3",
+        "```\n<b>\n```",
+        "\\` 落單\n`<u>` \\<!-- c -->",
+        "!\\[[http://a.example/z]](w)",
+    ] {
+        assert!(out.contains(kept), "{kept}: {out}");
+    }
+    // It comes back as it was, but for what shows the same.
+    let (mut other, _) = common::desk();
+    take(&mut other, vec![file("x.zip", std::mem::take(&mut zip))]);
+    let back = &notes(&other)["網"].1.text;
+    assert!(back.starts_with("<img src=//a.example/x>"), "{back}");
+    assert!(back.contains("`<u>` <!-- c -->"), "{back}");
+}

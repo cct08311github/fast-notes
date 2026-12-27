@@ -25,7 +25,7 @@ pub fn write(page: &Page, manner: Manner) -> String {
          <title>{title}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n<h1>{title}</h1>\n"
     );
     let (mut table, mut code) = (false, false);
-    for line in &page.lines {
+    for (at, line) in page.lines.iter().enumerate() {
         let row = line.kind == Kind::Table;
         if row != table {
             out.push_str(if row { "<table>\n" } else { "</table>\n" });
@@ -35,7 +35,8 @@ pub fn write(page: &Page, manner: Manner) -> String {
         let all = || words(0, line.text.len());
         match &line.kind {
             Kind::Fence => {
-                out.push_str(if code { "</pre>\n" } else { "<pre>" });
+                // A browser drops one line end right after `<pre>`; this is the one.
+                out.push_str(if code { "</pre>\n" } else { "<pre>\n" });
                 code = !code;
             }
             Kind::Code => {
@@ -64,7 +65,7 @@ pub fn write(page: &Page, manner: Manner) -> String {
                     all()
                 ));
             }
-            Kind::Table if rules(line) => {}
+            Kind::Table if rules(&page.lines, at) => {}
             Kind::Table => {
                 let cells = line.cells.iter();
                 let cells = cells.map(|c| format!("<td>{}</td>", words(c.start, c.end)));

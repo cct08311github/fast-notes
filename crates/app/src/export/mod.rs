@@ -212,14 +212,24 @@ fn pieces(line: &Paragraph, from: usize, to: usize) -> impl Iterator<Item = (&st
     })
 }
 
-/// Whether a row only draws the line under the head of a table.
-fn rules(line: &Paragraph) -> bool {
+/// Whether a row only draws the line under the head of a table: the second row of one,
+/// with nothing but dashes. Dashes anywhere else are words.
+fn rules(lines: &[Paragraph], at: usize) -> bool {
     let dashes = |cell: &str| {
         let cell = cell.trim();
         cell.contains('-') && cell.chars().all(|c| matches!(c, '-' | ':'))
     };
+    let table = |back: usize| {
+        let line = at.checked_sub(back).and_then(|at| lines.get(at));
+        line.is_some_and(|line| line.kind == Kind::Table)
+    };
+    let Some(line) = lines.get(at) else {
+        return false;
+    };
     let mut cells = line.cells.iter();
     line.kind == Kind::Table
+        && table(1)
+        && !table(2)
         && !line.cells.is_empty()
         && cells.all(|cell| line.text.get(cell.clone()).is_some_and(dashes))
 }

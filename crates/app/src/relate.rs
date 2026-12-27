@@ -110,7 +110,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             text: line.into(),
             ..Query::default()
         };
-        let found = self.vaults().search(&query, 4 * MOST).hits.into_iter();
+        // All of them, so that what is left out does not crowd out the rest.
+        let found = self.vaults().search(&query, usize::MAX).hits.into_iter();
         let ids = found.map(|hit| hit.id).filter(|other| *other != id);
         let ids = ids.filter(|id| home == Home::Mine || self.vaults().home(*id) == Some(home));
         ids.take(MOST).map(Related::Other).collect()
@@ -177,6 +178,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             return Err(Error::new(ErrorKind::Cancelled).into());
         };
         let stored = self.vaults().note(id).cloned();
+        if stored.is_none() && self.vaults().object(id).is_some() {
+            return Err(SaveError::Taken);
+        }
         let mut note = stored.unwrap_or_else(|| Note::new(self.now_ms()));
         match row {
             Related::Tag(tag) => note.tags.retain(|have| have != tag),

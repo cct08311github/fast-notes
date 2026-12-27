@@ -9,7 +9,7 @@ use super::word::text;
 use super::xml::HEAD;
 use super::zip;
 
-/// Characters that Excel takes in one cell.
+/// Characters that Excel takes in one cell, counted as UTF-16 has them.
 const LONGEST: usize = 32_767;
 /// What ends the words of a cell that had more than that.
 const CUT: &str = "…（太長，未完整匯出）";
@@ -197,11 +197,17 @@ fn row(cells: &[Cell], number: usize, look: u8, out: &mut String) {
 }
 
 fn words_cell(words: &str, place: &str, look: u8) -> String {
-    let words: String = match words.chars().nth(LONGEST) {
-        None => words.into(),
-        Some(_) => {
-            let room = LONGEST - CUT.chars().count();
-            words.chars().take(room).chain(CUT.chars()).collect()
+    let long = |words: &str| words.chars().map(char::len_utf16).sum::<usize>();
+    let words: String = match long(words) <= LONGEST {
+        true => words.into(),
+        false => {
+            let mut room = LONGEST - long(CUT);
+            let fits = words.chars().take_while(|c| {
+                let left = room.checked_sub(c.len_utf16());
+                room = left.unwrap_or(0);
+                left.is_some()
+            });
+            fits.chain(CUT.chars()).collect()
         }
     };
     // `_x000D_` would be read as the character of that number.

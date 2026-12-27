@@ -1,6 +1,7 @@
 //! Many notes in one file, for other programs or to move them: Markdown with everything
 //! that can be read in it, one file for each note, or JSON with the notes as they are.
 
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fastnotes_core::date::Date;
@@ -170,8 +171,9 @@ fn markdown(notes: &[Kept], names: &Names, attached: &Attached) -> Option<Vec<u8
                 None => format!("（附件：{}）", clean(&label)),
             },
         };
-        for line in source(&document, &mut say) {
-            out.push_str(&clean(&line));
+        let lines = source(&document, &mut say);
+        for line in inert(lines.iter().map(|line| clean(line)).collect()) {
+            out.push_str(&line);
             out.push('\n');
         }
         long += out.len();
@@ -190,6 +192,135 @@ fn markdown(notes: &[Kept], names: &Names, attached: &Attached) -> Option<Vec<u8
     // The order of a map is any.
     files.sort_by_key(|(name, _)| *name);
     Some(zip::pack(&files))
+}
+
+/// Lines of Markdown from which another program fetches nothing: a `<` that could begin
+/// HTML and a `![` that could be a picture from elsewhere get a backslash. Code stays.
+fn inert(lines: Vec<String>) -> Vec<String> {
+    // A fence that others see and this program does not would shift what is code.
+    let mut fence = 0;
+    let mut sure = true;
+    for line in &lines {
+        let ticks = line.len() - line.trim_start_matches('`').len();
+        let rest = &line[ticks..];
+        if fence > 0 {
+            if ticks >= fence && rest.trim().is_empty() {
+                fence = 0;
+            }
+        } else if ticks >= 3 && !rest.contains('`') {
+            fence = ticks;
+        } else {
+            let start = line.trim_start_matches([' ', '\t', '>', '-', '*', '+']);
+            sure &= !start.starts_with("```") && !start.starts_with("~~~");
+        }
+    }
+    let mut fence = 0;
+    let out = lines.into_iter().map(|line| {
+        let ticks = line.len() - line.trim_start_matches('`').len();
+        let rest = &line[ticks..];
+        if fence > 0 {
+            if ticks >= fence && rest.trim().is_empty() {
+                fence = 0;
+            }
+            if sure {
+                return line;
+            }
+        } else if ticks >= 3 && !rest.contains('`') {
+            fence = ticks;
+            return line;
+        }
+        guarded(&line, sure)
+    });
+    out.collect()
+}
+
+/// [`inert`] for one line outside fences.
+fn guarded(line: &str, sure: bool) -> String {
+    let bytes = line.as_bytes();
+    // Where the runs of backticks are, by length, so that a partner is found at once.
+    let mut runs: HashMap<usize, VecDeque<usize>> = HashMap::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let count = bytes[at..].iter().take_while(|b| **b == b'`').count();
+        if count > 0 {
+            runs.entry(count).or_default().push_back(at);
+        }
+        at += count.max(1);
+    }
+    let table = line.trim_start().starts_with('|');
+    let mut out = String::with_capacity(line.len());
+    let (mut from, mut at, mut escaped) = (0, 0, false);
+    while let Some(byte) = bytes.get(at) {
+        let after = bytes.get(at + 1).copied().unwrap_or_default();
+        let mut step = 1;
+        let open = !std::mem::take(&mut escaped);
+        match byte {
+            b'\\' => escaped = open,
+            b'`' => {
+                let count = bytes[at..].iter().take_while(|b| **b == b'`').count();
+                if !open {
+                    step = 1;
+                } else {
+                    let same = runs.entry(count).or_default();
+                    while same.front().is_some_and(|next| *next <= at) {
+                        same.pop_front();
+                    }
+                    step = count;
+                    match same.front().and_then(|next| line.get(at..next + count)) {
+                        // Code in a table ends at a bar for others.
+                        Some(code) if sure && !(table && code.contains('|')) => step = code.len(),
+                        Some(_) => {}
+                        // It could pair with one further down and shift what is code.
+                        None => {
+                            out.push_str(&line[from..at]);
+                            out.push_str(&"\\`".repeat(count));
+                            from = at + count;
+                        }
+                    }
+                }
+            }
+            b'<' if open && (after.is_ascii_alphabetic() || b"/!?".contains(&after)) => {
+                out.push_str(&line[from..at]);
+                out.push('\\');
+                from = at;
+            }
+            b'!' if open && after == b'[' && !embedded(&line[at..]) => {
+                out.push_str(&line[from..=at]);
+                out.push('\\');
+                from = at + 1;
+            }
+            _ => {}
+        }
+        at += step;
+    }
+    out.push_str(&line[from..]);
+    out
+}
+
+/// Whether the `![` here is one that this export writes, which leads to nothing outside:
+/// a note shown in place, or a file packed with it.
+fn embedded(rest: &str) -> bool {
+    if let Some(inner) = rest.strip_prefix("![[") {
+        let end = inner.find(['[', ']', '`', '\\']);
+        return end.and_then(|at| inner.get(at..)).is_some_and(|after| {
+            let after = after.strip_prefix("]]");
+            after.is_some_and(|after| !after.starts_with(['(', '[']))
+        });
+    }
+    // The words of an attachment have their brackets escaped.
+    let mut skip = false;
+    let mut label = rest.strip_prefix("![").unwrap_or_default().char_indices();
+    let end = label.find(|(_, c)| {
+        !std::mem::take(&mut skip) && {
+            skip = *c == '\\';
+            matches!(c, '[' | ']' | '`')
+        }
+    });
+    let target = end.and_then(|(at, _)| rest.get(at + 2..));
+    target.is_some_and(|target| {
+        let place = target.strip_prefix("](<");
+        place.is_some_and(|place| place.starts_with(FILES))
+    })
 }
 
 fn json(notes: &[Kept], names: &Names) -> Option<Vec<u8>> {

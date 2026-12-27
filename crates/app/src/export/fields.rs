@@ -49,16 +49,38 @@ pub enum Broken {
     TooLarge,
 }
 
-/// Leaves only fields that this writes itself. `left` is how many elements may still be
-/// made for that, in all parts together.
-pub fn settle(root: &mut Element, left: &mut usize) -> Result<(), Broken> {
+/// What may still be copied, in all parts together.
+pub struct Left {
+    /// Elements that may be made.
+    pub elements: usize,
+    /// Bytes that copies may take, with attributes and text.
+    pub bytes: usize,
+}
+
+impl Left {
+    /// Takes room for copies of this; `false` if there is not enough.
+    pub fn copy(&mut self, element: &Element, times: usize) -> bool {
+        let bytes = element.weight().checked_mul(times);
+        match bytes.and_then(|bytes| self.bytes.checked_sub(bytes)) {
+            Some(left) => {
+                self.bytes = left;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Leaves only fields that this writes itself. `left` is how much may still be made for
+/// that.
+pub fn settle(root: &mut Element, left: &mut Left) -> Result<(), Broken> {
     let children = std::mem::take(&mut root.children);
     root.children = whole(children, left)?;
     Ok(())
 }
 
 /// Elements in which every field that begins has to end.
-fn whole(children: Vec<Node>, left: &mut usize) -> Result<Vec<Node>, Broken> {
+fn whole(children: Vec<Node>, left: &mut Left) -> Result<Vec<Node>, Broken> {
     let mut open = Vec::new();
     let out = nodes(children, &mut open, left)?;
     match open.is_empty() {
@@ -78,7 +100,7 @@ enum Piece {
 /// Goes through elements that follow one another. Each field that is open has a place in
 /// `open`, which tells whether what comes now is what it or one around it says, not what
 /// they show. That only decides which text is dropped.
-fn nodes(children: Vec<Node>, open: &mut Vec<bool>, left: &mut usize) -> Result<Vec<Node>, Broken> {
+fn nodes(children: Vec<Node>, open: &mut Vec<bool>, left: &mut Left) -> Result<Vec<Node>, Broken> {
     let mut out = Vec::with_capacity(children.len());
     let mut rest = split(children, left)?;
     while let Some(node) = rest.pop_front() {
@@ -141,7 +163,7 @@ fn nodes(children: Vec<Node>, open: &mut Vec<bool>, left: &mut usize) -> Result<
 }
 
 /// Gives each piece of a field a run of its own, with the looks of the one it was in.
-fn split(children: Vec<Node>, left: &mut usize) -> Result<VecDeque<Node>, Broken> {
+fn split(children: Vec<Node>, left: &mut Left) -> Result<VecDeque<Node>, Broken> {
     let mut out = VecDeque::with_capacity(children.len());
     for node in children {
         let run = match node {
@@ -164,7 +186,12 @@ fn split(children: Vec<Node>, left: &mut usize) -> Result<VecDeque<Node>, Broken
         let size = looks.as_ref().map_or(1, Element::size);
         let mut with = |inside: Vec<Node>| {
             // The same looks for thousands of pieces are more than what was read.
-            *left = left.checked_sub(size).ok_or(Broken::TooLarge)?;
+            left.elements = left.elements.checked_sub(size).ok_or(Broken::TooLarge)?;
+            if let Some(looks) = &looks {
+                if !left.copy(looks, 1) {
+                    return Err(Broken::TooLarge);
+                }
+            }
             let looks = looks.clone().map(Node::Element);
             Ok(Node::Element(Element {
                 name: "w:r".into(),
@@ -232,7 +259,7 @@ fn simple(rest: &[Node]) -> Option<(String, usize)> {
 }
 
 /// The field anew, with the runs that show what it was last.
-fn written(said: &str, inside: Vec<Node>, left: &mut usize) -> Result<Vec<Node>, Broken> {
+fn written(said: &str, inside: Vec<Node>, left: &mut Left) -> Result<Vec<Node>, Broken> {
     let mut looks = None;
     // Such as the start of a bookmark, whose end is further on.
     let mut before = Vec::new();
@@ -251,6 +278,10 @@ fn written(said: &str, inside: Vec<Node>, left: &mut usize) -> Result<Vec<Node>,
             None if shows => shown.push(Node::Element(element)),
             None => before.push(Node::Element(element)),
         }
+    }
+    // Each of the three marks has the looks.
+    if looks.as_ref().is_some_and(|looks| !left.copy(looks, 3)) {
+        return Err(Broken::TooLarge);
     }
     let run = |name: &str, key: &str, value: &str, text: Option<&str>| {
         let inside = Element {

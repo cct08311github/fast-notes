@@ -97,8 +97,8 @@ pub fn body(page: &Page, manner: Manner, look: &Look) -> String {
 }
 
 fn lines(page: &Page, manner: Manner, look: &Look, out: &mut String) {
-    let mut lines = page.lines.iter().peekable();
-    while let Some(line) = lines.next() {
+    let mut lines = page.lines.iter().enumerate().peekable();
+    while let Some((_, line)) = lines.next() {
         let all = || words(line, 0, line.text.len(), manner);
         let whole = |properties: &str| run(&(manner.words)(&line.text), properties);
         match &line.kind {
@@ -150,10 +150,11 @@ fn lines(page: &Page, manner: Manner, look: &Look, out: &mut String) {
             }
             Kind::Table => {
                 let mut rows = vec![line];
-                while let Some(next) = lines.next_if(|next| next.kind == Kind::Table) {
-                    rows.push(next);
+                while let Some((at, next)) = lines.next_if(|(_, next)| next.kind == Kind::Table) {
+                    if !rules(&page.lines, at) {
+                        rows.push(next);
+                    }
                 }
-                rows.retain(|row| !rules(row));
                 table(&rows, manner, look, out);
             }
         }

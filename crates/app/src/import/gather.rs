@@ -1,5 +1,6 @@
 //! Finds and reads the files that the user chose.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -21,9 +22,19 @@ pub fn gather(chosen: &[PathBuf]) -> Vec<Source> {
         others: Vec::new(),
         room: LARGEST,
     };
+    // Files and folders of one name would be taken for each other.
+    let mut taken = HashSet::new();
     for path in chosen {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        all.add(path, &name, 0);
+        let mut own = name.to_string();
+        let end = name.rfind('.').filter(|at| *at > 0 && !path.is_dir());
+        let (stem, end) = name.split_at(end.unwrap_or(name.len()));
+        let mut number = 1;
+        while !taken.insert(own.to_lowercase()) {
+            number += 1;
+            own = format!("{stem} ({number}){end}");
+        }
+        all.add(path, &own, 0);
     }
     let mut files = unpacked(all.files);
     let mut mentioned = Mentioned::default();

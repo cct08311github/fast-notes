@@ -3,8 +3,9 @@
 //! through: no macros, no embedded objects, nothing that is fetched from elsewhere.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use super::fields::Broken;
+use super::fields::{Broken, Left};
 use super::xml::{self, local, Element, Node};
 use super::{fields, word, zip, Manner, Page};
 use crate::paragraph::{Kind, Sign};
@@ -17,6 +18,10 @@ const PARTS: usize = 1_000_000;
 const MANY: usize = 2_000_000;
 /// Bytes of words that may be filled in.
 const TEXT: usize = 64 << 20;
+/// Bytes that all copies of parts of the template and of the note may take.
+const COPIED: usize = 256 << 20;
+/// Elements that only wrap others, which are looked through.
+const WRAPPERS: [&str; 3] = ["w:sdt", "w:sdtContent", "w:customXml"];
 /// What `w` stands for, in both kinds of Word files.
 const WORDS: [&str; 2] = [
     "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
@@ -159,7 +164,11 @@ pub fn fill(
         return Err(TemplateError::Unreadable);
     }
     let parts = zip::unpack(template).ok_or(TemplateError::Unreadable)?;
-    let mut trees = checked(parts)?;
+    let mut room = Left {
+        elements: MANY,
+        bytes: COPIED,
+    };
+    let mut trees = checked(parts, &mut room)?;
     let styles = trees.iter().find(|part| part.0 == "word/styles.xml");
     let styles = match styles {
         Some((_, Part::Tree(root))) => names_of(root),
@@ -170,12 +179,16 @@ pub fn fill(
     let body = xml::read(body.as_bytes(), &mut MANY.clone()).ok_or(TemplateError::TooLarge)?;
     let mut filling = Filling {
         data,
-        lists: lists(page, data),
+        lists: lists(page, data)
+            .into_iter()
+            .map(|(name, items)| (name, Rc::new(items)))
+            .collect(),
         body,
         manner,
         marks: 0,
         made: 0,
         bytes: 0,
+        room,
     };
     for (_, part) in &mut trees {
         if let Part::Tree(root) = part {
@@ -183,6 +196,8 @@ pub fn fill(
             if words.contains(&local(&root.name)) {
                 let children = std::mem::take(&mut root.children);
                 root.children = filling.nodes(children, None)?;
+                // A header whose list is empty still has to be one.
+                whole(root);
             }
         }
     }
@@ -207,7 +222,10 @@ enum Part {
 }
 
 /// Reads every part and refuses the file if there is anything in it that is not known.
-fn checked(parts: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Part)>, TemplateError> {
+fn checked(
+    parts: Vec<(String, Vec<u8>)>,
+    room: &mut Left,
+) -> Result<Vec<(String, Part)>, TemplateError> {
     let mut trees = Vec::new();
     let mut main = false;
     let mut left = PARTS;
@@ -259,12 +277,12 @@ fn checked(parts: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Part)>, Templat
             });
         }
     }
-    let (none, mut room) = (HashSet::new(), MANY);
+    let none = HashSet::new();
     for (name, part) in &mut trees {
         let own = end(name) == "xml" && !name.eq_ignore_ascii_case("[Content_Types].xml");
         if let (true, Part::Tree(root)) = (own, part) {
             let outside = outside.get(&name.to_ascii_lowercase());
-            harmless(root, outside.unwrap_or(&none), &mut room)?;
+            harmless(root, outside.unwrap_or(&none), room)?;
         }
     }
     let has = |wanted: &str| trees.iter().any(|(name, _)| name == wanted);
@@ -412,7 +430,8 @@ fn types(root: &mut Element) -> Result<bool, TemplateError> {
         // A drawing in XML, whatever the name of its part ends with.
         refused |= named.trim_start().starts_with("image/") && named.contains("xml");
         // Pictures and fonts are not looked into, so Word must not read them as more.
-        let picture = named.starts_with("image/") && !named.contains("xml");
+        let picture = pictures(&end).contains(&named.as_str());
+        refused |= named.trim_start().starts_with("image/") && !picture;
         let font = end == "odttf" && named.ends_with(".obfuscatedfont");
         let known = ENDS.contains(&&*end);
         refused |= known && end != "xml" && end != "rels" && !picture && !font;
@@ -423,6 +442,20 @@ fn types(root: &mut Element) -> Result<bool, TemplateError> {
     match refused {
         true => Err(TemplateError::Refused),
         false => Ok(main),
+    }
+}
+
+/// What a part whose name ends like this may be, if it is a picture.
+fn pictures(end: &str) -> &'static [&'static str] {
+    match end {
+        "png" => &["image/png"],
+        "jpg" | "jpeg" => &["image/jpeg", "image/jpg", "image/pjpeg"],
+        "gif" => &["image/gif"],
+        "bmp" => &["image/bmp", "image/x-ms-bmp"],
+        "tif" | "tiff" => &["image/tiff"],
+        "emf" => &["image/x-emf", "image/emf"],
+        "wmf" => &["image/x-wmf", "image/wmf"],
+        _ => &[],
     }
 }
 
@@ -454,7 +487,7 @@ fn quiet(element: &Element) -> bool {
 fn harmless(
     root: &mut Element,
     outside: &HashSet<String>,
-    room: &mut usize,
+    room: &mut Left,
 ) -> Result<(), TemplateError> {
     let mut fine = true;
     root.each(&mut |element| {
@@ -561,7 +594,7 @@ enum Mark {
 
 struct Filling<'a> {
     data: &'a Data,
-    lists: HashMap<String, Vec<Item>>,
+    lists: HashMap<String, Rc<Vec<Item>>>,
     /// The note as paragraphs.
     body: Element,
     manner: Manner<'a>,
@@ -569,6 +602,7 @@ struct Filling<'a> {
     marks: usize,
     made: usize,
     bytes: usize,
+    room: Left,
 }
 
 impl Filling<'_> {
@@ -585,45 +619,55 @@ impl Filling<'_> {
                 }
             };
             match mark(&element) {
-                Some(Mark::Close(name)) => return Err(TemplateError::Unpaired(name)),
+                Some(Mark::Close(name)) => return Err(TemplateError::Unpaired(short(&name))),
                 Some(Mark::Body) => {
                     self.make(self.body.size())?;
+                    self.copy_body()?;
                     out.extend(self.body.children.iter().cloned());
+                    out.extend(self.section_of(&element)?);
                 }
                 Some(Mark::Open(name, empty)) => {
                     if item.is_some() {
-                        return Err(TemplateError::Nested(name));
+                        return Err(TemplateError::Nested(short(&name)));
                     }
                     let mut block = Vec::new();
-                    loop {
+                    let after = loop {
                         let next = nodes.next();
-                        let next = next.ok_or_else(|| TemplateError::Unpaired(name.clone()))?;
+                        let next = next.ok_or_else(|| TemplateError::Unpaired(short(&name)))?;
                         if let Node::Element(e) = &next {
                             match mark(e) {
-                                Some(Mark::Close(close)) if close == name => break,
+                                Some(Mark::Close(close)) if close == name => {
+                                    break self.section_of(e)?;
+                                }
                                 Some(Mark::Open(inner, _)) => {
-                                    return Err(TemplateError::Nested(inner));
+                                    return Err(TemplateError::Nested(short(&inner)));
                                 }
                                 _ => {}
                             }
                         }
                         block.push(next);
-                    }
+                    };
                     self.make(1)?;
+                    // A section that ends with a mark still ends there.
+                    out.extend(self.section_of(&element)?);
+                    let items = self.lists.get(&name).cloned().unwrap_or_default();
                     if empty {
-                        if self.lists.get(&name).is_none_or(Vec::is_empty) {
+                        if items.is_empty() {
                             out.extend(self.nodes(block, None)?);
                         }
+                        out.extend(after);
                         continue;
                     }
-                    let items = self.lists.get(&name).cloned().unwrap_or_default();
                     let block = Element {
                         children: block,
                         ..Element::default()
                     };
                     let size = block.size();
-                    for item in &items {
+                    for item in items.iter() {
                         self.make(size)?;
+                        if !self.room.copy(&block, 1) {
+                            return Err(TemplateError::TooLarge);
+                        }
                         let mut copy = block.clone();
                         // Each paragraph has a number of its own.
                         copy.each_mut(&mut |element| {
@@ -632,6 +676,7 @@ impl Filling<'_> {
                         });
                         out.extend(self.nodes(copy.children, Some(item))?);
                     }
+                    out.extend(after);
                 }
                 None => {
                     let children = std::mem::take(&mut element.children);
@@ -655,6 +700,31 @@ impl Filling<'_> {
             true => Err(TemplateError::TooLarge),
             false => Ok(()),
         }
+    }
+
+    fn copy_body(&mut self) -> Result<(), TemplateError> {
+        match self.room.copy(&self.body, 1) {
+            true => Ok(()),
+            false => Err(TemplateError::TooLarge),
+        }
+    }
+
+    /// An empty paragraph that ends the section which this mark ended, if it did.
+    fn section_of(&mut self, mark: &Element) -> Result<Option<Node>, TemplateError> {
+        let Some(section) = section(mark) else {
+            return Ok(None);
+        };
+        self.make(section.size())?;
+        if !self.room.copy(section, 1) {
+            return Err(TemplateError::TooLarge);
+        }
+        let around = |name: &str, child: Element| Element {
+            name: name.into(),
+            attributes: Vec::new(),
+            children: vec![Node::Element(child)],
+        };
+        let properties = around("w:pPr", section.clone());
+        Ok(Some(Node::Element(around("w:p", properties))))
     }
 
     /// Fills in the marks of one paragraph. Word cuts a text into pieces at will; what is
@@ -720,14 +790,10 @@ impl Filling<'_> {
 /// Puts right what Word would not open after a list turned out to be empty; false if
 /// nothing is left of it.
 fn whole(element: &mut Element) -> bool {
-    let name = |node: &Node| match node {
-        Node::Element(element) => element.name.clone(),
-        Node::Text(_) => String::new(),
-    };
     match &*element.name {
-        "w:tbl" => element.children.iter().any(|node| name(node) == "w:tr"),
-        "w:tc" | "w:hdr" | "w:ftr" | "w:txbxContent" => {
-            if element.children.last().map(name).as_deref() != Some("w:p") {
+        "w:tbl" => has_row(element),
+        "w:tc" | "w:hdr" | "w:ftr" | "w:txbxContent" | "w:footnote" | "w:endnote" => {
+            if !ends_with_paragraph(element) {
                 element.children.push(Node::Element(Element {
                     name: "w:p".into(),
                     ..Element::default()
@@ -739,7 +805,52 @@ fn whole(element: &mut Element) -> bool {
     }
 }
 
+fn wraps(element: &Element) -> bool {
+    WRAPPERS.contains(&&*element.name)
+}
+
+/// What is in an element that only wraps, without what says how.
+fn wrapped(element: &Element) -> impl DoubleEndedIterator<Item = &Element> {
+    let elements = element.children.iter().filter_map(|node| match node {
+        Node::Element(element) => Some(element),
+        Node::Text(_) => None,
+    });
+    elements.filter(|e| !matches!(&*e.name, "w:sdtPr" | "w:sdtEndPr" | "w:customXmlPr"))
+}
+
+/// The one element that is wrapped, if there is just one.
+fn only(element: &Element) -> Option<&Element> {
+    let mut inside = wrapped(element);
+    let one = inside.next()?;
+    inside.next().is_none().then_some(one)
+}
+
+fn has_row(element: &Element) -> bool {
+    let mut inside = element.elements();
+    inside.any(|e| e.name == "w:tr" || (wraps(e) && has_row(e)))
+}
+
+fn ends_with_paragraph(element: &Element) -> bool {
+    match wrapped(element).next_back() {
+        Some(last) if wraps(last) => ends_with_paragraph(last),
+        last => last.is_some_and(|last| last.name == "w:p"),
+    }
+}
+
+/// The settings of the section that ends with this paragraph.
+fn section(element: &Element) -> Option<&Element> {
+    if wraps(element) {
+        return section(only(element)?);
+    }
+    let properties = element.elements().find(|e| e.name == "w:pPr")?;
+    properties.elements().find(|e| e.name == "w:sectPr")
+}
+
 fn mark(element: &Element) -> Option<Mark> {
+    // A paragraph or row may be wrapped, such as in a control for content.
+    if wraps(element) {
+        return mark(only(element)?);
+    }
     if !matches!(&*element.name, "w:p" | "w:tr") {
         return None;
     }
@@ -759,7 +870,8 @@ fn mark(element: &Element) -> Option<Mark> {
     if name.contains("{{") || name.contains("}}") {
         return None;
     }
-    let rest = |sign: char| name.strip_prefix(sign).map(|rest| short(rest.trim()));
+    // Whole, as it is the name of a heading; it is cut only where it is told to the user.
+    let rest = |sign: char| name.strip_prefix(sign).map(|rest| rest.trim().to_string());
     if name == "內文" && element.name == "w:p" {
         return Some(Mark::Body);
     }

@@ -306,6 +306,14 @@ fn reasons_of(body: &str) -> Vec<(ReasonKind, String)> {
 }
 
 #[test]
+fn a_call_for_help_says_whether_the_manager_has_answered() {
+    let help = "- [ ] t @{ann}\n  - [!log] h k:help ^a1".replace("{ann}", &person(ANN));
+    assert!(!only(&one(false, &help)).manager_replied);
+    let answered = format!("{help}\n  - [!log] r k:reply ^m1");
+    assert!(only(&one(false, &answered)).manager_replied);
+}
+
+#[test]
 fn reasons_are_what_the_task_still_waits_for_and_moves_of_this_period() {
     let body = "- [ ] t @{ann} due:2027-01\n  - [!log] w k:wait to:\"z\" ^a1\n  \
                 - [!log] r k:reply ^a2\n  - [!log] h k:help ^a4\n  \

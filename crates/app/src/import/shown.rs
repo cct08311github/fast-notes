@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use fastnotes_core::id::Id;
 use fastnotes_note::File;
 use fastnotes_vault::Error;
 
@@ -88,9 +89,10 @@ impl Shown {
         Ok(one.kept.clone())
     }
 
-    /// Tells of those that no note has.
-    pub fn tell(self, report: &mut Report) {
-        for one in self.files.into_iter().filter(|one| one.kept.is_none()) {
+    /// Tells of those that no note has; `used` are the files of the notes that are taken.
+    pub fn tell(self, used: &HashSet<Id>, report: &mut Report) {
+        let unused = |one: &One| one.kept.as_ref().is_none_or(|f| !used.contains(&f.id));
+        for one in self.files.into_iter().filter(unused) {
             let end = one.name.rsplit_once('.').map(|(_, end)| end.to_lowercase());
             match end.as_deref() {
                 Some("org" | "html" | "htm" | "docx" | "pdf" | "xlsx") => {
@@ -108,7 +110,7 @@ fn last(path: &str) -> &str {
 
 /// A name in a folder, without `.` and `..`; `None` if it leads out of all that was
 /// chosen.
-fn joined(folder: &str, target: &str) -> Option<String> {
+pub fn joined(folder: &str, target: &str) -> Option<String> {
     let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
     for part in target.split('/') {
         match part {
@@ -121,7 +123,7 @@ fn joined(folder: &str, target: &str) -> Option<String> {
 }
 
 /// An address with what is written like `%20` as it is meant.
-fn decoded(target: &str) -> String {
+pub fn decoded(target: &str) -> String {
     let digit = |b: Option<&u8>| char::from(*b?).to_digit(16);
     let bytes = target.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

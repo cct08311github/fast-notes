@@ -15,8 +15,13 @@ use crate::desk::{title_of, Desk};
 use crate::past::{How, Past, Pasts};
 use crate::vaults::Home;
 
-/// The versions of an object by their names; the one that was not sent has none.
-pub(crate) type Names = Vec<Option<VersionId>>;
+/// What there was to choose from: the versions with what was in them, and what they came
+/// to. The one that was not sent has no name, and it changes as the user writes.
+#[derive(Clone)]
+pub(crate) struct Seen {
+    states: Vec<(Option<VersionId>, Option<Object>)>,
+    joined: Joined,
+}
 
 impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// The notes of the team with something to choose, for who may do it, by their title.
@@ -58,7 +63,14 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let id = self.open_note().ok_or_else(none)?;
         let team = self.vaults().team.as_ref().ok_or_else(none)?;
         let (states, joined) = (team.states(id), team.joined(id));
-        let names: Names = states.iter().map(|(name, _)| *name).collect();
+        let seen = Seen {
+            states: states
+                .iter()
+                .map(|(name, state)| (*name, state.cloned()))
+                .collect(),
+            joined: joined.clone(),
+        };
+        let names: Vec<Option<VersionId>> = states.iter().map(|(name, _)| *name).collect();
         let states: Vec<_> = states.into_iter().map(|(_, state)| state).collect();
         let row = |object: Option<Object>, title: String, detail: String| {
             let note = match &object {
@@ -72,7 +84,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 note,
                 how: How::Version {
                     object,
-                    of: names.clone(),
+                    of: seen.clone(),
                     told: (title, detail),
                 },
             }
@@ -104,10 +116,14 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         }
     }
 
-    /// Whether these are still all the versions there are of it.
-    pub(crate) fn still(&self, id: Id, of: &Names) -> bool {
-        let states = self.vaults().team.iter().flat_map(|team| team.states(id));
-        states.map(|(name, _)| name).eq(of.iter().copied())
+    /// Whether these are still all the versions there are of it, and say what they did.
+    pub(crate) fn still(&self, id: Id, of: &Seen) -> bool {
+        let Some(team) = self.vaults().team.as_ref() else {
+            return false;
+        };
+        let states = team.states(id).into_iter();
+        let states = states.map(|(name, state)| (name, state.cloned()));
+        states.eq(of.states.iter().cloned()) && team.joined(id) == of.joined
     }
 
     fn version_name(&self, version: Option<VersionId>) -> String {

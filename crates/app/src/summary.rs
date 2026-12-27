@@ -122,13 +122,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             None => Cell::Empty,
         };
         let rows = tasks.into_iter().map(|task| {
-            let state = match &task.waiting {
-                _ if task.done => "完成".into(),
-                Waiting::On { to, .. } => format!("等 {to} 回覆"),
-                Waiting::Manager { .. } => "需要主管".into(),
-                Waiting::No if task.overdue => "逾期".into(),
-                Waiting::No => "進行中".into(),
-            };
+            let state = state_words(&task);
             let who = task.assignee.and_then(|id| self.names().get(&id).cloned());
             vec![
                 Cell::Text(task.text),
@@ -160,9 +154,49 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     }
 }
 
+/// What the column of the state says of a task.
+fn state_words(task: &TaskView) -> String {
+    match &task.waiting {
+        _ if task.done => "完成".into(),
+        Waiting::On { to, .. } => format!("等 {to} 回覆"),
+        Waiting::Manager { .. } if task.manager_replied => "主管已回覆".into(),
+        Waiting::Manager { .. } => "需要主管".into(),
+        Waiting::No if task.overdue => "逾期".into(),
+        Waiting::No => "進行中".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fastnotes_work::Source;
+
+    #[test]
+    fn an_answered_call_for_help_is_not_still_waiting() {
+        let mut task = TaskView {
+            source: Source {
+                note: Id([1; 16]),
+                line: 0,
+                anchor: None,
+            },
+            text: String::new(),
+            assignee: None,
+            due: None,
+            limit: None,
+            project: None,
+            done: false,
+            done_on: None,
+            waiting: Waiting::Manager { since: None },
+            manager_replied: false,
+            original_due: None,
+            overdue: false,
+            progress: None,
+            reworded: false,
+        };
+        assert_eq!(state_words(&task), "需要主管");
+        task.manager_replied = true;
+        assert_eq!(state_words(&task), "主管已回覆");
+    }
 
     #[test]
     fn a_file_longer_than_it_says_does_not_go_over_the_room() {

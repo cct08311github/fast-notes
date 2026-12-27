@@ -8,6 +8,7 @@ use fastnotes_app::relate::{MergeError, Related};
 use fastnotes_app::vaults::Home;
 use fastnotes_core::id::Id;
 use fastnotes_note::Object;
+use std::time::Instant;
 
 fn titles(desk: &TeamDesk, words: &str) -> Vec<String> {
     let mut found = desk.suggest(words);
@@ -134,4 +135,28 @@ fn what_would_change_its_meaning_is_not_taken_in() {
     let nested = write(&mut desk, "五", "  - [ ] 縮排的事\n");
     desk.open(id);
     desk.merge(nested).unwrap();
+}
+
+#[test]
+fn what_was_taken_in_goes_by_the_new_name() {
+    let (mut desk, _) = desk();
+    let other = write(&mut desk, "甲", "內容");
+    let id = write(&mut desk, "乙", "");
+    desk.merge(other).unwrap();
+    let now = Instant::now();
+    desk.touched(now);
+    desk.save("丙", "", now).unwrap();
+    assert_eq!(desk.names()[&id], "丙");
+    assert_eq!(desk.names()[&other], "丙");
+}
+
+#[test]
+fn many_notes_of_ones_own_do_not_push_out_those_of_the_team() {
+    let mut desk = team_desk();
+    let team = write_in(&mut desk, Home::Team, "團隊週會", "甲案\n");
+    for at in 0..210 {
+        write_in(&mut desk, Home::Mine, &format!("甲案 {at}"), "");
+    }
+    write_in(&mut desk, Home::Team, "清單", "");
+    assert_eq!(titles(&desk, "甲案"), [desk.names()[&team].clone()]);
 }

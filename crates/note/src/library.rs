@@ -43,6 +43,8 @@ pub enum SaveError {
     TooLong,
     /// The text is beyond a limit of the syntax.
     Syntax(SyntaxError),
+    /// The note was taken into another one, and writing it would undo that.
+    Taken,
 }
 
 impl std::fmt::Display for SaveError {
@@ -51,6 +53,7 @@ impl std::fmt::Display for SaveError {
             SaveError::Store(error) => error.fmt(f),
             SaveError::TooLong => crate::TooLong.fmt(f),
             SaveError::Syntax(error) => error.fmt(f),
+            SaveError::Taken => f.write_str("the note was taken into another one"),
         }
     }
 }

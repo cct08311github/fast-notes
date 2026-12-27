@@ -116,6 +116,8 @@ pub struct Item {
     pub due: Option<Due>,
     /// What it waits for; [`Waiting::Manager`] means the manager is needed.
     pub waiting: Waiting,
+    /// The manager has replied to that call, and nothing was noted since.
+    pub manager_replied: bool,
     /// Past its deadline.
     pub overdue: bool,
     /// Reported progress.
@@ -264,6 +266,7 @@ fn item(
         done: task.done,
         due: task.due,
         overdue: state.overdue,
+        manager_replied: state.manager_replied,
         progress,
         reasons: reasons(team, note, task, &state, period),
         waiting: state.waiting,

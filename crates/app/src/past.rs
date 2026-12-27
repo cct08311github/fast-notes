@@ -14,8 +14,8 @@ use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::{Error, ErrorKind};
 
 use crate::backup::Copy;
-use crate::choice::Names;
-use crate::desk::{title_of, Desk};
+use crate::choice::Seen;
+use crate::desk::{note, title_of, Desk};
 use crate::vaults::Home;
 
 /// What to say when a note could not be removed for good.
@@ -54,7 +54,7 @@ pub(crate) enum How {
         /// What it becomes; `None` if it goes.
         object: Option<Object>,
         /// All the versions that were there to choose from.
-        of: Names,
+        of: Seen,
         /// Whose it is and what is in it, in words.
         told: (String, String),
     },
@@ -124,7 +124,15 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let (mut rows, mut whole) = (Vec::new(), true);
         for home in [Home::Mine, Home::Team] {
             if home == Home::Mine || self.has_team() {
-                let (older, all) = self.vaults_mut().deleted(home)?;
+                let (older, all) = match self.vaults_mut().deleted(home) {
+                    Ok(found) => found,
+                    // The user's own are not held back by what is wrong with the team's.
+                    Err(error) if home == Home::Team => {
+                        note("Past", error.kind);
+                        (Vec::new(), false)
+                    }
+                    Err(error) => return Err(error),
+                };
                 rows.append(&mut notes(older, home, How::Deleted));
                 whole &= all;
             }

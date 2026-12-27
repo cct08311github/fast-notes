@@ -123,10 +123,11 @@ fn week(text: &str, today: Date) -> Option<Draft> {
         [month, day] => {
             let (month, day) = (small(month)?, small(day)?);
             let sunday = today.add_days(6 - today.weekday() as i32)?;
-            let this = Date::new(today.year(), month, day);
+            // The week may end in the next year.
+            let this = Date::new(sunday.year(), month, day);
             match this.filter(|this| *this <= sunday) {
                 Some(this) => Some(this),
-                None => Date::new(today.year().checked_sub(1)?, month, day),
+                None => Date::new(sunday.year().checked_sub(1)?, month, day),
             }
         }
         _ => None,
@@ -227,6 +228,7 @@ fn words(item: &Item) -> String {
     }
     match &item.waiting {
         Waiting::On { to, .. } => parts.push(format!("等 {to} 回覆")),
+        Waiting::Manager { .. } if item.manager_replied => parts.push("主管已回覆".into()),
         Waiting::Manager { .. } => parts.push("需要主管協助".into()),
         Waiting::No => {}
     }
@@ -288,5 +290,47 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let id = self.note_id()?;
         self.step(Home::Mine, id, Object::Note(Box::new(note)))?;
         Ok((id, true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fastnotes_work::Source;
+
+    #[test]
+    fn a_week_that_ends_in_the_next_year_has_its_days_there() {
+        let day = |y, m, d| Date::new(y, m, d);
+        let week = |line, today| match Draft::parse(line, today) {
+            Some(Draft::Week(day)) => Some(day),
+            _ => None,
+        };
+        let Some(today) = day(2026, 12, 29) else {
+            unreachable!()
+        };
+        assert_eq!(week("產生週報 1/2", today), day(2027, 1, 2));
+        assert_eq!(week("產生週報 12/28", today), day(2026, 12, 28));
+    }
+
+    #[test]
+    fn an_answered_call_for_help_is_told_as_answered() {
+        let mut item = Item {
+            source: Source {
+                note: Id([1; 16]),
+                line: 0,
+                anchor: None,
+            },
+            text: "工作".into(),
+            done: false,
+            due: None,
+            waiting: Waiting::Manager { since: None },
+            manager_replied: false,
+            overdue: false,
+            progress: None,
+            reasons: Vec::new(),
+        };
+        assert_eq!(words(&item), "工作，需要主管協助");
+        item.manager_replied = true;
+        assert_eq!(words(&item), "工作，主管已回覆");
     }
 }

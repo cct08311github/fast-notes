@@ -3,11 +3,21 @@
 
 mod common;
 
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
-use common::{desk, team_desk, write, write_in, TeamDesk, HOUR, NOW};
-use fastnotes_app::vaults::Home;
+use common::{desk, team_desk, write, write_in, Hands, TeamDesk, BOSS, HOUR, NOW, TAIPEI};
+use fastnotes_app::desk::Desk;
+use fastnotes_app::vaults::{Home, Vaults};
 use fastnotes_core::id::Id;
+use fastnotes_note::library::Library;
+use fastnotes_note::{Personal, Shelf, Team};
+use fastnotes_vault::disk::{MemDisk, Until};
+use fastnotes_vault::env::{CountingRng, SystemRng};
+use fastnotes_vault::header::new_team;
+use fastnotes_vault::open::{create, Layout};
 
 fn change(desk: &mut TeamDesk, id: Id, title: &str, text: &str) {
     desk.open(id);
@@ -70,4 +80,32 @@ fn deleted_notes_come_back_to_where_they_were() {
     let told = desk.tell_past(gone.rows.iter().find(|p| p.id == team).unwrap());
     assert_eq!(told, ("大家的".into(), "團隊　今天 08:00 刪除".into()));
     assert!(desk.deleted().unwrap().rows.is_empty());
+}
+
+#[test]
+fn what_is_wrong_with_the_team_does_not_hide_what_the_user_deleted() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut vaults = Vaults::alone(stoppable(0, Personal::new(Id([9; 16])), Arc::default()));
+    vaults.team = Some(stoppable(1, Team::new(BOSS, BOSS), stop.clone()));
+    let mut desk = Desk::new(vaults, Hands(Default::default()), SystemRng, TAIPEI);
+    desk.start_writing(false).unwrap();
+    let id = desk.begin(Home::Mine).unwrap();
+    let now = Instant::now();
+    desk.touched(now);
+    desk.save("我的", "內容", now).unwrap();
+    desk.delete(id).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let gone = desk.deleted().unwrap();
+    assert!(!gone.whole);
+    assert_eq!(gone.rows.len(), 1);
+}
+
+fn stoppable<S: Shelf>(seed: u8, shelf: S, stop: Arc<AtomicBool>) -> Library<Until<MemDisk>, S> {
+    let disk = MemDisk::default();
+    let mut disk = Until { disk, stop };
+    let unlocked = new_team(&mut CountingRng(seed)).unwrap();
+    let vault = unlocked.header.vault();
+    let layout = Layout::new(Path::new("v"), Path::new("a"), &vault);
+    create(&mut disk, &layout, &unlocked, NOW, &mut SystemRng).unwrap();
+    Library::open(disk, (), layout, unlocked, shelf).unwrap()
 }

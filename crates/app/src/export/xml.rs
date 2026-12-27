@@ -6,6 +6,8 @@ use quick_xml::{Reader, XmlVersion};
 
 /// How deep elements may be in each other.
 const DEEP: usize = 200;
+/// How many attributes one element may have; Word writes some forty at most.
+const ATTRIBUTES: usize = 256;
 
 /// A part of a document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +78,17 @@ impl Element {
         let inside = self.elements().map(Element::size);
         1 + self.children.len() + inside.sum::<usize>()
     }
+
+    /// About how many bytes a copy of it takes, with its attributes and text.
+    pub fn weight(&self) -> usize {
+        let attributes = self.attributes.iter();
+        let attributes = attributes.map(|(key, value)| 48 + key.len() + value.len());
+        let children = self.children.iter().map(|node| match node {
+            Node::Element(element) => element.weight(),
+            Node::Text(text) => 32 + text.len(),
+        });
+        80 + self.name.len() + attributes.sum::<usize>() + children.sum::<usize>()
+    }
 }
 
 /// Reads one part; `None` if it is not whole or has something in it that is refused.
@@ -127,16 +140,28 @@ pub fn read(content: &[u8], left: &mut usize) -> Option<Element> {
 }
 
 fn element(start: &BytesStart) -> Option<Element> {
-    let attributes = start.attributes().map(|attribute| {
+    // Each is compared with those before it, so no more are looked at than may be.
+    let attributes = start.attributes().take(ATTRIBUTES + 1).map(|attribute| {
         let attribute = attribute.ok()?;
+        let key = attribute.key.as_ref();
         let value = attribute.normalized_value(XmlVersion::Explicit1_0).ok()?;
-        Some((attribute.key.as_ref().to_string(), value.into_owned()))
+        named(key).then(|| (key.to_string(), value.into_owned()))
     });
-    Some(Element {
-        name: start.name().as_ref().to_string(),
-        attributes: attributes.collect::<Option<_>>()?,
+    let attributes: Vec<_> = attributes.collect::<Option<_>>()?;
+    let name = start.name().as_ref().to_string();
+    (named(&name) && attributes.len() <= ATTRIBUTES).then(|| Element {
+        name,
+        attributes,
         children: Vec::new(),
     })
+}
+
+/// Whether this can be the name of an element or attribute. It is written as it is read.
+fn named(name: &str) -> bool {
+    let other = |c: char| !c.is_ascii() && !c.is_whitespace() && !c.is_control();
+    let start = |c: char| c.is_ascii_alphabetic() || "_:".contains(c) || other(c);
+    let rest = |c: char| start(c) || c.is_ascii_digit() || ".-".contains(c);
+    name.starts_with(start) && name.chars().all(rest)
 }
 
 fn add(to: &mut Element, words: &str) {

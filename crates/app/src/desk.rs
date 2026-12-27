@@ -1,7 +1,7 @@
 //! What the user works on: the list of notes that match, the note that is open,
 //! and saving it by itself a moment after typing stops.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -369,6 +369,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if self.unsaved() {
             return None;
         }
+        // What is not a note must not be opened, or typing would write over it.
+        self.vaults.note(id)?;
         self.page = Some(Page {
             id,
             home: self.vaults.home(id)?,
@@ -443,6 +445,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 page.dirty = None;
                 return Ok(());
             }
+            // Something else has this id now, as when it was taken into another note.
+            None if self.vaults.object(id).is_some() => {
+                page.after = Some(now + AGAIN);
+                return Err(SaveError::Taken);
+            }
             None => Note::new(self.clock.now_ms()),
         };
         note.title = title.to_string();
@@ -495,6 +502,14 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// These objects were changed or have gone.
     pub(crate) fn renamed(&mut self, changed: impl IntoIterator<Item = Id>) {
+        let mut changed: BTreeSet<Id> = changed.into_iter().collect();
+        // What was taken into one of these goes by its name.
+        let taken = self.vaults.objects().filter_map(|(id, object)| {
+            let merged = matches!(object, Object::Merged { .. });
+            (merged && changed.contains(&self.vaults.follow(id))).then_some(id)
+        });
+        let taken: Vec<Id> = taken.collect();
+        changed.extend(taken);
         for id in changed {
             match self.name(id) {
                 Some(name) => self.names.insert(id, name),
@@ -749,6 +764,9 @@ pub fn explain(error: &SaveError) -> &'static str {
     match error {
         SaveError::TooLong => "標題或內容太長，這則筆記還沒存檔。請縮短標題或拆成兩則。",
         SaveError::Syntax(_) => "內容超過一則筆記的上限，還沒存檔。請拆成兩則。",
+        SaveError::Taken => {
+            "這則筆記已被併入別的筆記，剛打的字沒有存檔。請先複製下來，再貼到併入後的筆記。"
+        }
         SaveError::Store(error) => explain_store(error.kind),
     }
 }

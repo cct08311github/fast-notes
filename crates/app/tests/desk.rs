@@ -270,3 +270,13 @@ fn older_headers_in_the_vault_folder_are_told_of_before_and_after_they_are_repla
     );
     assert!(!wrong(&warning), "{warning}");
 }
+
+#[test]
+fn a_note_that_was_taken_into_another_is_not_written_over() {
+    let (mut desk, _) = desk();
+    let other = write(&mut desk, "甲", "內容");
+    let id = write(&mut desk, "乙", "");
+    desk.merge(other).unwrap();
+    assert!(desk.open(other).is_none());
+    assert_eq!(desk.open_note(), Some(id));
+}

@@ -4,19 +4,21 @@ use super::{pieces, rules, Manner, Page};
 use crate::paragraph::{Kind, Paragraph, Sign};
 
 pub fn write(page: &Page, manner: Manner) -> String {
-    let mut out = format!("# {}\n\n", text(&(manner.words)(&page.title)));
+    let title = heading(text(&(manner.words)(&page.title)));
+    let mut out = format!("# {title}\n\n");
     let mut table = false;
     let mut before = &Kind::Text;
     // The signs around the code that is being written.
     let mut fence: Option<String> = None;
     for (at, line) in page.lines.iter().enumerate() {
         let row = line.kind == Kind::Table;
-        if row && rules(line) {
+        if row && rules(&page.lines, at) {
             // Written after the first row, where a table has to have it.
             continue;
         }
         if line.kind == Kind::Text && line.text.trim().is_empty() {
             before = &Kind::Text;
+            table = false;
             continue;
         }
         // Lines are paragraphs here; there, only a blank line ends one.
@@ -84,7 +86,11 @@ pub fn write(page: &Page, manner: Manner) -> String {
         ) {
             // A blank before a field that is not shown.
             let all = words(line, 0, line.text.len(), manner);
-            out.push_str(all.trim_end());
+            let all = all.trim_end();
+            match line.kind {
+                Kind::Heading(_) => out.push_str(&heading(all.into())),
+                _ => out.push_str(all),
+            }
         }
         out.push('\n');
     }
@@ -96,6 +102,11 @@ fn words(line: &Paragraph, from: usize, to: usize, manner: Manner) -> String {
     for (piece, run) in pieces(line, from, to) {
         let piece = (manner.words)(piece);
         if run.code {
+            // A table is cut at its bars before code is looked for.
+            let piece = match line.kind {
+                Kind::Table => piece.replace('|', "\\|"),
+                _ => piece,
+            };
             // As many backticks as it takes to hold those inside.
             let most = backticks(&piece);
             let ticks = "`".repeat(most + 1);
@@ -122,6 +133,15 @@ fn words(line: &Paragraph, from: usize, to: usize, manner: Manner) -> String {
         out.push_str(&piece[start + inner.len()..]);
     }
     out
+}
+
+/// The `#` at the end of a heading would be taken for its close.
+fn heading(mut words: String) -> String {
+    let before = words.trim_end_matches('#');
+    if before.len() < words.len() && (before.is_empty() || before.ends_with([' ', '\t'])) {
+        words.insert(words.len() - 1, '\\');
+    }
+    words
 }
 
 /// The most backticks in a row.

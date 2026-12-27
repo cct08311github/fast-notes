@@ -69,7 +69,11 @@ pub struct Report {
     pub left: usize,
     /// Tags that were not made, as there were too many.
     pub untagged: usize,
-    /// The note that tells of the last two, if there is something to tell.
+    /// Tags and other names of notes that had more of them than a note may.
+    pub cut: usize,
+    /// Notes that were taken in before from a file that now says something else.
+    pub changed: usize,
+    /// The note that tells of what is above, if there is something to tell.
     pub note: Option<Id>,
 }
 
@@ -85,6 +89,10 @@ struct Found {
     note: Note,
     /// Names of tags of the whole note.
     tags: Vec<String>,
+    /// How many tags and other names did not fit.
+    cut: usize,
+    /// The file was taken in before and said something else then.
+    changed: bool,
     body: Body,
 }
 
@@ -98,6 +106,12 @@ enum Body {
 /// What the names in the files stand for.
 struct Names {
     notes: HashMap<Vec<u16>, Id>,
+    /// Notes that are brought in, by where their file is, without its end.
+    paths: HashMap<Vec<u16>, Id>,
+    /// Names that files in more than one folder have.
+    twice: HashSet<Vec<u16>>,
+    /// Titles of notes that are not taken, by the id they had in a file of this program.
+    gone: HashMap<Id, String>,
     /// Notes by the id they had in a file of this program.
     ids: HashMap<Id, Id>,
     tags: HashMap<Vec<u16>, Id>,
@@ -113,6 +127,34 @@ struct Names {
     shown: Shown,
     /// How many files are shown that are not brought in.
     left: usize,
+}
+
+/// What the notes that were there before are called.
+struct Before {
+    notes: HashMap<Vec<u16>, Id>,
+    ids: HashMap<Id, Id>,
+}
+
+/// Why a note with this text cannot be stored.
+fn unfit(note: &Note) -> Option<&'static str> {
+    if Document::parse(note.text.clone()).is_err() {
+        return Some("內容太長或清單太多層");
+    }
+    let object = Object::Note(Box::new(note.clone()));
+    object.to_bytes().is_err().then_some("標題、標籤或內容太長")
+}
+
+/// The ids in the marks of a text that begin like `n:` or `t:`.
+fn marked<'a>(text: &'a str, start: &'a str) -> impl Iterator<Item = Id> + 'a {
+    let ids = text.match_indices(start);
+    ids.filter_map(|(at, _)| Id::parse(text.get(at + 2..at + 34)?))
+}
+
+/// A sum of what is in a file that stays the same from one version to the next (FNV-1a).
+fn digest(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum, byte| {
+        (sum ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// Makes what notes need besides their text.
@@ -134,13 +176,84 @@ impl<D: Disk, C: Clock, R: Rng> Maker for Desk<D, C, R> {
 }
 
 impl Names {
-    fn note(&self, name: &str) -> Option<Id> {
+    /// The note that the file `page` names like this: by id, by where the file is, seen
+    /// from the page or from the top, by name, or by the last part of it alone if only
+    /// one file has that.
+    fn note(&self, page: &str, name: &str) -> Option<Id> {
         if let Some(id) = Id::parse(name).and_then(|id| self.ids.get(&id)) {
             return Some(*id);
         }
-        let last = || name.rsplit_once('/').map(|(_, last)| last);
-        let whole = self.notes.get(&folded(name));
-        whole.or_else(|| self.notes.get(&folded(last()?))).copied()
+        let folder = page.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let path = name.strip_suffix(".md").unwrap_or(name);
+        let beside = shown::joined(folder, path).and_then(|path| self.paths.get(&folded(&path)));
+        let found = beside
+            .or_else(|| self.paths.get(&folded(path.trim_start_matches('/'))))
+            .or_else(|| self.notes.get(&folded(name)));
+        let last = || {
+            let (_, last) = name.rsplit_once('/')?;
+            let key = folded(last);
+            self.notes.get(&key).filter(|_| !self.twice.contains(&key))
+        };
+        found.or_else(last).copied()
+    }
+
+    /// The title of the note of this id in a file of this program, if it is not taken.
+    fn lost(&self, name: &str) -> Option<String> {
+        self.gone.get(&Id::parse(name)?).cloned()
+    }
+
+    /// Learns what the new notes are called, but for those that are not taken. Links name
+    /// files, else titles, else other names, whichever file comes first.
+    fn register(&mut self, before: &Before, notes: &[(Id, Found)], rejected: &HashSet<Id>) {
+        self.notes.clone_from(&before.notes);
+        self.ids.clone_from(&before.ids);
+        self.paths.clear();
+        self.twice.clear();
+        self.blocks.clear();
+        self.gone.clear();
+        let taken = || notes.iter().rev().filter(|(id, _)| !rejected.contains(id));
+        for (id, one) in notes {
+            if let Some(old) = one.id {
+                if rejected.contains(id) {
+                    self.gone.insert(old, one.note.title.clone());
+                } else {
+                    self.ids.insert(old, *id);
+                }
+            }
+        }
+        for (id, one) in taken() {
+            for name in &one.note.aliases {
+                self.notes.insert(folded(name), *id);
+            }
+        }
+        for (id, one) in taken() {
+            self.notes.insert(folded(&one.note.title), *id);
+        }
+        let mut stems = HashSet::new();
+        for (id, one) in taken() {
+            self.notes.insert(folded(&one.name), *id);
+            if !stems.insert(folded(&one.name)) {
+                self.twice.insert(folded(&one.name));
+            }
+            if let Body::Page(page) = &one.body {
+                self.blocks
+                    .extend(page.blocks().map(|(block, name)| (block, (*id, name))));
+            }
+        }
+        // Also without the folders that were chosen or packed; a whole path goes first.
+        for gone in (0..3).rev() {
+            // One file of JSON has many notes, which are not called after it.
+            for (id, one) in taken().filter(|(_, one)| ending(&one.file) != "json") {
+                let path = one
+                    .file
+                    .rsplit_once('.')
+                    .map_or(&*one.file, |(path, _)| path);
+                let path = path.splitn(gone + 1, '/').nth(gone);
+                if let Some(path) = path {
+                    self.paths.insert(folded(path), *id);
+                }
+            }
+        }
     }
 
     /// The tag of this name, made if there is none and there is room for one more.
@@ -215,7 +328,14 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 },
             };
             match read {
-                Ok(notes) => found.extend(notes),
+                Ok(mut notes) => {
+                    // Those without an id are known again by their file and what it says.
+                    for one in notes.iter_mut().filter(|one| one.id.is_none()) {
+                        let sum = digest(bytes);
+                        one.note.origin_note = format!("{}\n{sum:016x}", one.file);
+                    }
+                    found.extend(notes);
+                }
                 Err(why) => report.failed.push((file.name, why)),
             }
         }
@@ -227,6 +347,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             .filter(|(id, _)| vaults.home(*id) == Some(Home::Mine));
         let mut names = Names {
             notes: HashMap::new(),
+            paths: HashMap::new(),
+            twice: HashSet::new(),
+            gone: HashMap::new(),
             ids: HashMap::new(),
             tags: HashMap::new(),
             blocks: HashMap::new(),
@@ -236,19 +359,27 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             shown,
             left: 0,
         };
+        let mut was = Before {
+            notes: HashMap::new(),
+            ids: HashMap::new(),
+        };
         // The time is part of it, as a file may be another by the same name, or changed.
         let mut before: HashSet<(&str, &str, u64)> = HashSet::new();
+        let mut named: HashSet<(&str, &str, u64)> = HashSet::new();
         for (id, object) in here {
             match object {
                 Object::Note(note) => {
                     for name in std::iter::once(&note.title).chain(&note.aliases) {
-                        names.notes.entry(folded(name)).or_insert(id);
+                        was.notes.entry(folded(name)).or_insert(id);
                     }
-                    names.ids.insert(id, id);
+                    was.ids.insert(id, id);
                     if let Some(old) = Id::parse(&note.origin_note) {
-                        names.ids.entry(old).or_insert(id);
+                        was.ids.entry(old).or_insert(id);
                     } else if note.origin == Origin::Imported {
-                        before.insert((&note.origin_note, &note.title, note.created_ms));
+                        let origin: &str = &note.origin_note;
+                        let file = origin.rsplit_once('\n').map_or(origin, |(file, _)| file);
+                        before.insert((origin, &note.title, note.created_ms));
+                        named.insert((file, &note.title, note.created_ms));
                     }
                 }
                 Object::Tag { name } => {
@@ -259,12 +390,14 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         }
         let mut ids = HashSet::new();
         let mut new: Vec<Found> = Vec::with_capacity(found.len());
-        for one in found {
+        for mut one in found {
             let known = match one.id {
-                Some(id) => names.ids.contains_key(&id) || !ids.insert(id),
+                Some(id) => was.ids.contains_key(&id) || !ids.insert(id),
                 None => {
-                    let (file, note) = (&*one.file, &one.note);
-                    before.contains(&(file, note.title.as_str(), note.created_ms))
+                    let (title, made) = (one.note.title.as_str(), one.note.created_ms);
+                    let known = before.contains(&(&*one.note.origin_note, title, made));
+                    one.changed = !known && named.contains(&(&*one.file, title, made));
+                    known
                 }
             };
             match known {
@@ -275,39 +408,24 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
         let mut notes = Vec::with_capacity(new.len());
         for one in new {
-            let id = self.note_id()?;
-            if let Some(old) = one.id {
-                names.ids.insert(old, id);
-            }
-            notes.push((id, one));
+            notes.push((self.note_id()?, one));
         }
-        // Links name files, else titles, else other names, whichever file comes first.
-        for (id, one) in notes.iter().rev() {
-            for name in &one.note.aliases {
-                names.notes.insert(folded(name), *id);
-            }
-        }
-        for (id, one) in notes.iter().rev() {
-            names.notes.insert(folded(&one.note.title), *id);
-        }
-        for (id, one) in notes.iter().rev() {
-            names.notes.insert(folded(&one.name), *id);
-            if let Body::Page(page) = &one.body {
-                names
-                    .blocks
-                    .extend(page.blocks().map(|(block, name)| (block, (*id, name))));
-            }
-        }
+        let mut rejected = HashSet::new();
+        names.register(&was, &notes, &rejected);
 
-        let mut changes = Vec::with_capacity(notes.len());
-        for (id, one) in notes {
-            let (file, mut note) = (one.file, one.note);
+        // Each note as it is to be stored, with the other new notes that it leads to.
+        let mut written: Vec<Option<(Note, Vec<Id>, usize)>> = Vec::with_capacity(notes.len());
+        let new_ids: HashSet<Id> = notes.iter().map(|(id, _)| *id).collect();
+        let leads = |text: &str| -> Vec<Id> {
+            let ids = marked(text, "n:").filter(|id| new_ids.contains(id));
+            ids.collect()
+        };
+        for (id, one) in &notes {
+            let mut note = one.note.clone();
             let (made, refused) = (names.new_tags.len(), names.refused.len());
-            match one.body {
-                Body::Page(page) => {
-                    (note.text, note.files) = page.write(&file, &mut names, self)?;
-                }
-                Body::Ready => {}
+            let left = names.left;
+            if let Body::Page(page) = &one.body {
+                (note.text, note.files) = page.write(&one.file, &mut names, self)?;
             }
             if let Some(old) = one.id {
                 note.origin_note = old.to_string();
@@ -315,38 +433,81 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             if let NoteKind::Focus { goal, .. } = &mut note.kind {
                 *goal = goal.and_then(|old| names.ids.get(&old).copied());
             }
-            for tag in one.tags {
-                let Some(tag) = names.tag(&tag, self)? else {
+            for tag in &one.tags {
+                let Some(tag) = names.tag(tag, self)? else {
                     continue;
                 };
                 if !note.tags.contains(&tag) {
                     note.tags.push(tag);
                 }
             }
-            if Document::parse(note.text.clone()).is_err() {
-                report.failed.push((file, "內容太長或清單太多層"));
+            if let Some(why) = unfit(&note) {
+                report.failed.push((one.file.clone(), why));
                 names.forget(made, refused);
+                rejected.insert(*id);
+                written.push(None);
                 continue;
             }
-            let object = Object::Note(Box::new(note));
-            if object.to_bytes().is_err() {
-                report.failed.push((file, "標題、標籤或內容太長"));
-                names.forget(made, refused);
-                continue;
+            let to = leads(&note.text);
+            written.push(Some((note, to, names.left - left)));
+        }
+        // A link to a note that is not taken has to be the words it was again. That makes
+        // a text longer, so another may no longer fit.
+        let mut lost = rejected.clone();
+        while !lost.is_empty() {
+            names.register(&was, &notes, &rejected);
+            let gone = std::mem::take(&mut lost);
+            for ((id, one), place) in notes.iter().zip(&mut written) {
+                let Some((note, to, left)) = place else {
+                    continue;
+                };
+                if !to.iter().any(|to| gone.contains(to)) {
+                    continue;
+                }
+                if let Body::Page(page) = &one.body {
+                    names.left -= *left;
+                    let before = names.left;
+                    (note.text, note.files) = page.write(&one.file, &mut names, self)?;
+                    *left = names.left - before;
+                }
+                *to = leads(&note.text);
+                if let Some(why) = unfit(note) {
+                    report.failed.push((one.file.clone(), why));
+                    rejected.insert(*id);
+                    lost.insert(*id);
+                    *place = None;
+                }
             }
+        }
+
+        let mut changes = Vec::with_capacity(notes.len());
+        let (mut tags, mut files) = (HashSet::new(), HashSet::new());
+        for ((id, one), place) in notes.iter().zip(written) {
+            let Some((mut note, ..)) = place else {
+                continue;
+            };
+            if let NoteKind::Focus { goal, .. } = &mut note.kind {
+                *goal = goal.filter(|goal| !rejected.contains(goal));
+            }
+            tags.extend(marked(&note.text, "t:"));
+            tags.extend(note.tags.iter().copied());
+            files.extend(note.files.iter().map(|file| file.id));
             report.added += 1;
-            changes.push(Change::Put(id, object));
+            report.cut += one.cut;
+            report.changed += usize::from(one.changed);
+            changes.push(Change::Put(*id, Object::Note(Box::new(note))));
         }
         report.left += names.left;
         // One may have found room after a note that was not taken.
         let without = |name: &&Vec<u16>| !names.tags.contains_key(*name);
         report.untagged = names.refused.iter().filter(without).count();
-        names.shown.tell(&mut report);
-        if report.added > 0 {
-            let tags = names.new_tags.into_iter();
-            changes.extend(tags.map(|(id, name)| Change::Put(id, Object::Tag { name })));
-        }
-        let lacking = report.left > 0 || report.untagged > 0;
+        names.shown.tell(&files, &mut report);
+        // Only those that a note which is taken has.
+        let made = names.new_tags.into_iter();
+        let made = made.filter(|(id, _)| tags.contains(id));
+        changes.extend(made.map(|(id, name)| Change::Put(id, Object::Tag { name })));
+        let lacking =
+            report.left > 0 || report.untagged > 0 || report.cut > 0 || report.changed > 0;
         if !report.failed.is_empty() || (lacking && report.added > 0) {
             let id = self.note_id()?;
             let mut note = Note::new(now);
@@ -373,6 +534,12 @@ fn told(report: &Report) -> String {
     if report.known > 0 {
         out.push_str(&format!("{} 則已經有，沒有再匯入。\n", report.known));
     }
+    if report.changed > 0 {
+        let changed = report.changed;
+        out.push_str(&format!(
+            "{changed} 則和以前匯入的檔案同名但內容不同，另外匯入了一則，舊的沒有改動。\n"
+        ));
+    }
     if report.left > 0 {
         let left = report.left;
         out.push_str(&format!(
@@ -382,6 +549,12 @@ fn told(report: &Report) -> String {
     if report.untagged > 0 {
         let untagged = report.untagged;
         out.push_str(&format!("標籤太多，有 {untagged} 個沒有建立。\n"));
+    }
+    if report.cut > 0 {
+        let cut = report.cut;
+        out.push_str(&format!(
+            "有 {cut} 個標籤或別名超過一則筆記的上限，沒有帶入，請到原來的檔案查看。\n"
+        ));
     }
     if !report.failed.is_empty() {
         out.push_str("\n## 沒有匯入的檔案\n");
@@ -456,19 +629,33 @@ fn notes_in(ending: &str) -> bool {
     ["md", "markdown", "txt", "json", "zip"].contains(&ending)
 }
 
-/// Whether a file is in a folder that other programs keep for themselves.
+/// Whether a file is in a folder that other programs keep for themselves. What the user
+/// chose by name, the first part, is taken however it is called.
 fn skipped(name: &str) -> bool {
-    let mut parts = name.split('/').rev();
-    let file = parts.next().unwrap_or_default();
-    file.starts_with('.')
-        || parts.any(|part| part.starts_with('.') || part == "__MACOSX")
+    name.split('/')
+        .skip(1)
+        .any(|part| part.starts_with('.') || part == "__MACOSX")
         || ["logseq/bak/", "logseq/.recycle/", "logseq/version-files/"]
             .iter()
             .any(|folder| name.contains(folder))
 }
 
+/// The name of a copy kept aside, if the user chose that file itself, is that of what
+/// it is a copy of.
+fn unbacked(name: &str) -> &str {
+    let copy = name
+        .len()
+        .checked_sub(4)
+        .and_then(|at| name.split_at_checked(at));
+    match copy {
+        Some((rest, end)) if end.eq_ignore_ascii_case(".bak") && !name.contains('/') => rest,
+        _ => name,
+    }
+}
+
 /// The end of a name after the last point, in small letters if it is known here.
 fn ending(name: &str) -> &'static str {
+    let name = unbacked(name);
     let end = name.rsplit_once('.').map_or("", |(_, end)| end);
     let known = [
         "md", "markdown", "txt", "json", "zip", "edn", "css", "js", "org",
@@ -481,6 +668,7 @@ fn ending(name: &str) -> &'static str {
 
 /// The name of a file without its folders and its end.
 fn stem(name: &str) -> &str {
+    let name = unbacked(name);
     let file = name.rsplit_once('/').map_or(name, |(_, file)| file);
     file.rsplit_once('.').map_or(file, |(stem, _)| stem)
 }
@@ -515,7 +703,7 @@ fn blank(file: &Source, title: &str, now: u64) -> Note {
 
 /// A name on one line, as long as one may be.
 fn short(name: &str) -> String {
-    let name = name.replace(['\n', '\t'], " ");
+    let name = name.replace(['\n', '\r', '\t'], " ");
     let name = name.trim();
     let mut end = name.len().min(MAX_NAME);
     while !name.is_char_boundary(end) {
@@ -524,18 +712,16 @@ fn short(name: &str) -> String {
     name.get(..end).unwrap_or_default().into()
 }
 
-/// Names that are not empty, as many as a note may have.
-fn several(names: impl IntoIterator<Item = String>) -> Vec<String> {
+/// Names that are not empty, as many as a note may have, and how many more there were.
+fn limited(names: impl IntoIterator<Item = String>) -> (Vec<String>, usize) {
     let names = names.into_iter().map(|name| short(&name));
-    names
-        .filter(|name| !name.is_empty())
-        .take(MAX_ITEMS / 2)
-        .collect()
+    let mut names = names.filter(|name| !name.is_empty());
+    let taken = names.by_ref().take(MAX_ITEMS / 2).collect();
+    (taken, names.count())
 }
 
 fn plain(file: &Source, text: &str, now: u64) -> Found {
     let mut note = blank(file, stem(&file.name), now);
-    note.origin_note = file.name.to_string();
     note.text = escape("", text.trim_end());
     Found {
         file: file.name.clone(),
@@ -543,6 +729,8 @@ fn plain(file: &Source, text: &str, now: u64) -> Found {
         id: None,
         note,
         tags: Vec::new(),
+        cut: 0,
+        changed: false,
         body: Body::Ready,
     }
 }

@@ -5,8 +5,8 @@ use crate::paragraph::{Kind, Sign};
 
 pub fn write(page: &Page, manner: Manner) -> String {
     let mut out = format!("{}\r\n\r\n", (manner.words)(&page.title));
-    for line in &page.lines {
-        if line.kind == Kind::Fence || rules(line) {
+    for (at, line) in page.lines.iter().enumerate() {
+        if line.kind == Kind::Fence || rules(&page.lines, at) {
             continue;
         }
         if let Kind::Item { depth, sign } = &line.kind {

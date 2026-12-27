@@ -379,3 +379,73 @@ fn many_files_of_one_name_are_told_apart_in_little_time() {
         .collect();
     assert_eq!(names.len(), COUNT as usize + 1);
 }
+
+fn shown(text: &str, format: Format) -> String {
+    let mut note = Note::new(1);
+    note.title = "題".into();
+    note.text = text.into();
+    let manner = Manner {
+        format,
+        words: &str::to_string,
+        simplified: false,
+    };
+    String::from_utf8(export(&note, &Names::new(), manner).unwrap()).unwrap()
+}
+
+#[test]
+fn only_the_second_row_of_a_table_draws_its_line() {
+    let text = "| 名 |\n|---|\n| - |\n\n| --- |\n| 乙 |\n";
+    let markdown = shown(text, Format::Markdown);
+    assert!(
+        markdown.contains("| 名 |\n| --- |\n| \\- |\n\n| \\--- |\n| --- |\n| 乙 |\n"),
+        "{markdown}"
+    );
+    let html = shown(text, Format::Html);
+    assert!(
+        html.contains("<td> - </td>") && html.contains("<td> --- </td>"),
+        "{html}"
+    );
+    let plain = shown(text, Format::Plain);
+    assert!(plain.contains("名\r\n-\r\n\r\n---\r\n乙\r\n"), "{plain:?}");
+    let mut note = Note::new(1);
+    note.text = text.into();
+    let manner = Manner {
+        format: Format::Word,
+        words: &str::to_string,
+        simplified: false,
+    };
+    let word = export(&note, &Names::new(), manner).unwrap();
+    let word = part(&word, "word/document.xml");
+    assert_eq!(word.matches("<w:tr>").count(), 4, "{word}");
+}
+
+#[test]
+fn blank_lines_at_the_start_of_code_and_signs_after_headings_stay() {
+    let html = shown("```\n\nx\n```\n", Format::Html);
+    assert!(html.contains("<pre>\n\nx\n"), "{html}");
+    let markdown = shown("# C #\n## F#\n", Format::Markdown);
+    assert!(
+        markdown.contains("## C \\#\n") && markdown.contains("### F#\n"),
+        "{markdown}"
+    );
+}
+
+#[test]
+fn code_with_a_bar_in_a_table_stays_in_its_cell() {
+    let markdown = shown("| `a|<b>` |\n", Format::Markdown);
+    assert!(markdown.contains("`a\\|<b>`"), "{markdown}");
+}
+
+#[test]
+fn a_cell_is_counted_as_excel_counts_it() {
+    let table = Table {
+        columns: vec![("內容", 20)],
+        rows: vec![vec![Cell::Text("😀".repeat(20_000))]],
+    };
+    let sheet = part(
+        &write_table(table, TableFormat::Excel),
+        "xl/worksheets/sheet1.xml",
+    );
+    let units = sheet.matches('😀').count() * 2;
+    assert!(units < 32_767 && units > 32_700, "{units}");
+}
