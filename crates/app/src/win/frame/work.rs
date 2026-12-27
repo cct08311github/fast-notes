@@ -38,8 +38,9 @@ use super::open::decode;
 use super::past::{self, PastPane};
 use super::relate::{self, Relate};
 use super::save::{simplified, Choice};
-use super::share::{self, SharePane};
+use super::sheet::{self, SheetPane};
 use super::Dialog;
+use crate::backup::{explain_folder, explain_restore, Report, Task};
 use crate::board::Part;
 use crate::day::{explain_day, DayError, Deed};
 use crate::desk::{explain, explain_store, title_of, Desk};
@@ -51,13 +52,14 @@ use crate::export::{
 use crate::files::{self, Picked};
 use crate::import;
 use crate::kind::explain_kind;
+#[cfg(feature = "test-hooks")]
+use crate::page::Page;
+use crate::page::{Line, Of};
 use crate::paragraph::Names;
 use crate::past::Pasts;
 use crate::place::{self, Place};
 use crate::relate::{explain_merge, Related};
-#[cfg(feature = "test-hooks")]
-use crate::share::page::Page;
-use crate::share::page::{Did, Line, Of};
+use crate::share::page::Did;
 use crate::share::{explain_share, invited_to, Asks, Brought, ShareError, Standing, Trip};
 use crate::summary::Archive;
 use crate::team::{person_line, Board};
@@ -328,8 +330,12 @@ pub struct Work {
     /// be taken for a change.
     past: PastPane,
     choose: Button,
-    /// The same for sharing the team space.
-    share: SharePane,
+    /// The same for the pages about sharing and backups.
+    sheet: SheetPane,
+    /// Whether that is about backups.
+    backs: bool,
+    /// What the user wants of the backups, until a thread does it.
+    task: Option<Task>,
     /// When the last trip to the shared folder came back.
     landed: Option<Instant>,
     /// The next one is not to wait.
@@ -386,7 +392,9 @@ impl Work {
             wanted: None,
             past: PastPane::new(),
             choose: Button::new("選擇版本", ButtonKind::Primary),
-            share: SharePane::new(panes.share),
+            sheet: SheetPane::new(panes.share),
+            backs: false,
+            task: None,
             landed: None,
             hurry: false,
             brought: None,
@@ -466,6 +474,10 @@ impl Work {
         for (tab, (at, _)) in self.boards.iter_mut().zip(Board::ALL) {
             tab.kind = kind(at == self.board);
         }
+        self.sheet.button.label = match side {
+            Side::Team => "共用".into(),
+            _ => "備份".into(),
+        };
         match side {
             Side::Day => self.day.turn(Home::Mine),
             Side::Team => self.day.turn(Home::Team),
@@ -523,6 +535,11 @@ impl Work {
                 (0, later) => format!("較晚的還有 {later} 件"),
                 (late, 0) => format!("逾期 {late} 件"),
                 (late, later) => format!("逾期 {late} 件・較晚 {later} 件"),
+            };
+            let foot = match self.desk.tell_backup() {
+                Some(words) if foot.is_empty() => words.into(),
+                Some(words) => format!("{foot}・{words}"),
+                None => foot,
             };
             let part = Part {
                 items: page.items,
@@ -615,41 +632,117 @@ impl Work {
         }
     }
 
-    /// Shows the page about sharing, or goes back to the notes.
-    fn turn_share(&mut self, now: Instant) {
-        if self.share.is_open() {
-            self.share.close();
-            return self.focus(Stop::Tasks);
+    /// Shows the page about sharing or, from that of the day, the one about backups. If it
+    /// is there already, that goes back to the notes.
+    fn turn_sheet(&mut self, now: Instant) {
+        let backs = self.side == Side::Day;
+        if self.sheet.is_open() && self.backs == backs {
+            return self.shut_sheet();
         }
         if !self.leave(now) {
             return;
         }
         self.desk.abandon();
         self.close_page();
-        self.share.open(self.desk.share_page());
+        self.backs = backs;
+        self.sheet.open(self.sheet_page());
         self.listed();
-        let stops = [Stop::ShareLine, Stop::ShareRows, Stop::ShareBack];
+        let stops = [
+            Stop::ShareLine,
+            Stop::ShareRows,
+            Stop::SharePick,
+            Stop::ShareBack,
+        ];
         let first = stops.into_iter().find(|stop| self.usable(*stop));
         self.focus(first.unwrap_or(Stop::Share));
     }
 
-    /// Goes to the page about sharing.
-    pub fn go_share(&mut self, now: Instant) {
-        if self.side != Side::Team {
-            self.turn_to(Side::Team);
-        }
-        if self.usable(Stop::Share) && !self.share.is_open() {
-            self.turn_share(now);
+    fn shut_sheet(&mut self) {
+        self.sheet.close();
+        self.focus(match self.side {
+            Side::Notes => Stop::List,
+            Side::Day | Side::Team => Stop::Tasks,
+        });
+    }
+
+    fn sheet_page(&self) -> Page {
+        match self.backs {
+            true => self.desk.backup_page(&self.place),
+            false => self.desk.share_page(),
         }
     }
 
-    fn share(&mut self, ask: share::Ask, now: Instant) {
-        use share::Ask;
+    /// Goes to the page about sharing, or to the one about backups.
+    pub fn go_sheet(&mut self, backs: bool, now: Instant) {
+        let side = if backs { Side::Day } else { Side::Team };
+        if self.side != side {
+            self.turn_to(side);
+        }
+        let there = self.sheet.is_open() && self.backs == backs;
+        if self.usable(Stop::Share) && !there {
+            self.turn_sheet(now);
+        }
+    }
+
+    /// The folder that was picked for the backups.
+    pub fn take_backups(&mut self, path: &Path, now: Instant) {
+        let words = match self.desk.back_up_to(&self.place, path) {
+            Ok(()) => "好，現在開始第一次備份",
+            Err(error) => explain_folder(&error),
+        };
+        self.listed();
+        self.toast.show(words, None, now);
+    }
+
+    /// When a thread is to do something about the backups, if anything.
+    pub fn task_at(&self, now: Instant) -> Option<Instant> {
+        match self.task {
+            Some(_) => Some(now),
+            None => self.desk.backup_at(now),
+        }
+    }
+
+    /// What it is to do now.
+    pub fn task(&mut self) -> Option<Task> {
+        let task = self.task.take().or_else(|| self.desk.back_up(false));
+        self.listed();
+        task
+    }
+
+    /// That was done.
+    pub fn backed_up(&mut self, report: Report, now: Instant) {
+        let read = self.desk.backed_up(report);
+        self.listed();
+        // Who has gone elsewhere is not called back.
+        if !self.sheet.is_open() || !self.backs {
+            return;
+        }
+        match read {
+            Some(Ok((time, pasts))) => {
+                let none = "那時的筆記和現在的都一樣";
+                self.show_past(Ok(pasts), format!("備份：{time}"), none, now);
+            }
+            Some(Err(error)) => self.toast.show(explain_restore(error.kind), None, now),
+            None => {}
+        }
+    }
+
+    fn share(&mut self, ask: sheet::Ask, now: Instant) {
+        use sheet::Ask;
         let done = match ask {
-            Ask::Turn => return self.turn_share(now),
+            Ask::Turn => return self.shut_sheet(),
             Ask::Type => return self.focus(Stop::ShareLine),
             Ask::Rows => return self.focus(Stop::ShareRows),
+            Ask::Pick if self.backs => return self.ask_place(Dialog::Backups),
             Ask::Pick => return self.ask_place(Dialog::Folder),
+            Ask::Agree(Of::Backup) => {
+                self.task = self.desk.back_up(true);
+                return self.listed();
+            }
+            Ask::Agree(Of::Day(time_ms)) => {
+                self.task = self.desk.look_into(time_ms);
+                return self.listed();
+            }
             Ask::Agree(Of::Invite(id)) => {
                 self.desk.admit(id).map(|()| "已核准，正在通知對方的電腦")
             }
@@ -755,18 +848,18 @@ impl Work {
                 Err(_) => "剪貼簿被占用，請再邀請一次",
             },
         };
-        self.share.clear();
+        self.sheet.clear();
         self.shared(words, now);
         Ok(())
     }
 
     fn enter_share(&mut self, now: Instant) {
         let text = self.panes.share.text();
-        let Some(line) = self.share.line().filter(|_| !text.trim().is_empty()) else {
+        let Some(line) = self.sheet.line().filter(|_| !text.trim().is_empty()) else {
             return;
         };
         if let Err(error) = self.share_line(line, &text, now) {
-            self.share.hint(explain_share(&error).into(), true);
+            self.sheet.hint(explain_share(&error).into(), true);
         }
     }
 
@@ -1254,9 +1347,7 @@ impl Work {
             match self.share_line(Line::Invitation, &line, now) {
                 Ok(()) => {
                     self.panes.task[0].set("");
-                    if !self.share.is_open() {
-                        self.turn_share(now);
-                    }
+                    self.go_sheet(false, now);
                 }
                 Err(error) => self.day.hint(explain_share(&error).into(), true),
             }
@@ -1337,8 +1428,8 @@ impl Work {
         self.delete.disabled = locked;
         self.kind.button.disabled = locked;
         self.panes.title.lock(locked);
-        if self.share.is_open() {
-            self.share.show(self.desk.share_page());
+        if self.sheet.is_open() {
+            self.sheet.show(self.sheet_page());
         }
         self.show_tasks();
         self.show_related();
@@ -1399,14 +1490,14 @@ impl Work {
         if self.relate.typed().is_some() {
             self.show_related();
         }
-        if let Some((line, text)) = self.share.typed() {
+        if let Some((line, text)) = self.sheet.typed() {
             let hint = match text.trim() {
                 "" => Ok(String::new()),
                 text => self.desk.preview_share(line, text),
             };
             match hint {
-                Ok(words) => self.share.hint(words, false),
-                Err(error) => self.share.hint(explain_share(&error).into(), true),
+                Ok(words) => self.sheet.hint(words, false),
+                Err(error) => self.sheet.hint(explain_share(&error).into(), true),
             }
         }
         if let Some(id) = asked.map(|id| self.desk.vaults().follow(id)) {
@@ -1525,7 +1616,7 @@ impl Work {
             return self.listed();
         }
         self.panes.title.set(&title);
-        self.share.close();
+        self.sheet.close();
         self.past.close();
         self.kind.close();
         self.relate.close();
@@ -1537,7 +1628,7 @@ impl Work {
     }
 
     fn close_page(&mut self) {
-        self.share.close();
+        self.sheet.close();
         self.empty_page();
     }
 
@@ -1922,6 +2013,12 @@ impl Work {
         self.desk.library().objects().count()
     }
 
+    /// See [`super::backing`].
+    #[cfg(feature = "test-hooks")]
+    pub fn backing(&self) -> Page {
+        self.desk.backup_page(&self.place)
+    }
+
     /// See [`super::sharing`].
     #[cfg(feature = "test-hooks")]
     pub fn sharing(&self) -> (Standing, Page, usize) {
@@ -1974,12 +2071,12 @@ impl Work {
             (on(self.list.focus), Stop::List),
             (on(self.gone.focus), Stop::Gone),
             (on(self.lock.focus), Stop::Lock),
-            (on(self.share.button.focus), Stop::Share),
-            (on(self.share.pick.focus), Stop::SharePick),
-            (on(self.share.list.focus), Stop::ShareRows),
-            (on(self.share.agree.focus), Stop::ShareAgree),
-            (on(self.share.take_back.focus), Stop::ShareTakeBack),
-            (on(self.share.back.focus), Stop::ShareBack),
+            (on(self.sheet.button.focus), Stop::Share),
+            (on(self.sheet.pick.focus), Stop::SharePick),
+            (on(self.sheet.list.focus), Stop::ShareRows),
+            (on(self.sheet.agree.focus), Stop::ShareAgree),
+            (on(self.sheet.take_back.focus), Stop::ShareTakeBack),
+            (on(self.sheet.back.focus), Stop::ShareBack),
             (on(self.past.list.focus), Stop::Past),
             (on(self.past.take.focus), Stop::Take),
             (on(self.past.back.focus), Stop::Back),
@@ -2020,12 +2117,12 @@ impl Work {
         self.list.focus = of(Stop::List);
         self.gone.focus = of(Stop::Gone);
         self.lock.focus = of(Stop::Lock);
-        self.share.button.focus = of(Stop::Share);
-        self.share.pick.focus = of(Stop::SharePick);
-        self.share.list.focus = of(Stop::ShareRows);
-        self.share.agree.focus = of(Stop::ShareAgree);
-        self.share.take_back.focus = of(Stop::ShareTakeBack);
-        self.share.back.focus = of(Stop::ShareBack);
+        self.sheet.button.focus = of(Stop::Share);
+        self.sheet.pick.focus = of(Stop::SharePick);
+        self.sheet.list.focus = of(Stop::ShareRows);
+        self.sheet.agree.focus = of(Stop::ShareAgree);
+        self.sheet.take_back.focus = of(Stop::ShareTakeBack);
+        self.sheet.back.focus = of(Stop::ShareBack);
         self.past.list.focus = of(Stop::Past);
         self.past.take.focus = of(Stop::Take);
         self.past.back.focus = of(Stop::Back);
@@ -2101,13 +2198,17 @@ impl Work {
             Stop::Kind => !self.kind.button.disabled && self.desk.open_note().is_some(),
             Stop::KindLine => self.kind.is_open(),
             Stop::RelateLine | Stop::Older | Stop::Merge | Stop::Related => self.relate.is_open(),
-            Stop::Share => self.side == Side::Team && self.fixed.is_none(),
-            Stop::ShareLine => self.share.line().is_some(),
-            Stop::SharePick => self.share.picks(),
-            Stop::ShareRows => self.share.has_rows(),
-            Stop::ShareAgree => self.share.agrees(),
-            Stop::ShareTakeBack => self.share.takes_back(),
-            Stop::ShareBack => self.share.is_open(),
+            Stop::Share => match self.side {
+                Side::Day => true,
+                Side::Team => self.fixed.is_none(),
+                Side::Notes => false,
+            },
+            Stop::ShareLine => self.sheet.line().is_some(),
+            Stop::SharePick => self.sheet.picks(),
+            Stop::ShareRows => self.sheet.has_rows(),
+            Stop::ShareAgree => self.sheet.agrees(),
+            Stop::ShareTakeBack => self.sheet.takes_back(),
+            Stop::ShareBack => self.sheet.is_open(),
             Stop::Past | Stop::Back => self.past.is_open(),
             Stop::Choose => self.desk.is_undecided() && !self.locked(),
             Stop::Take => self.past.is_open() && self.fixed.is_none(),
@@ -2140,8 +2241,8 @@ impl Work {
         self.lock.rect = Rect::new(wide - w - pad, foot, w, CONTROL);
         let w = self.gone.width(m);
         self.gone.rect = Rect::new(self.lock.rect.x - pad - w, foot, w, CONTROL);
-        let w = self.share.button.width(m);
-        self.share.button.rect = Rect::new(self.lock.rect.x - pad - w, foot, w, CONTROL);
+        let w = self.sheet.button.width(m);
+        self.sheet.button.rect = Rect::new(self.lock.rect.x - pad - w, foot, w, CONTROL);
         let page = Rect::new(0.0, under, wide, (foot - pad - under).max(0.0));
         let top = under + CONTROL + pad;
         let mut end = foot - pad;
@@ -2201,7 +2302,7 @@ impl Work {
             let y = self.strip.bottom() + 1.0 + self.kind_high + GAP;
             self.choose.rect = Rect::new(self.strip.right() - pad - w, y, w, CONTROL);
         }
-        self.share.place(self.strip, bounds.h, left, scale, m);
+        self.sheet.place(self.strip, bounds.h, left, scale, m);
         let under = STRIP + 1.0 + self.kind_high + told;
         self.page = Rect::new(wide, under, self.strip.w, (bounds.h - under).max(0.0));
 
@@ -2297,7 +2398,7 @@ impl Work {
             }
         }
         if self.usable(Stop::Share) {
-            self.share.button.paint(p);
+            self.sheet.button.paint(p);
         }
         if self.usable(Stop::Table) {
             self.table.paint(p);
@@ -2329,7 +2430,7 @@ impl Work {
         };
         let foot = match self.side {
             Side::Notes => self.gone.rect,
-            Side::Team if self.usable(Stop::Share) => self.share.button.rect,
+            _ if self.usable(Stop::Share) => self.sheet.button.rect,
             _ => self.lock.rect,
         };
         let words = Rect::new(3.0 * GAP, foot.y, (foot.x - 4.0 * GAP).max(1.0), foot.h);
@@ -2367,10 +2468,10 @@ impl Work {
             p.fill(self.strip, 0.0, t.control);
             p.hairline(self.strip.x, self.strip.bottom(), self.strip.w);
             self.past.paint(p);
-        } else if self.share.is_open() {
+        } else if self.sheet.is_open() {
             p.fill(self.strip, 0.0, t.control);
             p.hairline(self.strip.x, self.strip.bottom(), self.strip.w);
-            self.share.paint(p);
+            self.sheet.paint(p);
         } else {
             let w = (self.page.w - 8.0 * GAP).max(1.0);
             let y = (self.page.bottom() * 0.4).floor();
@@ -2434,12 +2535,12 @@ impl Work {
                 return false;
             }
         }
-        if self.usable(Stop::Share) && self.share.button.event(event) {
-            self.turn_share(now);
+        if self.usable(Stop::Share) && self.sheet.button.event(event) {
+            self.turn_sheet(now);
             return false;
         }
-        if self.share.is_open() {
-            if let Some(ask) = self.share.event(event) {
+        if self.sheet.is_open() {
+            if let Some(ask) = self.sheet.event(event) {
                 self.share(ask, now);
                 return false;
             }
@@ -2515,8 +2616,8 @@ impl Work {
             Side::Notes if self.list.rect().contains(x, y) => {
                 self.with_list(|list, rows| list.event(&event, rows));
             }
-            _ if self.share.is_open() && self.share.list.rect().contains(x, y) => {
-                self.share.rows(&event);
+            _ if self.sheet.is_open() && self.sheet.list.rect().contains(x, y) => {
+                self.sheet.rows(&event);
             }
             _ if self.past.is_open() && self.past.list.rect().contains(x, y) => {
                 self.past.rows(&event);
@@ -2534,7 +2635,7 @@ impl Work {
         self.day.list.wheel = wheel_step();
         self.relate.list.wheel = wheel_step();
         self.past.list.wheel = wheel_step();
-        self.share.list.wheel = wheel_step();
+        self.sheet.list.wheel = wheel_step();
     }
 
     /// Goes to the search.
@@ -2687,8 +2788,8 @@ impl Work {
                 (true, false)
             }
             (_, Some(Stop::Share)) => {
-                if self.share.button.event(&Event::Key(key)) {
-                    self.turn_share(now);
+                if self.sheet.button.event(&Event::Key(key)) {
+                    self.turn_sheet(now);
                 }
                 (true, false)
             }
@@ -2707,7 +2808,7 @@ impl Work {
                     | Stop::ShareBack,
                 ),
             ) => {
-                self.turn_share(now);
+                self.shut_sheet();
                 (true, false)
             }
             (Key::Enter, Some(Stop::ShareRows)) => {
@@ -2718,14 +2819,14 @@ impl Work {
                 (true, false)
             }
             (_, Some(Stop::ShareRows)) => {
-                self.share.rows(&Event::Key(key));
+                self.sheet.rows(&Event::Key(key));
                 (true, false)
             }
             (
                 _,
                 Some(Stop::SharePick | Stop::ShareAgree | Stop::ShareTakeBack | Stop::ShareBack),
             ) => {
-                if let Some(ask) = self.share.event(&Event::Key(key)) {
+                if let Some(ask) = self.sheet.event(&Event::Key(key)) {
                     self.share(ask, now);
                 }
                 (true, false)
@@ -2889,6 +2990,8 @@ impl Work {
 
     /// Goes on after [`Work::veil`].
     pub fn resume(&mut self, now: Instant) {
+        // What a thread did meanwhile was not taken in.
+        self.desk.begin_backups();
         self.leave(now);
         self.focus(Stop::Lock);
     }
@@ -2906,7 +3009,7 @@ impl Work {
         self.day.hide();
         self.kind.hide();
         self.relate.hide();
-        self.share.hide();
+        self.sheet.hide();
         self.panes.search.place(None, 1.0);
         self.panes.title.place(None, 1.0);
         self.toast.hide();

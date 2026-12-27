@@ -1,6 +1,8 @@
 //! What notes were before: older versions of the open one, and notes that were deleted.
 //! Bringing one back stores it as a new version, so that nothing is lost by it.
 
+use std::sync::Arc;
+
 use fastnotes_core::id::Id;
 use fastnotes_core::merge::compare;
 use fastnotes_core::syntax::Document;
@@ -11,6 +13,7 @@ use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::{Error, ErrorKind};
 
+use crate::backup::Copy;
 use crate::choice::Names;
 use crate::desk::{title_of, Desk};
 use crate::vaults::Home;
@@ -34,6 +37,8 @@ pub(crate) enum How {
     Older(Vec<Vouch>),
     /// It was deleted.
     Deleted(Vec<Vouch>),
+    /// It was like this in a backup.
+    Kept(Arc<Copy>),
     /// It is one of several versions that stand next to each other.
     Version {
         /// What it becomes; `None` if it goes.
@@ -128,6 +133,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 };
                 (title, format!("{team}{time} 刪除"))
             }
+            How::Kept(_) => {
+                let now = match self.vaults().note(past.id) {
+                    Some(_) => "後來改過",
+                    None => "現在沒有這則",
+                };
+                (title, format!("{now}，這份是 {time} 存的"))
+            }
             How::Older(_) => {
                 let shown = Document::parse(past.note.text.clone());
                 let shown = shown.map(|document| document.visible_text().text);
@@ -177,12 +189,19 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if self.unsaved() {
             return Err(Error::new(ErrorKind::Cancelled).into());
         }
+        if let (How::Kept(copy), Home::Mine) = (&past.how, past.home) {
+            copy.files(&past.note, &mut self.vaults_mut().mine)?;
+        }
+        let vouched = match &past.how {
+            How::Older(vouched) | How::Deleted(vouched) => vouched.clone(),
+            _ => Vec::new(),
+        };
         let change = match &past.how {
-            How::Older(vouched) | How::Deleted(vouched) => Change::Back(Older {
+            How::Older(_) | How::Deleted(_) | How::Kept(_) => Change::Back(Older {
                 id: past.id,
                 time_ms: past.time_ms,
                 object: Object::Note(Box::new(past.note.clone())),
-                vouched: vouched.clone(),
+                vouched,
             }),
             How::Version { of, .. } if !self.still(past.id, of) => {
                 return Err(Error::new(ErrorKind::NotFound).into());

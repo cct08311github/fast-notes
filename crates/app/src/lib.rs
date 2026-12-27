@@ -3,9 +3,11 @@
 //! of the day is in [`day`], the pages of the team in [`board`], what a note is in [`kind`] and
 //! what it belongs together with in [`relate`].
 //! Notes are private or of the team; [`vaults`] holds both, [`team`] makes the latter, and
-//! [`share`] exchanges it with the others.
+//! [`share`] exchanges it with the others. [`backup`] copies both every day, and takes notes
+//! back from there.
 //! None of these knows about Windows; the `win` module draws them.
 
+pub mod backup;
 pub mod board;
 pub mod choice;
 pub mod day;
@@ -16,6 +18,7 @@ pub mod files;
 pub mod flow;
 pub mod import;
 pub mod kind;
+pub mod page;
 pub mod paragraph;
 pub mod past;
 pub mod place;

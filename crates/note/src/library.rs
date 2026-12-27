@@ -10,6 +10,7 @@ use fastnotes_core::id::Id;
 use fastnotes_core::search::{Entry, Highlights, Index, Query, Results};
 use fastnotes_core::syntax::{Anchor, Document, InlineKind, SyntaxError};
 use fastnotes_vault::attachment::{self, Attachment, Stored};
+use fastnotes_vault::backup::Backup;
 use fastnotes_vault::compact::read_older;
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
@@ -24,8 +25,8 @@ use zeroize::Zeroizing;
 use crate::merge::Joined;
 use crate::vouch::{Cause, Vouch};
 use crate::{
-    Arrived, File, Made, Member, Note, Object, Pending, Personal, Shelf, Space, Stored as Part,
-    Taken, Team, VersionId, Write,
+    Arrived, File, Made, Member, Note, Object, Pending, Personal, Settings, Shelf, Space,
+    Stored as Part, Taken, Team, VersionId, Write,
 };
 
 /// Why nothing was saved. What is shown stays as it was.
@@ -195,6 +196,26 @@ impl<D: Disk> Library<D> {
             return Err(Error::new(ErrorKind::ReadOnly).into());
         }
         let change = Change::Put(space.id(), Object::Space(Box::new(space)));
+        self.commit(vec![change], clock, rng)
+    }
+
+    /// What the user has set up.
+    pub fn settings(&self) -> Settings {
+        let held = self.held.get(&Settings::id());
+        match held.and_then(|held| held.object.as_ref()) {
+            Some(Object::Settings(settings)) => settings.clone(),
+            _ => Settings::default(),
+        }
+    }
+
+    /// Keeps what the user has set up.
+    pub fn set(
+        &mut self,
+        settings: Settings,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<(), SaveError> {
+        let change = Change::Put(Settings::id(), Object::Settings(settings));
         self.commit(vec![change], clock, rng)
     }
 
@@ -476,8 +497,8 @@ impl<D: Disk, S: Shelf> Library<D, S> {
     }
 
     /// Saves all of the changes or none. An object that cannot be read is not
-    /// replaced: a newer version may have written it. Nor is the key of a space, for
-    /// which there is [`Library::keep_space`].
+    /// replaced: a newer version may have written it. Nor is what the program keeps for
+    /// itself, for which there are [`Library::keep_space`] and [`Library::set`].
     pub fn save(
         &mut self,
         changes: Vec<Change>,
@@ -486,9 +507,12 @@ impl<D: Disk, S: Shelf> Library<D, S> {
     ) -> Result<(), SaveError> {
         for change in &changes {
             let held = self.held.get(&change.id());
-            let is_space = |object: &Object| matches!(object, Object::Space(_));
-            let put = change.object().is_some_and(is_space);
-            if put || held.and_then(|h| h.object.as_ref()).is_some_and(is_space) {
+            let put = change.object().is_some_and(Object::is_inner);
+            if put
+                || held
+                    .and_then(|h| h.object.as_ref())
+                    .is_some_and(Object::is_inner)
+            {
                 return Err(Error::new(ErrorKind::ReadOnly).into());
             }
         }
@@ -643,6 +667,25 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         attachment::get(&mut self.disk, &self.layout, &stored)
     }
 
+    /// Where it is and what opens it, for a backup to read it meanwhile.
+    pub fn source(&self) -> (Layout, Unlocked) {
+        (self.layout.clone(), self.unlocked.again())
+    }
+
+    /// Copies a file from a backup of this vault, unless it is there.
+    pub fn take_file<B: Disk>(
+        &mut self,
+        (backup, part): (&Backup, usize),
+        (from, folder): (&mut B, &std::path::Path),
+        id: Id,
+    ) -> Result<(), Error> {
+        if self.writer.is_none() {
+            return Err(ErrorKind::ReadOnly.into());
+        }
+        let (disk, layout) = (&mut self.disk, &self.layout);
+        backup.restore_attachment(from, folder, part, &id.0, disk, layout)
+    }
+
     /// Records how far the vault has got; called every minute and before
     /// locking or closing.
     pub fn save_mark(&mut self) -> Result<(), Error> {
@@ -653,7 +696,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         save_mark(&mut self.disk, &self.layout, &self.unlocked, &position)
     }
 
-    /// An object, unless it was deleted, cannot be read or is the key of a space.
+    /// An object, unless it was deleted, cannot be read or is for the program itself.
     pub fn object(&self, id: Id) -> Option<&Object> {
         self.held.get(&id)?.object.as_ref().filter(shown)
     }
@@ -671,7 +714,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         self.held.get(&id).map(|held| held.time_ms)
     }
 
-    /// Every object but the keys of spaces, with the time it was last saved.
+    /// Every object that is for the user, with the time it was last saved.
     pub fn objects(&self) -> impl Iterator<Item = (Id, &Object, u64)> {
         self.held.iter().filter_map(|(id, held)| {
             let object = held.object.as_ref().filter(shown)?;
@@ -802,7 +845,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
 
 /// Whether an object is for the user to see.
 fn shown(object: &&Object) -> bool {
-    !matches!(object, Object::Space(_))
+    !object.is_inner()
 }
 
 /// An id for a new object.

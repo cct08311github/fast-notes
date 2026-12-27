@@ -34,8 +34,8 @@ pub fn ask_any(owner: HWND) -> Result<Option<Vec<PathBuf>>> {
     asked(|| show(owner, w!("加入檔案（加密存進筆記庫，原檔不動）"), &[]))
 }
 
-/// Asks for a folder.
-pub fn ask_folder(owner: HWND) -> Result<Option<PathBuf>> {
+/// Asks for a folder, which is to be the one in the title.
+pub fn ask_folder(owner: HWND, title: PCWSTR) -> Result<Option<PathBuf>> {
     asked(|| {
         let options = FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT;
         // SAFETY: the title lives as long as the program.
@@ -43,7 +43,7 @@ pub fn ask_folder(owner: HWND) -> Result<Option<PathBuf>> {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             dialog.SetOptions(options)?;
-            dialog.SetTitle(w!("和同事共用的資料夾"))?;
+            dialog.SetTitle(title)?;
             dialog.Show(Some(owner))?;
             path_of(&dialog.GetResult()?)
         }

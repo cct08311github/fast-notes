@@ -8,12 +8,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use fastnotes_app::export::{ArchiveFormat, Format, TableFormat};
-use fastnotes_app::share::page::Row;
+use fastnotes_app::page::Row;
 use fastnotes_app::share::Standing;
 use fastnotes_app::win::clipboard;
 use fastnotes_app::win::frame::{
-    controls, create, dispatch, drop_files, end, export_file, export_listed, export_open,
-    export_tasks, import_files, sharing, showing, stored, Choice,
+    back_up_into, backing, controls, create, dispatch, drop_files, end, export_file, export_listed,
+    export_open, export_tasks, import_files, restore_out_of, sharing, showing, stored, Choice,
 };
 use fastnotes_app::win::window::with_view;
 use fastnotes_core::id::Id;
@@ -619,6 +619,62 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     frame.key(VK_ESCAPE, false);
     frame.key(VK_Z, true);
     assert_eq!(frame.read(3), "週會紀錄");
+}
+
+#[test]
+fn a_backup_from_the_first_one_to_restoring_all() {
+    let root = folder("frame-backup");
+    let backups = root.join("備份");
+    std::fs::create_dir_all(&backups).unwrap();
+    let frame = begun(&root.join("notes"));
+    frame.key(VK_N, true);
+    frame.write(3, "週會紀錄");
+    frame.type_note("討論新版時程");
+    frame.key(VK_S, true);
+    frame.key(VK_5, true);
+    frame.picture("70-no-backups");
+    let page = || backing().unwrap();
+    assert!(page().rows.is_empty() && page().folder.is_some());
+    back_up_into(&backups);
+    frame.until("the first backup", || page().rows.len() == 2);
+    frame.picture("71-backups");
+
+    // The note is changed and comes back from there.
+    frame.key(VK_F, true);
+    frame.key(VK_RETURN, false);
+    let text = || with_view(|v| v.editor.text().to_string()).unwrap();
+    assert_eq!(text(), "討論新版時程");
+    frame.type_note("不見了，");
+    frame.key(VK_S, true);
+    let changed = text();
+    assert_ne!(changed, "討論新版時程");
+    frame.key(VK_5, true);
+    frame.key(VK_DOWN, false);
+    frame.key(VK_RETURN, false);
+    frame.key(VK_RETURN, false);
+    frame.until("the note as it was", || text() == "討論新版時程");
+    frame.picture("72-of-that-day");
+    frame.key(VK_RETURN, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(frame.read(3), "週會紀錄");
+    frame.picture("73-taken-back");
+    drop(frame);
+
+    // Another computer has nothing yet.
+    let frame = Frame::new(&root.join("new"));
+    assert_eq!(showing(), "new");
+    frame.picture("74-new-computer");
+    restore_out_of(&root.join("notes"));
+    frame.until("nothing found", || showing() == "new");
+    restore_out_of(&backups);
+    frame.until_shown("restore");
+    frame.picture("75-restore");
+    frame.write(0, PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    assert_eq!((stored(), frame.read(3)), (Some(1), "週會紀錄".into()));
+    frame.picture("76-restored");
 }
 
 #[test]

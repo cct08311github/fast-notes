@@ -18,6 +18,7 @@ use fastnotes_vault::open::{Findings, MarkCheck, Reason};
 use fastnotes_vault::{Error, ErrorKind};
 use fastnotes_work::NoteKind;
 
+use crate::backup::Backing;
 use crate::paragraph::Names;
 use crate::share::Sharing;
 use crate::vaults::{Home, Vaults};
@@ -91,6 +92,7 @@ pub struct Desk<D: Disk, C, R> {
     last: Option<Step>,
     names: Names,
     marked: Option<Instant>,
+    backing: Backing,
 }
 
 impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
@@ -108,6 +110,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             last: None,
             names: Names::default(),
             marked: None,
+            backing: Backing::begin(),
         };
         desk.name_all();
         desk.names
@@ -133,6 +136,14 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     pub(crate) fn vaults_mut(&mut self) -> &mut Vaults<D> {
         &mut self.vaults
+    }
+
+    pub(crate) fn backing(&self) -> &Backing {
+        &self.backing
+    }
+
+    pub(crate) fn backing_mut(&mut self) -> &mut Backing {
+        &mut self.backing
     }
 
     /// The vaults and what it takes to write to them.
@@ -302,8 +313,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             (Some(day), Some(today)) if day.year() == today.year() => {
                 format!("{}/{} {time}", day.month(), day.day())
             }
-            (Some(day), _) => format!("{}/{}/{} {time}", day.year(), day.month(), day.day()),
-            _ => time,
+            _ => full_time(ms, self.zone_ms),
         }
     }
 
@@ -579,6 +589,16 @@ fn local(ms: u64, zone_ms: i64) -> (i64, i64) {
         .saturating_add(zone_ms);
     let day = 86_400_000;
     (ms.div_euclid(day), ms.rem_euclid(day) / 60_000)
+}
+
+/// A time with its year, wherever it is from.
+pub(crate) fn full_time(ms: u64, zone_ms: i64) -> String {
+    let (day, minute) = local(ms, zone_ms);
+    let time = format!("{:02}:{:02}", minute / 60, minute % 60);
+    match date_of(day) {
+        Some(day) => format!("{}/{}/{} {time}", day.year(), day.month(), day.day()),
+        None => time,
+    }
 }
 
 fn date_of(day: i64) -> Option<Date> {

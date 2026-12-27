@@ -2,7 +2,7 @@
 
 **接力棒：** 進行中（Claude，2026-12-27 13:55 台灣時間起）。工作分支：claude/project-thread-rg87sw。
 
-最後更新：2026-12-27 15:30 台灣時間，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
+最後更新：2026-12-27 16:20 台灣時間，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
 
 ## 現況
 
@@ -12,8 +12,8 @@
 - 加密筆記庫（`crates/vault`）：開庫、寫入、中斷後接續、防回退、整理與永久清除、附件、每日備份與還原都已寫好。做法在 `docs/format.md` 第 14、15 節。
 - 物件內容（`crates/note`）：筆記、標籤、範本的存放格式，見 `docs/format.md` 15.9。`Library` 把筆記庫、搜尋、反向連結與工作管理接在一起，是畫面唯一要用的入口。開啟時要交給它 `vault.lock` 的鎖。
 - 團隊庫可以存同一物件的多個版本（`crates/note/src/team.rs`、合併規則 `merge.rs`，`format.md` 15.10）：頭、待送與各席位的作證清單分開存，自動合併顯示，有衝突的列在 `Library::open_choices()`，用 `Change::Choose` 選定。`Library::receive` 收下已驗過的版本。選擇畫面在 `crates/app/src/choice.rs` 與「舊版本」共用的面板（`win/frame/past.rs`）；規則見 `team.md` 第 6 節。還沒送審。
-- 團隊同步（`crates/team`）：名單、邀請碼與申請、異動檔的讀寫，以及「下一檔能不能收」的判斷（`receive.rs`，`team-format.md` 第 5 節）。`folder.rs` 只讀寫共用資料夾，可在背景執行；`exchange.rs` 把收到的寫進團隊庫、把待送的做成檔案。用法是輪流呼叫 `Exchange::errand` → `Errand::run`（背景）→ `Exchange::take` → `Exchange::send`。模擬的多台電腦在記憶體資料夾上測過：每一步資料夾或磁碟失敗、重開、缺檔、佔住檔名、複製的庫、兩份名單、隨機操作後內容一致（1,500 輪）。已接上畫面（見下一項），**還沒送 Fable 或 Gemini 審查，也未在 Windows 驗證**；Windows 的「不取代的改名」在 `crates/app/src/win/folder.rs`。固定樣本另用 Python 的 PyNaCl、cryptography、blake3 獨立解過一次，結果相同；四台電腦亂序收檔的模擬通過。還沒送審。
-- **同事共用**：「團隊」頁右下的「共用」或 Ctrl+4。主管輸入共用資料夾、再輸入姓名邀請（邀請碼自動複製）；同事在「團隊」頁貼上，兩邊核對六個字後由主管核准。流程在 `crates/app/src/share.rs`，畫面文字在 `share/page.rs`，視窗在 `win/frame/share.rs`。
+- 團隊同步（`crates/team`）：名單、邀請碼與申請、異動檔的讀寫，以及「下一檔能不能收」的判斷（`receive.rs`，`team-format.md` 第 5 節）。`folder.rs` 只讀寫共用資料夾，可在背景執行；`exchange.rs` 把收到的寫進團隊庫、把待送的做成檔案。用法是輪流呼叫 `Exchange::errand` → `Errand::run`（背景）→ `Exchange::take` → `Exchange::send`。模擬的多台電腦在記憶體資料夾上測過：每一步資料夾或磁碟失敗、重開、缺檔、佔住檔名、複製的庫、兩份名單、隨機操作後內容一致（1,500 輪）。已接上畫面（見下一項），**Fable 審過 f7a7b6e，正在修正；還沒送 Gemini，也未在 Windows 驗證**；Windows 的「不取代的改名」在 `crates/app/src/win/folder.rs`。固定樣本另用 Python 的 PyNaCl、cryptography、blake3 獨立解過一次，結果相同；四台電腦亂序收檔的模擬通過。
+- **同事共用**：「團隊」頁右下的「共用」或 Ctrl+4。主管輸入共用資料夾、再輸入姓名邀請（邀請碼自動複製）；同事在「團隊」頁貼上，兩邊核對六個字後由主管核准。流程在 `crates/app/src/share.rs`，畫面文字在 `share/page.rs`（一頁由哪些列組成的型別在 `page.rs`，和備份頁共用），視窗在 `win/frame/sheet.rs`。
   - 同步在背景執行緒讀寫資料夾（`Desk::trip` → `Trip::run`），結果回到視窗執行緒才寫入（`Desk::arrive`）；組字中或有未存檔的修改時先不收。間隔由 `Desk::pause` 決定：失敗 30 秒、有未送出 5 秒、使用中 10 秒、閒置 60 秒。
   - Linux 上測過邀請、核准、收送、離線、衝突選擇（`crates/app/tests/share.rs`），Wine 測過兩台電腦的整段操作。**網路磁碟與真正的 Windows 都還沒測。**
   - 「共用」頁最下面的「檢查共用資料夾」補回被刪掉的檔案（`crates/team/src/repair.rs`，規則在 `team.md` 第 7 節），Linux 測過，未在 Windows 驗證。
@@ -21,6 +21,10 @@
   - **重建空間**：主管在「共用」頁最下面按「重建團隊空間」，選誰移出、誰改權限再開始；換新的金鑰，其他人看到後按「換過去」。主管的電腦與備份都沒有時，任何可修改的成員可以「另建團隊空間」，其他人用新邀請加入。引擎在 `crates/team/src/exchange/{next,over}.rs`，流程在 `crates/app/src/share/rebuild.rs`，做法與還沒做的地方在 `team-format.md` 第 8 節。Linux 與 Wine 測過，未在 Windows 驗證；建立時文字部分在視窗執行緒一次做完，大量筆記的停頓還沒量。
   - 還沒做：標籤名稱兩人同時改時沒有選擇畫面；共用資料夾裡的舊空間不會自動刪除，也沒有 30 天提醒；本機的舊副本搬完就刪，不保留 30 天。
 - **主視窗已接上筆記庫**：不加參數執行就會開啟 `%LOCALAPPDATA%\FastNotes`。有建立（主密碼輸入兩次、復原金鑰只顯示一次）、解鎖、改用復原金鑰、筆記清單、搜尋、新增、自動存檔、刪除與復原、點連結開筆記、筆記庫比上次舊時的警告、鎖定。閒置 10 分鐘、Windows 鎖定與睡眠時自動鎖定；當下存不了檔也會鎖，內容留在記憶體，用主密碼（比對記憶體裡的標頭，不讀磁碟）回來。快速鍵：Ctrl+N、F、S、L、Z，F6 在清單與筆記間切換。
+- **每日備份與還原**：左欄「備份」或 Ctrl+5 選備份資料夾，之後每天第一次解鎖自動備份，保留 30 天；沒設定時「今天」頁會提示。選一天可以看當天的筆記與差異，把選到的取回成新版本；解鎖畫面在打不開時有「從備份還原」，可整個還原。
+  - 規則在 `crates/app/src/backup.rs`，備份在另一個執行緒跑，鎖定或關閉時停下（`vault::disk::Until`）；取回沿用舊版本的面板（`past.rs` 的 `How::Kept`）；整個還原在 `place.rs` 的 `restore`、`settle`，做法在 `format.md` 第 9 節，中途斷電下次啟動會接著做。
+  - 還原前的檔案移到 `before-restore-<時間>/`，不會自動清掉。
+  - Linux 測過（`crates/app/tests/backup.rs`），Wine 操作過整段並看過圖；未在 Windows 驗證，也沒試過網路磁碟。
 - **「今天」頁**（左欄，Ctrl+1；Ctrl+2 回筆記清單）：Ctrl+T 打一行新增工作，選到工作後直接打字寫進度，空白鍵完成，另有「等回覆」「改期」，每一步都能復原。解鎖後有事要做就先顯示這頁。規則在 `crates/app/src/day.rs`，畫面在 `win/frame/day.rs`。新工作寫進當月的 `NoteKind::Work` 筆記；手寫的工作第一次操作時才加上代號。
   - `crates/app/src/desk.rs`（清單、開啟中的筆記、何時存檔）與 `place.rs`（位置、建立、解鎖）不含畫面，在 Linux 也能測。`win/frame.rs`、`win/frame/` 是視窗；`win/window.rs` 是筆記本文，成為主視窗的一部分。
   - 規則：視窗不靠通知判斷內容有沒有改，每次事件後由 `Work::sync` 直接比對。這樣忙碌時漏接通知也不會漏存。
@@ -60,7 +64,8 @@
   - 還沒做：在內文直接顯示圖片（要先經隔離讀取程式解碼）、沒有用到的附件自動回收（`attachment::discard` 還沒有人呼叫）。
 - 加 `--trial yes` 才會開啟原本的試作筆記；`--png`、`--measure` 照舊。正式版前要拿掉或限制這些參數。
 - 量測（Linux 雲端主機 4 核心，1 萬則、每則約 40 行，一次執行）：開啟並建立索引 0.36 秒、存一則中位數 0.18 毫秒、搜尋 3 毫秒。這台主機的強制寫入很快，不能當成目標電腦的成績。
-- 測試：在 Linux 執行 `cargo test --locked --workspace`，501 項通過、0 項失敗；兩個目標的 clippy 都通過。
+- 測試：f7a7b6e 在 Linux 執行 `cargo test --locked --workspace`，501 項通過、0 項失敗。加上備份畫面後只重跑受影響的 `-p fastnotes-note -p fastnotes-vault -p fastnotes-app`（236 項通過）、合併的 9 項與改過的 2 項同步測試；兩個目標的 clippy 都通過。
+- f7a7b6e 的 Windows 檢查有 2 項失敗（`two_copies_that_write_at_once_are_found`、`what_is_damaged_here_is_not_put_there`），原因是測試比對路徑時只認 `/`，已改，還沒在 Windows 重跑。
 - GitHub 檢查 2026-12-25 10:14 起恢復，費用由使用者的每月上限支付。推送不再觸發檢查，改用標籤，規則見 AGENTS.md。
 - 不花檢查額度也能測主視窗：`scripts/wine-test.sh` 在 Linux 用 Wine 執行同一份測試，約 40 秒，圖放在 `.work/pics`。Wine 畫不出含工作或連結的筆記本文（整塊黑），輸入框的中文是方塊；這兩點以 Windows 檢查的圖為準。
 - 2026-12-25 的 Windows 檢查（55e9ae3）全部通過，看過圖：今天頁與含工作的筆記本文顯示正常。98fded3 只有 1 項失敗：存檔對話框沒有出現。推測是測試存圖的程式（`win/png.rs`）先把同一個執行緒設成多執行緒 COM，改成單執行緒後 12220d7 的檢查確認對話框正常。同一次檢查另有 1 項失敗（`the_day_…`，按 Enter 沒存進度）；推測是同時執行的測試各有視窗、對話框搶走鍵盤，已改成一次一個視窗，6f84025 的 Windows 檢查全部通過（圖還沒看；之後的年終草稿、合併、範本改寫還沒在 Windows 跑）。對話框打不開時畫面會寫出錯誤代碼。
@@ -85,6 +90,8 @@
 | `shelf.rs`、`Library` 分兩種庫、`vaults.rs`、`team.rs`、`place.rs` 的空間、團隊畫面（d897127） | Fable 第五輪審過，沒查到金鑰外洩、個人與團隊互串或資料遺失；3 中、4 低，見第三張表。修正經第六輪複查成立 |
 | `draft.rs`、`export/`、`win/frame/save.rs`、CI 設定（98fded3） | Fable 第六輪審過，2 高、3 中、4 低，見第四張表；修正經第七輪複查，又找到 2 高、1 中，見第五張表；改寫後（`fields.rs`）第八輪攻不破，但在範本其他地方找到 8 項，見第六張表；修正待複查 |
 | `export/table.rs`、`export/archive.rs`、`summary.rs`（工作總表、多則匯出） | Fable 第七輪審過，2 中低級問題已修，見第五張表 |
+| `crates/team`（f7a7b6e） | Fable 第十一輪審過，修正中，待複查 |
+| 共用、重建、備份與還原的程式（`share.rs`、`share/`、`backup.rs`、`place.rs`） | 未審 |
 | 全部程式與文件 | 待 Gemini 審查 |
 
 Fable 2026-12-25 的 9 項：

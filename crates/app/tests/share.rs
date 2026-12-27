@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use fastnotes_app::desk::Desk;
+use fastnotes_app::page::{Line, Of, Row};
 use fastnotes_app::place::{Place, Secret};
-use fastnotes_app::share::page::{Did, Line, Of};
+use fastnotes_app::share::page::Did;
 use fastnotes_app::share::{invited_to, Arrival, Asks, ShareError, Standing};
 use fastnotes_app::team::Board;
 use fastnotes_app::vaults::Home;
@@ -855,7 +856,7 @@ fn who_has_a_seat_does_not_ask_again() {
     assert_eq!(asked, Err(ShareError::Seated));
 }
 
-fn row_of(computer: &mut Computer, of: Of) -> Option<fastnotes_app::share::page::Row> {
+fn row_of(computer: &mut Computer, of: Of) -> Option<Row> {
     let mut rows = computer.desk().share_page().rows.into_iter();
     rows.find(|row| row.of == of)
 }

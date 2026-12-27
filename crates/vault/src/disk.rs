@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::{Error, ErrorKind, Result};
 
@@ -35,6 +37,77 @@ pub trait Disk {
     fn create_dir(&mut self, dir: &Path) -> Result<()>;
     /// The files directly in a directory, sorted; none if it is missing.
     fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>>;
+}
+
+/// A disk for something that can be told to stop: from then on, all fails.
+#[derive(Debug)]
+pub struct Until<D> {
+    /// What it is about.
+    pub disk: D,
+    /// Whether to stop.
+    pub stop: Arc<AtomicBool>,
+}
+
+impl<D> Until<D> {
+    fn go(&mut self) -> Result<&mut D> {
+        match self.stop.load(Ordering::Relaxed) {
+            true => Err(ErrorKind::Cancelled.into()),
+            false => Ok(&mut self.disk),
+        }
+    }
+}
+
+impl<D: Disk> Disk for Until<D> {
+    type File = D::File;
+    type Lock = D::Lock;
+
+    fn lock(&mut self, path: &Path) -> Result<D::Lock> {
+        self.go()?.lock(path)
+    }
+
+    fn create_new(&mut self, path: &Path) -> Result<D::File> {
+        self.go()?.create_new(path)
+    }
+
+    fn open(&mut self, path: &Path) -> Result<D::File> {
+        self.go()?.open(path)
+    }
+
+    fn read_at(&mut self, file: &D::File, offset: u64, out: &mut [u8]) -> Result<usize> {
+        self.go()?.read_at(file, offset, out)
+    }
+
+    fn write_at(&mut self, file: &D::File, offset: u64, data: &[u8]) -> Result<()> {
+        self.go()?.write_at(file, offset, data)
+    }
+
+    fn len(&mut self, file: &D::File) -> Result<u64> {
+        self.go()?.len(file)
+    }
+
+    fn sync_file(&mut self, file: &D::File) -> Result<()> {
+        self.go()?.sync_file(file)
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> Result<()> {
+        self.go()?.sync_dir(dir)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        self.go()?.rename(from, to)
+    }
+
+    fn remove(&mut self, path: &Path) -> Result<()> {
+        self.go()?.remove(path)
+    }
+
+    fn create_dir(&mut self, dir: &Path) -> Result<()> {
+        self.go()?.create_dir(dir)
+    }
+
+    fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>> {
+        self.go()?.list(dir)
+    }
 }
 
 /// How an injected fault behaves.
