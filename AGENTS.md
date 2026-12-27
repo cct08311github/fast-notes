@@ -25,6 +25,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 ## 這個儲存庫要注意的事
 
 - GitHub 的 Windows 檢查推送不會觸發，只在 PR 貼標籤時執行：`check` 只在 Windows 跑測試並留下畫面圖；`check-release` 跑全部。同一個標籤要再跑一次時，先移除再貼上。
+  - 剛推送完先用 `gh api repos/<擁有者>/fast-notes/pulls/1 --jq .head.sha` 確認 PR 已指到新提交再貼，否則會檢查到前一個提交。
   - 一段功能做完，而且 Linux 測試、兩個目標的 clippy（`--target x86_64-pc-windows-gnu`）與 Wine 都通過，才貼一次 `check`。連續兩次失敗就先在本機查原因。
   - 出版的那個提交一定要通過 `check-release`。
   - 提交訊息不要寫 `[skip ci]`：最新提交有這幾個字時，貼標籤也不會執行。

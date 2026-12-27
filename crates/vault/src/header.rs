@@ -263,6 +263,17 @@ pub struct Unlocked {
     pub copies: Copies,
 }
 
+impl Unlocked {
+    /// The same again, for a thread of its own.
+    pub fn again(&self) -> Unlocked {
+        Unlocked {
+            header: self.header.clone(),
+            key: MasterKey(self.key.0.clone()),
+            copies: self.copies,
+        }
+    }
+}
+
 /// What the user must hear about the copies of a header (§14).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Copies {
@@ -574,15 +585,22 @@ pub fn check_recovery(header: &Header, recovery: &RecoveryKey) -> Result<()> {
 
 /// Opens a team's local vault with the key kept in the personal vault.
 pub fn open_team<D: Disk>(disk: &mut D, paths: &HeaderPaths, key: MasterKey) -> Result<Unlocked> {
-    let copy = MasterKey(key.0.clone());
-    let mut unlocked = choose(disk, paths, |header| {
-        if header.kind != Kind::Team {
+    open_known(disk, paths, Kind::Team, &key)
+}
+
+/// Opens a vault of this kind whose key is known.
+pub(crate) fn open_known<D: Disk>(
+    disk: &mut D,
+    paths: &HeaderPaths,
+    kind: Kind,
+    key: &MasterKey,
+) -> Result<Unlocked> {
+    choose(disk, paths, |header| {
+        if header.kind != kind {
             return Err(ErrorKind::WrongSecretOrDamaged.into());
         }
-        Ok(MasterKey(copy.0.clone()))
-    })?;
-    unlocked.key = key;
-    Ok(unlocked)
+        Ok(MasterKey(key.0.clone()))
+    })
 }
 
 /// Writes one copy, syncs it and its folder, and reads it back.

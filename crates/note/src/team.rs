@@ -479,7 +479,7 @@ impl Shelf for Team {
 
     fn write(&self, made: &Made) -> Result<Vec<Write<Stored>>, TooLong> {
         let id = made.id;
-        if matches!(made.object, Some(Object::Space(_))) {
+        if made.object.is_some_and(Object::is_inner) {
             return Err(TooLong);
         }
         let vouched = match made.object {
@@ -732,7 +732,7 @@ impl Stored {
             }
         }
         let ordered = pending.parents.is_sorted_by(|a, b| a < b);
-        if !ordered || matches!(pending.object, Some(Object::Space(_))) {
+        if !ordered || pending.object.as_ref().is_some_and(Object::is_inner) {
             return Err(Damaged);
         }
         let stored = match (kind, name) {

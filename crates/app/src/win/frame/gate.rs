@@ -23,6 +23,32 @@ pub enum Ask {
     Password,
     /// The recovery key.
     Recovery,
+    /// The master password of a backup.
+    Restore,
+    /// The recovery key of a backup.
+    RestoreKey,
+}
+
+impl Ask {
+    /// Whether it is for a backup.
+    pub fn restores(self) -> bool {
+        matches!(self, Ask::Restore | Ask::RestoreKey)
+    }
+
+    fn by_key(self) -> bool {
+        matches!(self, Ask::Recovery | Ask::RestoreKey)
+    }
+
+    /// The other way to unlock the same.
+    pub fn other(self) -> Ask {
+        match self {
+            Ask::New => Ask::New,
+            Ask::Password => Ask::Recovery,
+            Ask::Recovery => Ask::Password,
+            Ask::Restore => Ask::RestoreKey,
+            Ask::RestoreKey => Ask::Restore,
+        }
+    }
 }
 
 /// What came of an event.
@@ -32,6 +58,12 @@ pub enum Answer {
     Done,
     /// The other way to unlock was chosen.
     Other,
+    /// The notes are to come from a backup.
+    Restore,
+    /// An older backup is wanted.
+    Earlier,
+    /// Nothing is to be restored.
+    Leave,
 }
 
 /// A form with one or two fields for secrets.
@@ -40,60 +72,77 @@ pub struct Gate {
     pub ask: Ask,
     fields: Vec<(Field, Edit)>,
     buttons: Vec<Button>,
+    /// What each button stands for.
+    answers: Vec<Answer>,
+    says: (&'static str, String),
     title: Rect,
     words: Rect,
 }
 
 impl Gate {
-    /// The form, with what went wrong the last time.
-    pub fn new(ask: Ask, edits: [Edit; 2], error: Option<&str>) -> Gate {
+    /// The form, with what went wrong the last time. `about` tells which backup it is
+    /// for, and `restores` says whether one can be chosen.
+    pub fn new(
+        ask: Ask,
+        edits: [Edit; 2],
+        about: &str,
+        restores: bool,
+        error: Option<&str>,
+    ) -> Gate {
         let labels: &[&str] = match ask {
             Ask::New => &["主密碼（至少 12 個字）", "再輸入一次"],
             Ask::Password => &["主密碼"],
-            Ask::Recovery => &["復原金鑰（九組，每組四個字）"],
+            Ask::Restore => &["備份當時的主密碼"],
+            Ask::Recovery | Ask::RestoreKey => &["復原金鑰（九組，每組四個字）"],
         };
         let fields = labels.iter().zip(edits).map(|(label, edit)| {
             let mut field = Field::new("");
             field.label = (*label).into();
-            field.masked = ask != Ask::Recovery;
+            field.masked = !ask.by_key();
             edit.set("");
-            edit.hide_text(ask != Ask::Recovery);
+            edit.hide_text(!ask.by_key());
             (field, edit)
         });
         let mut fields: Vec<_> = fields.collect();
         if let Some((field, _)) = fields.first_mut() {
             field.error = error.map(str::to_string);
         }
-        let mut buttons = vec![Button::new(
-            if ask == Ask::New {
-                "建立筆記庫"
-            } else {
-                "解鎖"
-            },
-            ButtonKind::Primary,
-        )];
-        match ask {
-            Ask::New => {}
-            Ask::Password => buttons.push(Button::new("改用復原金鑰", ButtonKind::Normal)),
-            Ask::Recovery => buttons.push(Button::new("改用主密碼", ButtonKind::Normal)),
+        let first = match ask {
+            Ask::New => "建立筆記庫",
+            Ask::Password | Ask::Recovery => "解鎖",
+            Ask::Restore | Ask::RestoreKey => "還原",
+        };
+        let other = match ask.by_key() {
+            true => "改用主密碼",
+            false => "改用復原金鑰",
+        };
+        let more = [
+            (ask != Ask::New, Answer::Other, other),
+            (!ask.restores() && restores, Answer::Restore, "從備份還原"),
+            (ask.restores(), Answer::Earlier, "更早的一份"),
+            (ask.restores(), Answer::Leave, "取消"),
+        ];
+        let mut buttons = vec![Button::new(first, ButtonKind::Primary)];
+        let mut answers = vec![Answer::Done];
+        for (_, answer, label) in more.into_iter().filter(|(shown, ..)| *shown) {
+            buttons.push(Button::new(label, ButtonKind::Normal));
+            answers.push(answer);
         }
         Gate {
             ask,
             fields,
             buttons,
+            answers,
+            says: says(ask, about),
             title: Rect::default(),
             words: Rect::default(),
         }
     }
 
-    fn says(&self) -> (&'static str, &'static str) {
-        match self.ask {
-            Ask::New => (
-                "建立你的筆記庫",
-                "筆記全部加密存在這台電腦，不會連上網路。主密碼忘記時只能用復原金鑰開啟，沒有其他辦法。",
-            ),
-            Ask::Password => ("解鎖筆記", "輸入主密碼以開啟筆記庫。"),
-            Ask::Recovery => ("用復原金鑰解鎖", "輸入建立筆記庫時抄下的復原金鑰，包含中間的橫線。"),
+    /// Tells what went wrong.
+    pub fn refuse(&mut self, why: &str) {
+        if let Some((field, _)) = self.fields.first_mut() {
+            field.error = Some(why.into());
         }
     }
 
@@ -104,7 +153,7 @@ impl Gate {
         let mut y = (bounds.h * 0.18).floor();
         self.title = Rect::new(x, y, w, Font::Title.line());
         y = self.title.bottom() + 2.0 * GAP;
-        let high = fast_ui::paint::Measure::measure(m, self.says().1, Font::Body, Some(w)).1;
+        let high = fast_ui::paint::Measure::measure(m, &self.says.1, Font::Body, Some(w)).1;
         self.words = Rect::new(x, y, w, high);
         y = self.words.bottom() + 6.0 * GAP;
         for (field, edit) in &mut self.fields {
@@ -123,7 +172,7 @@ impl Gate {
 
     /// Draws it.
     pub fn paint(&self, p: &mut Painter) {
-        let (title, words) = self.says();
+        let (title, words) = &self.says;
         let t = p.theme;
         p.text(Text::new(self.title, title, Font::Title, t.text));
         p.text(Text::wrapped(self.words, words, Font::Body, t.text_dim));
@@ -158,7 +207,7 @@ impl Gate {
             self.focus_button(None);
         }
         let hit = (0..self.buttons.len()).filter(|&i| self.buttons[i].event(event));
-        hit.last().map(answer)
+        self.answers.get(hit.last()?).copied()
     }
 
     fn focus_button(&mut self, at: Option<usize>) {
@@ -202,7 +251,9 @@ impl Gate {
 
     fn press(&mut self, key: Key) -> Option<Answer> {
         let at = self.buttons.iter().position(|b| b.focus != Focus::None)?;
-        self.buttons[at].event(&Event::Key(key)).then(|| answer(at))
+        self.buttons[at]
+            .event(&Event::Key(key))
+            .then(|| self.answers.get(at).copied())?
     }
 
     /// The secret typed, if it can be right; otherwise the form says why not.
@@ -228,7 +279,7 @@ impl Gate {
         }
         let secret = typed.into_iter().next()?;
         Some(match self.ask {
-            Ask::Recovery => tidy(&secret),
+            ask if ask.by_key() => tidy(&secret),
             _ => secret,
         })
     }
@@ -256,11 +307,22 @@ fn tidy(typed: &str) -> Zeroizing<String> {
     key
 }
 
-fn answer(button: usize) -> Answer {
-    if button == 0 {
-        Answer::Done
-    } else {
-        Answer::Other
+/// The title and what is under it.
+fn says(ask: Ask, about: &str) -> (&'static str, String) {
+    match ask {
+        Ask::New => (
+            "建立你的筆記庫",
+            "筆記全部加密存在這台電腦，不會連上網路。主密碼忘記時只能用復原金鑰開啟，沒有其他辦法。".into(),
+        ),
+        Ask::Password => ("解鎖筆記", "輸入主密碼以開啟筆記庫。".into()),
+        Ask::Recovery => (
+            "用復原金鑰解鎖",
+            "輸入建立筆記庫時抄下的復原金鑰，包含中間的橫線。".into(),
+        ),
+        Ask::Restore | Ask::RestoreKey => (
+            "從備份還原",
+            format!("{about}。這台電腦上原來的筆記會整份移到旁邊保留，不會刪除。只想找回幾則時，請取消，解鎖後用「今天」頁的「備份」。"),
+        ),
     }
 }
 
@@ -323,7 +385,10 @@ impl Notice {
             "無法開啟筆記",
             reason,
             "沒有更動任何檔案。",
-            vec![Button::new("關閉", ButtonKind::Primary)],
+            vec![
+                Button::new("關閉", ButtonKind::Primary),
+                Button::new("從備份還原", ButtonKind::Normal),
+            ],
         );
         Notice::new(card, None, Then::Close)
     }

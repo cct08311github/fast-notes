@@ -160,6 +160,28 @@ pub enum Object {
     },
     /// The key to the vault of a team space; only in the personal vault.
     Space(Box<Space>),
+    /// What the user has set up; only in the personal vault.
+    Settings(Settings),
+}
+
+/// What the user has set up on this computer.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// The folder for the daily backups.
+    pub backups: String,
+}
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Settings")
+    }
+}
+
+impl Settings {
+    /// The only object id they are kept under.
+    pub fn id() -> Id {
+        derived(b"fastnotes/v1/settings", &[])
+    }
 }
 
 /// An id that follows from other ids, whose lengths are fixed.
@@ -179,6 +201,7 @@ const TAG: u64 = 2;
 const TEMPLATE: u64 = 3;
 const MERGED: u64 = 4;
 const SPACE: u64 = 5;
+const SETTINGS: u64 = 6;
 
 impl Object {
     /// The files it refers to, for the store to keep.
@@ -186,6 +209,21 @@ impl Object {
         match self {
             Object::Note(note) => note.files.iter().map(|f| f.id).collect(),
             _ => Vec::new(),
+        }
+    }
+
+    /// Whether it is for the program itself: only in the personal vault, never listed, and
+    /// not to be changed like what the user writes.
+    pub fn is_inner(&self) -> bool {
+        self.fixed_id().is_some()
+    }
+
+    /// The only id it may have, if it is not free.
+    pub(crate) fn fixed_id(&self) -> Option<Id> {
+        match self {
+            Object::Space(space) => Some(space.id()),
+            Object::Settings(_) => Some(Settings::id()),
+            _ => None,
         }
     }
 
@@ -203,6 +241,7 @@ impl Object {
             Object::Template { name, text } => name.len() <= MAX_NAME && text_fits(text),
             Object::Merged { .. } => true,
             Object::Space(space) => space.fits(),
+            Object::Settings(settings) => settings.backups.len() <= MAX_FOLDER,
         };
         fits.then_some(()).ok_or(TooLong)
     }
@@ -218,6 +257,7 @@ impl Object {
             }
             Object::Template { name, text } => name.len() + text.len(),
             Object::Space(space) => space.size(),
+            Object::Settings(settings) => settings.backups.len(),
             _ => 0,
         };
         let mut bytes = Zeroizing::new(Vec::with_capacity(size + MAX_NAME));
@@ -248,6 +288,13 @@ impl Object {
                 out.bytes(&into.0);
             }
             Object::Space(space) => space.write(SPACE, &mut out),
+            Object::Settings(settings) => {
+                out.map(2);
+                out.uint(0);
+                out.uint(SETTINGS);
+                out.uint(1);
+                out.text(&settings.backups);
+            }
         }
         bytes
     }
@@ -275,6 +322,9 @@ impl Object {
                 into: id(input.key(1)?)?,
             },
             SPACE => Object::Space(Box::new(Space::read(&mut input, pairs)?)),
+            SETTINGS => Object::Settings(Settings {
+                backups: input.key(1)?.text(MAX_FOLDER)?.into(),
+            }),
             _ => return Err(Damaged),
         };
         if object.check().is_err() || **object.write() != *bytes {

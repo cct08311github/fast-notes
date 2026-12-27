@@ -102,9 +102,14 @@ pub fn merge(base: &str, first: &str, second: &str) -> Result<Merged, SyntaxErro
 pub fn compare(text: &str, other: &str) -> Result<(usize, usize), SyntaxError> {
     let base = Lines::of(text)?;
     let side = Side::of(&base, Lines::of(other)?);
-    let more = side.added.iter().map(Vec::len).sum::<usize>() - side.origin.len();
-    let kept = (0..base.text.len()).filter(|at| side.made(*at).is_some());
-    Ok((more, base.text.len() - kept.count()))
+    let new = side.added.iter().map(Vec::len).sum::<usize>() - side.origin.len();
+    let made = base.text.iter().enumerate();
+    let made = made.map(|(at, line)| side.made(at).map(|made| made == line));
+    let (gone, changed) = made.fold((0, 0), |(gone, changed), made| match made {
+        None => (gone + 1, changed),
+        Some(same) => (gone, changed + usize::from(!same)),
+    });
+    Ok((new + changed, gone + changed))
 }
 
 /// A text by its lines and the names that only one line has.

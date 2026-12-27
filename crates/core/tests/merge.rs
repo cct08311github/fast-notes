@@ -66,6 +66,7 @@ fn differences_are_counted_by_line() {
     assert_eq!(count("a\nb\nc", "a\nb\nc"), (0, 0));
     assert_eq!(count("a\nb\nc", "a\nx\ny\nc"), (2, 1));
     assert_eq!(count("", "a"), (1, 1));
+    assert_eq!(count("討論新版時程", "不見了，討論新版時程"), (1, 1));
     // A named line that went elsewhere is still there.
     assert_eq!(count("- [ ] a ^k\nb\nc", "b\nc\n- [ ] a ^k"), (0, 0));
 }

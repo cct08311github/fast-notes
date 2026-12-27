@@ -15,9 +15,9 @@ use fastnotes_vault::env::{Clock, Rng, SystemRng};
 use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::{Error, ErrorKind};
 
-use super::page::{Of, Row};
 use super::{keys, share_with, Seated, ShareError};
 use crate::desk::Desk;
+use crate::page::{Of, Row};
 use crate::place::Place;
 use crate::vaults::Home;
 

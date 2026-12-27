@@ -1,5 +1,6 @@
-//! Sharing the team space, in the place of the open note: how it goes, a line that shares
-//! it or invites someone, and who is in. What it shows is made by [`crate::share::page`].
+//! A page about sharing or backups, in the place of the open note: how it goes, a line to
+//! type in, and the rows. What it shows is made by [`crate::share::page`] and
+//! [`crate::backup`].
 
 use fast_ui::d2d::{wheel_step, Renderer};
 use fast_ui::icons::Icon;
@@ -9,7 +10,7 @@ use fast_ui::theme::{CONTROL, GAP};
 use fast_ui::widgets::{self, Button, ButtonKind, Field, FieldAction, Items, List, ListAction};
 
 use super::edits::Edit;
-use crate::share::page::{Line, Of, Page, Row};
+use crate::page::{Line, Of, Page, Row};
 
 /// What the user wants done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +50,8 @@ impl Items for Told<'_> {
             Of::Plan => 5,
             Of::Apart => 7,
             Of::Next => 8,
+            Of::Backup => 9,
+            Of::Day(time_ms) => time_ms,
         })
     }
 
@@ -69,7 +72,7 @@ impl Items for Told<'_> {
 }
 
 /// The button and what it shows. The owner sets the keyboard focus of its parts.
-pub struct SharePane {
+pub struct SheetPane {
     /// Where the line is typed.
     pub edit: Edit,
     /// Shows it.
@@ -95,12 +98,12 @@ pub struct SharePane {
     hint_at: Rect,
 }
 
-impl SharePane {
+impl SheetPane {
     /// Not shown.
-    pub fn new(edit: Edit) -> SharePane {
+    pub fn new(edit: Edit) -> SheetPane {
         let mut list = List::two_line("");
         list.wheel = wheel_step();
-        SharePane {
+        SheetPane {
             edit,
             button: Button::new("共用", ButtonKind::Normal),
             back: Button::new("返回", ButtonKind::Normal),
@@ -290,7 +293,8 @@ impl SharePane {
     /// Draws what is in the place of the note.
     pub fn paint(&mut self, p: &mut Painter) {
         let t = p.theme;
-        p.text(Text::new(self.title_at, "團隊共用", Font::Title, t.text));
+        let title = Text::new(self.title_at, self.page.title, Font::Title, t.text);
+        p.text(title);
         self.back.paint(p);
         for ((words, bad), at) in self.page.said.iter().zip(&self.said_at) {
             let color = if *bad { t.error } else { t.text };

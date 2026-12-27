@@ -72,7 +72,7 @@ impl Folder {
         inner
             .files
             .keys()
-            .map(|p| p.display().to_string().replace('\\', "/"))
+            .map(|path| path.display().to_string().replace('\\', "/"))
             .collect()
     }
 }
@@ -938,11 +938,9 @@ fn what_is_damaged_here_is_not_put_there() {
     let path = fastnotes_vault::attachment::path(&all[1].layout, &id.0);
     all[1].disk.0.borrow_mut().remove(&path).unwrap();
     let there = |name: &String| name.contains("/att/");
-    let mut inner = folder.0.borrow_mut();
-    inner
-        .files
-        .retain(|path, _| !there(&path.display().to_string()));
-    drop(inner);
+    for name in folder.names().iter().filter(|name| there(name)) {
+        folder.0.borrow_mut().files.remove(Path::new(name));
+    }
     all[1].exchange.repair();
     all[1].sync();
     let repair = all[1].exchange.repaired().unwrap();

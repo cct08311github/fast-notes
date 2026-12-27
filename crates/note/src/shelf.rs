@@ -102,9 +102,10 @@ impl Shelf for Personal {
     const PARTS: bool = false;
 
     fn read(&self, record: Id, bytes: &[u8]) -> Result<Self::Stored, Damaged> {
-        match Object::from_bytes(bytes)? {
-            Object::Space(space) if space.id() != record => Err(Damaged),
-            object => Ok((record, Some(object))),
+        let object = Object::from_bytes(bytes)?;
+        match object.fixed_id() {
+            Some(id) if id != record => Err(Damaged),
+            _ => Ok((record, Some(object))),
         }
     }
 
@@ -121,7 +122,10 @@ impl Shelf for Personal {
     }
 
     fn write(&self, made: &Made) -> Result<Vec<Write<Self::Stored>>, TooLong> {
-        debug_assert!(!matches!(made.object, Some(Object::Space(space)) if space.id() != made.id));
+        debug_assert!(made
+            .object
+            .and_then(Object::fixed_id)
+            .is_none_or(|id| id == made.id));
         Ok(vec![Write {
             record: made.id,
             content: made.object.map(Object::to_bytes).transpose()?,

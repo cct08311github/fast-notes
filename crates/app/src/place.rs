@@ -1,6 +1,7 @@
 //! Where the vault is on this computer, and making and unlocking it. These take
 //! about a second, so call them off the window's thread.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use fastnotes_core::id::Id;
@@ -19,9 +20,15 @@ use fastnotes_vault::recovery::RecoveryKey;
 use fastnotes_vault::{Error, ErrorKind};
 use zeroize::Zeroizing;
 
+use crate::backup::Found;
 use crate::desk::{explain_store, Desk};
 use crate::vaults::Vaults;
 
+/// Held while a backup is restored.
+const RESTORES: &str = "restore.lock";
+/// Written once all of a backup is there. In it is the name of the folder for what was
+/// here before.
+const WHOLE: &str = "whole";
 /// How many templates are offered.
 const MOST_TEMPLATES: usize = 20;
 /// The templates there are at first.
@@ -43,6 +50,7 @@ const TEMPLATES: [(&str, &[u8]); 3] = [
 /// The folders of the program.
 #[derive(Clone, Debug)]
 pub struct Place {
+    root: PathBuf,
     vault: PathBuf,
     /// One folder for each team space, named like its vault.
     spaces: PathBuf,
@@ -70,10 +78,20 @@ fn failed(error: std::io::Error) -> Error {
     ErrorKind::Io.into()
 }
 
+/// Removes a folder of this program that may not be there.
+#[track_caller]
+fn remove_all(folder: &Path) -> Result<(), Error> {
+    match std::fs::remove_dir_all(folder) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(error)),
+        _ => Ok(()),
+    }
+}
+
 impl Place {
     /// The vault below this folder, such as `%LOCALAPPDATA%\FastNotes`.
     pub fn new(root: &Path, memory: u64) -> Self {
         Place {
+            root: root.to_path_buf(),
             vault: root.join("vault"),
             spaces: root.join("spaces"),
             anchors: root.join("anchors"),
@@ -104,6 +122,123 @@ impl Place {
         files.sort();
         files.truncate(MOST_TEMPLATES);
         files
+    }
+
+    /// Whether this whole path is where the notes are, or has them in it.
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        let root = self.root.canonicalize();
+        root.is_ok_and(|root| path.starts_with(&root) || root.starts_with(path))
+    }
+
+    /// Whether a folder is on the disk of the notes, as far as its name tells.
+    pub(crate) fn shares_disk(&self, folder: &Path) -> bool {
+        let start = |path: &Path| {
+            path.components()
+                .next()
+                .map(|part| part.as_os_str().to_ascii_lowercase())
+        };
+        cfg!(windows) && start(&self.root) == start(folder)
+    }
+
+    /// Puts what is in a backup in the place of what is here. Until all of it is copied and
+    /// checked, nothing changes. Gives the folder with what was here, if there was anything.
+    pub fn restore(&self, found: &Found, secret: &Secret) -> Result<Option<PathBuf>, Error> {
+        let (backup, from) = found.backup();
+        let own = match secret {
+            Secret::Password(password) => backup.unlock(password, self.memory)?,
+            Secret::Recovery(key) => backup.unlock_with_recovery(&RecoveryKey::parse(key)?)?,
+        };
+        std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
+        let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
+        let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
+        let had = !self.is_empty()?;
+        let there = self.next();
+        remove_all(&there.root)?;
+        for folder in there.parts() {
+            std::fs::create_dir_all(folder).map_err(|e| failed(e))?;
+        }
+        let vault = own.header.vault();
+        let layout = Layout::new(&there.vault, &there.anchors, &vault);
+        backup.restore(&mut RealDisk, from, 0, &own, &mut RealDisk, &layout, true)?;
+        let held = RealDisk.lock(&layout.lock)?;
+        let mine = Library::open(RealDisk, held, layout, own, Personal::new(Id(vault)))?;
+        for (index, (vault, ..)) in backup.vaults()?.into_iter().enumerate().skip(1) {
+            let Some(space) = mine.spaces().find(|space| space.vault == vault) else {
+                continue;
+            };
+            let own = backup.unlock_team(index, MasterKey::from_stored(space.key.clone()))?;
+            let layout = Layout::new(&there.spaces.join(folder(&vault)), &there.anchors, &vault);
+            let (from, to) = ((&mut RealDisk, from), &mut RealDisk);
+            backup.restore(from.0, from.1, index, &own, to, &layout, true)?;
+        }
+        // Nothing can be moved while it is open.
+        drop((mine, lock));
+        let old = format!("before-restore-{}", SystemClock.now_ms());
+        let mut whole = std::fs::File::create(there.root.join(WHOLE)).map_err(|e| failed(e))?;
+        whole.write_all(old.as_bytes()).map_err(|e| failed(e))?;
+        whole.sync_all().map_err(|e| failed(e))?;
+        drop(whole);
+        self.swap()?;
+        Ok(had.then(|| self.root.join(old)))
+    }
+
+    /// Ends what [`Place::restore`] could not, as the computer went off: the notes from the
+    /// backup are whole, but not all in their place. Goes before all else.
+    pub fn settle(&self) -> Result<(), Error> {
+        match self.next().root.join(WHOLE).try_exists() {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(error) => return Err(failed(error)),
+        }
+        let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
+        self.swap()
+    }
+
+    /// Where a backup is copied to before it takes the place of what is here.
+    fn next(&self) -> Place {
+        Place::new(&self.root.join("restoring"), self.memory)
+    }
+
+    /// The vault comes last: without it there is nothing, so that it is never next to what
+    /// does not belong to it.
+    fn parts(&self) -> [&PathBuf; 3] {
+        [&self.anchors, &self.spaces, &self.vault]
+    }
+
+    /// Moves what is here aside and what was restored to here, or nothing. What was done
+    /// already is not done again, as nothing of it is there any more.
+    fn swap(&self) -> Result<(), Error> {
+        let there = self.next();
+        let whole = there.root.join(WHOLE);
+        let old = std::fs::read_to_string(&whole).map_err(|e| failed(e))?;
+        let old = Place::new(&self.root.join(old), self.memory);
+        std::fs::create_dir_all(&old.root).map_err(|e| failed(e))?;
+        let mut moves: Vec<(&PathBuf, &PathBuf)> = Vec::new();
+        for ((new, here), old) in there.parts().into_iter().zip(self.parts()).zip(old.parts()) {
+            if new.try_exists().map_err(|e| failed(e))? {
+                if here.try_exists().map_err(|e| failed(e))? {
+                    moves.insert(0, (here, old));
+                }
+                moves.push((new, here));
+            }
+        }
+        for (at, (from, to)) in moves.iter().enumerate() {
+            if let Err(error) = std::fs::rename(from, to) {
+                let done = moves.iter().take(at).rev();
+                for (from, to) in done {
+                    let _ = std::fs::rename(to, from);
+                }
+                // The vault is the first to go, so nothing has moved if both are there.
+                // Otherwise the next start goes on with it.
+                if self.vault.exists() && there.vault.exists() {
+                    let _ = std::fs::remove_file(&whole);
+                }
+                return Err(failed(error));
+            }
+        }
+        // It is empty by now, and does no harm.
+        let _ = remove_all(&there.root);
+        Ok(())
     }
 
     /// Whether there is anything of a vault here, whole or not.

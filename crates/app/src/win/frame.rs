@@ -12,12 +12,13 @@ mod open;
 mod past;
 mod relate;
 mod save;
-mod share;
+mod sheet;
 mod work;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fast_ui::d2d::{notification_time, EditStyle, Renderer};
@@ -51,6 +52,7 @@ use self::gate::{Answer, Ask, Gate, Notice, Then};
 pub use self::save::Choice;
 use self::work::{Panes, Side, Work};
 use super::{current_theme, folder, window};
+use crate::backup::{explain_restore, Found, Report};
 use crate::desk::explain_store;
 use crate::export::{ArchiveFormat, TableFormat};
 use crate::files::{self, Picked};
@@ -58,9 +60,9 @@ use crate::import;
 use crate::paragraph::Names;
 use crate::place::{Notes, Place, Secret};
 use crate::share::Brought;
-#[cfg(feature = "test-hooks")]
-use crate::share::{page::Page, Standing};
 use crate::vaults::Home;
+#[cfg(feature = "test-hooks")]
+use crate::{page::Page, share::Standing};
 
 const TIMER: usize = 1;
 /// `TIME_ZONE_ID_DAYLIGHT`, which the bindings leave out.
@@ -74,6 +76,8 @@ const DIALOG: u32 = WM_APP + 3;
 const GATHERED: u32 = WM_APP + 4;
 /// Posted by the thread that went to the shared folder.
 const LANDED: u32 = WM_APP + 5;
+/// Posted by the thread that did something about the backups.
+const BACKED: u32 = WM_APP + 6;
 /// The user does something here until nothing was done for so long.
 const ACTIVE: Duration = Duration::from_secs(60);
 /// Locks after so long without keyboard and mouse.
@@ -98,6 +102,10 @@ enum Dialog {
     File,
     /// The folder the team space is shared through.
     Folder,
+    /// The folder for the backups.
+    Backups,
+    /// The folder of the backup that all is to be restored from.
+    Restore,
 }
 
 /// What files are read for.
@@ -130,6 +138,10 @@ enum Done {
     /// Made a vault, with this recovery key.
     Made(Notes, Zeroizing<String>),
     Unlocked(Notes),
+    /// Found backups.
+    Found(Found),
+    /// Restored one. What was here before was moved to this folder.
+    Restored(Notes, Option<PathBuf>),
     /// Found that the secret is the one of the notes that are kept.
     Same,
 }
@@ -137,6 +149,7 @@ enum Done {
 type Arrived = std::result::Result<Done, Error>;
 type Gathered = (u64, Taken);
 type Landed = (u64, Brought);
+type Backed = (u64, Report);
 
 struct App {
     hwnd: HWND,
@@ -163,6 +176,10 @@ struct App {
     /// A thread is on its way there. Only one goes at a time, as both would write for the
     /// same seat.
     away: bool,
+    /// What a thread did about the backups, with the same number.
+    backing: (Sender<Backed>, Receiver<Backed>),
+    /// The backup that is to be restored.
+    found: Option<Arc<Found>>,
     /// Counts how often notes were unlocked, so that files that were read for notes that
     /// were locked meanwhile are not taken.
     count: u64,
@@ -231,7 +248,9 @@ impl App {
                     true => None,
                     false => work.trip_at(idle() < ACTIVE, now),
                 };
-                let times = [work.wake(now), trip].into_iter().flatten();
+                let times = [work.wake(now), trip, work.task_at(now)]
+                    .into_iter()
+                    .flatten();
                 wake = Some(times.fold(look, Instant::min));
             }
         }
@@ -331,7 +350,12 @@ impl App {
     }
 
     fn ask(&mut self, ask: Ask, error: Option<&str>) {
-        let gate = Gate::new(ask, self.secrets, error);
+        let found = self.found.as_deref().filter(|_| ask.restores());
+        let gate = match found {
+            Some(found) => Gate::new(ask, self.secrets, &found.tell(zone_ms()), true, error),
+            // What could not be stored would be lost.
+            None => Gate::new(ask, self.secrets, "", self.kept.is_none(), error),
+        };
         gate.start();
         self.screen = Screen::Ask(gate);
     }
@@ -341,14 +365,27 @@ impl App {
         let Screen::Ask(gate) = &mut self.screen else {
             return;
         };
-        if answer == Answer::Other {
-            gate.clear();
-            let other = match gate.ask {
-                Ask::Password => Ask::Recovery,
-                Ask::Recovery => Ask::Password,
-                Ask::New => return,
-            };
-            return self.ask(other, None);
+        match answer {
+            Answer::Done => {}
+            Answer::Other => {
+                gate.clear();
+                let other = gate.ask.other();
+                return self.ask(other, None);
+            }
+            Answer::Restore => return self.ask_restore(),
+            Answer::Earlier => {
+                gate.clear();
+                self.asked = gate.ask;
+                if let Some(found) = self.found.clone() {
+                    self.look(move || found.earlier());
+                }
+                return;
+            }
+            Answer::Leave => {
+                gate.clear();
+                self.found = None;
+                return self.first();
+            }
         }
         let Some(secret) = gate.secret() else {
             return;
@@ -358,22 +395,38 @@ impl App {
         self.screen = Screen::Busy(match self.asked {
             Ask::New => "正在建立筆記庫…",
             Ask::Password | Ask::Recovery => "正在解鎖…",
+            Ask::Restore | Ask::RestoreKey => "正在還原，請不要關機…",
         });
         self.keyboard_here();
-        let (place, asked, sender) = (self.place.clone(), self.asked, self.sender.clone());
+        let (place, asked, found) = (self.place.clone(), self.asked, self.found.clone());
         let kept = self.kept.as_ref().map(|work| work.header().clone());
-        // Handles are plain numbers to other threads; posting to one is allowed.
-        let window = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
+        self.send(move || {
             let open = |secret| match &kept {
                 Some(header) => place.check(header, &secret).map(|()| Done::Same),
                 None => place.unlock(&secret).map(Done::Unlocked),
             };
-            let done = match asked {
+            let restore = |secret| {
+                let found = found.ok_or(Error::new(ErrorKind::NotFound))?;
+                let old = place.restore(&found, &secret)?;
+                Ok(Done::Restored(place.unlock(&secret)?, old))
+            };
+            match asked {
                 Ask::New => place.create(&secret).map(|(u, key)| Done::Made(u, key)),
                 Ask::Password => open(Secret::Password(secret)),
                 Ask::Recovery => open(Secret::Recovery(secret)),
-            };
+                Ask::Restore => restore(Secret::Password(secret)),
+                Ask::RestoreKey => restore(Secret::Recovery(secret)),
+            }
+        });
+    }
+
+    /// Has a thread do something that takes a while.
+    fn send(&self, work: impl FnOnce() -> Arrived + Send + 'static) {
+        let sender = self.sender.clone();
+        // Handles are plain numbers to other threads; posting to one is allowed.
+        let window = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let done = work();
             // If the window has gone nobody waits, and the vault is closed again.
             let _ = sender.send(done);
             // SAFETY: no pointers are passed; a window that has gone is an error.
@@ -381,6 +434,41 @@ impl App {
                 PostMessageW(Some(HWND(window as *mut _)), ARRIVED, WPARAM(0), LPARAM(0))
             };
         });
+    }
+
+    /// Asks for a password, or for a new one if there are no notes yet.
+    fn first(&mut self) {
+        match self.place.settle().and_then(|()| self.place.is_empty()) {
+            Ok(true) => self.ask(Ask::New, None),
+            Ok(false) => self.ask(Ask::Password, None),
+            Err(error) => self.screen = Screen::Notice(Notice::failed(explain_store(error.kind))),
+        }
+    }
+
+    /// Asks which folder the backups are in, once the state is free.
+    fn ask_restore(&self) {
+        let what = WPARAM(Dialog::Restore as usize);
+        // SAFETY: a window of this thread, and no pointers.
+        let _ = unsafe { PostMessageW(Some(self.hwnd), DIALOG, what, LPARAM(0)) };
+    }
+
+    /// Has a thread look for backups.
+    fn look(&mut self, find: impl FnOnce() -> std::result::Result<Found, Error> + Send + 'static) {
+        self.screen = Screen::Busy("正在找備份…");
+        self.keyboard_here();
+        self.send(move || find().map(Done::Found));
+    }
+
+    /// The folder that was picked to restore from.
+    fn restore_from(&mut self, folder: PathBuf) {
+        // The notes may have been opened meanwhile.
+        if self.kept.is_none() && matches!(self.screen, Screen::Ask(_) | Screen::Notice(_)) {
+            if let Screen::Ask(gate) = &self.screen {
+                gate.clear();
+            }
+            self.asked = Ask::Restore;
+            self.look(move || Found::look(&folder));
+        }
     }
 
     fn keyboard_here(&self) {
@@ -440,6 +528,40 @@ impl App {
         }
     }
 
+    /// Has a thread do what is due about the backups.
+    fn back_up(&mut self) {
+        let now = Instant::now();
+        let Screen::Work(work) = &mut self.screen else {
+            return;
+        };
+        if work.task_at(now).is_none_or(|due| due > now) {
+            return;
+        }
+        let Some(task) = work.task() else {
+            return;
+        };
+        let (count, sender) = (self.count, self.backing.0.clone());
+        // Handles are plain numbers to other threads; posting to one is allowed.
+        let window = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let _ = sender.send((count, task.run()));
+            let window = Some(HWND(window as *mut _));
+            // SAFETY: no pointers are passed; a window that has gone is an error.
+            let _ = unsafe { PostMessageW(window, BACKED, WPARAM(0), LPARAM(0)) };
+        });
+    }
+
+    /// The thread did it.
+    fn backed(&mut self) {
+        while let Ok((count, report)) = self.backing.1.try_recv() {
+            if let Screen::Work(work) = &mut self.screen {
+                if count == self.count {
+                    work.backed_up(report, Instant::now());
+                }
+            }
+        }
+    }
+
     /// The vault is open, or could not be opened.
     fn arrived(&mut self) {
         let Ok(done) = self.arrived.try_recv() else {
@@ -451,6 +573,20 @@ impl App {
             Err(error) => self.refused(error),
             Ok(Done::Made(library, key)) => {
                 self.screen = Screen::Notice(Notice::key(key, new(library)));
+            }
+            Ok(Done::Found(found)) => {
+                self.found = Some(Arc::new(found));
+                // The way to unlock it stays as it was chosen.
+                self.ask(self.asked, None);
+            }
+            Ok(Done::Restored(library, old)) => {
+                self.found = None;
+                self.work(new(library), true, false);
+                if let (Screen::Work(work), Some(old)) = (&mut self.screen, old) {
+                    let name = old.file_name().unwrap_or_default().to_string_lossy();
+                    let words = format!("已還原。原來的檔案留在 FastNotes 資料夾的 {name}");
+                    work.say(&words, Instant::now());
+                }
             }
             Ok(Done::Unlocked(library)) => {
                 let work = new(library);
@@ -472,6 +608,18 @@ impl App {
     }
 
     fn refused(&mut self, error: Error) {
+        if self.asked.restores() {
+            let why = explain_restore(error.kind);
+            return match self.found {
+                Some(_) => self.ask(self.asked, Some(why)),
+                None => {
+                    self.first();
+                    if let Screen::Ask(gate) = &mut self.screen {
+                        gate.refuse(why);
+                    }
+                }
+            };
+        }
         let why = explain_store(error.kind);
         match error.kind {
             // Something that another try can put right.
@@ -504,6 +652,10 @@ impl App {
             Screen::Notice(notice) => match notice.then {
                 Then::Key(work) => self.work(work, true, false),
                 Then::Older(work) => self.work(work, button == 1, true),
+                Then::Close if button == 1 => {
+                    self.screen = Screen::Notice(notice);
+                    self.ask_restore();
+                }
                 Then::Close => return true,
             },
             other => self.screen = other,
@@ -632,7 +784,11 @@ impl App {
                         true
                     }
                     (true, VK_4) => {
-                        work.go_share(now);
+                        work.go_sheet(false, now);
+                        true
+                    }
+                    (true, VK_5) => {
+                        work.go_sheet(true, now);
                         true
                     }
                     (true, VK_L) => {
@@ -669,6 +825,8 @@ impl App {
         // A message can be missed while the state is busy.
         self.landed();
         self.depart();
+        self.backed();
+        self.back_up();
         if let Screen::Busy(_) = self.screen {
             self.arrived();
         }
@@ -798,7 +956,8 @@ fn close(hwnd: HWND) {
     const LOSES: Then = Then::Ask(w!("這則筆記還沒存檔，關閉後最近的修改會消失。仍要關閉嗎？"));
     let then = update(|app| match &mut app.screen {
         // The vault that is being made has a recovery key that nobody has seen.
-        Screen::Busy(_) if app.asked == Ask::New => Then::Stay,
+        // One that is being restored is moved to its place at the end.
+        Screen::Busy(_) if app.asked == Ask::New || app.asked.restores() => Then::Stay,
         _ if app.kept.is_some() => LOSES,
         Screen::Work(work) => {
             let now = Instant::now();
@@ -896,9 +1055,35 @@ fn bring_in(hwnd: HWND) {
     }
 }
 
+/// Asks for the folder the backups go to.
+fn back_up_in(hwnd: HWND) {
+    match open::ask_folder(hwnd, w!("備份用的資料夾")) {
+        Ok(Some(path)) => back_up_to(&path),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
+    }
+}
+
+fn back_up_to(path: &Path) {
+    update(|app| {
+        if let Screen::Work(work) = &mut app.screen {
+            work.take_backups(path, Instant::now());
+        }
+    });
+}
+
+/// Asks for the folder with the backup that all is to be restored from.
+fn restore_in(hwnd: HWND) {
+    match open::ask_folder(hwnd, w!("放備份的資料夾")) {
+        Ok(Some(path)) => drop(update(|app| app.restore_from(path))),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
+    }
+}
+
 /// Asks for the folder the team space is to be shared through.
 fn share_in(hwnd: HWND) {
-    match open::ask_folder(hwnd) {
+    match open::ask_folder(hwnd, w!("和同事共用的資料夾")) {
         Ok(Some(path)) => drop(update(|app| {
             if let Screen::Work(work) = &mut app.screen {
                 work.take_folder(&path, Instant::now());
@@ -1082,7 +1267,10 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         DIALOG if wparam.0 == Dialog::Attach as usize => attach(hwnd),
         DIALOG if wparam.0 == Dialog::File as usize => give_out(hwnd),
         DIALOG if wparam.0 == Dialog::Folder as usize => share_in(hwnd),
+        DIALOG if wparam.0 == Dialog::Backups as usize => back_up_in(hwnd),
+        DIALOG if wparam.0 == Dialog::Restore as usize => restore_in(hwnd),
         LANDED => drop(update(App::landed)),
+        BACKED => drop(update(App::backed)),
         GATHERED => drop(update(App::gathered)),
         WM_DROPFILES => {
             let (paths, at) = open::dropped(HDROP(wparam.0 as *mut _));
@@ -1221,15 +1409,13 @@ pub fn create(root: &Path) -> Result<HWND> {
         gathering: channel(),
         landing: channel(),
         away: false,
+        backing: channel(),
+        found: None,
         count: 0,
         unlocked: Instant::now(),
     };
     app.restyle();
-    match app.place.is_empty() {
-        Ok(true) => app.ask(Ask::New, None),
-        Ok(false) => app.ask(Ask::Password, None),
-        Err(error) => app.screen = Screen::Notice(Notice::failed(explain_store(error.kind))),
-    }
+    app.first();
     APP.with(|a| *a.borrow_mut() = Some(app));
     let px = |v: f32| (v * scale) as i32;
     // SAFETY: a window of this thread, and no borrow is held.
@@ -1297,6 +1483,7 @@ pub fn showing() -> &'static str {
             Ask::New => "new",
             Ask::Password => "password",
             Ask::Recovery => "recovery",
+            Ask::Restore | Ask::RestoreKey => "restore",
         },
         Screen::Busy(_) => "busy",
         Screen::Notice(notice) => match notice.then {
@@ -1361,6 +1548,18 @@ pub fn export_listed(path: &Path, format: ArchiveFormat) {
     notes_to(path, format);
 }
 
+/// Takes a folder for the backups, for tests, without the dialog.
+#[cfg(feature = "test-hooks")]
+pub fn back_up_into(path: &Path) {
+    back_up_to(path);
+}
+
+/// Takes a folder with backups to restore from, for tests, without the dialog.
+#[cfg(feature = "test-hooks")]
+pub fn restore_out_of(path: &Path) {
+    update(|app| app.restore_from(path.to_path_buf()));
+}
+
 /// Brings in files, for tests, without the dialog.
 #[cfg(feature = "test-hooks")]
 pub fn import_files(paths: Vec<PathBuf>) {
@@ -1388,6 +1587,16 @@ pub fn export_file(id: Id, path: &Path) {
 pub fn stored() -> Option<usize> {
     with(|app| match &app.screen {
         Screen::Work(work) => Some(work.stored()),
+        _ => None,
+    })
+    .flatten()
+}
+
+/// What the page about the backups shows, for tests.
+#[cfg(feature = "test-hooks")]
+pub fn backing() -> Option<Page> {
+    with(|app| match &app.screen {
+        Screen::Work(work) => Some(work.backing()),
         _ => None,
     })
     .flatten()

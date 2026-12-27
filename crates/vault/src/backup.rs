@@ -9,7 +9,7 @@ use sha2::Sha256;
 
 use crate::attachment;
 use crate::disk::{Disk, MemDisk};
-use crate::header::{self, Header, HeaderPaths, Unlocked, HEADER_LEN};
+use crate::header::{self, Header, HeaderPaths, Kind, Unlocked, HEADER_LEN};
 use crate::keys::{sub_key, MasterKey, Purpose};
 use crate::open::{open, save_mark, Layout, MarkCheck};
 use crate::recovery::RecoveryKey;
@@ -571,6 +571,14 @@ impl Backup {
         let (mut disk, paths) = self.header(0)?;
         let unlocked = header::open_with_recovery(&mut disk, &paths, key)?;
         self.verify(&unlocked).map(|()| unlocked)
+    }
+
+    /// As [`Backup::unlock`], for the vault that is open now: the password it had then does
+    /// not matter.
+    pub fn unlock_as(&self, personal: &Unlocked) -> Result<Unlocked> {
+        self.verify(personal)?;
+        let (mut disk, paths) = self.header(0)?;
+        header::open_known(&mut disk, &paths, Kind::Personal, &personal.key)
     }
 
     /// Opens a team vault's header with its key from the personal vault.

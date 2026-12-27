@@ -443,7 +443,7 @@ impl Version {
             && self.vouched.len() <= MAX_VOUCHED
             && !(deleted && !self.vouched.is_empty())
             && !(copied.is_some() && !self.parents.is_empty())
-            && !matches!(self.content, Some(Object::Space(_)));
+            && !self.content.as_ref().is_some_and(Object::is_inner);
         if !good {
             return Err(ErrorKind::TooLarge);
         }
@@ -498,8 +498,7 @@ fn object(bytes: &[u8]) -> Result<Object, Damaged> {
     let object = Object::from_bytes(bytes)?;
     let good = match &object {
         Object::Note(note) => Document::parse(note.text.clone()).is_ok(),
-        Object::Space(_) => false,
-        _ => true,
+        other => !other.is_inner(),
     };
     good.then_some(object).ok_or(Damaged)
 }
