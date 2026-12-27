@@ -17,9 +17,10 @@ use crate::change::{Attached, Change, Placed, Version, MAX_FILE, MAX_PARTS};
 use crate::folder::{fork_name, Errand, Found, Spot};
 use crate::receive::{Kept, Received, Refusal, Stop, Wait};
 use crate::record::{Attachment, Entry, Original, State};
+use crate::repair::Repair;
 use crate::roster::{Admission, Role, Roster};
 use crate::seat::{SeatKeys, Signing, SpaceKey};
-use crate::Refused;
+use crate::{Hash, Refused};
 
 /// How much is put into the folder at a time, but for the last file.
 const LOAD: u64 = 32 << 20;
@@ -56,6 +57,8 @@ pub enum Trouble {
     MuchFiles(u64),
     /// So many attachments are damaged in the folder.
     Spoiled(usize),
+    /// Something is missing in the folder that was there.
+    Gone,
 }
 
 /// What is known of the exchange. It lives next to the open vault.
@@ -92,6 +95,9 @@ pub struct Exchange {
     /// How much of attachments came since the last time that nothing was wanted, and
     /// whether the user agreed to more.
     pub(crate) brought: (u64, bool),
+    /// Whether something was missing the last time.
+    gone: bool,
+    repair: Option<Repair>,
 }
 
 impl Exchange {
@@ -182,6 +188,8 @@ impl Exchange {
             asked: None,
             spoiled: HashSet::new(),
             brought: (0, false),
+            gone: false,
+            repair: None,
         };
         exchange.tell(library);
         exchange.merge(library)?;
@@ -258,6 +266,9 @@ impl Exchange {
         if !self.spoiled.is_empty() {
             troubles.push(Trouble::Spoiled(self.spoiled.len()));
         }
+        if self.gone {
+            troubles.push(Trouble::Gone);
+        }
         troubles
     }
 
@@ -274,6 +285,92 @@ impl Exchange {
     /// Takes in what a seat has sent, however much it is.
     pub fn allow(&mut self, seat: Id) {
         self.allowed.insert(seat);
+    }
+
+    /// Looks through the folder from now on, and puts back what is missing of what this
+    /// vault has. Nothing that is there is touched.
+    pub fn repair(&mut self) {
+        let members = (1..=self.received.roster().len()).map(Spot::Member);
+        let mut places: Vec<_> = self.originals.keys().copied().collect();
+        places.sort_unstable();
+        let sent = |(seat, number): &(Id, u64)| {
+            let own = *seat == self.seat();
+            !own || *number <= self.state.uploaded
+        };
+        let changes = places.into_iter().filter(sent);
+        let changes = changes.map(|(seat, number)| Spot::Change(seat, number));
+        let files = self.files.values().filter(|file| file.here && !file.new);
+        let files = files.map(|file| Spot::File(file.attached.clone()));
+        self.repair = Some(Repair::new(members.chain(changes).chain(files)));
+        // Someone else may have done the same.
+        self.spoiled.clear();
+    }
+
+    /// Puts the right files in the place of the wrong ones that the repair found. Those
+    /// get another name.
+    pub fn replace_wrong(&mut self) {
+        self.repair.iter_mut().for_each(Repair::replace);
+    }
+
+    /// How far the last repair is, if there was one since the vault was opened.
+    pub fn repaired(&self) -> Option<&Repair> {
+        self.repair.as_ref()
+    }
+
+    /// An entry of the list.
+    fn member<D: Disk>(&self, library: &Library<D, Team>, number: u32) -> Result<Vec<u8>, Error> {
+        let record = Entry::Member(number, Vec::new()).record();
+        let bytes = library.exchange().get(&record).ok_or(ErrorKind::Damaged)?;
+        match Entry::read(record, bytes).map_err(damaged)? {
+            Some(Entry::Member(_, file)) => Ok(file),
+            _ => Err(ErrorKind::Damaged.into()),
+        }
+    }
+
+    /// The hash of what belongs there.
+    fn hash(&self, spot: &Spot) -> Result<Hash, Error> {
+        let hash = match spot {
+            Spot::Member(number) => self.received.roster().hash(*number).copied(),
+            Spot::Change(seat, number) => {
+                let kept = self.received.file(*seat, *number);
+                kept.map(|kept| kept.hash)
+            }
+            Spot::File(attached) => Some(attached.content),
+            Spot::Request(_) | Spot::Fork(..) => None,
+        };
+        hash.ok_or(ErrorKind::Damaged.into())
+    }
+
+    /// What the repair needs: what to put there and what to look at.
+    #[allow(clippy::type_complexity)]
+    fn to_repair<D: Disk>(
+        &self,
+        library: &mut Library<D, Team>,
+    ) -> Result<(Vec<(Spot, Vec<u8>, Hash, bool)>, Vec<(Spot, Hash)>), Error> {
+        let (mut fill, mut look) = (Vec::new(), Vec::new());
+        let Some(repair) = &self.repair else {
+            return Ok((fill, look));
+        };
+        let mut load = 0;
+        for (spot, instead) in repair.to_fill() {
+            if load >= LOAD {
+                break;
+            }
+            let file = match spot {
+                Spot::Member(number) => self.member(library, *number),
+                Spot::Change(seat, number) => self.original(library, (*seat, *number)),
+                Spot::File(attached) => library.sealed(attached.id(), attached.len),
+                Spot::Request(_) | Spot::Fork(..) => Err(ErrorKind::NotFound.into()),
+            };
+            // One that is damaged here counts as lost, and does not hold up the rest.
+            let file = file.unwrap_or_default();
+            load += file.len() as u64;
+            fill.push((spot.clone(), file, self.hash(spot)?, *instead));
+        }
+        for spot in repair.to_look() {
+            look.push((spot.clone(), self.hash(spot)?));
+        }
+        Ok((fill, look))
     }
 
     /// The attachments that are not in this vault yet.
@@ -407,11 +504,7 @@ impl Exchange {
         let mut entries = Vec::new();
         if owner {
             for number in 1..=self.received.roster().len() {
-                let record = Entry::Member(number, Vec::new()).record();
-                let bytes = library.exchange().get(&record).ok_or(ErrorKind::Damaged)?;
-                if let Some(Entry::Member(_, file)) = Entry::read(record, bytes).map_err(damaged)? {
-                    entries.push(file);
-                }
+                entries.push(self.member(library, number)?);
             }
         }
         // What is here already is not brought again.
@@ -426,6 +519,7 @@ impl Exchange {
         skip.extend(self.much());
         skip.insert(seat);
         let next = self.received.roster().seats.iter();
+        let (fill, look) = self.to_repair(library)?;
         Ok(Some(Errand {
             roster: self.received.roster().clone(),
             entries,
@@ -441,6 +535,8 @@ impl Exchange {
                 true => Vec::new(),
                 false => self.asked_next(),
             },
+            fill,
+            look,
         }))
     }
 
@@ -469,7 +565,9 @@ impl Exchange {
                 opening: crate::seat::Opening::from_stored(self.keys.opening.stored()),
             };
             let space = self.received.roster().space;
+            let repair = self.repair.take();
             *self = Exchange::open(library, keys, space)?;
+            self.repair = repair;
         }
         result
     }
@@ -487,6 +585,13 @@ impl Exchange {
         self.state.retired |= found.copied;
         self.state.uploaded = self.state.uploaded.max(found.uploaded);
         self.clear = found.clear;
+        if found.failed.is_none() {
+            self.gone = found.gone;
+        }
+        if let Some(repair) = &mut self.repair {
+            repair.filled(found.filled);
+            repair.looked(found.looked);
+        }
         let carried = !found.carried.is_empty();
         self.carried.extend(found.carried);
         if self.is_uploaded() {
@@ -540,7 +645,8 @@ impl Exchange {
         }
         self.merge(library)?;
         let went_on = self.originals.len() > files || entered > known || brought || carried;
-        let again = found.more && went_on || self.writes() && !self.is_uploaded();
+        let repairs = self.repair.as_ref().is_some_and(|repair| repair.left() > 0);
+        let again = found.more && went_on || self.writes() && !self.is_uploaded() || repairs;
         let more = again && found.failed.is_none() && !self.state.halted;
         Ok((changed, more))
     }

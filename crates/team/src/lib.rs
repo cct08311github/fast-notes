@@ -15,6 +15,7 @@ pub mod folder;
 pub mod invite;
 pub mod receive;
 mod record;
+pub mod repair;
 pub mod roster;
 pub mod seat;
 

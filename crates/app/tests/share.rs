@@ -278,14 +278,14 @@ fn the_page_leads_from_one_step_to_the_next() {
     manager.sync();
     other.sync();
     let page = other.desk().share_page();
-    assert!(page.line.is_none() && page.rows.len() == 2 && !page.asks);
+    assert!(page.line.is_none() && page.rows.len() == 3 && !page.asks);
     assert!(!other.desk().writes_team() && manager.desk().writes_team());
 }
 
 fn manager_invite(of: &Of) -> Id {
     match of {
         Of::Invite(id) => *id,
-        Of::Seat(_) | Of::Files => panic!("{of:?}"),
+        of => panic!("{of:?}"),
     }
 }
 
@@ -672,4 +672,41 @@ fn a_file_goes_with_the_note() {
     alone.desk().add_person("王主任").unwrap();
     alone.write("週會", "");
     assert!(!alone.desk().takes_files());
+}
+
+#[test]
+fn what_someone_took_out_of_the_folder_is_put_back() {
+    let (root, mut manager) = shared("share-repair");
+    let id = manager.write("週會", "一\n");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    assert_eq!(other.text(id).as_deref(), Some("一\n"));
+    let row = |computer: &mut Computer, of: Of| {
+        let rows = computer.desk().share_page().rows;
+        rows.into_iter().find(|row| row.of == of)
+    };
+    assert!(row(&mut other, Of::Folder).unwrap().agree.is_some());
+    std::fs::remove_dir_all(root.join("share/spaces")).unwrap();
+    other.sync();
+    assert!(other.desk().troubles()[0].contains("檢查共用資料夾"));
+    other.desk().repair();
+    assert!(row(&mut other, Of::Folder).unwrap().agree.is_none());
+    other.sync();
+    let done = row(&mut other, Of::Folder).unwrap();
+    assert!(done.detail.contains("補回") && done.agree.is_some());
+    other.sync();
+    assert!(other.desk().troubles().is_empty());
+
+    // What someone changed there only the manager has put right.
+    let entry = std::fs::read_dir(root.join("share/spaces")).unwrap();
+    let space = entry.map(|entry| entry.unwrap().path()).next().unwrap();
+    std::fs::write(space.join("members/0000000002"), "x").unwrap();
+    for (computer, may) in [(&mut other, false), (&mut manager, true)] {
+        computer.desk().repair();
+        computer.sync();
+        assert_eq!(row(computer, Of::Wrong).is_some(), may);
+        assert_eq!(computer.desk().replace_wrong().is_ok(), may);
+        computer.sync();
+    }
+    assert!(row(&mut manager, Of::Wrong).is_none());
+    assert_eq!(manager.desk().troubles(), [""; 0]);
 }

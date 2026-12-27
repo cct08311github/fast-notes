@@ -138,7 +138,7 @@ pub struct Brought {
 
 #[derive(Debug)]
 enum Back {
-    Round(Found),
+    Round(Box<Found>),
     Enter(io::Result<Answer>),
 }
 
@@ -153,7 +153,7 @@ impl Trip {
     /// The same with another kind of folder.
     pub fn go(self, share: &mut impl Share) -> Brought {
         let back = match self.what {
-            What::Round(errand) => Back::Round(errand.run(share, &mut SystemRng)),
+            What::Round(errand) => Back::Round(Box::new(errand.run(share, &mut SystemRng))),
             What::Enter(invite, keys, name) => {
                 Back::Enter(enter(share, &invite, &keys, &name, &mut SystemRng))
             }
@@ -620,6 +620,24 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         }
     }
 
+    /// Looks through the shared folder on the next trips, and puts back what is missing.
+    pub fn repair(&mut self) {
+        if let Some(exchange) = &mut self.vaults_mut().sharing.exchange {
+            exchange.repair();
+        }
+    }
+
+    /// Puts the right files in the place of the wrong ones that were found.
+    pub fn replace_wrong(&mut self) -> Result<(), ShareError> {
+        if !self.lets_in() {
+            return Err(ShareError::NotOwner);
+        }
+        if let Some(exchange) = &mut self.vaults_mut().sharing.exchange {
+            exchange.replace_wrong();
+        }
+        Ok(())
+    }
+
     /// Whether something was written that the others do not have yet.
     pub fn unsent(&self) -> bool {
         let vaults = self.vaults();
@@ -765,8 +783,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             Trouble::MuchFiles(len) => {
                 format!("還有 {} 的附件，要下載嗎？請按「共用」。", size(*len))
             }
+            Trouble::Gone => {
+                "共用資料夾少了收過的檔案，可能被刪除或換回舊的。請選「檢查共用資料夾」補回。"
+                    .into()
+            }
             Trouble::Spoiled(n) => {
-                format!("共用資料夾裡有 {n} 個附件損壞，請加入那些附件的人重新加入一次。")
+                format!("共用資料夾裡有 {n} 個附件損壞。請有那些附件的人選「檢查共用資料夾」，再由主管換成正確的。")
             }
         }
     }
@@ -882,7 +904,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             return Ok(Arrival::default());
         }
         match brought.back {
-            Back::Round(found) => self.come_round(found, brought.entries),
+            Back::Round(found) => self.come_round(*found, brought.entries),
             Back::Enter(Err(error)) => {
                 self.vaults_mut().sharing.failed = Some(error.kind());
                 Ok(Arrival::default())

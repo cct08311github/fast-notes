@@ -865,3 +865,116 @@ fn many_attachments_go_in_several_trips() {
         assert!(bytes.len() == 20 << 20 && bytes.iter().all(|b| usize::from(*b) == n));
     }
 }
+
+#[test]
+fn what_is_gone_from_the_folder_is_put_back() {
+    let (folder, mut all) = team(2);
+    for (one, text) in [(0, "one\n"), (1, "two\n"), (0, "three\n")] {
+        all[one].write(NOTE, text);
+        everyone(&mut all);
+    }
+    all[0].attach(NOTE, "plan");
+    everyone(&mut all);
+    let whole = folder.0.borrow().files.clone();
+
+    // All of it, so everyone sees that something is missing.
+    folder.0.borrow_mut().files.clear();
+    all[2].sync();
+    assert!(all[2].exchange.troubles().contains(&Trouble::Gone));
+    all[2].exchange.repair();
+    all[2].sync();
+    let repair = all[2].exchange.repaired().unwrap();
+    assert_eq!((repair.left(), repair.back()), (0, whole.len()));
+    assert_eq!(folder.0.borrow().files, whole);
+    all[2].sync();
+    assert_eq!(all[2].exchange.troubles(), []);
+
+    // What is there is not touched, unless the user says so.
+    let paths: Vec<PathBuf> = whole.keys().cloned().collect();
+    for path in &paths {
+        folder.0.borrow_mut().files.insert(path.clone(), vec![7; 9]);
+        all[1].exchange.repair();
+        all[1].sync();
+        let repair = all[1].exchange.repaired().unwrap();
+        assert_eq!((repair.back(), repair.wrong()), (0, 1), "{path:?}");
+        assert_eq!(folder.0.borrow().files[path], [7; 9]);
+        all[1].exchange.replace_wrong();
+        all[1].sync();
+        let repair = all[1].exchange.repaired().unwrap();
+        assert_eq!((repair.back(), repair.wrong()), (1, 0));
+        assert_eq!(folder.0.borrow().files[path], whole[path]);
+    }
+    let bad = |name: &String| name.ends_with(".bad");
+    assert_eq!(folder.names().into_iter().filter(bad).count(), paths.len());
+}
+
+#[test]
+fn an_older_state_of_the_folder_is_noticed() {
+    let (folder, mut all) = team(1);
+    all[0].write(NOTE, "one\n");
+    everyone(&mut all);
+    let old = folder.0.borrow().files.clone();
+    all[0].write(NOTE, "two\n");
+    everyone(&mut all);
+    folder.0.borrow_mut().files = old;
+    for one in &mut all {
+        one.sync();
+        assert_eq!(one.exchange.troubles(), [Trouble::Gone]);
+    }
+    all[1].exchange.repair();
+    everyone(&mut all);
+    everyone(&mut all);
+    assert_eq!(all[0].exchange.troubles(), []);
+    assert_eq!(all[1].exchange.troubles(), []);
+}
+
+#[test]
+fn what_is_damaged_here_is_not_put_there() {
+    let (folder, mut all) = team(1);
+    let id = all[0].attach(NOTE, "plan");
+    everyone(&mut all);
+    let path = fastnotes_vault::attachment::path(&all[1].layout, &id.0);
+    all[1].disk.0.borrow_mut().remove(&path).unwrap();
+    let there = |name: &String| name.contains("/att/");
+    let mut inner = folder.0.borrow_mut();
+    inner
+        .files
+        .retain(|path, _| !there(&path.display().to_string()));
+    drop(inner);
+    all[1].exchange.repair();
+    all[1].sync();
+    let repair = all[1].exchange.repaired().unwrap();
+    assert_eq!((repair.left(), repair.back(), repair.lost()), (0, 0, 1));
+    assert!(!folder.names().iter().any(there));
+    all[0].exchange.repair();
+    all[0].sync();
+    assert_eq!(all[0].exchange.repaired().unwrap().back(), 1);
+}
+
+#[test]
+fn a_repair_goes_on_whatever_fails() {
+    for done in [false, true] {
+        for at in (1..).step_by(step(3)) {
+            let (folder, mut all) = team(1);
+            all[0].write(NOTE, "one\n");
+            all[0].attach(NOTE, "plan");
+            everyone(&mut all);
+            let whole = folder.0.borrow().files.clone();
+            folder.0.borrow_mut().files.clear();
+            all[1].exchange.repair();
+            let steps = folder.0.borrow().steps;
+            folder.0.borrow_mut().fail_at = Some((steps + at, done));
+            all[1].sync();
+            let failed = folder.0.borrow().steps >= steps + at;
+            folder.0.borrow_mut().fail_at = None;
+            all[1].sync();
+            assert_eq!(all[1].exchange.repaired().unwrap().left(), 0);
+            let mut inner = folder.0.borrow_mut();
+            inner.files.retain(|path, _| path.extension().is_none());
+            assert_eq!(inner.files, whole, "{at}");
+            if !failed {
+                break;
+            }
+        }
+    }
+}

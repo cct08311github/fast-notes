@@ -323,7 +323,7 @@ fn a_team_space_is_shared_from_an_invitation_on() {
 
     let frame = unlocked(&ours);
     frame.until("the request", || {
-        page().rows.iter().any(|row| row.agree.is_some())
+        page().rows.first().is_some_and(|row| row.agree.is_some())
     });
     assert!(page().rows[0].detail.contains(&letters));
     frame.key(VK_3, true);
@@ -336,7 +336,7 @@ fn a_team_space_is_shared_from_an_invitation_on() {
     frame.picture("56-letters");
     frame.key(VK_RETURN, false);
     frame.key(VK_RETURN, false);
-    frame.until("let in", || page().rows.len() == 2);
+    frame.until("let in", || page().rows.len() == 3);
     frame.until("the list is sent", || said("都已送出"));
     frame.picture("57-let-in");
     drop(frame);

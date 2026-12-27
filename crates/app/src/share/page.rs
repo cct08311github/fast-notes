@@ -45,6 +45,10 @@ pub enum Of {
     Invite(Id),
     /// Attachments that wait for the user to agree.
     Files,
+    /// The shared folder.
+    Folder,
+    /// Files there that are not what they should be.
+    Wrong,
 }
 
 /// A row of the page.
@@ -146,6 +150,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                     .iter()
                     .map(|seated| self.seat_row(seated, much.contains(&seated.seat)));
                 page.rows.extend(seated);
+                page.rows.extend(self.folder_rows());
             }
             Standing::Broken => {}
         }
@@ -238,6 +243,51 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             agree,
             take_back: Some("取消邀請"),
         }
+    }
+
+    /// What was found in the shared folder, and what can be done about it.
+    fn folder_rows(&self) -> Vec<Row> {
+        let Some(exchange) = &self.vaults().sharing.exchange else {
+            return Vec::new();
+        };
+        let repair = exchange.repaired();
+        let left = repair.map_or(0, |repair| repair.left());
+        let wrong = repair.map_or(0, |repair| repair.wrong());
+        let mut rows = Vec::new();
+        if left == 0 && wrong > 0 && self.lets_in() {
+            rows.push(Row {
+                of: Of::Wrong,
+                title: format!("共用資料夾裡有 {wrong} 個檔案內容不符"),
+                detail: "可以換成這台電腦上的正確內容，原來的檔案改名留著".into(),
+                agree: Some("換成正確的"),
+                take_back: None,
+            });
+        }
+        let detail = match repair {
+            Some(_) if left > 0 => format!("檢查中，還有 {left} 個檔案"),
+            Some(repair) => {
+                let mut said = match repair.back() {
+                    0 => "檢查過了，沒有補回檔案".to_string(),
+                    back => format!("檢查過了，補回 {back} 個檔案"),
+                };
+                if wrong > 0 {
+                    said += &format!("；{wrong} 個內容不符，由主管決定是否換掉");
+                }
+                if repair.lost() > 0 {
+                    said += &format!("；{} 個這台電腦也沒有，請在別台再檢查一次", repair.lost());
+                }
+                said
+            }
+            None => "補回被刪掉的檔案，不會動到其他檔案".into(),
+        };
+        rows.push(Row {
+            of: Of::Folder,
+            title: "檢查共用資料夾".into(),
+            detail,
+            agree: (left == 0).then_some("檢查並補回"),
+            take_back: None,
+        });
+        rows
     }
 
     fn seat_row(&self, seated: &Seated, much: bool) -> Row {

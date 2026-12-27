@@ -662,7 +662,17 @@ impl Work {
                 self.desk.allow_files();
                 Ok("好，開始下載")
             }
-            Ask::TakeBack(Of::Seat(_) | Of::Files) => return,
+            Ask::Agree(Of::Folder) => {
+                self.desk.repair();
+                self.hurry = true;
+                Ok("開始檢查，可以繼續做別的事")
+            }
+            Ask::Agree(Of::Wrong) => {
+                self.hurry = true;
+                let done = self.desk.replace_wrong();
+                done.map(|()| "好，正在換成正確的內容")
+            }
+            Ask::TakeBack(_) => return,
             Ask::Stop => {
                 let done = self.desk.stop_asking(&self.place);
                 done.map(|()| "已取消申請，沒有留下團隊的內容")
