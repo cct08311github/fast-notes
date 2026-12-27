@@ -10,7 +10,7 @@ use fastnotes_work::{NoteKind, NoteWork, Signed, TeamSnapshot};
 use zeroize::Zeroizing;
 
 use crate::cbor::{In, Out};
-use crate::merge::{join, Joined};
+use crate::merge::{join, redone, Joined, Open, Pick};
 use crate::shelf::{sealed, Made, Shelf, Shown, Taken, Write};
 use crate::vouch::{read_vouched, vouched_bytes, written, Cause, Mine, Vouch, Written};
 use crate::{derived, id, Damaged, Object, TooLong, MAX_OBJECT, MAX_VOUCHED};
@@ -314,13 +314,72 @@ impl Team {
 
     /// The states put together.
     pub(crate) fn joined(&self, id: Id) -> Joined {
-        let states: Vec<_> = self
-            .states(id)
-            .into_iter()
-            .map(|(_, state)| state)
-            .collect();
+        let all = self.states(id);
+        let states: Vec<_> = all.iter().map(|(_, state)| *state).collect();
         let base = self.versions.get(&id).and_then(|v| v.base.as_ref());
-        join(base, &states)
+        let mut joined = join(base, &states);
+        // Only this computer has what was not sent, so only here it goes first.
+        if let Some((None, Some(own @ Object::Note(_)))) = all.last() {
+            if joined.open == [Open::Whole] {
+                joined.object = Some((*own).clone());
+            }
+        }
+        joined
+    }
+
+    /// The place among the states of the one that the user's work goes on from: what was
+    /// not sent, else what this seat sent, else what is shown.
+    fn own(
+        &self,
+        states: &[(Option<VersionId>, Option<&Object>)],
+        joined: &Joined,
+    ) -> Option<usize> {
+        let pending = states.iter().position(|(head, _)| head.is_none());
+        let whole = |open: &Open| matches!(open, Open::Deleted | Open::Whole);
+        let lines = !joined.open.iter().any(whole);
+        let sent = || {
+            let by_me = |(head, _): &(Option<VersionId>, _)| {
+                head.is_some_and(|head| Some(head.seat) == self.seat)
+            };
+            states.iter().rposition(by_me).filter(|_| lines)
+        };
+        let shown = || {
+            let same = |(_, state): &(_, Option<&Object>)| *state == joined.object.as_ref();
+            states.iter().position(same)
+        };
+        let first = || (!states.is_empty()).then_some(0);
+        pending.or_else(sent).or_else(shown).or_else(first)
+    }
+
+    /// While something is to be chosen, what is shown may hold what others wrote. So what
+    /// the user did to it is done to their own state. `None` if it is stored as it is.
+    fn on_own(&self, made: &Made) -> Result<Option<Object>, TooLong> {
+        let (Some(Object::Note(new)), Some(Object::Note(before))) = (made.object, made.before)
+        else {
+            return Ok(None);
+        };
+        let joined = self.joined(made.id);
+        // The screen stays apart from what was not sent as long as this counts as open,
+        // even if the lines no longer pair so that there is something to choose.
+        let apart = !joined.open.is_empty() || self.open.contains(&made.id);
+        if !apart || matches!(made.cause, Cause::Chosen) {
+            return Ok(None);
+        }
+        let states = self.states(made.id);
+        let at = self.own(&states, &joined);
+        let states: Vec<_> = states.into_iter().map(|(_, state)| state).collect();
+        let pick = if at == Some(0) {
+            Pick::First
+        } else {
+            Pick::Second
+        };
+        let settled = joined.settle(&states, pick);
+        let own = at.and_then(|at| states.get(at).copied().flatten());
+        let Some(Object::Note(own)) = settled.as_ref().or(own) else {
+            return Ok(None);
+        };
+        let note = redone(before, new, own).ok_or(TooLong)?;
+        Ok(Some(Object::Note(Box::new(note))))
     }
 
     /// The two states of each object that has just as many, by the versions they are or
@@ -461,13 +520,12 @@ impl Shelf for Team {
         let joined = self.joined(id);
         let states = self.states(id);
         let whole = joined.open.is_empty();
-        // Of versions that nobody chose from yet, only one is said to be in what is shown.
-        let same = |(_, state): &&(_, Option<&Object>)| *state == joined.object.as_ref();
-        let one = states.iter().find(same).or(states.first());
-        let one = one.map(|(head, _)| *head);
-        let pending = states.last().is_some_and(|(head, _)| head.is_none());
+        // Of versions that nobody chose from yet, only the one that the user's work goes
+        // on from is said to be in what they write. What was not sent has its own list.
+        let one = self.own(&states, &joined).and_then(|at| states.get(at));
+        let one = one.and_then(|(head, _)| *head);
         let heads = states.iter().map(|(head, _)| *head);
-        let included = heads.filter(|head| whole || !pending && Some(*head) == one);
+        let included = heads.filter(|head| whole || *head == one);
         let included = included.flatten().collect();
         self.open.remove(&id);
         let versions = self.versions.get_mut(&id)?;
@@ -525,10 +583,14 @@ impl Shelf for Team {
         if made.object.is_none() && parents.is_empty() {
             return Ok(vec![Stored::Gone(id, None).write()?]);
         }
+        let object = match self.on_own(made)? {
+            Some(object) => Some(object),
+            None => made.object.cloned(),
+        };
         let pending = Pending {
             parents,
             vouched,
-            object: made.object.cloned(),
+            object,
         };
         Ok(vec![Stored::Pending(id, pending).write()?])
     }

@@ -579,7 +579,7 @@ impl Exchange {
         let mut number = self.state.uploaded + 1;
         let mut broken = false;
         let mut damaged = Vec::new();
-        while writes && number <= self.last() && load < LOAD {
+        'files: while writes && number <= self.last() && load < LOAD {
             let Some(file) = readable(self.original(library, (seat, number)))? else {
                 // The others can still be read.
                 broken = true;
@@ -600,7 +600,12 @@ impl Exchange {
                     Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::NotFound) => {
                         damaged.push(id);
                     }
-                    Err(_) => {}
+                    // It may be read the next time. Until then, neither this file nor
+                    // one after it goes there.
+                    Err(_) => {
+                        broken = true;
+                        break 'files;
+                    }
                 }
             }
             if load >= LOAD {

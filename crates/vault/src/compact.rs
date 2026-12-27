@@ -397,6 +397,8 @@ pub fn compact<D: Disk>(
         .append(disk, &[record], now_ms, rng)
         .map_err(unknown)?;
     drop(segment);
+    // From here on the Checkpoint may be what counts, so no error may let the caller
+    // write on where it was.
 
     // Opened again by the code that opens any vault.
     let mut opened = read(disk, layout, unlocked, None).map_err(unknown)?;
@@ -422,14 +424,15 @@ pub fn compact<D: Disk>(
             .map(|l| layout.hist.join(file_name(&l.segment)))
             .collect();
         gone.extend(
-            disk.list(&layout.hist)?
+            disk.list(&layout.hist)
+                .map_err(unknown)?
                 .into_iter()
                 .filter(|p| !listed.contains(p)),
         );
-        gone.extend(disk.list(&layout.recovered)?);
+        gone.extend(disk.list(&layout.recovered).map_err(unknown)?);
         for id in purged {
             if !referenced.as_ref().is_some_and(|r| r.contains(&id)) {
-                gone.extend(attachment::copies(disk, layout, &id)?);
+                gone.extend(attachment::copies(disk, layout, &id).map_err(unknown)?);
             }
         }
         for path in gone {

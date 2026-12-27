@@ -449,3 +449,79 @@ fn what_is_purged_leaves_nothing() {
     assert!(again.deleted().unwrap().0.is_empty());
     assert_eq!(again.note(A).unwrap().text, "之後");
 }
+
+#[test]
+fn a_purge_that_fails_anywhere_loses_nothing_saved_after_it() {
+    let shared = Shared::new(new_vault());
+    let open_on = |shared: &Shared| {
+        let unlocked = new_team(&mut CountingRng(0)).unwrap();
+        let shelf = Personal::new(ME);
+        let mut library = Library::open(shared.clone(), (), layout(), unlocked, shelf).unwrap();
+        library.start_writing(false, &Fixed).unwrap();
+        library
+    };
+    let mut rng = Seeded(90);
+    let mut library = open_on(&shared);
+    let secret = library.keep_file("a", &mut &b"one"[..], &mut rng).unwrap();
+    let text = format!("[a](a:{})", secret.id);
+    for (id, text) in [(B, text.as_str()), (A, "舊的")] {
+        let put = vec![Change::Put(id, note("乙", text))];
+        library.save(put, &Fixed, &mut rng).unwrap();
+    }
+    let delete = vec![Change::Delete(B)];
+    library.save(delete, &Fixed, &mut rng).unwrap();
+    library.save_mark().unwrap();
+    drop(library);
+    let start = shared.0.borrow().clone();
+
+    let (mut as_before, mut unusable) = (0, 0);
+    for n in 0.. {
+        let shared = Shared::new(start.clone());
+        let mut library = open_on(&shared);
+        shared.0.borrow_mut().fail_at(n, Fault::Once);
+        let purged = library.purge(&[B], &Fixed, &mut Seeded(91));
+        let reached = shared.0.borrow().operations() > n;
+        shared.0.borrow_mut().heal();
+        let after = vec![Change::Put(A, note("乙", "之後"))];
+        match purged {
+            Err(error) if error.kind == ErrorKind::Unusable => {
+                unusable += 1;
+                assert!(library.save(after, &Fixed, &mut rng).is_err(), "{n}");
+            }
+            result => {
+                as_before += usize::from(result.is_err());
+                library.save(after, &Fixed, &mut rng).unwrap();
+                drop(library);
+                assert_eq!(
+                    read(&shared.0.borrow()).note(A).unwrap().text,
+                    "之後",
+                    "{n}"
+                );
+            }
+        }
+        let mut library = open_on(&shared);
+        let findings = library.findings();
+        assert!(
+            findings.read_only.is_empty() && !findings.history_incomplete,
+            "{n}"
+        );
+        let last = vec![Change::Put(A, note("乙", "最後"))];
+        library.save(last, &Fixed, &mut rng).unwrap();
+        drop(library);
+        let mut library = open_on(&shared);
+        assert_eq!(library.note(A).unwrap().text, "最後", "{n}");
+        // Where the purge took, its file goes with the next tidying.
+        if library.deleted().unwrap().0.is_empty() {
+            library.put_files_aside(&Fixed).unwrap();
+            library.drop_files(NOW + 1, &Fixed).unwrap();
+            assert!(library.read_file(&secret).is_err(), "{n}");
+            let mut disk = shared.0.borrow().clone();
+            let trash = disk.list(&layout().attachments.join("trash")).unwrap();
+            assert!(trash.is_empty(), "{n}");
+        }
+        if !reached {
+            break;
+        }
+    }
+    assert!(as_before > 0 && unusable > 4, "{as_before} {unusable}");
+}

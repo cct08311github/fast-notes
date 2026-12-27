@@ -134,10 +134,32 @@ pub fn join(base: Option<&Object>, states: &[Option<&Object>]) -> Joined {
 
 /// `None` if what comes out is longer than a note may be.
 fn join_notes(base: &Note, a: &Note, b: &Note) -> Option<Joined> {
+    put_together(base, a, b, preferred)
+}
+
+/// What the user did to make `new` of `shown`, done to their own state of the note.
+/// Where both differ from `shown`, `new` is taken. `None` if that cannot be a note.
+pub(crate) fn redone(shown: &Note, new: &Note, own: &Note) -> Option<Note> {
+    if own == shown {
+        return Some(new.clone());
+    }
+    if new == shown {
+        return Some(own.clone());
+    }
+    match put_together(shown, new, own, |new, _| new)?.object {
+        Some(Object::Note(note)) => Some(*note),
+        _ => None,
+    }
+}
+
+/// Which of two lines that both changed is in the result; `None` if it is not there.
+type Taken = for<'a> fn(Option<&'a str>, Option<&'a str>) -> Option<&'a str>;
+
+fn put_together(base: &Note, a: &Note, b: &Note, taken: Taken) -> Option<Joined> {
     let merged = merge(&base.text, &a.text, &b.text).ok()?;
     let lines = merged.0.iter().filter_map(|part| match part {
         Part::Line(line) => Some(line.as_str()),
-        Part::Choice { first, second } => preferred(first.as_deref(), second.as_deref()),
+        Part::Choice { first, second } => taken(first.as_deref(), second.as_deref()),
     });
     let mut open = Vec::new();
     if merged.text().is_none() {

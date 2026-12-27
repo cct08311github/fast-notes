@@ -9,9 +9,10 @@ use common::space::{kept, kept_by, Kept, ANN, ME, NOTE};
 use common::Shared;
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
+use fastnotes_core::merge::Part;
 use fastnotes_core::syntax::Anchor;
 use fastnotes_note::library::{Change, Library};
-use fastnotes_note::merge::Open;
+use fastnotes_note::merge::{Open, Pick};
 use fastnotes_note::{Arrived, Member, Note, Object, Team, VersionId, Vouch, Write};
 use fastnotes_vault::env::{SystemClock, SystemRng};
 use fastnotes_work::{LogState, NoteKind};
@@ -20,6 +21,8 @@ use zeroize::Zeroizing;
 const MINE: Id = Id([0x10; 16]);
 const HERS: Id = Id([0x20; 16]);
 const HER_OLD: Id = Id([0x21; 16]);
+/// A seat of hers that comes before mine.
+const HER_LOW: Id = Id([0x05; 16]);
 
 type Space = Library<Shared, Team>;
 
@@ -35,7 +38,7 @@ fn open(kept: &Kept) -> Space {
         person,
         owner: person == ME,
     };
-    let seats = [(MINE, ME), (HERS, ANN), (HER_OLD, ANN)];
+    let seats = [(MINE, ME), (HERS, ANN), (HER_OLD, ANN), (HER_LOW, ANN)];
     let seats = seats.map(|(seat, person)| (seat, member(person)));
     space.seat(MINE, ME, HashMap::from(seats));
     space.start_writing(false, &SystemClock).unwrap();
@@ -476,4 +479,361 @@ fn my_log_can_be_put_back_if_what_others_made_does_not_name_it() {
     receive(&mut space, vec![her]);
     put(&mut space, &format!("{with}- 丙\n"));
     assert_eq!(log_states(&space), [LogState::Used]);
+}
+
+fn full(title: &str, kind: NoteKind, text: &str) -> Object {
+    let mut note = Note::new(1);
+    (note.title, note.kind, note.text) = (title.into(), kind, text.into());
+    Object::Note(Box::new(note))
+}
+
+fn line_note(text: &str) -> Object {
+    full("", NoteKind::Plain, text)
+}
+
+fn pending(space: &Space) -> Note {
+    match &space.pending().next().unwrap().1.object {
+        Some(Object::Note(note)) => (**note).clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What the editor does: the shown note with other words.
+fn edit(space: &mut Space, change: impl FnOnce(&mut Note)) {
+    let mut note = space.note(NOTE).unwrap().clone();
+    change(&mut note);
+    save(space, Change::Put(NOTE, Object::Note(Box::new(note))));
+}
+
+fn write(space: &mut Space, text: &str) {
+    edit(space, |note| note.text = text.into());
+}
+
+/// Mine, not sent yet, next to hers, both made from the same.
+fn unsent(base: &Object, mine: &Object, hers: &Object) -> (Kept, Space) {
+    let kept = kept();
+    let mut space = open(&kept);
+    let first = id(MINE, 1);
+    receive(&mut space, vec![version(first, &[], Some(base.clone()))]);
+    save(&mut space, Change::Put(NOTE, mine.clone()));
+    let her = version(id(HERS, 1), &[first], Some(hers.clone()));
+    receive(&mut space, vec![her]);
+    space.base(NOTE, Some(base.clone()));
+    (kept, space)
+}
+
+fn reopen(kept: &Kept, space: Space, base: &Object) -> Space {
+    drop(space);
+    let mut space = open(kept);
+    space.base(NOTE, Some(base.clone()));
+    space
+}
+
+fn heads(space: &Space) -> Vec<VersionId> {
+    space
+        .states(NOTE)
+        .iter()
+        .filter_map(|(head, _)| *head)
+        .collect()
+}
+
+const TASK: &str = "- [ ] 寄報告 due:2026-12-30 ^a\n備註\n";
+const DONE: &str = "- [x] 寄報告 due:2026-12-30 ^a\n備註\n";
+const LATER: &str = "- [ ] 寄報告 due:2026-12-31 ^a\n備註\n";
+
+#[test]
+fn my_line_stays_mine_while_hers_is_shown() {
+    let base = line_note(TASK);
+    let (kept, mut space) = unsent(&base, &line_note(DONE), &line_note(LATER));
+    assert_eq!(text(&space), LATER);
+    let mut written = LATER.to_string();
+    let mut mine = DONE.to_string();
+    for (round, added) in ["一\n", "二\n", "三\n"].into_iter().enumerate() {
+        if round == 2 {
+            space = reopen(&kept, space, &base);
+        }
+        let shown = format!("{}{added}", text(&space));
+        written = shown.clone();
+        mine.push_str(added);
+        write(&mut space, &shown);
+        assert_eq!(text(&space), written);
+        assert_eq!(pending(&space).text, mine);
+        assert_eq!(space.joined(NOTE).open, [Open::Lines]);
+        assert_eq!(space.open_choices().len(), 1);
+        assert_eq!(parents(&space), [id(MINE, 1)]);
+        assert_eq!(heads(&space), [id(HERS, 1)]);
+    }
+    assert!(written.starts_with(LATER));
+    let joined = space.joined(NOTE);
+    let states: Vec<_> = space.states(NOTE).into_iter().map(|(_, s)| s).collect();
+    let chosen = joined.settle(&states, Pick::Second).unwrap();
+    save(&mut space, Change::Choose(NOTE, chosen));
+    assert_eq!(text(&space), mine);
+    assert!(space.open_choices().is_empty());
+    assert_eq!(parents(&space), [id(MINE, 1), id(HERS, 1)]);
+}
+
+#[test]
+fn my_sent_line_stays_mine_in_what_is_written_next() {
+    for her in [HERS, HER_LOW] {
+        let base = line_note(TASK);
+        let kept = kept();
+        let mut space = open(&kept);
+        let first = id(MINE, 1);
+        receive(&mut space, vec![version(first, &[], Some(base.clone()))]);
+        let mine = version(id(MINE, 2), &[first], Some(line_note(DONE)));
+        let hers = version(id(her, 1), &[first], Some(line_note(LATER)));
+        receive(&mut space, vec![mine, hers]);
+        space.base(NOTE, Some(base));
+        assert_eq!(text(&space), LATER);
+        write(&mut space, &format!("{LATER}一\n"));
+        assert_eq!(pending(&space).text, format!("{DONE}一\n"), "{her}");
+        assert_eq!(parents(&space), [id(MINE, 2)]);
+        assert_eq!(heads(&space), [id(her, 1)]);
+        assert_eq!(space.open_choices().len(), 1);
+    }
+}
+
+#[test]
+fn my_title_and_kind_stay_while_hers_are_shown() {
+    let base = full("原", NoteKind::Plain, "內文\n");
+    let mine = full("我的", NoteKind::Work, "內文\n");
+    let hers = full("她的", NoteKind::Project { major: true }, "內文\n");
+    let kept = kept();
+    let mut space = open(&kept);
+    let first = id(MINE, 1);
+    receive(&mut space, vec![version(first, &[], Some(base.clone()))]);
+    let mine = version(id(MINE, 2), &[first], Some(mine));
+    let hers = version(id(HER_LOW, 1), &[first], Some(hers));
+    receive(&mut space, vec![mine, hers]);
+    space.base(NOTE, Some(base));
+    assert_eq!(space.note(NOTE).unwrap().title, "她的");
+    write(&mut space, "內文\n多\n");
+    let own = pending(&space);
+    assert_eq!((own.title.as_str(), own.kind), ("我的", NoteKind::Work));
+    assert_eq!(own.text, "內文\n多\n");
+    assert_eq!(space.joined(NOTE).open, [Open::Title, Open::Kind]);
+    // What I type over hers is what I want.
+    edit(&mut space, |note| note.title = "新的".into());
+    assert_eq!(pending(&space).title, "新的");
+}
+
+#[test]
+fn what_i_type_over_a_line_to_choose_counts() {
+    let base = line_note(TASK);
+    let (_kept, mut space) = unsent(&base, &line_note(DONE), &line_note(LATER));
+    let new = LATER.replace("寄報告", "寄月報告");
+    write(&mut space, &new);
+    assert_eq!(pending(&space).text, new);
+    assert_eq!(space.open_choices().len(), 1);
+
+    // Mine is shown, and typed into hers.
+    let hers = TASK.replace("12-30", "12-01");
+    let (_kept, mut space) = unsent(&base, &line_note(DONE), &line_note(&hers));
+    assert_eq!(text(&space), hers);
+    write(&mut space, DONE);
+    assert_eq!(pending(&space).text, DONE);
+    write(&mut space, &hers);
+    assert_eq!(pending(&space).text, hers);
+    assert!(space.open_choices().is_empty());
+}
+
+#[test]
+fn what_is_taken_back_leaves_my_own_as_it_was() {
+    let base = line_note("- [ ] 寄報告 due:2026-12-30 ^a\n備註\n尾\n");
+    let mine = line_note("- [x] 寄報告 due:2026-12-30 ^a\n備註\n尾\n");
+    let hers = line_note("- [ ] 寄報告 due:2026-12-31 ^a\n備註\n她的尾\n");
+    let (_kept, mut space) = unsent(&base, &mine, &hers);
+    let shown = text(&space).to_string();
+    write(&mut space, &format!("{shown}多\n"));
+    write(&mut space, &shown);
+    let own = "- [x] 寄報告 due:2026-12-30 ^a\n備註\n她的尾\n";
+    assert_eq!(pending(&space).text, own);
+}
+
+fn three(with_pending: bool) {
+    let base = line_note("原\n");
+    let kept = kept();
+    let mut space = open(&kept);
+    let first = id(MINE, 1);
+    receive(&mut space, vec![version(first, &[], Some(base.clone()))]);
+    let her = |seat, text| version(id(seat, 1), &[first], Some(line_note(text)));
+    let mut others = vec![her(HERS, "她一\n"), her(HER_OLD, "她二\n")];
+    if with_pending {
+        save(&mut space, Change::Put(NOTE, line_note("我\n")));
+    } else {
+        others.push(her(MINE, "我\n"));
+        others.last_mut().unwrap().id = id(MINE, 2);
+    }
+    receive(&mut space, others);
+    assert_eq!(space.states(NOTE).len(), 3);
+    assert_eq!(space.joined(NOTE).open, [Open::Whole]);
+    if with_pending {
+        assert_eq!(text(&space), "我\n");
+    }
+    let shown = text(&space).to_string();
+    write(&mut space, &format!("{shown}一\n"));
+    drop(space);
+    let mut space = open(&kept);
+    assert_eq!(text(&space), format!("{shown}一\n"));
+    write(&mut space, &format!("{shown}一\n二\n"));
+    assert_eq!(text(&space), format!("{shown}一\n二\n"));
+    assert_eq!(pending(&space).text, format!("{shown}一\n二\n"));
+    assert_eq!(heads(&space).len(), 2);
+}
+
+#[test]
+fn of_three_versions_the_one_not_sent_is_shown_and_written_on() {
+    three(true);
+    three(false);
+}
+
+#[test]
+fn what_she_wrote_under_my_name_is_not_said_by_writing_elsewhere() {
+    let text_with = |log: &str| format!("- [ ] 甲 ^t\n{log}尾\n");
+    let line = |said: &str| format!("  - [!log] {said} k:note by:[n:{ME}] ^a\n");
+    let base = work(&text_with("備\n"));
+    let mine = text_with(&line("可以"));
+    let hers = text_with(&line("不可以"));
+    for (pick, state) in [
+        (Pick::Second, LogState::Used),
+        (Pick::First, LogState::Unverified),
+    ] {
+        let kept = kept();
+        let mut space = open(&kept);
+        let first = id(MINE, 1);
+        receive(&mut space, vec![version(first, &[], Some(base.clone()))]);
+        let name = Anchor::parse("a").unwrap();
+        save(&mut space, Change::Say(NOTE, work(&mine), name));
+        let her = version(id(HER_LOW, 1), &[first], Some(work(&hers)));
+        receive(&mut space, vec![her]);
+        space.base(NOTE, Some(base.clone()));
+        assert_eq!(text(&space), hers);
+        assert_eq!(log_states(&space), [LogState::Unverified]);
+        put(&mut space, &format!("{hers}多\n"));
+        assert_eq!(log_states(&space), [LogState::Unverified]);
+        assert_eq!(pending(&space).text, format!("{mine}多\n"));
+        send(&mut space, 2);
+        space = reopen(&kept, space, &base);
+        assert_eq!(log_states(&space), [LogState::Unverified]);
+        let joined = space.joined(NOTE);
+        let states: Vec<_> = space.states(NOTE).into_iter().map(|(_, s)| s).collect();
+        // Hers is first, as heads are in the order of their seats.
+        let chosen = joined.settle(&states, pick).unwrap();
+        save(&mut space, Change::Choose(NOTE, chosen));
+        assert_eq!(log_states(&space), [state]);
+    }
+}
+
+#[test]
+fn my_line_stays_also_when_the_lines_no_longer_pair() {
+    let base = line_note("- [ ] 甲事 ^k1\n- [ ] 乙事 ^k2\n第三段的內容");
+    let mine = line_note("- [ ] 甲事 ^k1\n我的結尾");
+    let hers = line_note("她的開頭\n- [ ] 乙事 ^k2\n她的結尾");
+    let (_kept, mut space) = unsent(&base, &mine, &hers);
+    assert_eq!(space.joined(NOTE).open, [Open::Lines]);
+    for added in ["一", "二"] {
+        let shown = format!("{}\n{added}", text(&space));
+        write(&mut space, &shown);
+        let own = pending(&space).text;
+        assert!(own.lines().any(|line| line == "我的結尾"), "{own}");
+        assert!(own.lines().any(|line| line == added), "{own}");
+        assert_eq!(parents(&space), [id(MINE, 1)]);
+        assert_eq!(heads(&space), [id(HERS, 1)]);
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+/// The lines of `base` as someone changed some, took some out and added some.
+fn changed(base: &[String], who: &str, rng: &mut Rng) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (at, line) in base.iter().enumerate() {
+        if rng.below(6) == 0 {
+            lines.push(format!("{who}新增{at}"));
+        }
+        match rng.below(6) {
+            0 => {}
+            1 | 2 => lines.push(match line.split_once(" ^") {
+                Some((words, name)) => format!("{words} {who}改 ^{name}"),
+                None => format!("{line} {who}改"),
+            }),
+            _ => lines.push(line.clone()),
+        }
+    }
+    lines
+}
+
+fn to_choose(space: &Space) -> usize {
+    let parts = space.joined(NOTE).parts;
+    parts
+        .iter()
+        .filter(|p| matches!(p, Part::Choice { .. }))
+        .count()
+}
+
+#[test]
+fn writing_elsewhere_loses_nothing_of_mine() {
+    let rounds = std::env::var("FASTNOTES_ROUNDS").map_or(300, |n| n.parse().unwrap());
+    let mut with_choices = 0;
+    for seed in 0..rounds {
+        let rng = &mut Rng((seed + 1u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let base: Vec<String> = (0..3 + rng.below(5))
+            .map(|at| match rng.below(2) {
+                0 => format!("第{at}段的內容"),
+                _ => format!("- [ ] 第{at}件要做的事 ^k{at}"),
+            })
+            .collect();
+        let mine = changed(&base, "我", rng);
+        let hers = changed(&base, "她", rng);
+        let object = |lines: &[String]| line_note(&lines.join("\n"));
+        let (kept, mut space) = unsent(&object(&base), &object(&mine), &object(&hers));
+        if to_choose(&space) == 0 {
+            continue;
+        }
+        with_choices += 1;
+        let mut added = Vec::new();
+        for round in 0..3 {
+            if rng.below(3) == 0 {
+                space = reopen(&kept, space, &object(&base));
+            }
+            let mut shown: Vec<String> = text(&space).split('\n').map(String::from).collect();
+            let new = format!("後來寫的{round}");
+            shown.insert(rng.below(shown.len() + 1), new.clone());
+            added.push(new);
+            // Also a line that nobody changed is written on.
+            let untouched =
+                |line: &String| base.contains(line) && mine.contains(line) && hers.contains(line);
+            if let Some(line) = shown.iter_mut().find(|line| untouched(line)) {
+                let words = format!("改{round} ");
+                line.insert_str(line.find('第').unwrap(), &words);
+                added.push(line.clone());
+            }
+            write(&mut space, &shown.join("\n"));
+            let own = pending(&space).text;
+            let own: Vec<&str> = own.split('\n').collect();
+            let tell = || format!("seed {seed}\n{base:?}\n{mine:?}\n{hers:?}\n{own:?}");
+            for line in mine.iter().filter(|line| !base.contains(line)) {
+                assert!(own.contains(&line.as_str()), "{line} {}", tell());
+            }
+            for line in &added {
+                assert!(own.contains(&line.as_str()), "{line} {}", tell());
+            }
+            // The lines may pair in another way, so that there is nothing left to choose;
+            // both are there then, and it still counts as open.
+            assert_eq!(space.open_choices().len(), 1, "{}", tell());
+            assert_eq!(heads(&space), [id(HERS, 1)], "{}", tell());
+            assert_eq!(parents(&space), [id(MINE, 1)], "{}", tell());
+        }
+    }
+    assert!(with_choices > rounds / 8, "{with_choices}");
 }

@@ -171,6 +171,7 @@ fn a_record_is_read_only_as_what_was_written_for_it() {
         object: Some(&object),
         document: Some(&document),
         cause: Cause::Said(Anchor::parse("a").unwrap()),
+        before: None,
     };
     let written = team.write(&made).unwrap().remove(0);
     let (at, bytes) = (written.record, written.content.unwrap());

@@ -641,6 +641,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
                 object: object.as_ref(),
                 document: document.as_ref(),
                 cause,
+                before: self.held.get(&id).and_then(|held| held.object.as_ref()),
             };
             let written = self.shelf.write(&made).map_err(|_| SaveError::TooLong)?;
             writes.extend(written);

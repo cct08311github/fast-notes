@@ -1292,3 +1292,57 @@ fn a_check_that_is_under_way_is_not_begun_again() {
     all[0].exchange.repair();
     assert_eq!(all[0].exchange.repaired(), Some(&under_way));
 }
+
+#[test]
+fn an_attachment_that_cannot_be_read_holds_back_what_names_it() {
+    use fastnotes_vault::disk::Fault;
+    let mut held = 0;
+    for at in 0.. {
+        let (folder, mut all) = team(1);
+        let id = all[0].attach(NOTE, "plan");
+        // It is made into a file to send, which the next trip takes there.
+        all[0].trip();
+        all[1].write(MINE, "from the other\n");
+        all[1].sync();
+        let one = &mut all[0];
+        let attached = one.exchange.files[&id].attached.clone();
+        one.disk.0.borrow_mut().fail_at(at, Fault::Once);
+        let errand = one.exchange.errand(&mut one.library, false, Vec::new());
+        let reached = one.disk.0.borrow().operations() > at;
+        one.disk.0.borrow_mut().heal();
+        if !reached {
+            break;
+        }
+        let Ok(Some(errand)) = errand else {
+            continue;
+        };
+        let file = |(spot, _): &(Spot, Vec<u8>)| *spot == Spot::File(attached.clone());
+        let change = |(spot, _): &(Spot, Vec<u8>)| matches!(spot, Spot::Change(..));
+        if errand.put.iter().any(file) {
+            continue;
+        }
+        held += 1;
+        assert!(!errand.put.iter().any(change), "{at}");
+        assert!(errand.broken, "{at}");
+        let found = errand.run(&mut one.folder, &mut SystemRng);
+        let env = (&SystemClock, &mut SystemRng);
+        one.exchange
+            .take(&mut one.library, found, env.0, env.1)
+            .unwrap();
+        // The rest was done, and it says that something does not go out.
+        assert_eq!(one.text(MINE), Some("from the other\n"), "{at}");
+        assert!(one.exchange.troubles().contains(&Trouble::Broken), "{at}");
+        assert!(!one.exchange.is_uploaded(), "{at}");
+        assert!(!folder.names().iter().any(|name| name.contains("/att/")));
+        let again = one.exchange.errand(&mut one.library, false, Vec::new());
+        let again = again.unwrap().unwrap();
+        let places: Vec<_> = again.put.iter().collect();
+        let before = places.iter().position(|put| file(put)).unwrap();
+        assert!(before < places.iter().position(|put| change(put)).unwrap());
+        one.sync();
+        assert_eq!(one.exchange.troubles(), []);
+        everyone(&mut all);
+        assert!(all[1].has_all_files(), "{at}");
+    }
+    assert!(held > 0);
+}

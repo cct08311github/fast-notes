@@ -45,6 +45,8 @@ pub struct Made<'a> {
     pub document: Option<&'a Document>,
     /// How that came to be.
     pub cause: Cause<'a>,
+    /// What it was until now, as it is shown and was edited.
+    pub before: Option<&'a Object>,
 }
 
 /// Where a state that is shown comes from, as far as it matters for the logs in it.
