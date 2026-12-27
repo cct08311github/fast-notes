@@ -787,3 +787,23 @@ fn trouble(findings: &Findings, copies: &Copies) -> impl Iterator<Item = &'stati
     ];
     parts.into_iter().filter(|part| part.0).map(|part| part.1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_user_did_is_no_error_for_the_log() {
+        for kind in [
+            ErrorKind::WrongSecretOrDamaged,
+            ErrorKind::BadRecoveryKey,
+            ErrorKind::PasswordTooShort,
+            ErrorKind::Locked,
+            ErrorKind::Cancelled,
+        ] {
+            assert_eq!(unexpected(kind), None, "{kind:?}");
+        }
+        assert_eq!(unexpected(ErrorKind::Io), Some("Io"));
+        assert_eq!(unexpected(ErrorKind::Damaged), Some("Damaged"));
+    }
+}

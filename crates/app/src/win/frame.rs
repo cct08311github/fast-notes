@@ -341,7 +341,9 @@ impl App {
             let drawn = self.renderer.draw(&target, &shapes);
             // A lost device: the next frame makes a new target.
             if let Err(error) = target.EndDraw(None, None) {
-                fast_log::error("Draw", error.code().0);
+                if error.code() != D2DERR_RECREATE_TARGET {
+                    fast_log::error("Draw", error.code().0);
+                }
                 self.target = None;
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
