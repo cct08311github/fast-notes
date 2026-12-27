@@ -167,6 +167,8 @@ pub struct Found {
     /// The spaces that say they take the place of this one and are whole, with their lists,
     /// if it was looked for them.
     pub(crate) next: Option<Vec<(Id, Vec<Vec<u8>>)>>,
+    /// Whether it was for who has the key of the list.
+    pub(crate) owner: bool,
     /// The next entries of the list, in order.
     pub(crate) entries: Vec<Vec<u8>>,
     /// Another entry than that which is known, signed by the owner.
@@ -260,6 +262,7 @@ impl Errand {
     pub fn run(mut self, share: &mut impl Share, rng: &mut impl Rng) -> Found {
         let mut found = Found {
             broken: self.broken,
+            owner: !self.entries.is_empty(),
             ..Found::default()
         };
         found.failed = self.go(share, rng, &mut found).err().map(|e| e.kind());
