@@ -2,7 +2,7 @@
 
 Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只改這裡，不要在 `CLAUDE.md` 另外寫規則。
 
-> 這是私人儲存庫，內容不可轉貼到公開的 fast-pdf、fast-common、fast-files、fast-edit。
+> **這是公開儲存庫。** 程式、提交、PR、測試輸出與文件任何人都看得到。不可出現公司名稱、個人資料、使用者電腦的細節或內部路徑，也不可寫出未修正的安全問題。
 
 離線筆記與部門工作管理，Windows 專用。Rust：`crates/core`（文字語法）、`crates/edit`（編輯模型，不含畫面）、`crates/work`（工作管理）、`crates/vault`（加密筆記庫）、`crates/note`（存進筆記庫的物件內容，以及畫面使用的個人庫 `Library`）、`crates/team`（團隊同步的檔案與接收判斷，不碰磁碟）、`crates/app`（Windows 畫面）。核心禁用 `unsafe`。
 
@@ -15,7 +15,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 ## 建置與測試
 
 - `cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`（Linux 與 Windows 都可）。
-- `scripts/wine-test.sh`：在 Linux 用 Wine 測主視窗，不花 GitHub 檢查額度。
+- `scripts/wine-test.sh`：在 Linux 用 Wine 測主視窗。
 - 隨機測試用環境變數 `FASTNOTES_ROUNDS` 加大次數，搭配 `--release`。
 - 量測：`cargo run --release -p fastnotes-core --example syntax_speed`、`-p fastnotes-edit --example edit_speed`、`-p fastnotes-work --example query_speed`；筆記庫另需 `cargo run --release --config profile.release.debug-assertions=true -p fastnotes-note --example library_speed`。
 - `cargo deny check` 在 2026-12-25 用 0.19.4 跑過並通過；只能經代理連線時，要在 `deny.toml` 的副本加 `git-fetch-with-cli = true`。CI 還沒有這一項。
@@ -24,7 +24,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 
 ## 這個儲存庫要注意的事
 
-- GitHub 檢查要付費（上限由四個私人儲存庫共用），推送不會觸發，只在 PR 貼標籤時執行：`check` 只在 Windows 跑測試並留下畫面圖；`check-release` 跑全部。同一個標籤要再跑一次時，先移除再貼上。
+- GitHub 的 Windows 檢查推送不會觸發，只在 PR 貼標籤時執行：`check` 只在 Windows 跑測試並留下畫面圖；`check-release` 跑全部。同一個標籤要再跑一次時，先移除再貼上。
   - 一段功能做完，而且 Linux 測試、兩個目標的 clippy（`--target x86_64-pc-windows-gnu`）與 Wine 都通過，才貼一次 `check`。連續兩次失敗就先在本機查原因。
   - 出版的那個提交一定要通過 `check-release`。
   - 提交訊息不要寫 `[skip ci]`：最新提交有這幾個字時，貼標籤也不會執行。
@@ -99,9 +99,9 @@ Claude 與 Codex 輪流開發，只靠儲存庫內容交接。對話、記憶與
 | fast-files | 檔案管理 | C# | 是 |
 | fast-edit | 文字編輯，含大型表格檢視 | Rust | 是 |
 | fast-common | 溝通格式、外觀、隔離讀取程式、共用畫面元件 | Rust、C# | 是 |
-| fast-remote | 遠端桌面管理 | C# | 否 |
-| fast-notes | 離線筆記與部門工作管理 | Rust | 否 |
-| fast-hub | 啟動中心與安裝程式 FastSetup | Rust | 否 |
-| fast-vault | 離線密碼保險箱 | Rust | 否 |
+| fast-remote | 遠端桌面管理 | C# | 是 |
+| fast-notes | 離線筆記與部門工作管理 | Rust | 是 |
+| fast-hub | 啟動中心與安裝程式 FastSetup | Rust | 是 |
+| fast-vault | 離線密碼保險箱 | Rust | 是 |
 
-整體設計與各工具的完整計畫在私人儲存庫 fast-hub 的 `docs/suite.md` 與 `docs/plans/`。看不到時，依本儲存庫的文件進行。溝通格式只以 fast-common 的 `protocol/SPEC.md` 為準。
+整體設計與各工具的完整計畫在 fast-hub 的 `docs/suite.md` 與 `docs/plans/`。溝通格式只以 fast-common 的 `protocol/SPEC.md` 為準。
