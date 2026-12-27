@@ -2,7 +2,7 @@
 
 **接力棒：** 進行中（Claude，2026-12-27 13:55 台灣時間起）。工作分支：claude/project-thread-rg87sw。
 
-最後更新：2026-12-25 15:10 台灣時間，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
+最後更新：2026-12-27 15:30 台灣時間，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
 
 ## 現況
 
@@ -12,8 +12,15 @@
 - **「格式混排編輯」的 Windows 試作通過，畫面決定繼續用 Rust**（`crates/app`）。量測與已知限制見 `docs/screen-trial.md`。真實的注音選字與目標電腦還沒測。
 - 加密筆記庫（`crates/vault`）：開庫、寫入、中斷後接續、防回退、整理與永久清除、附件、每日備份與還原都已寫好。做法在 `docs/format.md` 第 14、15 節。
 - 物件內容（`crates/note`）：筆記、標籤、範本的存放格式，見 `docs/format.md` 15.9。`Library` 把筆記庫、搜尋、反向連結與工作管理接在一起，是畫面唯一要用的入口。開啟時要交給它 `vault.lock` 的鎖。
-- 團隊庫可以存同一物件的多個版本（`crates/note/src/team.rs`、合併規則 `merge.rs`，`format.md` 15.10）：頭、待送與各席位的作證清單分開存，自動合併顯示，有衝突的列在 `Library::open_choices()`，用 `Change::Choose` 選定。`Library::receive` 收下已驗過的版本。**還沒有畫面，也還沒送審。**
-- 團隊同步（`crates/team`）：名單、邀請碼與申請、異動檔的讀寫，以及「下一檔能不能收」的判斷（`receive.rs`，`team-format.md` 第 5 節）。`folder.rs` 只讀寫共用資料夾，可在背景執行；`exchange.rs` 把收到的寫進團隊庫、把待送的做成檔案。用法是輪流呼叫 `Exchange::errand` → `Errand::run`（背景）→ `Exchange::take` → `Exchange::send`。模擬的多台電腦在記憶體資料夾上測過：每一步資料夾或磁碟失敗、重開、缺檔、佔住檔名、複製的庫、兩份名單、隨機操作後內容一致（1,500 輪）。**還沒接上畫面，也還沒送 Fable 或 Gemini 審查，Windows 上只編譯過、沒執行過**；Windows 的「不取代的改名」要由 `crates/app` 提供給 `RealShare`。固定樣本另用 Python 的 PyNaCl、cryptography、blake3 獨立解過一次，結果相同；四台電腦亂序收檔的模擬通過。還沒送審。
+- 團隊庫可以存同一物件的多個版本（`crates/note/src/team.rs`、合併規則 `merge.rs`，`format.md` 15.10）：頭、待送與各席位的作證清單分開存，自動合併顯示，有衝突的列在 `Library::open_choices()`，用 `Change::Choose` 選定。`Library::receive` 收下已驗過的版本。選擇畫面在 `crates/app/src/choice.rs` 與「舊版本」共用的面板（`win/frame/past.rs`）；規則見 `team.md` 第 6 節。還沒送審。
+- 團隊同步（`crates/team`）：名單、邀請碼與申請、異動檔的讀寫，以及「下一檔能不能收」的判斷（`receive.rs`，`team-format.md` 第 5 節）。`folder.rs` 只讀寫共用資料夾，可在背景執行；`exchange.rs` 把收到的寫進團隊庫、把待送的做成檔案。用法是輪流呼叫 `Exchange::errand` → `Errand::run`（背景）→ `Exchange::take` → `Exchange::send`。模擬的多台電腦在記憶體資料夾上測過：每一步資料夾或磁碟失敗、重開、缺檔、佔住檔名、複製的庫、兩份名單、隨機操作後內容一致（1,500 輪）。已接上畫面（見下一項），**還沒送 Fable 或 Gemini 審查，也未在 Windows 驗證**；Windows 的「不取代的改名」在 `crates/app/src/win/folder.rs`。固定樣本另用 Python 的 PyNaCl、cryptography、blake3 獨立解過一次，結果相同；四台電腦亂序收檔的模擬通過。還沒送審。
+- **同事共用**：「團隊」頁右下的「共用」或 Ctrl+4。主管輸入共用資料夾、再輸入姓名邀請（邀請碼自動複製）；同事在「團隊」頁貼上，兩邊核對六個字後由主管核准。流程在 `crates/app/src/share.rs`，畫面文字在 `share/page.rs`，視窗在 `win/frame/share.rs`。
+  - 同步在背景執行緒讀寫資料夾（`Desk::trip` → `Trip::run`），結果回到視窗執行緒才寫入（`Desk::arrive`）；組字中或有未存檔的修改時先不收。間隔由 `Desk::pause` 決定：失敗 30 秒、有未送出 5 秒、使用中 10 秒、閒置 60 秒。
+  - Linux 上測過邀請、核准、收送、離線、衝突選擇（`crates/app/tests/share.rs`），Wine 測過兩台電腦的整段操作。**網路磁碟與真正的 Windows 都還沒測。**
+  - 「共用」頁最下面的「檢查共用資料夾」補回被刪掉的檔案（`crates/team/src/repair.rs`，規則在 `team.md` 第 7 節），Linux 測過，未在 Windows 驗證。
+  - 筆記庫從備份還原或複製後，「共用」頁可以重新加入：主管按「重新加入」，其他人貼上新的邀請。沒送出的修改、附件會一起帶過去（`Exchange::take_over`，`share.rs` 的 `come_back`、`take_over`；規則在 `team-format.md` 第 7 節最後）。Linux 測過，未在 Windows 驗證。
+  - **重建空間**：主管在「共用」頁最下面按「重建團隊空間」，選誰移出、誰改權限再開始；換新的金鑰，其他人看到後按「換過去」。主管的電腦與備份都沒有時，任何可修改的成員可以「另建團隊空間」，其他人用新邀請加入。引擎在 `crates/team/src/exchange/{next,over}.rs`，流程在 `crates/app/src/share/rebuild.rs`，做法與還沒做的地方在 `team-format.md` 第 8 節。Linux 與 Wine 測過，未在 Windows 驗證；建立時文字部分在視窗執行緒一次做完，大量筆記的停頓還沒量。
+  - 還沒做：標籤名稱兩人同時改時沒有選擇畫面；共用資料夾裡的舊空間不會自動刪除，也沒有 30 天提醒；本機的舊副本搬完就刪，不保留 30 天。
 - **主視窗已接上筆記庫**：不加參數執行就會開啟 `%LOCALAPPDATA%\FastNotes`。有建立（主密碼輸入兩次、復原金鑰只顯示一次）、解鎖、改用復原金鑰、筆記清單、搜尋、新增、自動存檔、刪除與復原、點連結開筆記、筆記庫比上次舊時的警告、鎖定。閒置 10 分鐘、Windows 鎖定與睡眠時自動鎖定；當下存不了檔也會鎖，內容留在記憶體，用主密碼（比對記憶體裡的標頭，不讀磁碟）回來。快速鍵：Ctrl+N、F、S、L、Z，F6 在清單與筆記間切換。
 - **「今天」頁**（左欄，Ctrl+1；Ctrl+2 回筆記清單）：Ctrl+T 打一行新增工作，選到工作後直接打字寫進度，空白鍵完成，另有「等回覆」「改期」，每一步都能復原。解鎖後有事要做就先顯示這頁。規則在 `crates/app/src/day.rs`，畫面在 `win/frame/day.rs`。新工作寫進當月的 `NoteKind::Work` 筆記；手寫的工作第一次操作時才加上代號。
   - `crates/app/src/desk.rs`（清單、開啟中的筆記、何時存檔）與 `place.rs`（位置、建立、解鎖）不含畫面，在 Linux 也能測。`win/frame.rs`、`win/frame/` 是視窗；`win/window.rs` 是筆記本文，成為主視窗的一部分。
@@ -25,7 +32,7 @@
   - `crates/app/src/vaults.rs` 把兩個庫並排：找得到筆記在哪個庫，筆記不會自己換庫；搜尋結果合併，團隊的列標「團隊」。`team.rs` 是頁面與名單，`board.rs` 把查詢結果整理成「標題＋列」。
   - 團隊空間打不開或只能讀時，不影響個人筆記，標題下方會說明。
   - 人員筆記不能刪除（工作與紀錄靠它認人）。有空間但打不開時，不提供建立第二個。
-  - **還不能和同事同步**，也還沒有退出、改派、協助重新加入的畫面。同一個人只用一個空間。
+  - 還沒有改派、協助重新加入的畫面。同一個人只用一個空間。
 - **週報、月報與年終草稿**：「團隊」的「週報」頁下方按本週、上週、本月、上月，「計畫」頁下方按今年、去年（年終依目標分組，附燈號與原因），產生一則個人筆記，直接在編輯器修改；其他期間在團隊頁的輸入框打「產生週報 10/5」「產生月報 2026/10」「產生年終 2025」；同一期已有草稿時只開啟、不覆蓋（`crates/app/src/draft.rs`）。核心裡「沿用上期、移段」的功能（`Changes`）沒有接上畫面。
 - **關聯、標籤、敏感標記、併入另一則**：標題右邊的「關聯」或 Ctrl+R（核心在 `crates/app/src/relate.rs`，畫面在 `win/frame/relate.rs`）。
   - 打標題插入連結，打 `#名稱` 加標籤（沒有就建立）；空白時列出標籤、連到這則的、這則連過去的。在本文打 `[[` 會自動打開，選好後取代那兩個字；程式碼區塊裡不插入。
@@ -39,7 +46,7 @@
   - 看舊版本時沒有開啟中的筆記（`Desk` 的 page 是空的），所以畫面上的舊內容不會被當成修改存回去。改這裡時要保留這一點。
   - 時間相近的版本只列最後一個，規則和整理時相同（`compact::thin`）。歷史檔缺損時仍列出讀得到的，並說明。
   - 每次打開都在視窗執行緒讀完整個庫；大量筆記的耗時還沒量。Windows 檢查（d0ece55）通過，圖看過；未審。沒有逐行標示差異。
-- **逐段合併（給同步用）**：`crates/core/src/merge.rs` 由共同祖先與兩份修改算出合併結果或要人選的地方（team.md 第 6 節）。隨機測試 150 萬組通過；團隊庫已使用，還沒接上畫面。
+- **逐段合併（給同步用）**：`crates/core/src/merge.rs` 由共同祖先與兩份修改算出合併結果或要人選的地方（team.md 第 6 節）。隨機測試 150 萬組通過；團隊庫與選擇畫面已使用。
 - **匯出**：標題右邊的「匯出」或 Ctrl+E，把開啟中的筆記存成 Word、Word（轉成簡體字）、網頁、Markdown、純文字（`crates/app/src/export/`，存檔對話框在 `win/frame/save.rs`）。Word 檔由程式自己產生，不含作者資訊。
   - 簡體字由 Windows 逐字轉換，不改用詞。2026-12-25 的 Windows 檢查確認轉換正確（Wine 沒有這個功能）；產生的 Word 檔只用 LibreOffice 開過，**還沒用 Word 開過**。
 - **Word 範本**：資料夾 `templates/` 裡的 .docx 會列在匯出的檔案類型。記號與安全規則見 `docs/exports.md` 第 3 節。讀範本用 `quick-xml` 與 `miniz_oxide`（都禁用 `unsafe`）；`cargo deny` 加入這兩個之後還沒重跑。
@@ -50,11 +57,11 @@
   - JSON 與有 `id` 的 Markdown 不因為自稱是本程式匯出就信任：全部走 `markdown.rs` 同一套清洗，並換新代號。
 - **附件**：把檔案拖到開著的筆記，或「關聯」裡的「加入檔案」。加密存進個人庫的 `att/`，在游標處放一個記號；點記號或在「關聯」按 Enter 另存成檔案（沒有直接用其他程式開啟，避免留下未加密的暫存檔）。內文刪掉記號後，「關聯」裡才會出現「拿掉」。拖到左邊的清單仍是匯入。規則在 `crates/app/src/files.rs`，存取在 `Library::keep_file`、`read_file`。
   - 一次最多 100 個、合計 200 MB（在另一個執行緒讀進記憶體，在視窗執行緒加密寫入；大檔會讓視窗停一下，還沒量）。
-  - 團隊筆記還不能加附件，因為團隊附件要用每檔金鑰（`team-format.md` 第 6 節），等同步時一起做。
+  - 團隊筆記的附件（`Vaults::keep_files`、`read_file`，`exchange.rs` 的 `add_files`、`read_file`）：空間開始共用以後才能加，每檔一把金鑰，先上傳附件再上傳異動檔。還沒下載的，在「關聯」裡寫「還在等共用資料夾送來」；還沒下載的合計超過 1 GiB 時，「共用」頁先問。Linux 與 Wine 測過整段同步，附件的往返只有 Linux 測試；**未在 Windows 驗證**。加入與收下大附件時在視窗執行緒寫入，停頓還沒量。
   - 還沒做：在內文直接顯示圖片（要先經隔離讀取程式解碼）、沒有用到的附件自動回收（`attachment::discard` 還沒有人呼叫）。
 - 加 `--trial yes` 才會開啟原本的試作筆記；`--png`、`--measure` 照舊。正式版前要拿掉或限制這些參數。
 - 量測（Linux 雲端主機 4 核心，1 萬則、每則約 40 行，一次執行）：開啟並建立索引 0.36 秒、存一則中位數 0.18 毫秒、搜尋 3 毫秒。這台主機的強制寫入很快，不能當成目標電腦的成績。
-- 測試：在 Linux 執行 `cargo test --locked --workspace`，465 項通過、0 項失敗；兩個目標的 clippy 都通過。
+- 測試：在 Linux 執行 `cargo test --locked --workspace`，501 項通過、0 項失敗；兩個目標的 clippy 都通過。
 - GitHub 檢查 2026-12-25 10:14 起恢復，費用由使用者的每月上限支付。推送不再觸發檢查，改用標籤，規則見 AGENTS.md。
 - 不花檢查額度也能測主視窗：`scripts/wine-test.sh` 在 Linux 用 Wine 執行同一份測試，約 40 秒，圖放在 `.work/pics`。Wine 畫不出含工作或連結的筆記本文（整塊黑），輸入框的中文是方塊；這兩點以 Windows 檢查的圖為準。
 - 2026-12-25 的 Windows 檢查（55e9ae3）全部通過，看過圖：今天頁與含工作的筆記本文顯示正常。98fded3 只有 1 項失敗：存檔對話框沒有出現。推測是測試存圖的程式（`win/png.rs`）先把同一個執行緒設成多執行緒 COM，改成單執行緒後 12220d7 的檢查確認對話框正常。同一次檢查另有 1 項失敗（`the_day_…`，按 Enter 沒存進度）；推測是同時執行的測試各有視窗、對話框搶走鍵盤，已改成一次一個視窗，6f84025 的 Windows 檢查全部通過（圖還沒看；之後的年終草稿、合併、範本改寫還沒在 Windows 跑）。對話框打不開時畫面會寫出錯誤代碼。
@@ -67,7 +74,7 @@
 | `crates/core/src/merge.rs` | Fable 第八輪審過，1 個耗時問題與 1 個並列問題已修，待複查 |
 | `docs/team-format.md`（同步檔案格式） | Fable 第十輪複查：第二版大致可行，先補 T1、T2 兩處文字就可以寫程式；兩處與 T3、T4 都已補 |
 | 匯入（`crates/app/src/import/`、`win/frame/open.rs`、`zip::unpack_any`） | Fable 第十輪審過 cfa3d89，2 高、4 中低，已修，待複查；之後加的附件部分（`shown.rs`）未審 |
-| 附件（`files.rs`、`Library::keep_file`、`read_file`）與匯出附件（`archive.rs`、`summary.rs`） | 未審 |
+| 附件（`files.rs`、`Library::keep_file`、`read_file`，以及團隊附件 `vault/src/attachment.rs` 的 `Shared`、`exchange.rs`）與匯出附件（`archive.rs`、`summary.rs`） | 未審 |
 | `relate.rs`、`win/frame/relate.rs`、一次復原多個物件（`desk.rs`）、`past.rs`、`win/frame/past.rs`、`read_older`、`merge::compare`、`vaults.rs` 的 `tag`、`tagged`、`follow`、`linked_from` | Fable 第九輪審過，沒查到資料遺失或個人與團隊互串；1 個低級問題（C1） |
 | `format.md` 第 1 到 15.5 節、`team.md` | Fable 審過文件，意見已改；修正後未再送審 |
 | `format.md` 全文、`crates/vault`、`crates/note`（95e0993） | Fable 於 2026-12-25 完整審過，9 項（1 高、3 中、5 低），逐項處理見下表；bc6d7fb 的修正經 Fable 複查成立 |
@@ -198,12 +205,8 @@ Fable 另外建議的整併還沒做：位元組讀取器有 4 份、`hex` 3 份
 
 ## 下一步
 
-1. 團隊同步，照 `docs/team-format.md`。檔案格式與接收判斷已在 `crates/team`；本機存多個版本、合併顯示、送出與接收也完成了。接著依序做：建立共用空間與邀請、加入、核准的流程（`crates/app/src/place.rs` 與 `Space::shared`），畫面，團隊附件（記錄 22），「修復共用資料夾」，重建空間與重新加入。收檔前畫面要先存檔，組字中就延後，收完重載編輯器。自己席位的檔也經 `receive`，它會移除待送。
-   - 建立共用（已定，還沒寫）：擁有者在既有的團隊庫上 `Roster::found`，先 `Exchange::begin` 把名單寫進團隊庫，再 `Library::change_space` 存下金鑰。中間斷掉時重做一次即可，因為還沒上傳任何東西。
-   - 加入（已定，還沒寫）：先存「空間」（`me` 填零、`asked` 有邀請），再放申請檔；之後定時用 `folder::list` 讀名單，出現自己的席位才 `Exchange::begin`，然後補上 `me`、拿掉 `asked`。還在等待時不開團隊庫。
-   - 核准（已定，還沒寫）：`Exchange::admit` 之後才寫人員筆記，最後把那張邀請從「空間」拿掉。新同事的人員代號在發邀請時就產生。
-   - `Place::open_space` 開庫後要呼叫 `Exchange::open`，它會告訴團隊庫席位、主管與成員。每次存檔後呼叫 `Exchange::merge`。
-2. 下一次送審：第十輪的修正、附件、匯入與匯出附件、同步。
+1. 團隊共用的主要流程都已寫好（含重建空間）。先看 Windows 檢查與圖，再送審；之後補 `team.md` 第 9 節還沒做的：「接管擁有者」、協助重新加入、寫名單前檢查異動檔提到的最大名單編號。
+2. 送審：第十輪的修正、附件、匯入與匯出附件、同步與共用的全部程式。
 3. 內文直接顯示圖片、附件自動回收；接 `fast-protocol`；鎖定時的快速記事、短密碼、救援。
 4. 還沒做的安全項目：未同步資料遺失的假磁碟測試（`docs/storage-tests.md` 第 2 節）、偵測網路磁碟與同步資料夾、從損壞檔案救援。
 5. 完整 1.0 並經 Fable 與 Gemini 審完，才請使用者測試。

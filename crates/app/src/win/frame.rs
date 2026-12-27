@@ -1393,9 +1393,10 @@ pub fn stored() -> Option<usize> {
     .flatten()
 }
 
-/// How this computer stands towards the others and what the page about it shows, for tests.
+/// How this computer stands towards the others, what the page about it shows and in how
+/// many notes there is something to choose, for tests.
 #[cfg(feature = "test-hooks")]
-pub fn sharing() -> Option<(Standing, Page)> {
+pub fn sharing() -> Option<(Standing, Page, usize)> {
     with(|app| match &app.screen {
         Screen::Work(work) => Some(work.sharing()),
         _ => None,

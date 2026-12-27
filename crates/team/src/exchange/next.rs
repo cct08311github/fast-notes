@@ -1,0 +1,307 @@
+//! A space that takes the place of another (`docs/team-format.md` §8). The owner makes it
+//! from what is in their vault, without who has left, and with another key. The others go
+//! there once the owner has said that all of it is in the folder.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fastnotes_core::id::Id;
+use fastnotes_note::library::{Library, SaveError};
+use fastnotes_note::{Object, Team};
+use fastnotes_vault::disk::Disk;
+use fastnotes_vault::env::{Clock, Rng};
+use fastnotes_vault::{Error, ErrorKind};
+use zeroize::Zeroizing;
+
+use super::{damaged, refused, room, write, Batch, Exchange, Trouble, BATCH, CONTENT};
+use crate::change::{Change, Copied, Head, Version, MAX_PARTS};
+use crate::record::{Entry, Stage};
+use crate::roster::{Admission, Done, Origin, Role, Roster, Seen};
+use crate::seat::{SeatKeys, Signing};
+
+/// A space that takes the place of another, as it is in the folder.
+#[derive(Clone, Debug)]
+pub struct Next {
+    /// Its list, up to where the owner has said that it is whole.
+    list: Vec<Vec<u8>>,
+    roster: Roster,
+}
+
+impl Next {
+    fn read(space: Id, list: Vec<Vec<u8>>, before: &Roster) -> Option<Self> {
+        let mut entries = list.iter();
+        let mut roster = Roster::begin(space, entries.next()?).ok()?;
+        for entry in entries {
+            roster.add(entry).ok()?;
+        }
+        let good = roster.done.is_some() && roster.goes_on_from(before);
+        good.then_some(Next { list, roster })
+    }
+
+    /// Its id.
+    pub fn space(&self) -> Id {
+        self.roster.space
+    }
+
+    /// The entries of its list.
+    pub fn list(&self) -> &[Vec<u8>] {
+        &self.list
+    }
+
+    /// How often this was done before, with this time.
+    pub fn count(&self) -> u64 {
+        let origin = self.roster.origin.and_then(|origin| origin.rebuilt);
+        origin.unwrap_or(0)
+    }
+}
+
+/// A space that was made from another and is not in any vault or folder yet.
+#[derive(Debug)]
+pub struct Built {
+    /// Its id.
+    pub space: Id,
+    /// The entries of its list.
+    pub list: Vec<Vec<u8>>,
+    /// The files with all that is in it.
+    files: Vec<Vec<u8>>,
+}
+
+impl Exchange {
+    /// Whether this vault makes the copy of another space and is not done yet.
+    pub fn is_building(&self) -> bool {
+        self.state.stage.is_some()
+    }
+
+    /// How many entries of the list the others may see. The last one says that the copy is
+    /// whole, so it waits until that is so.
+    pub fn listed(&self) -> u32 {
+        let len = self.received.roster().len();
+        len.saturating_sub(u32::from(self.is_building()))
+    }
+
+    /// The space that takes the place of this one, if it is certain which does and that it
+    /// was made from this one.
+    pub fn next(&self) -> Option<&Next> {
+        let (next, only) = self.newest()?;
+        let fits = |seen: &Seen| {
+            let ours = self.received.file(seen.seat, seen.number);
+            ours.is_none_or(|ours| ours.hash == seen.hash)
+        };
+        let mut taken = next.roster.done.iter().flat_map(|done| &done.taken);
+        (only && taken.all(fits)).then_some(next)
+    }
+
+    /// That with the highest count, and whether there is but one such.
+    fn newest(&self) -> Option<(&Next, bool)> {
+        let count = self.next.iter().map(Next::count).max()?;
+        let mut all = self.next.iter().filter(|next| next.count() == count);
+        Some((all.next()?, all.next().is_none()))
+    }
+
+    /// Whether this computer has a seat in it.
+    pub fn is_in(&self, next: &Next) -> bool {
+        next.roster.seat(self.seat()).is_some()
+    }
+
+    /// Whether something is in it that never came here.
+    pub fn is_behind(&self, next: &Next) -> bool {
+        let mut taken = next.roster.done.iter().flat_map(|done| &done.taken);
+        taken.any(|seen| self.received.file(seen.seat, seen.number).is_none())
+    }
+
+    /// Whose seats are in it, if this computer has one.
+    pub fn people(&self, next: &Next) -> BTreeMap<Id, Zeroizing<String>> {
+        let Ok(key) = next.roster.key_for(&self.keys) else {
+            return BTreeMap::new();
+        };
+        let seats = next.roster.seats.iter();
+        let names =
+            seats.filter_map(|seat| Some((seat.person, next.roster.name(seat, &key).ok()?)));
+        names.collect()
+    }
+
+    pub(super) fn note_next(&mut self, found: Vec<(Id, Vec<Vec<u8>>)>) {
+        let before = self.received.roster();
+        let next = found
+            .into_iter()
+            .filter_map(|(space, list)| Next::read(space, list, before));
+        self.next = next.collect();
+    }
+
+    pub(super) fn next_trouble(&self) -> Option<Trouble> {
+        let (_, only) = self.newest()?;
+        match self.next() {
+            _ if !only => Some(Trouble::TwoNext),
+            None => Some(Trouble::OtherNext),
+            Some(next) => (!self.is_in(next)).then_some(Trouble::Out),
+        }
+    }
+
+    /// Makes a space from this one, with these seats of it besides that of this computer,
+    /// which has these keys there. If `owner` has the key of this list, it takes the place
+    /// of this space; else it is another one, of whom this computer belongs to.
+    pub fn build<D: Disk>(
+        &self,
+        library: &mut Library<D, Team>,
+        (owner, keys): (&Signing, &SeatKeys),
+        keep: &[(Id, Role)],
+        rng: &mut impl Rng,
+    ) -> Result<Built, Error> {
+        let roster = self.received.roster();
+        let own = roster.seat(self.seat()).ok_or(ErrorKind::Damaged)?;
+        let counts = self.next.iter().map(Next::count);
+        let before = roster.origin.and_then(|origin| origin.rebuilt).unwrap_or(0);
+        let count = counts.fold(before, u64::max).saturating_add(1);
+        let name = roster.name(own, &self.key).map_err(damaged)?;
+        let first = Admission {
+            keys: keys.public(),
+            role: Role::Owner,
+            person: own.person,
+            name: &name,
+            invite: None,
+        };
+        let origin = Origin {
+            space: roster.space,
+            rebuilt: (owner.public() == roster.owner).then_some(count),
+        };
+        let mut key = Zeroizing::new([0; 32]);
+        rng.fill(&mut *key)?;
+        let (mut next, key, list) = Roster::found(owner, &first, key, Some(origin), rng)?;
+        let mut list = Vec::from(list);
+        for (seat, role) in keep {
+            let seat = roster.seat(*seat).ok_or(ErrorKind::NotFound)?;
+            let name = roster.name(seat, &self.key).map_err(damaged)?;
+            let who = Admission {
+                keys: seat.keys,
+                role: *role,
+                person: seat.person,
+                name: &name,
+                invite: None,
+            };
+            let entry = next.admit(owner, &key, &who, rng)?;
+            next.add(&entry).map_err(refused)?;
+            list.push(entry);
+        }
+
+        let mut files = Vec::new();
+        let mut last = [0; 32];
+        for change in self.contents(library)? {
+            let head = Head {
+                before: last,
+                roster: next.len(),
+                roster_hash: *next.last(),
+                seen: Vec::new(),
+            };
+            let by = (keys.public().id(), &keys.signing);
+            let number = files.len() as u64 + 1;
+            let (file, hash) = change.file(&key, by, number, &head, rng)?;
+            files.push(file);
+            last = hash;
+        }
+        let mut taken: Vec<Seen> = roster
+            .seats
+            .iter()
+            .filter_map(|seat| self.received.last(seat.id))
+            .map(|kept| Seen {
+                seat: kept.seat,
+                number: kept.number,
+                hash: kept.hash,
+            })
+            .collect();
+        taken.sort_unstable_by_key(|seen| seen.seat.0);
+        let done = Done {
+            taken,
+            last: files.len() as u64,
+            hash: last,
+        };
+        list.push(next.finish(owner, done)?);
+        Ok(Built {
+            space: next.space,
+            list,
+            files,
+        })
+    }
+
+    /// All that was sent, as it goes into a copy of the space.
+    fn contents<D: Disk>(&self, library: &Library<D, Team>) -> Result<Vec<Change>, Error> {
+        let mut changes = vec![Change::default()];
+        let mut size = 0;
+        let mut named: BTreeSet<Id> = BTreeSet::new();
+        for (object, from, content, vouched) in library.sent() {
+            let version = Version {
+                object,
+                parents: Vec::new(),
+                vouched: Vec::new(),
+                content: content.cloned(),
+                copied: Some(Copied { from, vouched }),
+            };
+            let len = room(&version).map_err(|_| ErrorKind::TooLarge)?;
+            let full = |change: &Change| {
+                let count = change.versions.len();
+                count == MAX_PARTS || count > 0 && size + len > CONTENT
+            };
+            if changes.last().is_some_and(full) {
+                changes.push(Change::default());
+                size = 0;
+            }
+            size += len;
+            let Some(change) = changes.last_mut() else {
+                continue;
+            };
+            for id in content.map(Object::attachments).unwrap_or_default() {
+                if let Some(file) = self.files.get(&id).filter(|_| named.insert(id)) {
+                    change.files.push(file.attached.clone());
+                }
+            }
+            change.versions.push(version);
+        }
+        for change in &mut changes {
+            change.files.sort_by_cached_key(|file| file.id().0);
+        }
+        Ok(changes)
+    }
+
+    /// Takes in what was made with [`Exchange::build`], as everyone will. Then it goes to
+    /// the folder, after [`Exchange::take_over`] has brought the attachments.
+    pub fn adopt<D: Disk>(
+        &mut self,
+        library: &mut Library<D, Team>,
+        built: Built,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<(), SaveError> {
+        self.state.stage = Some(Stage::Gather);
+        let seat = self.seat();
+        let mut batch = Batch::default();
+        batch.files.push(write(Entry::State(self.state.clone())));
+        for file in built.files {
+            let checked = self.received.check(&self.key, seat, &file);
+            let checked = checked.map_err(|_| Error::new(ErrorKind::Damaged))?;
+            self.keep(library, checked, &file, &mut batch, clock, rng)?;
+            if batch.files.len() >= BATCH {
+                batch.store(library, clock, rng)?;
+            }
+        }
+        batch.store(library, clock, rng)?;
+        if !self.received.is_whole() {
+            return Err(Error::new(ErrorKind::Damaged).into());
+        }
+        Ok(())
+    }
+
+    /// Has the copy looked at once it is in the folder, and lets the others go there when
+    /// all of it is right. Gives whether there is more to do.
+    pub(super) fn see_to_copy(&mut self) -> bool {
+        if self.state.stage != Some(Stage::Check) || !self.is_uploaded() {
+            return false;
+        }
+        match &mut self.repair {
+            None => self.repair(),
+            Some(repair) if repair.left() > 0 => {}
+            // Nobody else has anything to do there yet.
+            Some(repair) if repair.wrong() > 0 => repair.replace(),
+            Some(repair) if repair.lost() > 0 => return false,
+            Some(_) => (self.state.stage, self.repair) = (None, None),
+        }
+        true
+    }
+}

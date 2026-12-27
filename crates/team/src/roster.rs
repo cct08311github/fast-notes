@@ -226,6 +226,15 @@ impl Roster {
             })
     }
 
+    /// Whether this space takes the place of that one, by the same owner.
+    pub fn goes_on_from(&self, other: &Roster) -> bool {
+        let count = |roster: &Roster| roster.origin.and_then(|origin| origin.rebuilt);
+        self.origin
+            .is_some_and(|origin| origin.space == other.space)
+            && self.owner == other.owner
+            && count(self) > count(other)
+    }
+
     fn may_be_done(&self, done: &Done) -> bool {
         self.origin.is_some() && self.done.is_none() && !self.seats.is_empty() && done.last > 0
     }
@@ -262,20 +271,22 @@ impl Roster {
         both.is_some_and(|(ours, theirs)| *ours != theirs)
     }
 
-    /// The hash of a file, if the owner signed it as the entry with this number. The first
-    /// never is one, as another first is another space.
+    /// The hash of a file, if the owner signed it as the entry with this number. There
+    /// is but one first, as the space is named after it.
     pub fn signed_as(&self, number: u32, file: &[u8]) -> Option<Hash> {
         if file.len() > MAX_FILE {
             return None;
         }
         let (bytes, signature) = split(file).ok()?;
         let mut head = Head(bytes);
+        let space = if number == 1 { Id([0; 16]) } else { self.space };
         let place = head.array().ok()? == MAGIC
             && head.u16().ok()? > 0
-            && head.id().ok()? == self.space
+            && head.id().ok()? == space
             && head.u32().ok()? == number;
         let good = place && signed(&self.owner, Use::Member, bytes, signature);
-        good.then(|| hash(file).ok())?
+        let hash = good.then(|| hash(file).ok())??;
+        (number > 1 || id_of(&hash) == self.space).then_some(hash)
     }
 
     /// The seat of this id.

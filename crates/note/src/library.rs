@@ -243,6 +243,13 @@ impl<D: Disk> Library<D, Team> {
         self.shelf.pending()
     }
 
+    /// What a copy of the space needs: the versions of each object that were sent and that
+    /// no other took the place of, with what is vouched for in each by those who wrote it.
+    #[allow(clippy::type_complexity)]
+    pub fn sent(&self) -> Vec<(Id, VersionId, Option<&Object>, Vec<Vouch>)> {
+        self.shelf.sent()
+    }
+
     /// The objects of which someone has to choose between versions.
     pub fn open_choices(&self) -> &BTreeSet<Id> {
         self.shelf.open()
@@ -284,6 +291,26 @@ impl<D: Disk> Library<D, Team> {
     ) -> Result<BTreeSet<Id>, SaveError> {
         let versions = self.shelf.arrive(versions);
         let mut writes = versions.map_err(|_| SaveError::TooLong)?;
+        writes.extend(others);
+        let changed = self.store(writes, clock.now_ms(), clock, rng)?;
+        changed.iter().for_each(|id| self.refresh(*id));
+        Ok(changed)
+    }
+
+    /// Takes over what was not sent from another vault, together with these records about
+    /// the exchange. There must be nothing here yet that was not sent of these objects.
+    pub fn take_over(
+        &mut self,
+        pending: Vec<(Id, Pending)>,
+        others: Vec<Write<Part>>,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeSet<Id>, SaveError> {
+        let pending = pending.into_iter();
+        let writes = pending.map(|(id, pending)| Part::Pending(id, pending).write());
+        let mut writes: Vec<_> = writes
+            .collect::<Result<_, _>>()
+            .map_err(|_| SaveError::TooLong)?;
         writes.extend(others);
         let changed = self.store(writes, clock.now_ms(), clock, rng)?;
         changed.iter().for_each(|id| self.refresh(*id));
@@ -599,6 +626,21 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             bytes.extend_from_slice(&from.chunk(&mut self.disk, at)?);
         }
         Ok(bytes)
+    }
+
+    /// Stores a file that is encrypted already, as it is, for something that is saved with
+    /// it afterwards.
+    pub fn put_sealed(&mut self, id: Id, sealed: &[u8]) -> Result<(), Error> {
+        if self.writer.is_none() {
+            return Err(ErrorKind::ReadOnly.into());
+        }
+        attachment::put(&mut self.disk, &self.layout, &id.0, sealed)
+    }
+
+    /// The same file again, which holds this many bytes.
+    pub fn sealed(&mut self, id: Id, len: u64) -> Result<Vec<u8>, Error> {
+        let stored = Stored { id: id.0, len };
+        attachment::get(&mut self.disk, &self.layout, &stored)
     }
 
     /// Records how far the vault has got; called every minute and before

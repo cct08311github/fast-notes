@@ -22,7 +22,7 @@ pub struct Part {
 }
 
 impl Part {
-    fn new(title: impl Into<String>, items: Vec<Item>) -> Part {
+    pub(crate) fn new(title: impl Into<String>, items: Vec<Item>) -> Part {
         let note = match items.len() {
             0 => String::new(),
             n => format!("{n} 件"),
@@ -91,6 +91,12 @@ fn row(at: Source, title: &str, detail: String, when: String) -> Item {
         late: false,
         waiting: false,
     }
+}
+
+/// A note of which someone has to choose a version.
+pub(crate) fn pick_row(note: Id, title: &str) -> Item {
+    let detail = "兩人同時改到同一處".into();
+    row(top(note), title, detail, String::new())
 }
 
 fn top(note: Id) -> Source {

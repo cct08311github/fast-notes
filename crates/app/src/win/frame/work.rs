@@ -158,10 +158,12 @@ enum Stop {
     KindLine,
     Export,
     Delete,
+    /// The versions of the open note to choose from.
+    Choose,
     Note,
 }
 
-const STOPS: [Stop; 47] = [
+const STOPS: [Stop; 48] = [
     Stop::Tab(0),
     Stop::Tab(1),
     Stop::Tab(2),
@@ -208,6 +210,7 @@ const STOPS: [Stop; 47] = [
     Stop::KindLine,
     Stop::Export,
     Stop::Delete,
+    Stop::Choose,
     Stop::Note,
 ];
 
@@ -324,6 +327,7 @@ pub struct Work {
     /// Shown in place of the open note; then none is open, so that nothing of it can
     /// be taken for a change.
     past: PastPane,
+    choose: Button,
     /// The same for sharing the team space.
     share: SharePane,
     /// When the last trip to the shared folder came back.
@@ -381,6 +385,7 @@ impl Work {
             relate: Relate::new(panes.relate),
             wanted: None,
             past: PastPane::new(),
+            choose: Button::new("選擇版本", ButtonKind::Primary),
             share: SharePane::new(panes.share),
             landed: None,
             hurry: false,
@@ -648,12 +653,67 @@ impl Work {
             Ask::Agree(Of::Invite(id)) => {
                 self.desk.admit(id).map(|()| "已核准，正在通知對方的電腦")
             }
+            Ask::Agree(Of::Seat(id)) if self.desk.is_planning() => {
+                self.desk.plan_role(id);
+                Ok("記下了，開始重建時才會改")
+            }
+            Ask::TakeBack(Of::Seat(id)) => {
+                self.desk.plan_seat(id);
+                Ok("記下了，開始重建時才會改")
+            }
+            Ask::Agree(Of::Rebuild) => {
+                let done = self.desk.plan(false);
+                // The same key again must not begin it.
+                self.focus(Stop::ShareRows);
+                done.map(|()| "請選出要移出的人，再按「開始重建」")
+            }
+            Ask::Agree(Of::Apart) => {
+                let done = self.desk.plan(true);
+                self.focus(Stop::ShareRows);
+                done.map(|()| "確定的話，請按「開始另建」")
+            }
+            Ask::Agree(Of::Plan) => {
+                let had = self.desk.open_note().is_some();
+                let done = self.desk.rebuild(&self.place);
+                self.left_page(had);
+                done.map(|()| "已重建，正在放到共用資料夾")
+            }
+            Ask::TakeBack(Of::Plan) => {
+                self.desk.drop_plan();
+                Ok("沒有重建，什麼都沒改")
+            }
+            Ask::Agree(Of::Next) => {
+                let had = self.desk.open_note().is_some();
+                let done = self.desk.go_on(&self.place);
+                self.left_page(had);
+                done.map(|()| "已換過去，正在接收團隊的內容")
+            }
             Ask::Agree(Of::Seat(id)) => {
                 self.desk.allow(id);
                 Ok("好，開始接收")
             }
             Ask::TakeBack(Of::Invite(id)) => self.desk.withdraw(id).map(|()| "已取消邀請"),
-            Ask::TakeBack(Of::Seat(_)) => return,
+            Ask::Agree(Of::Files) => {
+                self.desk.allow_files();
+                Ok("好，開始下載")
+            }
+            Ask::Agree(Of::Folder) => {
+                self.desk.repair();
+                self.hurry = true;
+                Ok("開始檢查，可以繼續做別的事")
+            }
+            Ask::Agree(Of::Wrong) => {
+                self.hurry = true;
+                let done = self.desk.replace_wrong();
+                done.map(|()| "好，正在換成正確的內容")
+            }
+            Ask::Agree(Of::Again) => {
+                let had = self.desk.open_note().is_some();
+                let done = self.desk.come_back(&self.place);
+                self.left_page(had);
+                done.map(|()| "已重新加入，正在接收團隊的內容")
+            }
+            Ask::TakeBack(_) => return,
             Ask::Stop => {
                 let done = self.desk.stop_asking(&self.place);
                 done.map(|()| "已取消申請，沒有留下團隊的內容")
@@ -762,11 +822,14 @@ impl Work {
             return;
         };
         let (troubles, asking) = (self.desk.troubles(), self.asking());
+        let undecided = self.desk.undecided();
+        let had = self.desk.open_note().is_some();
         let arrival = match self.desk.arrive(&self.place, brought) {
             Ok(arrival) => arrival,
             Err(error) => return self.toast.show(explain(&error), None, now),
         };
         self.hurry |= arrival.again;
+        self.left_page(had);
         let mut news = None;
         if let Some(id) = self.desk.open_note() {
             let there = self.desk.vaults().note(id).is_some();
@@ -782,11 +845,22 @@ impl Work {
         let new = new.into_iter().find(|words| !troubles.contains(words));
         let asks = self.asking().into_iter().find(|who| !asking.contains(who));
         let asks = asks.map(|(_, name)| format!("「{name}」申請加入，請按「共用」"));
+        let both = self.desk.undecided().into_iter();
+        let both = both.filter(|(id, _)| !undecided.iter().any(|(known, _)| known == id));
+        let both = both.map(|(_, name)| format!("「{name}」兩人同時改到同一處，請選擇版本"));
+        let news = news.or(both.take(1).next());
         let joined = arrival.joined.then(|| "已加入團隊空間".to_string());
         if let Some(words) = joined.or(asks).or(new).or(news) {
             self.toast.show_sensitive(&words, None, now);
         }
         self.listed();
+    }
+
+    /// Shows no note if there was one and it went with the space it was in.
+    fn left_page(&mut self, had: bool) {
+        if had && self.desk.open_note().is_none() {
+            self.empty_page();
+        }
     }
 
     /// Who asks to be let in.
@@ -1040,6 +1114,18 @@ impl Work {
         );
     }
 
+    /// Shows the versions of the open note to choose from.
+    fn show_choices(&mut self, now: Instant) {
+        if self.desk.open_note().is_none() || !self.leave(now) {
+            return;
+        }
+        let id = self.desk.open_note();
+        let title = id.and_then(|id| self.desk.names().get(&id).cloned());
+        let title = format!("選擇版本：{}", title.unwrap_or_default());
+        let choices = self.desk.choices();
+        self.show_past(choices, title, "已經不用選了", now);
+    }
+
     /// Shows the notes that were deleted.
     fn show_gone(&mut self, now: Instant) {
         if self.leave(now) {
@@ -1060,11 +1146,8 @@ impl Work {
             };
             return self.toast.show(words, None, now);
         }
-        let deleted = pasts.of.is_none();
         let rows = pasts.rows.iter();
-        let told = rows
-            .map(|past| self.desk.tell_past(past, deleted))
-            .collect();
+        let told = rows.map(|past| self.desk.tell_past(past)).collect();
         self.desk.abandon();
         self.close_page();
         self.past.open(pasts, told, title);
@@ -1099,13 +1182,30 @@ impl Work {
                 let Some(past) = self.past.chosen().filter(|_| self.fixed.is_none()) else {
                     return;
                 };
-                let id = past.id;
+                let (id, chosen) = (past.id, past.is_choice());
                 match self.desk.bring_back(past) {
+                    Ok(()) if self.desk.vaults().note(id).is_none() => {
+                        self.past.close();
+                        self.close_page();
+                        self.listed();
+                        self.toast.show("已刪除", Some("復原"), now);
+                        self.focus(Stop::List);
+                    }
                     Ok(()) => {
                         self.close_page();
                         self.open(id, now);
-                        self.toast.show("已換回這個版本", Some("復原"), now);
+                        let words = match chosen {
+                            true => "已使用這個版本",
+                            false => "已換回這個版本",
+                        };
+                        self.toast.show(words, Some("復原"), now);
                         self.focus(Stop::Note);
+                    }
+                    // Something else came while the user was choosing.
+                    Err(SaveError::Store(error)) if chosen && error.kind == ErrorKind::NotFound => {
+                        self.come_back(now);
+                        let words = "同事剛改過這則筆記，請再看一次";
+                        self.toast.show(words, None, now);
                     }
                     Err(error) => self.toast.show(explain(&error), None, now),
                 }
@@ -1437,9 +1537,14 @@ impl Work {
     }
 
     fn close_page(&mut self) {
+        self.share.close();
+        self.empty_page();
+    }
+
+    /// Shows no note. The page about sharing stays.
+    fn empty_page(&mut self) {
         window::replace(String::new(), Names::default(), true);
         self.panes.title.set("");
-        self.share.close();
         self.past.close();
         self.kind.close();
         self.relate.close();
@@ -1576,7 +1681,10 @@ impl Work {
     pub fn takes_in(&mut self, first: &Path, more: bool, now: Instant) -> Option<Id> {
         let note = self.desk.open_note()?;
         if self.fixed.is_none() && !self.desk.takes_files() {
-            let words = "團隊筆記還不能加入檔案，請先放在個人筆記";
+            let words = match self.locked() {
+                true => "這則筆記您只能看，不能加入檔案",
+                false => "團隊空間開始共用後，才能在團隊筆記加入檔案",
+            };
             self.toast.show(words, None, now);
             return None;
         }
@@ -1634,11 +1742,17 @@ impl Work {
 
     /// Writes a file of the open note somewhere.
     pub fn give_out(&mut self, id: Id, path: &Path, now: Instant) {
+        if self.desk.awaits_file(id) {
+            let words = "這個檔案還沒從共用資料夾送來，請稍後再試";
+            return self.toast.show(words, None, now);
+        }
+        let team = self.desk.home() == Some(Home::Team);
         let words = match self.desk.read_file(id) {
             Ok(mut bytes) => {
                 self.put(path, Some(std::mem::take(&mut *bytes)), now);
                 return;
             }
+            Err(_) if team => "這個檔案在這台電腦上損壞了，會重新下載",
             Err(error) if error.kind == ErrorKind::NotFound => "找不到這個檔案，可能要從備份還原",
             Err(error) if error.kind == ErrorKind::Damaged => "這個檔案損壞了，請從備份還原",
             Err(error) => explain_store(error.kind),
@@ -1810,8 +1924,9 @@ impl Work {
 
     /// See [`super::sharing`].
     #[cfg(feature = "test-hooks")]
-    pub fn sharing(&self) -> (Standing, Page) {
-        (self.desk.standing(), self.desk.share_page())
+    pub fn sharing(&self) -> (Standing, Page, usize) {
+        let undecided = self.desk.undecided().len();
+        (self.desk.standing(), self.desk.share_page(), undecided)
     }
 
     /// Which part has the keyboard.
@@ -1868,6 +1983,7 @@ impl Work {
             (on(self.past.list.focus), Stop::Past),
             (on(self.past.take.focus), Stop::Take),
             (on(self.past.back.focus), Stop::Back),
+            (on(self.choose.focus), Stop::Choose),
             (on(self.relate.past.focus), Stop::Older),
             (on(self.kind.button.focus), Stop::Kind),
             (on(self.relate.button.focus), Stop::Relate),
@@ -1913,6 +2029,7 @@ impl Work {
         self.past.list.focus = of(Stop::Past);
         self.past.take.focus = of(Stop::Take);
         self.past.back.focus = of(Stop::Back);
+        self.choose.focus = of(Stop::Choose);
         self.relate.past.focus = of(Stop::Older);
         self.table.focus = of(Stop::Table);
         self.import.focus = of(Stop::Import);
@@ -1992,6 +2109,7 @@ impl Work {
             Stop::ShareTakeBack => self.share.takes_back(),
             Stop::ShareBack => self.share.is_open(),
             Stop::Past | Stop::Back => self.past.is_open(),
+            Stop::Choose => self.desk.is_undecided() && !self.locked(),
             Stop::Take => self.past.is_open() && self.fixed.is_none(),
             Stop::Note => self.past.is_open() || self.desk.open_note().is_some(),
             Stop::Title | Stop::Relate => self.desk.open_note().is_some(),
@@ -2066,13 +2184,22 @@ impl Work {
             (start - left - pad).max(1.0),
             line,
         );
-        let told = if self.said().is_some() { CONTROL } else { 0.0 };
+        let told = match self.said() {
+            Some(_) if self.usable(Stop::Choose) => CONTROL + 2.0 * GAP,
+            Some(_) => CONTROL,
+            None => 0.0,
+        };
         let w = (self.strip.right() - left - pad).max(1.0);
         self.kind_high = self.kind.place(left, STRIP + 1.0, w, scale, m)
             + self.relate.place(left, STRIP + 1.0, w, scale, m);
         if self.past.is_open() {
             self.past.take.disabled = self.fixed.is_some();
             self.kind_high = self.past.place(self.strip, left, m);
+        }
+        if self.usable(Stop::Choose) {
+            let w = self.choose.width(m);
+            let y = self.strip.bottom() + 1.0 + self.kind_high + GAP;
+            self.choose.rect = Rect::new(self.strip.right() - pad - w, y, w, CONTROL);
         }
         self.share.place(self.strip, bounds.h, left, scale, m);
         let under = STRIP + 1.0 + self.kind_high + told;
@@ -2142,6 +2269,9 @@ impl Work {
         if self.fixed.is_none() && self.desk.home() == Some(Home::Team) {
             if self.locked() {
                 words.push_str("這則筆記您只能看。");
+            }
+            if self.desk.is_undecided() {
+                words.push_str("有人同時改到同一處，目前先顯示其中一個版本。");
             }
             let troubles = self.desk.troubles();
             if !troubles.is_empty() {
@@ -2222,8 +2352,14 @@ impl Work {
             self.relate.paint(p);
             if let Some((words, bad)) = self.said() {
                 let left = self.strip.x + 6.0 * GAP;
-                let w = (self.strip.right() - left - 2.0 * GAP).max(1.0);
-                let place = Rect::new(left, self.strip.bottom() + 1.0 + self.kind_high, w, CONTROL);
+                let mut right = self.strip.right() - 2.0 * GAP;
+                let mut y = self.strip.bottom() + 1.0 + self.kind_high;
+                if self.usable(Stop::Choose) {
+                    self.choose.paint(p);
+                    (right, y) = (self.choose.rect.x - 2.0 * GAP, self.choose.rect.y);
+                }
+                let w = (right - left).max(1.0);
+                let place = Rect::new(left, y, w, CONTROL);
                 let color = if bad { t.error } else { t.text_dim };
                 p.text(Text::new(place, &words, Font::Body, color));
             }
@@ -2353,6 +2489,10 @@ impl Work {
             }
             if let Some(ask) = self.relate.event(event) {
                 self.relate(ask, now);
+                return false;
+            }
+            if self.usable(Stop::Choose) && self.choose.event(event) {
+                self.show_choices(now);
                 return false;
             }
             if self.export.event(event) {
@@ -2711,6 +2851,12 @@ impl Work {
             (_, Some(Stop::Relate)) => {
                 if self.relate.button.event(&Event::Key(key)) {
                     self.turn_relate(now);
+                }
+                (true, false)
+            }
+            (_, Some(Stop::Choose)) => {
+                if self.choose.event(&Event::Key(key)) {
+                    self.show_choices(now);
                 }
                 (true, false)
             }

@@ -4,12 +4,13 @@
 use fastnotes_core::id::Id;
 use fastnotes_core::search::{Highlights, Hit, Query, Results};
 use fastnotes_note::library::{Change, Library, Older, SaveError};
-use fastnotes_note::{Note, Object, Shelf, Space, Team};
+use fastnotes_note::{File, Note, Object, Shelf, Space, Team};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::{Error, ErrorKind};
 use fastnotes_work::input::Member;
 use fastnotes_work::NoteKind;
+use zeroize::Zeroizing;
 
 use crate::relate::tag_in;
 use crate::share::Sharing;
@@ -55,8 +56,24 @@ impl<D: Disk> Vaults<D> {
     /// What is kept about the team space that is shown, or that could not be opened.
     pub fn space(&self) -> Option<&Space> {
         let open = self.team.as_ref().map(|team| team.header().vault());
-        let mut spaces = self.mine.spaces();
-        spaces.find(|space| open.is_none_or(|vault| space.vault == vault))
+        let spaces = self.mine.spaces();
+        let mut spaces = spaces.filter(|space| open.is_none_or(|vault| space.vault == vault));
+        let first = spaces.next()?;
+        // One that cannot be opened comes before one that takes its place later.
+        let rest = spaces.find(|space| first.waits() && !space.waits());
+        Some(rest.unwrap_or(first))
+    }
+
+    /// The space that the user has asked to be let into.
+    pub(crate) fn waiting(&self) -> Option<&Space> {
+        self.mine.spaces().find(|space| space.waits())
+    }
+
+    /// The space whose place the one that is open takes.
+    pub(crate) fn leaving(&self) -> Option<&Space> {
+        let instead = self.space().filter(|_| self.team.is_some())?;
+        let instead = instead.shared.as_ref()?.instead?;
+        self.mine.spaces().find(|space| space.vault == instead)
     }
 
     /// Whether the user may change this object, or make it, as this kind of note.
@@ -218,6 +235,43 @@ impl<D: Disk> Vaults<D> {
             }
             (Home::Team, None) => Err(Error::new(ErrorKind::ReadOnly).into()),
         }
+    }
+
+    /// Stores files for a note of this vault, which is saved with them afterwards.
+    pub fn keep_files(
+        &mut self,
+        home: Home,
+        files: &[(String, Zeroizing<Vec<u8>>)],
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<Vec<File>, SaveError> {
+        let shared = self.team.as_mut().zip(self.sharing.exchange.as_mut());
+        match (home, shared) {
+            (Home::Mine, _) => {
+                let keep = |(name, bytes): &(String, Zeroizing<Vec<u8>>)| {
+                    self.mine.keep_file(name, &mut &***bytes, rng)
+                };
+                Ok(files.iter().map(keep).collect::<Result<_, _>>()?)
+            }
+            (Home::Team, Some((team, exchange))) => exchange.add_files(team, files, clock, rng),
+            (Home::Team, None) => Err(Error::new(ErrorKind::ReadOnly).into()),
+        }
+    }
+
+    /// What is in a file of a note of this vault.
+    pub fn read_file(&mut self, home: Home, file: &File) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let shared = self.team.as_mut().zip(self.sharing.exchange.as_mut());
+        match (home, shared) {
+            (Home::Mine, _) => self.mine.read_file(file),
+            (Home::Team, Some((team, exchange))) => exchange.read_file(team, file.id),
+            (Home::Team, None) => Err(ErrorKind::NotFound.into()),
+        }
+    }
+
+    /// Whether a file has yet to come from the shared folder.
+    pub fn awaits_file(&self, home: Home, id: Id) -> bool {
+        let exchange = self.sharing.exchange.as_ref();
+        home == Home::Team && exchange.is_some_and(|exchange| !exchange.has_file(id))
     }
 
     /// What an object of a vault was before; see [`Library::older`].

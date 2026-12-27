@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 
 use super::{invited_to, whole_path, Asks, Open, Seated, ShareError, Standing};
 use crate::desk::Desk;
+use crate::files::size;
 use crate::place::Place;
 
 /// What is typed in the line.
@@ -20,6 +21,8 @@ pub enum Line {
     Invitation,
     /// The folder the space is to be shared through, or an invitation.
     Folder,
+    /// The same as the first, for who is in a space already.
+    Another,
     /// The name of someone to invite.
     Person,
 }
@@ -29,6 +32,7 @@ impl Line {
     pub fn hint(self) -> &'static str {
         match self {
             Line::Invitation => "貼上主管給您的整段邀請",
+            Line::Another => "主管重新邀請您時，把整段邀請貼在這裡",
             Line::Folder => r"共用資料夾，例如 \\伺服器\部門\筆記",
             Line::Person => "邀請誰？輸入姓名；只能看的人在後面加「唯讀」",
         }
@@ -42,6 +46,22 @@ pub enum Of {
     Seat(Id),
     /// An invitation.
     Invite(Id),
+    /// Attachments that wait for the user to agree.
+    Files,
+    /// The shared folder.
+    Folder,
+    /// Files there that are not what they should be.
+    Wrong,
+    /// This computer, which needs another seat.
+    Again,
+    /// Making the space anew.
+    Rebuild,
+    /// What the user has chosen for that.
+    Plan,
+    /// Making another space, to which everyone has to be invited.
+    Apart,
+    /// The space that takes the place of this one.
+    Next,
 }
 
 /// A row of the page.
@@ -101,6 +121,19 @@ fn person(line: &str) -> (&str, bool) {
     }
 }
 
+/// What someone who asked to be let in waits for.
+fn waits_for(answer: Option<&Answer>) -> &'static str {
+    match answer {
+        None => "正在把申請送到共用資料夾…",
+        Some(Answer::NoSpace) => {
+            "在共用資料夾裡還找不到團隊空間。請主管先開著程式連上一次，這裡會自動再試。"
+        }
+        Some(Answer::Waits(_)) => "申請已送出。請和主管當面或打電話核對這組字，相同才讓主管核准：",
+        Some(Answer::Taken) => "這份邀請已經被別人用掉了。請立刻告訴主管，並請主管重新邀請。",
+        Some(Answer::In(_)) => "主管已核准，正在接收團隊的內容…",
+    }
+}
+
 impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// What the page shows now.
     pub fn share_page(&self) -> Page {
@@ -122,20 +155,55 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 }
             }
             Standing::Shared => {
-                page.line = self.lets_in().then_some(Line::Person);
+                let vaults = self.vaults();
+                let waits = vaults.waiting().is_some();
+                page.line = match self.lets_in() {
+                    true => Some(Line::Person),
+                    false => (!waits).then_some(Line::Another),
+                };
                 page.folder = Some("換資料夾");
+                if waits {
+                    page.asks = true;
+                    let answer = vaults.sharing.answer.clone();
+                    page.said
+                        .insert(0, (waits_for(answer.as_ref()).into(), false));
+                    if let Some(Answer::Waits(letters)) = answer {
+                        page.letters = Some(letters);
+                    }
+                }
+                if self.is_out() && self.lets_in() {
+                    page.rows.push(Row {
+                        of: Of::Again,
+                        title: "這台電腦要重新加入".into(),
+                        detail: "換一個新的身分，還沒送出的修改會一起帶過去".into(),
+                        agree: Some("重新加入"),
+                        take_back: None,
+                    });
+                }
+                let mut rebuild = self.rebuild_rows();
                 // What someone has to do comes first.
-                page.rows = self
-                    .invites()
-                    .iter()
-                    .map(|open| self.invite_row(open))
-                    .collect();
+                let first = |row: &Row| matches!(row.of, Of::Next | Of::Plan);
+                if rebuild.first().is_some_and(first) {
+                    page.rows.append(&mut rebuild);
+                }
+                let invites = self.invites();
+                let invites = invites.iter().map(|open| self.invite_row(open));
+                page.rows.extend(invites);
+                page.rows.extend(self.much_files().map(|len| Row {
+                    of: Of::Files,
+                    title: "很多附件等著下載".into(),
+                    detail: format!("共 {}，會存在這台電腦", size(len)),
+                    agree: Some("下載"),
+                    take_back: None,
+                }));
                 let much = self.much();
                 let seated = self.seated();
                 let seated = seated
                     .iter()
                     .map(|seated| self.seat_row(seated, much.contains(&seated.seat)));
                 page.rows.extend(seated);
+                page.rows.extend(self.folder_rows());
+                page.rows.append(&mut rebuild);
             }
             Standing::Broken => {}
         }
@@ -153,21 +221,19 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 said("團隊空間目前只在這台電腦上，同事還看不到。"),
                 said("指定一個大家都能寫入的共用資料夾，就能開始邀請。放進去的內容都有加密。"),
             ],
-            Standing::Waits(answer) => vec![said(match answer {
-                None => "正在把申請送到共用資料夾…",
-                Some(Answer::NoSpace) => {
-                    "在共用資料夾裡還找不到團隊空間。請主管先開著程式連上一次，這裡會自動再試。"
-                }
-                Some(Answer::Waits(_)) => {
-                    "申請已送出。請和主管當面或打電話核對這組字，相同才讓主管核准："
-                }
-                Some(Answer::Taken) => {
-                    "這份邀請已經被別人用掉了。請立刻告訴主管，並請主管重新邀請。"
-                }
-                Some(Answer::In(_)) => "主管已核准，正在接收團隊的內容…",
-            })],
+            Standing::Waits(answer) => vec![said(waits_for(answer.as_ref()))],
             Standing::Shared if !self.in_team() => vec![said("正在接收團隊的內容…")],
-            Standing::Shared => Vec::new(),
+            Standing::Shared => match &self.vaults().sharing.exchange {
+                Some(exchange) if exchange.is_building() => {
+                    vec![said(
+                        "正在把內容放到重建的團隊空間，好了以後其他人就能換過來…",
+                    )]
+                }
+                Some(exchange) if !exchange.received().is_whole() => {
+                    vec![said("正在接收團隊的內容…")]
+                }
+                _ => Vec::new(),
+            },
             Standing::Broken => vec![("團隊空間沒有開啟成功，目前不會同步。".to_string(), true)],
         };
         if let Some(folder) = self.folder() {
@@ -176,6 +242,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if matches!(standing, Standing::Shared) {
             all.push((
                 match self.reached_ms() {
+                    Some(ms) if self.is_out() => {
+                        format!("上次連上：{}，重新加入後才能送出修改", self.time(ms))
+                    }
                     Some(ms) if self.unsent() => {
                         format!("上次連上：{}，還有修改等著送出", self.time(ms))
                     }
@@ -183,6 +252,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                     None => "開啟程式後還沒有連上過".into(),
                 },
                 false,
+            ));
+        }
+        if self.vaults().leaving().is_some() {
+            all.push(said(
+                "換過來以前還沒送出的修改，收完團隊的內容後會自動帶過來。",
             ));
         }
         all.extend(self.troubles().into_iter().map(|words| (words, true)));
@@ -196,6 +270,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         }
         Some(match self.reached_ms() {
             _ if !self.troubles().is_empty() => "同步有問題".into(),
+            _ if self.has_next() => "團隊空間已重建".into(),
             Some(ms) => format!("{} 同步", self.time(ms).trim_start_matches("今天 ")),
             None => "還沒同步".into(),
         })
@@ -230,6 +305,51 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         }
     }
 
+    /// What was found in the shared folder, and what can be done about it.
+    fn folder_rows(&self) -> Vec<Row> {
+        let Some(exchange) = &self.vaults().sharing.exchange else {
+            return Vec::new();
+        };
+        let repair = exchange.repaired();
+        let left = repair.map_or(0, |repair| repair.left());
+        let wrong = repair.map_or(0, |repair| repair.wrong());
+        let mut rows = Vec::new();
+        if left == 0 && wrong > 0 && self.lets_in() {
+            rows.push(Row {
+                of: Of::Wrong,
+                title: format!("共用資料夾裡有 {wrong} 個檔案內容不符"),
+                detail: "可以換成這台電腦上的正確內容，原來的檔案改名留著".into(),
+                agree: Some("換成正確的"),
+                take_back: None,
+            });
+        }
+        let detail = match repair {
+            Some(_) if left > 0 => format!("檢查中，還有 {left} 個檔案"),
+            Some(repair) => {
+                let mut said = match repair.back() {
+                    0 => "檢查過了，沒有補回檔案".to_string(),
+                    back => format!("檢查過了，補回 {back} 個檔案"),
+                };
+                if wrong > 0 {
+                    said += &format!("；{wrong} 個內容不符，由主管決定是否換掉");
+                }
+                if repair.lost() > 0 {
+                    said += &format!("；{} 個這台電腦也沒有，請在別台再檢查一次", repair.lost());
+                }
+                said
+            }
+            None => "補回被刪掉的檔案，不會動到其他檔案".into(),
+        };
+        rows.push(Row {
+            of: Of::Folder,
+            title: "檢查共用資料夾".into(),
+            detail,
+            agree: (left == 0).then_some("檢查並補回"),
+            take_back: None,
+        });
+        rows
+    }
+
     fn seat_row(&self, seated: &Seated, much: bool) -> Row {
         let role = match seated.role {
             Role::Owner => "主管",
@@ -245,12 +365,16 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             true => format!("{role}・一次送來很多資料，確認沒問題才接收"),
             false => format!("{role}・{heard}"),
         };
-        Row {
+        let row = Row {
             of: Of::Seat(seated.seat),
             title: seated.name.clone(),
             detail,
             agree: much.then_some("接收"),
             take_back: None,
+        };
+        match self.is_planning() {
+            true => self.plan_row(seated, row),
+            false => row,
         }
     }
 
@@ -262,7 +386,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             }
         }
         match line {
-            Line::Invitation => Err(ShareError::NoInvite),
+            Line::Invitation | Line::Another => Err(ShareError::NoInvite),
             Line::Folder => {
                 let folder = whole_path(text).ok_or(ShareError::NoFolder)?;
                 Ok(format!("Enter 用這個資料夾和同事共用：{folder}"))
@@ -294,7 +418,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             return self.ask_in(place, text).map(|()| Did::Asked);
         }
         match line {
-            Line::Invitation => Err(ShareError::NoInvite),
+            Line::Invitation | Line::Another => Err(ShareError::NoInvite),
             Line::Folder => self.share(text).map(|()| Did::Shared),
             Line::Person => {
                 let (name, reads) = person(text);

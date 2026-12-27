@@ -165,3 +165,40 @@ fn waste_is_put_in_the_trash_and_purged() {
     assert!(disk.bytes(&path(&l, &current)).is_none());
     assert!(disk.list(&trash).unwrap().is_empty());
 }
+
+#[test]
+fn a_shared_one_is_read_with_its_own_key_only() {
+    use fastnotes_vault::attachment::{file_len, Shared};
+    let (space, id, key) = ([1; 16], [2; 16], [3; 32]);
+    let own = Shared {
+        space: &space,
+        id: &id,
+        key: &key,
+    };
+    for len in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK] {
+        let clear: Vec<u8> = (0..len).map(|n| n as u8).collect();
+        let file = own.seal(&clear, &mut SystemRng).unwrap();
+        assert_eq!(file.len() as u64, file_len(len as u64));
+        assert_eq!(*own.open(&file, len as u64).unwrap(), clear);
+        assert!(own.open(&file, len as u64 + 1).is_err());
+        for (space, id, key) in [
+            (&id, &id, &key),
+            (&space, &space, &key),
+            (&space, &id, &[4; 32]),
+        ] {
+            let other = Shared { space, id, key };
+            assert!(other.open(&file, len as u64).is_err());
+        }
+        // The kind, the nonce, the first byte and the last tag.
+        for at in [6, 40, 58, file.len() - 1] {
+            let mut file = file.clone();
+            file[at] ^= 1;
+            assert!(own.open(&file, len as u64).is_err(), "{len} {at}");
+        }
+        // Without its last chunk it is not a shorter one.
+        if len > CHUNK {
+            let cut = &file[..58 + CHUNK + 16];
+            assert!(own.open(cut, CHUNK as u64).is_err());
+        }
+    }
+}

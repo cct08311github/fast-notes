@@ -1,12 +1,13 @@
 //! The team space at the desk: making it, who is in it, and which page of it is shown.
 
-use fastnotes_note::library::{Library, SaveError};
+use fastnotes_core::id::Id;
+use fastnotes_note::library::{Change, Library, SaveError};
 use fastnotes_note::{Note, Object, Team};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::{Error, ErrorKind};
 use fastnotes_work::report::{weekly, Period};
-use fastnotes_work::NoteKind;
+use fastnotes_work::{NoteKind, NoteWork};
 
 use crate::board::{
     name_parts, overview_page, plan_page, project_page, projects_page, report_page, Part,
@@ -64,7 +65,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let Some((team, today)) = team.zip(self.today()) else {
             return Vec::new();
         };
-        match board {
+        let mut parts = match board {
             Board::Overview => overview_page(team, today),
             Board::Plan => plan_page(team, today),
             Board::Projects => {
@@ -79,8 +80,6 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                         ..part
                     });
                     parts.extend(named);
-                    // Both pages counted their rows from the start.
-                    name_parts(&mut parts);
                 }
                 parts
             }
@@ -92,7 +91,23 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                     report_page(&weekly(team, week, today), today)
                 })
             }
+        };
+        if let Some(undecided) = self.undecided_rows() {
+            parts.insert(0, undecided);
         }
+        // Each of the pages counted its rows from the start.
+        name_parts(&mut parts);
+        parts
+    }
+
+    /// Their note, saying whether this person has left.
+    pub(crate) fn person_left(&self, id: Id, gone: bool) -> Option<Change> {
+        let mut note = self.vaults().note(id)?.clone();
+        let NoteKind::Person { left, .. } = &mut note.kind else {
+            return None;
+        };
+        *left = gone;
+        Some(Change::Put(id, Object::Note(Box::new(note))))
     }
 
     /// Adds a person to the team. The first one is the user, for whom the space was made.
@@ -101,6 +116,20 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let members = self.vaults().members();
         if name.is_empty() || members.iter().any(|member| member.name == name) {
             return Err(Error::new(ErrorKind::Exists).into());
+        }
+        // Who left and is back is the same person.
+        let gone = |note: &NoteWork| match &note.kind {
+            NoteKind::Person {
+                name: known, left, ..
+            } => *left && known == name,
+            _ => false,
+        };
+        let team = self.vaults().team.iter();
+        let mut notes = team.flat_map(|team| team.work().notes());
+        let back = notes.find(|note| gone(note)).map(|note| note.id);
+        drop(notes);
+        if let Some(back) = back.and_then(|id| self.person_left(id, false)) {
+            return self.steps(Home::Team, vec![back]);
         }
         let id = match self.in_team() {
             true => self.note_id()?,

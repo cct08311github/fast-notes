@@ -11,6 +11,7 @@ use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::{Error, ErrorKind};
 
+use crate::choice::Names;
 use crate::desk::{title_of, Desk};
 use crate::vaults::Home;
 
@@ -24,7 +25,31 @@ pub struct Past {
     pub time_ms: u64,
     /// What it was.
     pub note: Note,
-    vouched: Vec<Vouch>,
+    pub(crate) how: How,
+}
+
+/// Why it is not what the note is now.
+pub(crate) enum How {
+    /// It was changed since. What the user vouched for in it.
+    Older(Vec<Vouch>),
+    /// It was deleted.
+    Deleted(Vec<Vouch>),
+    /// It is one of several versions that stand next to each other.
+    Version {
+        /// What it becomes; `None` if it goes.
+        object: Option<Object>,
+        /// All the versions that were there to choose from.
+        of: Names,
+        /// Whose it is and what is in it, in words.
+        told: (String, String),
+    },
+}
+
+impl Past {
+    /// Whether it is one of several versions to choose from.
+    pub fn is_choice(&self) -> bool {
+        matches!(self.how, How::Version { .. })
+    }
 }
 
 /// Older states of notes, the newest first.
@@ -37,14 +62,14 @@ pub struct Pasts {
     pub whole: bool,
 }
 
-fn notes(older: Vec<Older>, home: Home) -> Vec<Past> {
+fn notes(older: Vec<Older>, home: Home, how: fn(Vec<Vouch>) -> How) -> Vec<Past> {
     let notes = older.into_iter().filter_map(|older| match older.object {
         Object::Note(note) => Some(Past {
             id: older.id,
             home,
             time_ms: older.time_ms,
             note: *note,
-            vouched: older.vouched,
+            how: how(older.vouched),
         }),
         _ => None,
     });
@@ -58,7 +83,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let open = self.open_note().zip(self.home());
         let (id, home) = open.ok_or(Error::new(ErrorKind::NotFound))?;
         let (older, whole) = self.vaults_mut().older(home, id)?;
-        let mut rows = notes(older, home);
+        let mut rows = notes(older, home, How::Older);
         // From the oldest on, so that the last one of the same time is kept.
         rows.reverse();
         let times: Vec<u64> = rows.iter().map(|past| past.time_ms).collect();
@@ -79,7 +104,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         for home in [Home::Mine, Home::Team] {
             if home == Home::Mine || self.has_team() {
                 let (older, all) = self.vaults_mut().deleted(home)?;
-                rows.append(&mut notes(older, home));
+                rows.append(&mut notes(older, home, How::Deleted));
                 whole &= all;
             }
         }
@@ -92,17 +117,18 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     }
 
     /// The two lines that stand for it in a list.
-    pub fn tell_past(&self, past: &Past, deleted: bool) -> (String, String) {
+    pub fn tell_past(&self, past: &Past) -> (String, String) {
         let (title, time) = (title_of(&past.note), self.time(past.time_ms));
-        match deleted {
-            true => {
+        match &past.how {
+            How::Version { told, .. } => told.clone(),
+            How::Deleted(_) => {
                 let team = match past.home {
                     Home::Team => "團隊　",
                     Home::Mine => "",
                 };
                 (title, format!("{team}{time} 刪除"))
             }
-            false => {
+            How::Older(_) => {
                 let shown = Document::parse(past.note.text.clone());
                 let shown = shown.map(|document| document.visible_text().text);
                 let shown = shown.unwrap_or_default();
@@ -114,6 +140,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// How a version differs from the note as it is now.
     pub fn tell_change(&self, past: &Past) -> String {
+        if let How::Version { object, .. } = &past.how {
+            if !matches!(object, Some(Object::Note(_))) {
+                return "選了之後，這則筆記不會再出現在清單。".into();
+            }
+        }
         let Some(now) = self.vaults().note(past.id) else {
             return String::new();
         };
@@ -130,23 +161,37 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             words.push(format!("少 {less} 行"));
         }
         if words.is_empty() {
-            words.push("內容相同，種類或標籤不同".to_string());
+            words.push(match past.is_choice() {
+                true => "目前先顯示的就是這個".to_string(),
+                false => "內容相同，種類或標籤不同".to_string(),
+            });
         }
         format!("和現在比：{}", words.join("、"))
     }
 
-    /// Makes a note what it was. Nothing may wait to be stored, and
+    /// Makes a note what it was, or what was chosen. That fails with
+    /// [`ErrorKind::NotFound`] if there are other versions by now, which the user has not
+    /// seen. Nothing may wait to be stored, and
     /// [`Desk::undo`] takes it back.
     pub fn bring_back(&mut self, past: &Past) -> Result<(), SaveError> {
         if self.unsaved() {
             return Err(Error::new(ErrorKind::Cancelled).into());
         }
-        let older = Older {
-            id: past.id,
-            time_ms: past.time_ms,
-            object: Object::Note(Box::new(past.note.clone())),
-            vouched: past.vouched.clone(),
+        let change = match &past.how {
+            How::Older(vouched) | How::Deleted(vouched) => Change::Back(Older {
+                id: past.id,
+                time_ms: past.time_ms,
+                object: Object::Note(Box::new(past.note.clone())),
+                vouched: vouched.clone(),
+            }),
+            How::Version { of, .. } if !self.still(past.id, of) => {
+                return Err(Error::new(ErrorKind::NotFound).into());
+            }
+            How::Version { object, .. } => match object.clone() {
+                Some(object) => Change::Choose(past.id, object),
+                None => Change::Delete(past.id),
+            },
         };
-        self.steps(past.home, vec![Change::Back(older)])
+        self.steps(past.home, vec![change])
     }
 }

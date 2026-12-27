@@ -37,6 +37,59 @@ pub struct Joined {
     pub parts: Vec<Part>,
 }
 
+/// From which of two states that is taken what someone has to choose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// The first one.
+    First,
+    /// The second one.
+    Second,
+    /// The lines of both, one after the other, and the rest from the first one.
+    Both,
+}
+
+impl Joined {
+    /// The note with all that both changed taken from there, and with everything that only
+    /// one of them changed. Nothing if it can only be one of the states as a whole, or if
+    /// there are no lines to take from both.
+    pub fn settle(&self, states: &[Option<&Object>], pick: Pick) -> Option<Object> {
+        let [Some(Object::Note(_)), Some(Object::Note(second))] = states else {
+            return None;
+        };
+        let whole = |open: &Open| matches!(open, Open::Deleted | Open::Whole);
+        if self.open.is_empty()
+            || self.open.iter().any(whole)
+            || pick == Pick::Both && !self.open.contains(&Open::Lines)
+        {
+            return None;
+        }
+        let Some(Object::Note(note)) = &self.object else {
+            return None;
+        };
+        let mut note = note.clone();
+        let lines = self.parts.iter().flat_map(|part| match (part, pick) {
+            (Part::Line(line), _) => [Some(line), None],
+            (Part::Choice { first, .. }, Pick::First) => [first.as_ref(), None],
+            (Part::Choice { second, .. }, Pick::Second) => [second.as_ref(), None],
+            (Part::Choice { first, second }, Pick::Both) => [first.as_ref(), second.as_ref()],
+        });
+        note.text = lines
+            .flatten()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        // What is shown has those of the first.
+        if pick == Pick::Second && self.open.contains(&Open::Title) {
+            note.title.clone_from(&second.title);
+        }
+        if pick == Pick::Second && self.open.contains(&Open::Kind) {
+            note.kind.clone_from(&second.kind);
+        }
+        let fits = note.fits() && Document::parse(note.text.clone()).is_ok();
+        fits.then_some(Object::Note(note))
+    }
+}
+
 /// Puts states together. `base` is what two of them were made from, if that is known.
 pub fn join(base: Option<&Object>, states: &[Option<&Object>]) -> Joined {
     let whole = |object: Option<&Object>, open: &[Open]| Joined {

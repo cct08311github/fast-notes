@@ -161,7 +161,12 @@ impl Place {
         let known: Vec<Space> = vaults.mine.spaces().cloned().collect();
         // One that does not open keeps nobody from the personal notes.
         let mut said = Vec::new();
-        for space in known.iter().filter(|space| !space.waits()) {
+        let ready = || known.iter().filter(|space| !space.waits());
+        let replaced = |space: &&Space| {
+            let mut others = ready().filter_map(|other| other.shared.as_ref());
+            others.any(|other| other.instead == Some(space.vault))
+        };
+        for space in ready().filter(|space| !replaced(space)) {
             match self.open_space(space) {
                 Ok(team) if vaults.team.is_none() => {
                     vaults.team = Some(team);
@@ -244,7 +249,8 @@ impl Place {
             return Err(Error::new(ErrorKind::ReadOnly).into());
         }
         // One that does not open today still is the space of this user.
-        if mine.spaces().next().is_some() {
+        let instead = shared.as_ref().and_then(|shared| shared.instead);
+        if mine.spaces().any(|space| Some(space.vault) != instead) {
             return Err(Error::new(ErrorKind::Exists).into());
         }
         let unlocked = new_team(&mut SystemRng)?;

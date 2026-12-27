@@ -61,18 +61,20 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// and how many are missing.
     fn files_of(&mut self, notes: &[Id]) -> (Attached, usize) {
         let vaults = self.vaults();
-        let notes = notes.iter().filter_map(|id| vaults.note(*id));
-        let notes = notes.filter(|note| !note.sensitive);
-        let files: Vec<File> = notes.flat_map(|note| note.files.clone()).collect();
+        let notes = notes.iter();
+        let notes = notes.filter_map(|id| vaults.home(*id).zip(vaults.note(*id)));
+        let notes = notes.filter(|(_, note)| !note.sensitive);
+        let files = notes.flat_map(|(home, note)| note.files.iter().map(move |f| (home, f)));
+        let files: Vec<(Home, File)> = files.map(|(home, file)| (home, file.clone())).collect();
         let mut room = LARGEST as u64;
         let mut read = Attached::new();
         let mut lost = HashSet::new();
-        for file in files {
+        for (home, file) in files {
             if read.contains_key(&file.id) {
                 continue;
             }
             let bytes = room.checked_sub(file.len).and_then(|left| {
-                let bytes = self.vaults_mut().mine.read_file(&file).ok()?;
+                let bytes = self.vaults_mut().read_file(home, &file).ok()?;
                 room = left;
                 Some(bytes)
             });

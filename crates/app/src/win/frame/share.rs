@@ -38,9 +38,17 @@ impl Items for Told<'_> {
     }
 
     fn id(&self, index: usize) -> u64 {
-        self.0.get(index).map_or(0, |row| {
-            let (Of::Seat(id) | Of::Invite(id)) = row.of;
-            super::work::number(id)
+        self.0.get(index).map_or(0, |row| match row.of {
+            Of::Seat(id) | Of::Invite(id) => super::work::number(id),
+            Of::Files => 1,
+            Of::Folder => 2,
+            Of::Wrong => 3,
+            Of::Again => 4,
+            Of::Rebuild => 5,
+            // The choice stays on it when the user begins to say who stays.
+            Of::Plan => 5,
+            Of::Apart => 7,
+            Of::Next => 8,
         })
     }
 
@@ -49,9 +57,9 @@ impl Items for Told<'_> {
             return widgets::Row::new("");
         };
         let icon = match (row.agree, row.of) {
-            (Some(_), _) => Icon::Info,
-            (None, Of::Seat(_)) => Icon::Person,
+            (_, Of::Seat(_)) => Icon::Person,
             (None, Of::Invite(_)) => Icon::Plus,
+            _ => Icon::Info,
         };
         widgets::Row::new(row.title.as_str())
             .detail(row.detail.as_str())

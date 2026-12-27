@@ -1,5 +1,7 @@
 //! Several computers with a vault each, and a folder in memory between them.
 
+mod next;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io;
@@ -18,11 +20,11 @@ use fastnotes_work::NoteKind;
 use zeroize::Zeroizing;
 
 use super::{admission, keys, OTHER, OWNER};
-use crate::exchange::{Exchange, Trouble};
+use crate::exchange::{Exchange, Over, Trouble};
 use crate::folder::{list, Share, Spot};
 use crate::receive::{Stop, Wait};
 use crate::roster::{Admission, Role, Roster};
-use crate::seat::{Opening, SeatKeys, Signing};
+use crate::seat::{Opening, SeatKeys, Signing, SpaceKey};
 
 const NOTE: Id = Id([1; 16]);
 
@@ -265,6 +267,32 @@ impl Computer {
         self.exchange.merge(&mut self.library).unwrap();
     }
 
+    /// Gives a note a file that holds its own name.
+    fn attach(&mut self, id: Id, name: &str) -> Id {
+        let file = (name.to_string(), Zeroizing::new(name.as_bytes().to_vec()));
+        let (library, env) = (&mut self.library, (&SystemClock, &mut SystemRng));
+        let files = self.exchange.add_files(library, &[file], env.0, env.1);
+        let files = files.unwrap();
+        let mut note = self.library.note(id).cloned().unwrap_or(Note::new(0));
+        note.files.extend(files.iter().cloned());
+        self.save(Change::Put(id, Object::Note(Box::new(note))));
+        files[0].id
+    }
+
+    /// Whether every file of every note is here and is the right one.
+    fn has_all_files(&mut self) -> bool {
+        let objects = self.library.objects();
+        let files = objects.filter_map(|(_, object, _)| match object {
+            Object::Note(note) => Some(note.files.clone()),
+            _ => None,
+        });
+        let files: Vec<_> = files.flatten().collect();
+        files.iter().all(|file| {
+            let bytes = self.exchange.read_file(&mut self.library, file.id);
+            bytes.is_ok_and(|bytes| *bytes == file.name.as_bytes())
+        })
+    }
+
     fn text(&self, id: Id) -> Option<&str> {
         Some(&self.library.note(id)?.text)
     }
@@ -480,6 +508,10 @@ fn whatever_they_do_all_come_to_the_same() {
                     }
                 }
                 7 => one.again(),
+                9 => {
+                    let name = random.below(1000).to_string();
+                    one.attach(id, &name);
+                }
                 8 => {
                     let mut inner = folder.0.borrow_mut();
                     inner.fail_at = Some((inner.steps + random.below(20), random.below(2) == 0));
@@ -496,6 +528,7 @@ fn whatever_they_do_all_come_to_the_same() {
             assert_eq!(one.exchange.troubles(), [], "{round}");
             assert_eq!(one.library.pending().count(), 0);
         }
+        assert!(all.iter_mut().all(Computer::has_all_files), "{round}");
     }
 }
 
@@ -518,6 +551,7 @@ fn a_folder_that_fails_only_delays() {
             let (folder, mut all) = team(1);
             all[0].write(NOTE, "one\n");
             all[1].write(NOTE, "two\n");
+            all[0].attach(Id([2; 16]), "plan");
             {
                 let mut inner = folder.0.borrow_mut();
                 inner.fail_at = Some((inner.steps + at, done));
@@ -538,6 +572,7 @@ fn a_folder_that_fails_only_delays() {
                 .into_iter()
                 .filter(|name| name.contains(".tmp"));
             assert_eq!(left.count(), 0, "{at}");
+            assert!(all.iter_mut().all(Computer::has_all_files), "{at}");
             if !failed {
                 break;
             }
@@ -590,8 +625,8 @@ fn what_is_in_the_way_gets_another_name() {
     assert_eq!(bad.count(), 1);
     // The list, too.
     let member = Spot::Member(all[0].exchange.received().roster().len());
-    let entry = folder.get(space, member).unwrap();
-    folder.put(space, member, b"junk");
+    let entry = folder.get(space, member.clone()).unwrap();
+    folder.put(space, member.clone(), b"junk");
     all[0].sync();
     assert_eq!(folder.get(space, member), Some(entry));
 }
@@ -604,7 +639,7 @@ fn a_file_that_is_missing_holds_up_who_wrote_after_it() {
     all[1].write(NOTE, "one\n");
     all[1].sync();
     all[2].sync();
-    let file = folder.take(space, spot);
+    let file = folder.take(space, spot.clone());
     all[2].write(NOTE, "two\n");
     all[2].sync();
     all[0].sync();
@@ -743,4 +778,280 @@ fn much_at_once_is_asked_about() {
     everyone(&mut all);
     assert_eq!(all[0].exchange.troubles(), []);
     same(&all);
+}
+
+#[test]
+fn an_attachment_goes_before_the_note_and_comes_after_it() {
+    let (folder, mut all) = team(1);
+    let space = all[0].space;
+    let id = all[0].attach(NOTE, "plan");
+    assert!(all[0].exchange.has_file(id) && all[0].has_all_files());
+    // It is there as the same bytes, and nothing in clear.
+    all[0].sync();
+    let at =
+        |id: Id| Path::new("spaces").join(format!("{space}/att/{}/{id}", &id.to_string()[..2]));
+    let there = folder.0.borrow().files.get(&at(id)).cloned().unwrap();
+    assert_eq!(all[0].library.sealed(id, 4).unwrap(), there);
+    assert!(!there.windows(4).any(|part| part == b"plan"));
+
+    // Without it the note is there all the same, and who writes in it loses nothing.
+    folder.0.borrow_mut().files.remove(&at(id));
+    all[1].sync();
+    assert_eq!(all[1].library.note(NOTE).unwrap().files.len(), 1);
+    assert!(!all[1].exchange.has_file(id) && !all[1].has_all_files());
+    all[1].write(NOTE, "one\n");
+    all[1].sync();
+
+    // Another one in its place is not taken, and not brought again and again.
+    folder
+        .0
+        .borrow_mut()
+        .files
+        .insert(at(id), vec![7; there.len()]);
+    all[1].sync();
+    assert_eq!(all[1].exchange.troubles(), [Trouble::Spoiled(1)]);
+    folder.0.borrow_mut().files.insert(at(id), there);
+    all[1].again();
+    everyone(&mut all);
+    assert!(all.iter_mut().all(Computer::has_all_files));
+    assert_eq!(all[1].exchange.troubles(), []);
+    all[1].again();
+    assert!(all[1].has_all_files());
+    same(&all);
+}
+
+#[test]
+fn one_that_was_lost_here_is_brought_again() {
+    let (_, mut all) = team(1);
+    let id = all[0].attach(NOTE, "plan");
+    everyone(&mut all);
+    let path = fastnotes_vault::attachment::path(&all[1].layout, &id.0);
+    all[1].disk.0.borrow_mut().remove(&path).unwrap();
+    assert!(!all[1].has_all_files());
+    all[1].sync();
+    assert!(all[1].has_all_files());
+}
+
+#[test]
+fn who_sends_very_much_in_attachments_is_not_followed_without_asking() {
+    let (_, mut all) = team(1);
+    all[0].attach(NOTE, "plan");
+    all[1].exchange.brought.0 = (1 << 30) - 1;
+    everyone(&mut all);
+    assert_eq!(all[1].exchange.troubles(), [Trouble::MuchFiles(4)]);
+    assert!(!all[1].has_all_files());
+    all[1].exchange.allow_files();
+    everyone(&mut all);
+    assert!(all[1].has_all_files());
+    assert_eq!(all[1].exchange.brought, (0, false));
+}
+
+#[test]
+fn many_attachments_go_in_several_trips() {
+    let (_, mut all) = team(1);
+    let big = |n: u8| (format!("{n}"), Zeroizing::new(vec![n; 20 << 20]));
+    let files: Vec<_> = (0..4).map(big).collect();
+    let one = &mut all[0];
+    let env = (&SystemClock, &mut SystemRng);
+    let added = one
+        .exchange
+        .add_files(&mut one.library, &files, env.0, env.1);
+    let mut note = Note::new(0);
+    note.files = added.unwrap();
+    let ids: Vec<Id> = note.files.iter().map(|file| file.id).collect();
+    one.save(Change::Put(NOTE, Object::Note(Box::new(note))));
+    everyone(&mut all);
+    for (n, id) in ids.iter().enumerate() {
+        let one = &mut all[1];
+        let bytes = one.exchange.read_file(&mut one.library, *id).unwrap();
+        assert!(bytes.len() == 20 << 20 && bytes.iter().all(|b| usize::from(*b) == n));
+    }
+}
+
+#[test]
+fn what_is_gone_from_the_folder_is_put_back() {
+    let (folder, mut all) = team(2);
+    for (one, text) in [(0, "one\n"), (1, "two\n"), (0, "three\n")] {
+        all[one].write(NOTE, text);
+        everyone(&mut all);
+    }
+    all[0].attach(NOTE, "plan");
+    everyone(&mut all);
+    let whole = folder.0.borrow().files.clone();
+
+    // All of it, so everyone sees that something is missing.
+    folder.0.borrow_mut().files.clear();
+    all[2].sync();
+    assert!(all[2].exchange.troubles().contains(&Trouble::Gone));
+    all[2].exchange.repair();
+    all[2].sync();
+    let repair = all[2].exchange.repaired().unwrap();
+    assert_eq!((repair.left(), repair.back()), (0, whole.len()));
+    assert_eq!(folder.0.borrow().files, whole);
+    all[2].sync();
+    assert_eq!(all[2].exchange.troubles(), []);
+
+    // What is there is not touched, unless the user says so.
+    let paths: Vec<PathBuf> = whole.keys().cloned().collect();
+    for path in &paths {
+        folder.0.borrow_mut().files.insert(path.clone(), vec![7; 9]);
+        all[1].exchange.repair();
+        all[1].sync();
+        let repair = all[1].exchange.repaired().unwrap();
+        assert_eq!((repair.back(), repair.wrong()), (0, 1), "{path:?}");
+        assert_eq!(folder.0.borrow().files[path], [7; 9]);
+        all[1].exchange.replace_wrong();
+        all[1].sync();
+        let repair = all[1].exchange.repaired().unwrap();
+        assert_eq!((repair.back(), repair.wrong()), (1, 0));
+        assert_eq!(folder.0.borrow().files[path], whole[path]);
+    }
+    let bad = |name: &String| name.ends_with(".bad");
+    assert_eq!(folder.names().into_iter().filter(bad).count(), paths.len());
+}
+
+#[test]
+fn an_older_state_of_the_folder_is_noticed() {
+    let (folder, mut all) = team(1);
+    all[0].write(NOTE, "one\n");
+    everyone(&mut all);
+    let old = folder.0.borrow().files.clone();
+    all[0].write(NOTE, "two\n");
+    everyone(&mut all);
+    folder.0.borrow_mut().files = old;
+    for one in &mut all {
+        one.sync();
+        assert_eq!(one.exchange.troubles(), [Trouble::Gone]);
+    }
+    all[1].exchange.repair();
+    everyone(&mut all);
+    everyone(&mut all);
+    assert_eq!(all[0].exchange.troubles(), []);
+    assert_eq!(all[1].exchange.troubles(), []);
+}
+
+#[test]
+fn what_is_damaged_here_is_not_put_there() {
+    let (folder, mut all) = team(1);
+    let id = all[0].attach(NOTE, "plan");
+    everyone(&mut all);
+    let path = fastnotes_vault::attachment::path(&all[1].layout, &id.0);
+    all[1].disk.0.borrow_mut().remove(&path).unwrap();
+    let there = |name: &String| name.contains("/att/");
+    let mut inner = folder.0.borrow_mut();
+    inner
+        .files
+        .retain(|path, _| !there(&path.display().to_string()));
+    drop(inner);
+    all[1].exchange.repair();
+    all[1].sync();
+    let repair = all[1].exchange.repaired().unwrap();
+    assert_eq!((repair.left(), repair.back(), repair.lost()), (0, 0, 1));
+    assert!(!folder.names().iter().any(there));
+    all[0].exchange.repair();
+    all[0].sync();
+    assert_eq!(all[0].exchange.repaired().unwrap().back(), 1);
+}
+
+#[test]
+fn a_repair_goes_on_whatever_fails() {
+    for done in [false, true] {
+        for at in (1..).step_by(step(3)) {
+            let (folder, mut all) = team(1);
+            all[0].write(NOTE, "one\n");
+            all[0].attach(NOTE, "plan");
+            everyone(&mut all);
+            let whole = folder.0.borrow().files.clone();
+            folder.0.borrow_mut().files.clear();
+            all[1].exchange.repair();
+            let steps = folder.0.borrow().steps;
+            folder.0.borrow_mut().fail_at = Some((steps + at, done));
+            all[1].sync();
+            let failed = folder.0.borrow().steps >= steps + at;
+            folder.0.borrow_mut().fail_at = None;
+            all[1].sync();
+            assert_eq!(all[1].exchange.repaired().unwrap().left(), 0);
+            let mut inner = folder.0.borrow_mut();
+            inner.files.retain(|path, _| path.extension().is_none());
+            assert_eq!(inner.files, whole, "{at}");
+            if !failed {
+                break;
+            }
+        }
+    }
+}
+
+/// Another vault for another seat of the same person.
+fn anew(folder: &Folder, manager: &mut Computer, me: Id) -> Computer {
+    let new = keys();
+    let who = Admission {
+        invite: Some(Id(rand())),
+        ..admission(&new, Role::Editor, me, "陳")
+    };
+    let owner = manager.owner.take().unwrap();
+    let (library, exchange) = (&mut manager.library, &mut manager.exchange);
+    let done = exchange.admit(library, &owner, &who, &SystemClock, &mut SystemRng);
+    done.unwrap();
+    manager.owner = Some(owner);
+    manager.sync();
+    let files = list(&mut folder.clone(), manager.space).unwrap();
+    Computer::new(folder, me, new, manager.space, &files)
+}
+
+impl Computer {
+    fn take_over(&mut self, from: &mut Computer) -> Over {
+        let there = (&from.exchange, &mut from.library);
+        let (library, env) = (&mut self.library, (&SystemClock, &mut SystemRng));
+        let taken = self.exchange.take_over(library, there, env.0, env.1);
+        taken.unwrap()
+    }
+}
+
+#[test]
+fn what_was_made_but_never_sent_goes_to_another_seat() {
+    let (folder, mut all) = team(1);
+    all[1].write(NOTE, "one\n");
+    everyone(&mut all);
+    let mut old = all.pop().unwrap();
+    // A file that only this vault has, and more that was written after it.
+    old.write(NOTE, "one\ntwo\n");
+    let made = Id([3; 16]);
+    old.write(made, "made\n");
+    let file = old.attach(made, "plan");
+    let errand = old.exchange.errand(&mut old.library, false, Vec::new());
+    let found = errand
+        .unwrap()
+        .unwrap()
+        .run(&mut old.folder, &mut SystemRng);
+    let env = (&SystemClock, &mut SystemRng);
+    let taken = old.exchange.take(&mut old.library, found, env.0, env.1);
+    taken.unwrap();
+    assert!(old.exchange.send(&mut old.library, env.0, env.1).unwrap());
+    assert_eq!(old.library.pending().count(), 0);
+    old.write(NOTE, "one\ntwo\nthree\n");
+    old.again();
+    // Meanwhile someone else has changed it, too.
+    all[0].write(NOTE, "zero\none\n");
+    all[0].sync();
+
+    let mut new = anew(&folder, &mut all[0], old.me);
+    new.sync();
+    assert_eq!(new.text(made), None);
+    assert!(matches!(new.take_over(&mut old), Over::Done(_)));
+    // As if it had stopped before anyone knew that it was done.
+    new.again();
+    assert!(matches!(new.take_over(&mut old), Over::Done(changed) if changed.is_empty()));
+    assert_eq!(new.library.pending().count(), 2);
+    new.sync();
+    assert!(matches!(new.take_over(&mut old), Over::Done(changed) if changed.is_empty()));
+    all.push(new);
+    everyone(&mut all);
+    same(&all);
+    for one in &mut all {
+        assert_eq!(one.text(NOTE), Some("zero\none\ntwo\nthree\n"));
+        assert_eq!(one.text(made), Some("made\n"));
+        assert!(one.exchange.has_file(file) && one.has_all_files());
+        assert_eq!(one.exchange.troubles(), []);
+        assert_eq!(one.library.pending().count(), 0);
+    }
 }

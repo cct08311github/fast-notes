@@ -8,12 +8,13 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use fastnotes_core::id::Id;
+use fastnotes_vault::attachment::file_len;
 use fastnotes_vault::env::Rng;
 
-use crate::change::{self, MAX_NUMBER};
+use crate::change::{self, Attached, MAX_NUMBER};
 use crate::invite::{self, Invite};
 use crate::roster::{self, Roster};
-use crate::seat::SeatKeys;
+use crate::seat::{SeatKeys, SpaceKey};
 use crate::Hash;
 
 /// How many bytes and files one errand brings back, but for the last file.
@@ -42,7 +43,7 @@ pub trait Share {
 }
 
 /// Where a file belongs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Spot {
     /// An entry of the list of members.
     Member(u32),
@@ -52,6 +53,8 @@ pub(crate) enum Spot {
     Change(Id, u64),
     /// One of two files that a seat signed with the same number.
     Fork(Id, u64, Hash),
+    /// An attachment.
+    File(Attached),
 }
 
 impl Spot {
@@ -69,18 +72,27 @@ impl Spot {
                 let seat = path.join("fork").join(seat.to_string());
                 seat.join(fork_name(*number, hash))
             }
+            Spot::File(attached) => {
+                let name = attached.id().to_string();
+                let folder = name.get(..2).unwrap_or_default();
+                path.join("att").join(folder).join(&name)
+            }
         }
     }
 
     /// The hash of a file that nobody but its writer can have put there, unless it is not
     /// one.
-    fn genuine(&self, roster: &Roster, file: &[u8]) -> Option<Hash> {
+    fn genuine(&self, roster: &Roster, key: &SpaceKey, file: &[u8]) -> Option<Hash> {
         match self {
             Spot::Member(number) => roster.signed_as(*number, file),
             // Whether it is one, only the owner can tell.
             Spot::Request(_) => Some(*blake3::hash(file).as_bytes()),
             Spot::Change(seat, number) | Spot::Fork(seat, number, _) => {
                 roster.genuine(*seat, *number, file)
+            }
+            Spot::File(attached) => {
+                let open = attached.open(key, file);
+                open.is_ok().then_some(attached.content)
             }
         }
     }
@@ -90,12 +102,16 @@ impl Spot {
             Spot::Member(_) => roster::MAX_FILE,
             Spot::Request(_) => invite::MAX_FILE,
             Spot::Change(..) | Spot::Fork(..) => change::MAX_FILE,
+            Spot::File(attached) => usize::try_from(file_len(attached.len)).unwrap_or(0),
         }
     }
 }
 
+/// The folder with all spaces.
+const SPACES: &str = "spaces";
+
 fn root(space: Id) -> PathBuf {
-    Path::new("spaces").join(space.to_string())
+    Path::new(SPACES).join(space.to_string())
 }
 
 pub(crate) fn fork_name(number: u64, hash: &Hash) -> String {
@@ -114,6 +130,7 @@ fn number(name: &str, digits: usize) -> Option<u64> {
 #[derive(Debug)]
 pub struct Errand {
     pub(crate) roster: Roster,
+    pub(crate) key: SpaceKey,
     /// The whole list, if this is its owner, who has to see to it that it is there.
     pub(crate) entries: Vec<Vec<u8>>,
     /// The seat of this computer, and its last file. Only if it may write.
@@ -128,11 +145,23 @@ pub struct Errand {
     pub(crate) forks: HashSet<String>,
     /// The invitations that may have been answered.
     pub(crate) invites: Vec<Id>,
+    /// The attachments that are wanted.
+    pub(crate) get: Vec<Attached>,
+    /// What to put there again if it is missing, or if the last says so in the place of
+    /// something else. Before that comes the hash it must have.
+    pub(crate) fill: Vec<(Spot, Vec<u8>, Hash, bool)>,
+    /// What should be there, with its hash.
+    pub(crate) look: Vec<(Spot, Hash)>,
+    /// Whether to look for nothing but a space that takes the place of this one.
+    pub(crate) only_next: bool,
 }
 
 /// What an errand brought back. Nothing in it is to be trusted.
 #[derive(Debug, Default)]
 pub struct Found {
+    /// The spaces that say they take the place of this one and are whole, with their lists,
+    /// if it was looked for them.
+    pub(crate) next: Option<Vec<(Id, Vec<Vec<u8>>)>>,
     /// The next entries of the list, in order.
     pub(crate) entries: Vec<Vec<u8>>,
     /// Another entry than that which is known, signed by the owner.
@@ -149,12 +178,38 @@ pub struct Found {
     pub(crate) forks: Vec<(Id, u64, String, Vec<u8>)>,
     /// The answers to invitations.
     pub(crate) requests: Vec<(Id, Vec<u8>)>,
+    /// The attachments of this seat that are known to be there now.
+    pub(crate) carried: Vec<Id>,
+    /// Attachments, each with its file, which is the right one.
+    pub(crate) attachments: Vec<(Id, Vec<u8>)>,
+    /// The last attachment that was looked for.
+    pub(crate) asked: Option<Id>,
+    /// Attachments in whose place is something else.
+    pub(crate) spoiled: Vec<Id>,
+    /// Whether something is missing that was there.
+    pub(crate) gone: bool,
+    /// What there is of [`Errand::look`], as far as it came.
+    pub(crate) looked: Vec<Is>,
+    /// Whether the files of [`Errand::fill`] are there now, as far as it came. Those that
+    /// are not are damaged here.
+    pub(crate) filled: Vec<bool>,
     /// How many files were in the way and have another name now.
     pub(crate) aside: usize,
     /// Whether there may be more.
     pub(crate) more: bool,
     /// What stopped it before the end.
     pub(crate) failed: Option<io::ErrorKind>,
+}
+
+/// What is where a file should be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Is {
+    /// The file.
+    There,
+    /// Nothing.
+    Gone,
+    /// Something else.
+    Wrong,
 }
 
 /// What is where a file has to be now.
@@ -167,6 +222,30 @@ enum There {
 }
 
 impl Errand {
+    /// Only looks for a space that takes the place of this one.
+    pub(crate) fn only_next(roster: Roster, key: SpaceKey) -> Self {
+        Errand {
+            roster,
+            key,
+            entries: Vec::new(),
+            own: None,
+            put: Vec::new(),
+            next: HashMap::new(),
+            skip: HashSet::new(),
+            forks: HashSet::new(),
+            invites: Vec::new(),
+            get: Vec::new(),
+            fill: Vec::new(),
+            look: Vec::new(),
+            only_next: true,
+        }
+    }
+
+    /// The hash of a file, if it is one for this place.
+    fn genuine(&self, spot: &Spot, file: &[u8]) -> Option<Hash> {
+        spot.genuine(&self.roster, &self.key, file)
+    }
+
     /// Goes there and back.
     pub fn run(mut self, share: &mut impl Share, rng: &mut impl Rng) -> Found {
         let mut found = Found::default();
@@ -180,35 +259,64 @@ impl Errand {
         rng: &mut impl Rng,
         found: &mut Found,
     ) -> io::Result<()> {
+        found.next = Some(self.spaces(share)?);
+        if self.only_next {
+            return Ok(());
+        }
         self.members(share, rng, found)?;
         if found.split {
             return Ok(());
         }
         if let Some((seat, last)) = self.own {
             found.copied = self.went_on(share, seat, last)?;
+            let there = last == 0 || !self.put.is_empty();
+            found.gone |= !there && self.is_gone(share, seat, last)?;
         }
         for (spot, bytes) in std::mem::take(&mut self.put) {
             if found.copied {
                 return Ok(());
             }
-            let there = self.put(share, rng, spot, &bytes, found)?;
-            if let Spot::Change(_, number) = spot {
-                match there {
-                    There::It => found.uploaded = number,
-                    There::Other => found.copied = true,
-                }
+            if let Spot::File(_) = &spot {
+                self.tidy(share, &spot)?;
+            }
+            let there = self.put(share, rng, &spot, &bytes, found)?;
+            match (spot, there) {
+                (Spot::Change(_, number), There::It) => found.uploaded = number,
+                (Spot::Change(..), There::Other) => found.copied = true,
+                (Spot::File(attached), _) => found.carried.push(attached.id()),
+                _ => {}
             }
         }
         found.clear = self.own.is_some() && !found.copied;
         self.changes(share, found)?;
         self.forks(share, found)?;
+        self.fill(share, rng, found)?;
+        self.look(share, found)?;
         for invite in &self.invites {
             let spot = Spot::Request(*invite);
             if let Some(file) = share.read(&spot.path(self.roster.space), spot.most())? {
                 found.requests.push((*invite, file));
             }
         }
-        Ok(())
+        self.attachments(share, found)
+    }
+
+    /// The spaces next to this one that go on from it.
+    fn spaces(&self, share: &mut impl Share) -> io::Result<Vec<(Id, Vec<Vec<u8>>)>> {
+        let mut found = Vec::new();
+        for name in share.names(Path::new(SPACES))? {
+            let space = Id::parse(&name).filter(|id| id.to_string() == name);
+            let Some(space) = space.filter(|space| *space != self.roster.space) else {
+                continue;
+            };
+            let spot = Spot::Member(1);
+            let first = share.read(&spot.path(space), spot.most())?;
+            let first = first.and_then(|file| Roster::begin(space, &file).ok());
+            if first.is_some_and(|first| first.goes_on_from(&self.roster)) {
+                found.push((space, list(share, space)?));
+            }
+        }
+        Ok(found)
     }
 
     /// The list: that it is what is known here, and what came after that.
@@ -220,12 +328,13 @@ impl Errand {
     ) -> io::Result<()> {
         let last = Spot::Member(self.roster.len());
         let there = share.read(&last.path(self.roster.space), last.most())?;
-        let hash = there.and_then(|file| last.genuine(&self.roster, &file));
+        let hash = there.and_then(|file| self.genuine(&last, &file));
         found.split = hash.is_some_and(|hash| hash != *self.roster.last());
         if hash.is_none() {
+            found.gone |= self.entries.is_empty();
             for (number, entry) in (1..).zip(std::mem::take(&mut self.entries)) {
                 let spot = Spot::Member(number);
-                if self.put(share, rng, spot, &entry, found)? == There::Other {
+                if self.put(share, rng, &spot, &entry, found)? == There::Other {
                     found.split = true;
                 }
             }
@@ -255,7 +364,8 @@ impl Errand {
             let bucket = folder.join(bucket);
             for name in share.names(&bucket)? {
                 if name.ends_with(".tmp") {
-                    // Nobody else writes here, and this is not writing now.
+                    // This is not writing now. Whoever puts back what is missing here
+                    // tries again.
                     let _ = share.remove(&bucket.join(&name));
                 }
                 let Some(number) = number(&name, 20).filter(|number| *number > last) else {
@@ -263,12 +373,25 @@ impl Errand {
                 };
                 let spot = Spot::Change(seat, number);
                 let file = share.read(&spot.path(self.roster.space), spot.most())?;
-                if file.is_some_and(|file| spot.genuine(&self.roster, &file).is_some()) {
+                if file.is_some_and(|file| self.genuine(&spot, &file).is_some()) {
                     return Ok(true);
                 }
             }
         }
         Ok(false)
+    }
+
+    /// Clears away what this seat did not finish. Nobody else has the file by now.
+    fn tidy(&self, share: &mut impl Share, spot: &Spot) -> io::Result<()> {
+        let path = spot.path(self.roster.space);
+        let whole = path.file_name().unwrap_or_default().to_string_lossy();
+        let folder = path.parent().unwrap_or(&path);
+        for name in share.names(folder)? {
+            if name.starts_with(&*whole) && name.ends_with(".tmp") {
+                let _ = share.remove(&folder.join(&name));
+            }
+        }
+        Ok(())
     }
 
     /// Sees to it that a file is where it belongs. What is in the way and is not from who
@@ -277,7 +400,7 @@ impl Errand {
         &self,
         share: &mut impl Share,
         rng: &mut impl Rng,
-        spot: Spot,
+        spot: &Spot,
         bytes: &[u8],
         found: &mut Found,
     ) -> io::Result<There> {
@@ -285,8 +408,8 @@ impl Errand {
         // Whoever puts something there again and again only keeps this from being done.
         for _ in 0..3 {
             if let Some(there) = share.read(&path, spot.most())? {
-                let hash = spot.genuine(&self.roster, &there);
-                if there == bytes || hash.is_some() && hash == spot.genuine(&self.roster, bytes) {
+                let hash = self.genuine(spot, &there);
+                if there == bytes || hash.is_some() && hash == self.genuine(spot, bytes) {
                     return Ok(There::It);
                 }
                 if hash.is_some() {
@@ -310,6 +433,63 @@ impl Errand {
         Err(io::ErrorKind::AlreadyExists.into())
     }
 
+    /// Whether a file that was there is no more. That of a seat with the highest number is
+    /// missing if someone put back an older state of the folder.
+    fn is_gone(&self, share: &mut impl Share, seat: Id, number: u64) -> io::Result<bool> {
+        let path = Spot::Change(seat, number).path(self.roster.space);
+        Ok(share.read(&path, 0)?.is_none())
+    }
+
+    /// Puts back what is missing.
+    fn fill(
+        &mut self,
+        share: &mut impl Share,
+        rng: &mut impl Rng,
+        found: &mut Found,
+    ) -> io::Result<()> {
+        for (spot, bytes, hash, instead) in std::mem::take(&mut self.fill) {
+            // What is damaged here must not become that of all.
+            let good = self.genuine(&spot, &bytes) == Some(hash);
+            let path = spot.path(self.roster.space);
+            if good && (instead || share.read(&path, 0)?.is_none()) {
+                self.put(share, rng, &spot, &bytes, found)?;
+            }
+            found.filled.push(good);
+        }
+        Ok(())
+    }
+
+    /// Looks whether what should be there is.
+    fn look(&mut self, share: &mut impl Share, found: &mut Found) -> io::Result<()> {
+        let mut load = 0;
+        for (spot, hash) in std::mem::take(&mut self.look) {
+            if load >= LOAD {
+                break;
+            }
+            let file = share.read(&spot.path(self.roster.space), spot.most())?;
+            let Some(file) = file else {
+                found.looked.push(Is::Gone);
+                continue;
+            };
+            load += file.len();
+            let there = self.genuine(&spot, &file);
+            found.looked.push(match there {
+                Some(there) if there == hash => Is::There,
+                _ => Is::Wrong,
+            });
+            match (spot, there.filter(|there| *there != hash)) {
+                (Spot::Member(_), Some(_)) => found.split = true,
+                // As if it were shown there already.
+                (Spot::Change(seat, number), Some(there)) => {
+                    let name = fork_name(number, &there);
+                    found.forks.push((seat, number, name, file));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// The next files of the others. By turns, as they refer to each other.
     fn changes(&self, share: &mut impl Share, found: &mut Found) -> io::Result<()> {
         let own = self.own.map(|(seat, _)| seat);
@@ -327,15 +507,41 @@ impl Errand {
                 }
                 let spot = Spot::Change(seat, number);
                 let Some(file) = share.read(&spot.path(self.roster.space), spot.most())? else {
+                    let last = number.saturating_sub(1);
+                    let known = self.next.get(&seat) == Some(&number) && last > 0;
+                    found.gone |= known && self.is_gone(share, seat, last)?;
                     continue;
                 };
                 load += file.len();
-                if spot.genuine(&self.roster, &file).is_some() {
+                if self.genuine(&spot, &file).is_some() {
                     there.push((seat, number.saturating_add(1)));
                 }
                 found.files.push((seat, number, file));
             }
             seats = there;
+        }
+        Ok(())
+    }
+
+    /// The attachments that are there, last of all as they are the longest. Who waits for
+    /// one that is not there yet reads the notes meanwhile.
+    fn attachments(&mut self, share: &mut impl Share, found: &mut Found) -> io::Result<()> {
+        let mut load = 0;
+        for attached in std::mem::take(&mut self.get) {
+            if load >= LOAD {
+                found.more = true;
+                break;
+            }
+            let (id, spot) = (attached.id(), Spot::File(attached));
+            found.asked = Some(id);
+            let Some(file) = share.read(&spot.path(self.roster.space), spot.most())? else {
+                continue;
+            };
+            load += file.len();
+            match self.genuine(&spot, &file) {
+                Some(_) => found.attachments.push((id, file)),
+                None => found.spoiled.push(id),
+            }
         }
         Ok(())
     }
