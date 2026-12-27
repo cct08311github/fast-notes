@@ -7,7 +7,8 @@
 ## 接手第一件事：併回工作分支
 
 1. 錯誤日誌 PR 2 已合進工作分支（62e482c），也已併入 `claude/project-thread-g9lrw8`，並為審查修正新增的失敗補了日誌。
-2. 917add7 的審查意見已逐項處理；從 62e482c 起的差異有 ai-review 收據後，才把這個分支併回工作分支，再在 PR 1 貼 `check` 跑 Windows 檢查。
+2. 917add7 的審查意見與第一輪複審（ddc3aff）的意見都已處理。順序：這個分支先跑完 Windows 檢查並凍結，從 62e482c 起的差異整批送 ai-review，有收據後才併回工作分支；一輪的意見一次修完再送。
+   - 還沒有 PR 的分支這樣跑全部檢查（同 `check-release`）：`gh api -X POST repos/<擁有者>/fast-notes/actions/workflows/ci.yml/dispatches -f ref=<分支>`。
 3. 新增失敗時：在說明錯誤的地方用 `desk::note("階段", kind)` 記一次，不寫內容、檔名、路徑。`Io` 已由 vault 的 `disk_failed` 或 `place::failed` 記過。當機由 `win/crash.rs` 處理，不可呼叫 `fast_log::catch_crashes`。
 
 ## 現況
@@ -16,22 +17,18 @@
 
 - 規則：`format.md`（加密）、`team.md` 與 `team-format.md`（同步）、`work.md`、`note-syntax.md`、`exports.md`。入口：`crates/app/src/desk.rs`（不含畫面）、`win/frame.rs`、`win/frame/`。
 - ad578e8：Windows 檢查全部通過（含 `crash`），圖看過。
-- 917add7 的審查修正都在 `claude/project-thread-g9lrw8`：全部測試 841 項、clippy（兩個目標，加上不含測試功能的正式程式）與 Wine 主視窗測試通過。**未在 Windows 驗證。**
-- Wine 的 `window` 測試有 5 項失敗，因為 Wine 沒有文字點選定位；其中 `a_page_down_skips_nothing_of_a_long_paragraph` 與 `the_caret_goes_through_the_pieces_of_a_long_line` 是新的，要看 Windows 檢查的結果。
+- 審查修正都在 `claude/project-thread-g9lrw8`。dd5bad4：Linux 全部測試 886 項、兩個目標的 clippy、不含測試功能的 clippy、加長隨機測試（每項 10,000 輪）與 Wine 主視窗測試通過；Windows 檢查只有一個測試失敗（測試移動了開著檔案的資料夾；下一個提交已改寫法），畫面圖看過；Ubuntu 與 `supply-chain` 通過。
+- Wine 的 `window` 測試有 5 項失敗，因為 Wine 沒有文字點選定位；真的 Windows 上都通過。
 - 貼 `check` 只跑測試；測試版程式要貼 `check-release` 才會產生。
 
 ## 審查
 
 | 範圍 | 狀態 |
 |---|---|
-| 73f8927 以前的全部程式 | Fable 審過（含 6691d4c 到 d227ed2），意見已修 |
-| 73f8927 到 9299f0d 的修正 | Fable 複查過，意見已修 |
-| 9299f0d 到 f740ac8 的修正與日誌合併 | Fable 複查過，意見已修 |
-| f740ac8 到 8ce5b08 | Fable 複查過 |
-| core 的 syntax、edit、work（73f8927） | 外部審查由 Claude 審完，意見已修 |
-| core 其餘（73f8927） | 外部審查由 Claude 審完，意見已修 |
+| 8ce5b08 以前的全部程式 | Fable 審過並複查，意見已修 |
+| core（73f8927） | 外部審查由 Claude 審完，意見已修 |
 | 917add7 的全部程式（不含測試檔、圖片、docx 範本） | ai-review 審完 20 份，沒有通過；意見已處理，待複審 |
-| 917add7 之後的修正 | 待複審 |
+| 62e482c 到 ddc3aff 的修正 | ai-review 審完 12 份，沒有通過；意見已修，和之後的修正一起待複審 |
 | 其他範圍 | 見 history.md「審查狀態」 |
 
 ## 下一步（併回之後）
@@ -46,6 +43,7 @@
 ## 還沒做
 
 - 沒有任何人有的附件，警告沒有「不再等」；讀不出共同祖先時每次同步都重算。
+- 備份時有附件讀不出來的提示，鎖定再解鎖後不會再出現（沒有存下這個狀態）。
 - 標籤名稱兩人同時改沒有選擇畫面；共用資料夾的舊空間、`before-restore-…` 不自動清；團隊庫的附件不回收。
 - 標題下的警告只有一行，多種問題同時出現時後面會被裁掉。
 - 本機剛中止的備份還沒放開鎖時，會顯示「另一台電腦正在備份」，十分鐘後自動再試；檔案伺服器的鎖行為沒有實測。

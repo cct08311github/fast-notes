@@ -2112,10 +2112,13 @@ fn what_was_brought_and_not_stored_is_missed_before_the_space_is_made_anew() {
     other.sync();
     let trip = manager.desk().trip().unwrap().unwrap();
     let brought = trip.run(move_new);
+    // What is brought is first kept as a file below `att`, so a file in the place of that
+    // folder makes storing fail. Nothing in it is open, so it can be moved on any system.
     let spaces = root.join("manager").join("spaces");
-    let aside = root.join("aside");
-    std::fs::rename(&spaces, &aside).unwrap();
-    std::fs::write(&spaces, "").unwrap();
+    let space = std::fs::read_dir(&spaces).unwrap().next().unwrap().unwrap();
+    let kept = space.path().join("att");
+    std::fs::rename(&kept, root.join("aside")).unwrap();
+    std::fs::write(&kept, "").unwrap();
     let place = manager.place.clone();
     assert!(manager.desk().arrive(&place, brought).is_err());
     assert!(!manager.desk().troubles().is_empty());

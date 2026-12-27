@@ -258,6 +258,17 @@ fn listed(value: &str) -> Vec<String> {
     if linked.is_some_and(|name| !name.contains(['[', ']'])) {
         return vec![value.into()];
     }
+    // Several of them without brackets around all, which would else be taken for those.
+    if value.starts_with("[[") {
+        let links = separated(value, &[',']);
+        let whole = |link: &String| {
+            let name = link.strip_prefix("[[").and_then(|v| v.strip_suffix("]]"));
+            name.is_some_and(|name| !name.trim().is_empty() && !name.contains(['[', ']']))
+        };
+        if links.len() > 1 && links.iter().all(whole) {
+            return links;
+        }
+    }
     // What this program writes is JSON.
     match serde_json::from_str(value) {
         Ok(Value::String(one)) => return vec![one],
@@ -1539,5 +1550,28 @@ mod tests {
     fn properties_after_many_blank_lines_take_no_time() {
         let text = format!("{}{}x", "\n".repeat(80_000), "a::\n".repeat(80_000));
         assert_eq!(lines(&text), 1);
+    }
+
+    #[test]
+    fn linked_names_with_commas_between_them_are_a_list() {
+        assert_eq!(listed("[[a]], [[b]]"), ["[[a]]", "[[b]]"]);
+        assert_eq!(
+            listed("[[Smith, John]], [[b]]"),
+            ["[[Smith, John]]", "[[b]]"]
+        );
+        assert_eq!(listed("[[Smith, John]]"), ["[[Smith, John]]"]);
+        assert_eq!(listed("[[a], [b]]"), ["[a]", "[b]"]);
+        assert_eq!(listed("[[[a]], [[b]]]"), ["[[a]]", "[[b]]"]);
+        assert_eq!(listed(r#"["a","b"]"#), ["a", "b"]);
+        assert_eq!(listed("[a, [[b, c]]]"), ["a", "[[b, c]]"]);
+    }
+
+    #[test]
+    fn linked_names_become_tags_and_other_names() {
+        let mut head = Head::default();
+        head.yaml(&["tags: [[a]], [[b]]", "aliases: [[Smith, John]], [[c]]"]);
+        assert_eq!(head.tags, ["a", "b"]);
+        assert_eq!(head.aliases, ["Smith, John", "c"]);
+        assert!(head.other.is_empty());
     }
 }
