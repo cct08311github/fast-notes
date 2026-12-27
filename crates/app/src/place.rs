@@ -155,6 +155,12 @@ impl Place {
     /// Puts what is in a backup in the place of what is here. Until all of it is copied and
     /// checked, nothing changes. Gives the folder with what was here, if there was anything.
     pub fn restore(&self, found: &Found, secret: &Secret) -> Result<Option<PathBuf>, Error> {
+        self.put_back(found, secret)
+            .inspect_err(|error| lost(error))
+    }
+
+    /// What [`Place::restore`] does.
+    fn put_back(&self, found: &Found, secret: &Secret) -> Result<Option<PathBuf>, Error> {
         let (backup, from) = found.backup();
         let own = match secret {
             Secret::Password(password) => backup.unlock(password, self.memory)?,
@@ -173,9 +179,7 @@ impl Place {
         }
         let vault = own.header.vault();
         let layout = Layout::new(&there.vault, &there.anchors, &vault);
-        backup
-            .restore(&mut RealDisk, from, 0, &own, &mut RealDisk, &layout, true)
-            .inspect_err(|error| lost(error))?;
+        backup.restore(&mut RealDisk, from, 0, &own, &mut RealDisk, &layout, true)?;
         let held = RealDisk.lock(&layout.lock)?;
         let mine = Library::open(RealDisk, held, layout, own, Personal::new(Id(vault)))?;
         for (index, (vault, ..)) in backup.vaults()?.into_iter().enumerate().skip(1) {
@@ -185,9 +189,7 @@ impl Place {
             let own = backup.unlock_team(index, MasterKey::from_stored(space.key.clone()))?;
             let layout = Layout::new(&there.spaces.join(folder(&vault)), &there.anchors, &vault);
             let (from, to) = ((&mut RealDisk, from), &mut RealDisk);
-            backup
-                .restore(from.0, from.1, index, &own, to, &layout, true)
-                .inspect_err(|error| lost(error))?;
+            backup.restore(from.0, from.1, index, &own, to, &layout, true)?;
         }
         self.keep_jots(&there);
         // Nothing can be moved while it is open.

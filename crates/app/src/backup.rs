@@ -478,8 +478,9 @@ pub fn explain_folder(error: &FolderError) -> &'static str {
     }
 }
 
-/// Notes that a file of a backup that was chosen is not there. Other errors are noted by
-/// whoever explains them.
+/// Notes that something is not there while a backup that was chosen is read or restored:
+/// a file of it, or of what was copied from it. Other errors are noted by whoever explains
+/// them.
 #[track_caller]
 pub(crate) fn lost(error: &Error) {
     if error.kind == ErrorKind::NotFound {

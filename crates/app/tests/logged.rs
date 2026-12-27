@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use fastnotes_app::backup::{self, explain_restore};
 use fastnotes_app::desk::{explain_store, Desk};
 use fastnotes_app::export::{read_template, store};
+use fastnotes_app::page::Of;
 use fastnotes_app::place::{Place, Secret};
 use fastnotes_app::{files, import};
 use fastnotes_core::id::Id;
@@ -90,7 +91,7 @@ impl Read for Failing {
     }
 }
 
-/// Removes the copied files of a backup, which leaves its lists.
+/// Removes the copied files of the backups in a folder, which leaves the lists.
 fn remove_pool(folder: &Path) {
     for entry in std::fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
@@ -227,6 +228,25 @@ fn each_error_is_noted_once_and_without_a_name() {
     assert_eq!(error.kind, ErrorKind::NotFound);
     explain_restore(error.kind);
     assert_eq!(noted(), ["Restore app/place.rs"]);
+
+    // The same when old notes are read out of it.
+    let kept = root.join("secret-old");
+    std::fs::create_dir_all(&kept).unwrap();
+    let (place, mut desk) = computer(&root.join("read"));
+    desk.back_up_to(&place, &kept).unwrap();
+    let report = desk.back_up(true).unwrap().run();
+    assert!(desk.backed_up(report).is_none());
+    let rows = desk.backup_page(&place).rows;
+    let time = rows.iter().find_map(|row| match row.of {
+        Of::Day(time) => Some(time),
+        _ => None,
+    });
+    remove_pool(&kept);
+    let report = desk.look_into(time.unwrap()).unwrap().run();
+    let error = desk.backed_up(report).unwrap().err().unwrap();
+    assert_eq!(error.kind, ErrorKind::NotFound);
+    explain_restore(error.kind);
+    assert_eq!(noted(), ["Restore app/backup.rs"]);
 
     // A backup whose folder has given way to a file. The disk notes why.
     let folder = root.join("secret-backups");

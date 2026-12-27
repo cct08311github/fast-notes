@@ -32,7 +32,8 @@ fn breaks() {
         true => drop(unsafe { SetErrorMode(THREAD_ERROR_MODE(0)) }),
         false => {
             if how == "again" {
-                // Stands for an error within what notes the panic.
+                // Stands for an error while the panic is being handled: this is the hook
+                // that was there before, which runs after the line is written.
                 // SAFETY: no pointers; nobody handles it.
                 std::panic::set_hook(Box::new(|_| unsafe {
                     RaiseException(0xC000_0005, 1, None)
@@ -155,7 +156,7 @@ fn a_crash_is_noted_in_one_line() {
         ("thread", 101, "Panic"),
         ("fault", fault, "Fault"),
         ("overflow", overflow, "Fault"),
-        // Another error while the first one is noted.
+        // Another error while the first one is being handled, after its line is written.
         ("again", 101, "Panic"),
         ("both", 101, "Panic"),
     ] {
@@ -167,7 +168,10 @@ fn a_crash_is_noted_in_one_line() {
         let log = std::fs::read_to_string(folder.join("Logs").join("errors.log"));
         let log = if how == "both" {
             // The second thread may end the program before the first one has written.
-            let log = log.unwrap_or_default();
+            let log = match log {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                log => log.unwrap(),
+            };
             assert!(log.lines().count() <= 1, "{how}: {log}");
             if log.is_empty() {
                 continue;

@@ -150,8 +150,9 @@ enum Done {
     Unlocked(Notes, Option<std::result::Result<Quick, Error>>),
     /// Found backups.
     Found(Found),
-    /// Restored one. What was here before was moved to this folder.
-    Restored(Notes, Option<PathBuf>),
+    /// Restored one, and then opened the notes or not. What was here before was moved to
+    /// this folder.
+    Restored(std::result::Result<Notes, Error>, Option<PathBuf>),
     /// Changed the master password, and then opened the notes or not.
     Changed(std::result::Result<Notes, Error>),
     /// Tried to change it, and it may be the old one or the new one.
@@ -501,7 +502,7 @@ impl App {
             let restore = |secret| {
                 let found = found.ok_or(Error::new(ErrorKind::NotFound))?;
                 let old = place.restore(&found, &secret)?;
-                Ok(Done::Restored(place.unlock(&secret)?, old))
+                Ok(Done::Restored(place.unlock(&secret), old))
             };
             let change = |secret, new: Option<Zeroizing<String>>| {
                 let mut vault = place.open(&secret)?;
@@ -691,11 +692,23 @@ impl App {
             Ok(Done::Restored(library, old)) => {
                 self.quick = None;
                 self.found = None;
-                self.work(new(library), true, false);
-                if let (Screen::Work(work), Some(old)) = (&mut self.screen, old) {
+                let kept = old.map(|old| {
                     let name = old.file_name().unwrap_or_default().to_string_lossy();
-                    let words = format!("已還原。原來的檔案留在 FastNotes 資料夾的 {name}");
-                    work.say(&words, Instant::now());
+                    format!("原來的檔案留在 FastNotes 資料夾的 {name}")
+                });
+                match library {
+                    Ok(library) => {
+                        self.work(new(library), true, false);
+                        if let (Screen::Work(work), Some(kept)) = (&mut self.screen, kept) {
+                            work.say(&format!("已還原。{kept}"), Instant::now());
+                        }
+                    }
+                    Err(error) => {
+                        let why = explain_store(error.kind);
+                        let kept = kept.unwrap_or_default();
+                        let words = format!("已還原，但筆記沒有打開：{why}{kept}");
+                        self.ask(Ask::Password, Some(&words));
+                    }
                 }
             }
             Ok(Done::Unlocked(library, quick)) => {
