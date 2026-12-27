@@ -35,7 +35,7 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup toolchain install
       - name: Add clippy and rustfmt
-        if: env.FULL == 'true'
+        if: env.FULL == 'true' || runner.os == 'Windows'
         run: rustup component add clippy rustfmt
       - name: Check formatting
         if: env.FULL == 'true'
@@ -43,6 +43,10 @@ jobs:
       - name: Lint
         if: env.FULL == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # The tests turn test-hooks on, which can hide what the program itself lacks.
+      - name: Lint the program as it is given out
+        if: runner.os == 'Windows'
+        run: cargo clippy --locked -p fastnotes-app -- -D warnings
       # A test breaks the program on purpose, to see that nothing of its memory is left.
       - name: Keep the memory of programs that break
         if: runner.os == 'Windows'
@@ -82,9 +86,47 @@ jobs:
             Remove-Item $file
             Write-Output "picture $($file.BaseName) $([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($png)))"
           }
+      # The program is given out, so it must not tell where it was built. The name of its
+      # symbols file is cut to size by crates/app/build.rs.
       - name: Build the screen trial
         if: runner.os == 'Windows' && env.FULL == 'true'
-        run: cargo build --locked --release -p fastnotes-app
+        shell: pwsh
+        run: |
+          $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          # rustc takes the last prefix that fits, so the widest one comes first.
+          $flags = @(
+            "--remap-path-prefix=$env:USERPROFILE=home"
+            "--remap-path-prefix=$(rustc --print sysroot)=rust"
+            "--remap-path-prefix=$cargo=cargo"
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=src"
+          )
+          # Unlike RUSTFLAGS, this one is not split at spaces.
+          $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+          cargo build --locked --release -p fastnotes-app
+      # C code and env! are not reached by the remapping, so the result itself is searched.
+      - name: Look for paths of this machine in the program
+        if: runner.os == 'Windows' && env.FULL == 'true'
+        shell: pwsh
+        run: |
+          # One character for each byte, so that text of any encoding can be searched for.
+          $latin = [System.Text.Encoding]::Latin1
+          $program = $latin.GetString([System.IO.File]::ReadAllBytes("$env:GITHUB_WORKSPACE\target\release\fastnotes-trial.exe"))
+          $folders = @{
+            "the working folder" = $env:GITHUB_WORKSPACE
+            "the user folder" = $env:USERPROFILE
+            "the cargo folder" = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          }
+          $found = foreach ($name in $folders.Keys) {
+            foreach ($path in $folders[$name].Replace('/', '\'), $folders[$name].Replace('\', '/')) {
+              foreach ($encoding in [System.Text.Encoding]::UTF8, [System.Text.Encoding]::Unicode) {
+                $needle = $latin.GetString($encoding.GetBytes($path))
+                if ($program.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                  "$name ($($encoding.WebName))"
+                }
+              }
+            }
+          }
+          if ($found) { throw "the program names: $(($found | Sort-Object -Unique) -join ', ')" }
       # Names the calls that a log from this very build has in it (see log/SPEC.md of fast-common).
       - if: runner.os == 'Windows' && env.FULL == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -133,3 +175,29 @@ jobs:
           path: out/
           # There are none if the tests were not built.
           if-no-files-found: ${{ env.FULL == 'true' && 'error' || 'warn' }}
+
+  # Every third-party component is held against deny.toml.
+  supply-chain:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'check' || github.event.label.name == 'check-release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      # A fixed release, checked against a digest kept here rather than one fetched with it.
+      - name: Install cargo-deny
+        env:
+          VERSION: 0.19.4
+          SHA256: 3bd58b784e83715b86ddbc9deac591890372ec77fda5741bb0826970b958506f
+        run: |
+          name="cargo-deny-$VERSION-x86_64-unknown-linux-musl"
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -sSfLO "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256  $name.tar.gz" | sha256sum -c -
+          tar -xzf "$name.tar.gz"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - name: Check the dependencies
+        run: cargo deny --locked check
