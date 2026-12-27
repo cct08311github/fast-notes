@@ -114,8 +114,8 @@ pub struct Heading {
     pub at: Block,
     /// 1 to 6.
     pub level: u8,
-    /// The first note it links to, such as the project of an agenda item.
-    pub link: Option<Id>,
+    /// The notes it links to, such as the project of an agenda item, as written.
+    pub links: Vec<Id>,
     /// Index of the heading it is under: the nearest one of a lower level.
     pub parent: Option<usize>,
 }
@@ -276,7 +276,7 @@ impl NoteWork {
                 LineKind::ListItem(item) => note.item(&mut open, item, line, at),
                 LineKind::Heading(level) => {
                     open.clear();
-                    let link = first_link(line);
+                    let links = note_links(line).collect();
                     while above.last().is_some_and(|(other, _)| *other >= level) {
                         above.pop();
                     }
@@ -285,7 +285,7 @@ impl NoteWork {
                     note.headings.push(Heading {
                         at,
                         level,
-                        link,
+                        links,
                         parent,
                     });
                 }
@@ -394,8 +394,8 @@ fn marks(line: &Line, visible: &VisibleText, offset: usize, shown: &str) -> Vec<
     found.collect()
 }
 
-fn first_link(line: &Line) -> Option<Id> {
-    line.inlines.iter().find_map(|inline| match inline.kind {
+fn note_links(line: &Line) -> impl Iterator<Item = Id> + '_ {
+    line.inlines.iter().filter_map(|inline| match inline.kind {
         InlineKind::Note { id, .. } => Some(id),
         _ => None,
     })

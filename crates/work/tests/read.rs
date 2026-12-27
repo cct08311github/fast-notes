@@ -41,7 +41,7 @@ fn every_kind_of_line_is_read_with_its_fields() {
     assert_eq!(note.risks[0].at.text, "d");
     assert_eq!(note.milestones[0].on, Some(day("2027-01-10")));
     let heading = &note.headings[0];
-    assert_eq!((heading.level, heading.link), (2, Some(BOB)));
+    assert_eq!((heading.level, &heading.links[..]), (2, &[BOB][..]));
     assert_eq!(heading.at.text, "Topic \u{fffc}");
     assert_eq!(note.loose_logs.len(), 1);
 }

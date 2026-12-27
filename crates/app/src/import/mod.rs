@@ -75,6 +75,8 @@ pub struct Report {
     pub cut: usize,
     /// Notes that were taken in before from a file that now says something else.
     pub changed: usize,
+    /// Notes that were taken in before from a file that only has another time now.
+    pub retimed: usize,
     /// Notes of files that were taken in before, when not enough was kept to tell
     /// whether they say the same.
     pub unchecked: usize,
@@ -98,6 +100,8 @@ struct Found {
     cut: usize,
     /// The file was taken in before and said something else then.
     changed: bool,
+    /// The file was taken in before and only had another time then.
+    retimed: bool,
     /// The file was taken in before, and what it said then is not known.
     unchecked: bool,
     body: Body,
@@ -423,6 +427,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         };
         // The time is part of it, as a file may be another by the same name, or changed.
         let mut before: HashSet<(&str, &str, u64)> = HashSet::new();
+        // With the sum of what it said, but not the time.
+        let mut summed: HashSet<(&str, &str)> = HashSet::new();
         // By file and title alone, as the time changes with what a file says.
         let mut named: HashSet<(&str, &str)> = HashSet::new();
         // Those of which not even a sum of what they said was kept.
@@ -440,7 +446,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                         let origin: &str = &note.origin_note;
                         before.insert((origin, &note.title, note.created_ms));
                         match origin.rsplit_once('\n') {
-                            Some((file, _)) => named.insert((file, &note.title)),
+                            Some((file, _)) => {
+                                summed.insert((origin, &note.title));
+                                named.insert((file, &note.title))
+                            }
                             None => unsummed.insert((origin, &note.title)),
                         };
                     }
@@ -460,8 +469,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                     let (title, made) = (one.note.title.as_str(), one.note.created_ms);
                     let known = before.contains(&(&*one.note.origin_note, title, made));
                     let name = (&*one.file, title);
-                    one.changed = !known && named.contains(&name);
-                    one.unchecked = !known && !one.changed && unsummed.contains(&name);
+                    one.retimed = !known && summed.contains(&(&*one.note.origin_note, title));
+                    let other = !known && !one.retimed;
+                    one.changed = other && named.contains(&name);
+                    one.unchecked = other && !one.changed && unsummed.contains(&name);
                     known
                 }
             };
@@ -567,6 +578,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             report.added += 1;
             report.cut += one.cut;
             report.changed += usize::from(one.changed);
+            report.retimed += usize::from(one.retimed);
             report.unchecked += usize::from(one.unchecked);
             changes.push(Change::Put(*id, Object::Note(Box::new(note))));
         }
@@ -579,7 +591,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let made = names.new_tags.into_iter();
         let made = made.filter(|(id, _)| tags.contains(id));
         changes.extend(made.map(|(id, name)| Change::Put(id, Object::Tag { name })));
-        let doubted = report.changed + report.unchecked;
+        let doubted = report.changed + report.retimed + report.unchecked;
         let lacking = report.left > 0 || report.untagged > 0 || report.cut > 0 || doubted > 0;
         if !report.failed.is_empty() || (lacking && report.added > 0) {
             let id = self.note_id()?;
@@ -611,6 +623,12 @@ fn told(report: &Report) -> String {
         let changed = report.changed;
         out.push_str(&format!(
             "{changed} 則和以前匯入的檔案同名但內容不同，另外匯入了一則，舊的沒有改動。\n"
+        ));
+    }
+    if report.retimed > 0 {
+        let retimed = report.retimed;
+        out.push_str(&format!(
+            "{retimed} 則內容和以前匯入的相同，只有檔案時間不同，另外匯入了一則，舊的沒有改動。\n"
         ));
     }
     if report.unchecked > 0 {
@@ -810,6 +828,7 @@ fn plain(file: &Source, text: &str, now: u64) -> Found {
         tags: Vec::new(),
         cut: 0,
         changed: false,
+        retimed: false,
         unchecked: false,
         body: Body::Ready,
     }

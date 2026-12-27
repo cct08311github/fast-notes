@@ -69,7 +69,7 @@ pub use zip::{unpack_any, Room};
 
 pub(crate) use archive::{plain, source, FILES};
 pub use archive::{write as write_archive, ArchiveFormat, Attached, Kept};
-pub(crate) use inert::{inert, live};
+pub(crate) use inert::{inert, inert_line, live};
 pub use table::{risky, write as write_table, Cell, Table, TableFormat};
 pub use template::{explain as explain_template, TemplateError};
 

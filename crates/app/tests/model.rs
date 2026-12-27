@@ -260,3 +260,23 @@ fn characters_that_are_not_seen_are_marked_and_those_of_words_are_not() {
     let kept = "👨\u{200d}👩 ❤\u{fe0f} 葛\u{e0100} a\u{200c}b";
     assert_eq!(clean(kept), kept);
 }
+
+#[test]
+fn composing_beside_a_file_stays_outside_its_name() {
+    let id = "0".repeat(32);
+    let source = format!("甲[名稱](a:{id})乙");
+    let document = Document::parse(source.clone()).unwrap();
+    let plain = paragraph(&document, 0, true, &Names::new());
+    let name = plain.chips[0].range.clone();
+    let start = source.find('[').unwrap();
+    let end = source.find(')').unwrap() + 1;
+    for (at, want) in [
+        (start, name.start + 3..name.end + 3),
+        (end, name.clone()),
+        (start + "[名".len(), name.start..name.end + 3),
+    ] {
+        let mut line = paragraph(&document, 0, true, &Names::new());
+        line.compose(at, "中", 0, &[]);
+        assert_eq!(line.chips[0].range, want, "{at}");
+    }
+}

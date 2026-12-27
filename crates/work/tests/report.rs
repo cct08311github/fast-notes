@@ -631,3 +631,79 @@ fn words_that_match_no_work_are_handed_back_and_kept() {
     assert_eq!(words(later.unmatched()), ["about a"]);
     assert_eq!(words(&later.changes().1), ["about a"]);
 }
+
+/// The report of one note of work that is in no project.
+fn loose(body: &str) -> Report {
+    let mut team = TeamSnapshot::new(BOSS);
+    let document = Document::parse(body.to_string()).unwrap();
+    team.replace(
+        NoteWork::read(TOPIC, NoteKind::Work, "w", &document),
+        HashMap::new(),
+    );
+    report(&team)
+}
+
+/// The words of the user by the line they are shown at, and what was found no work.
+fn words_at(body: &str, saved: &Changes) -> (Vec<String>, Vec<String>, Changes) {
+    let arranged = apply(&loose(body), saved);
+    let mut found: Vec<(usize, String)> = Section::ALL
+        .iter()
+        .flat_map(|section| arranged.entries(*section))
+        .filter_map(|e| Some((e.entry.items[0].source.line, e.text.clone()?)))
+        .collect();
+    found.sort();
+    let unmatched = arranged.unmatched().iter();
+    let unmatched = unmatched.filter_map(|change| change.text.clone()).collect();
+    let found = found.into_iter().map(|(_, text)| text).collect();
+    (found, unmatched, arranged.changes())
+}
+
+fn worded(body: &str, words: &[&str]) -> Changes {
+    let mut saved = Changes::of(&loose(body));
+    for (change, text) in saved.0.iter_mut().zip(words) {
+        change.text = Some(text.to_string());
+    }
+    saved
+}
+
+#[test]
+fn words_follow_work_that_is_named_afterwards() {
+    let saved = worded("- [ ] a\n- [ ] b", &["one", "two"]);
+    let (found, unmatched, next) = words_at("- [ ] a ^t1\n- [ ] b", &saved);
+    assert_eq!(found, ["one", "two"]);
+    assert!(unmatched.is_empty());
+    let arranged = apply(&loose("- [ ] a ^t1\n- [ ] b"), &saved);
+    let unchanged = arranged.entries(Section::Progress);
+    assert!(unchanged.iter().all(|e| e.since == Since::Unchanged));
+    // From then on it is known by its name.
+    assert_eq!(
+        words_at("x\n- [ ] b\n- [ ] new ^t9\n- [ ] a ^t1", &next).0,
+        ["two", "one"]
+    );
+
+    // Among those that say the same, by the order of their lines.
+    let saved = worded("- [ ] a\n- [ ] a", &["one", "two"]);
+    for body in ["- [ ] a ^t1\n- [ ] a", "x\n- [ ] a\n- [ ] a ^t2"] {
+        assert_eq!(words_at(body, &saved).0, ["one", "two"], "{body}");
+    }
+    // Which one it is cannot be told, so the words are handed back.
+    let (found, unmatched, next) = words_at("- [ ] a ^t1", &saved);
+    assert!(found.is_empty());
+    assert_eq!(unmatched, ["one", "two"]);
+    assert!(next.0.iter().all(|c| c.text.is_none()));
+}
+
+#[test]
+fn words_wait_for_unnamed_work_that_is_in_another_section() {
+    let saved = worded("- [ ] a", &["mine"]);
+    // Whether its old line is now empty or holds other work.
+    for body in [
+        "x\n- [x] a done:2026-12-22",
+        "- [ ] c\n- [x] a done:2026-12-22",
+    ] {
+        let (found, unmatched, next) = words_at(body, &saved);
+        assert!(found.is_empty() && unmatched.is_empty(), "{body}");
+        assert_eq!(words_at(body, &next).1, Vec::<String>::new(), "{body}");
+        assert_eq!(words_at("- [ ] a", &next).0, ["mine"], "{body}");
+    }
+}

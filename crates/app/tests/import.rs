@@ -1193,9 +1193,9 @@ fn what_another_program_would_fetch_is_not_left_live() {
     for kept in [
         "\\<img src=//a.example/x>",
         "!\\[圖](http://a.example/y)",
-        "`<i>` x <3",
-        "```\n<b>\n```",
-        "\\` 落單\n`<u>` \\<!-- c -->",
+        "`\\<i>` x <3",
+        "```\n\\<b>\n```",
+        "` 落單\n`\\<u>` \\<!-- c -->",
         "!\\[[http://a.example/z]](w)",
     ] {
         assert!(out.contains(kept), "{kept}: {out}");
@@ -1266,6 +1266,11 @@ fn any_text_of_these_signs_comes_back() {
         "<img src=x>",
         "\\",
         "a",
+        "$$",
+        "[^",
+        "&amp;lt;",
+        "&#91;",
+        "![",
     ];
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
     let mut next = |below: usize| {
@@ -1317,6 +1322,19 @@ fn a_file_taken_in_before_without_a_sum_is_told_apart_from_a_changed_one() {
         "{}",
         told.text
     );
+}
+
+#[test]
+fn a_file_with_only_another_time_is_not_said_to_say_something_else() {
+    let (mut desk, _) = desk();
+    take(&mut desk, vec![file("頁.md", "甲")]);
+    let mut later = file("頁.md", "甲");
+    later.changed_ms = Some(9_000);
+    let report = take(&mut desk, vec![later]);
+    assert_eq!((report.added, report.changed, report.retimed), (1, 0, 1));
+    let told = desk.vaults().note(report.note.unwrap()).unwrap();
+    let words = "內容和以前匯入的相同，只有檔案時間不同，另外匯入了一則";
+    assert!(told.text.contains(words), "{}", told.text);
 }
 
 #[test]

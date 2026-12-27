@@ -81,7 +81,8 @@ type Said<'a> = (Id, Section, &'a Written);
 struct Lines<'a> {
     /// The line and number of each record with this text, in line order.
     records: HashMap<Said<'a>, Vec<(usize, usize)>>,
-    /// The lines of the entries of this period with this text, in order.
+    /// The lines of the entries of this period with this text, in order: those
+    /// known by their line, and those named since, whose name no record has.
     entries: HashMap<Said<'a>, Vec<usize>>,
     /// What each line holds now.
     held: HashMap<(Id, usize), &'a Written>,
@@ -94,6 +95,7 @@ fn said(change: &Change) -> Option<&Written> {
 impl<'a> Lines<'a> {
     fn of(report: &'a Report, changes: &'a Changes) -> Lines<'a> {
         let mut lines = Lines::default();
+        let recorded = changes.by_place();
         for (number, change) in changes.0.iter().enumerate() {
             let (Key::Line(note, line), Some(text)) = (change.key, said(change)) else {
                 continue;
@@ -107,10 +109,18 @@ impl<'a> Lines<'a> {
                     let at = (item.source.note, item.source.line);
                     lines.held.insert(at, &item.written);
                 }
-                if let (Some(Key::Line(note, line)), Some(item)) = (key(entry), entry.items.first())
-                {
-                    let key = (note, section, &item.written);
-                    lines.entries.entry(key).or_default().push(line);
+                let (Some(key), Some(item)) = (key(entry), entry.items.first()) else {
+                    continue;
+                };
+                let by_line = match key {
+                    Key::Line(..) => true,
+                    Key::Named(..) => !recorded.contains_key(&(key, section)),
+                    Key::Topic(_) => false,
+                };
+                if by_line {
+                    let said = (item.source.note, section, &item.written);
+                    let found = lines.entries.entry(said).or_default();
+                    found.push(item.source.line);
                 }
             }
         }
@@ -135,16 +145,23 @@ impl<'a> Lines<'a> {
         records.get(at).filter(|_| known).map(|&(_, number)| number)
     }
 
-    /// Whether the line of a record now holds other work, or there is work of
-    /// its text that it was not found to be, which it would be taken for later.
+    /// Whether there is work of its text that a record was not found to be,
+    /// which it would be taken for later, or its line now holds other work and
+    /// its own is not in another section either.
     fn stale(&self, change: &Change) -> bool {
         let Key::Line(note, line) = change.key else {
             return false;
         };
         let held = self.held.get(&(note, line));
-        let there = said(change)
-            .is_some_and(|text| self.entries.contains_key(&(note, change.section, text)));
-        there || held.is_some_and(|&text| said(change) != Some(text))
+        let there = |section| {
+            said(change).is_some_and(|text| self.entries.contains_key(&(note, section, text)))
+        };
+        if there(change.section) {
+            return true;
+        }
+        // Gone to another section, it waits as named work does.
+        let elsewhere = Section::ALL.iter().any(|&section| there(section));
+        !elsewhere && held.is_some_and(|&text| said(change) != Some(text))
     }
 }
 
@@ -342,12 +359,17 @@ pub fn apply(report: &Report, changes: &Changes) -> Arranged {
             continue;
         };
         occurred.insert((key, computed));
-        let found = match (key, entry.items.first()) {
-            (Key::Line(note, line), Some(item)) => {
-                lines.record(note, line, computed, &item.written)
-            }
+        let own = match key {
+            Key::Line(..) => None,
             _ => records.get(&(key, computed)).copied(),
         };
+        let found = own.or_else(|| match (key, entry.items.first()) {
+            (Key::Topic(_), _) | (_, None) => None,
+            (_, Some(item)) => {
+                let at = item.source;
+                lines.record(at.note, at.line, computed, &item.written)
+            }
+        });
         used.extend(found);
         let before = found.and_then(|n| changes.0.get(n));
         let moved = before.and_then(|c| c.moved);
@@ -372,11 +394,11 @@ pub fn apply(report: &Report, changes: &Changes) -> Arranged {
         group.entries.push(entry);
         group.before.extend(before.map(|record| {
             let mut seen = record.seen.clone();
-            // Found on another line, it is compared as if it had been here.
+            // Found by its line, it is compared as if it had been here and so named.
             if let (Key::Line(..), Some(item), Some(old)) =
-                (key, entry.items.first(), seen.first_mut())
+                (record.key, entry.items.first(), seen.first_mut())
             {
-                old.source.line = item.source.line;
+                old.source = item.source;
             }
             seen
         }));
@@ -396,7 +418,11 @@ pub fn apply(report: &Report, changes: &Changes) -> Arranged {
         if used.contains(&number) {
             continue;
         }
-        if !occurred.contains(&(change.key, change.section)) && !lines.stale(change) {
+        let waits = match change.key {
+            Key::Line(..) => !lines.stale(change),
+            key => !occurred.contains(&(key, change.section)),
+        };
+        if waits {
             dormant.push(change.clone());
         } else if change.text.is_some() || change.moved.is_some() {
             unmatched.push(change.clone());

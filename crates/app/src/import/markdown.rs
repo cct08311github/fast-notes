@@ -115,6 +115,7 @@ pub fn read(file: &Source, text: &str, now: u64) -> Found {
         tags,
         cut: cut_aliases + cut_tags,
         changed: false,
+        retimed: false,
         unchecked: false,
         body: Body::Page(page),
     }
@@ -295,15 +296,28 @@ fn listed(value: &str) -> Vec<String> {
 fn separated(list: &str, by: &[char]) -> Vec<String> {
     let mut values = Vec::new();
     let mut from = 0;
-    let mut quote = None;
+    // Up to here is within quotes.
+    let mut quoted = 0;
+    // Where the last search for the end of each kind of quote began and ended.
+    let mut ends = [(0, 0); 2];
     let mut links = 0_usize;
     let mut before = ' ';
     // Whether nothing but blanks is in this value so far.
     let mut empty = true;
     for (at, c) in list.char_indices() {
         match c {
-            _ if quote.is_some() => quote = quote.filter(|quote| *quote != c),
-            '"' | '\'' if empty => quote = Some(c),
+            _ if at < quoted => {}
+            // Without its end, a quote is a character like any other, as in `'90s`.
+            '"' | '\'' if empty => {
+                let (began, end) = &mut ends[usize::from(c == '"')];
+                if at < *began || at >= *end {
+                    (*began, *end) = (at, unpaired(list, at + 1, c));
+                }
+                let after = list.get(*end + 1..).map(str::trim_start);
+                if after.is_some_and(|after| after.is_empty() || after.starts_with(by)) {
+                    quoted = *end + 1;
+                }
+            }
             '[' if before == '[' => links += 1,
             ']' if before == ']' => links = links.saturating_sub(1),
             c if by.contains(&c) && links == 0 => {
@@ -324,6 +338,21 @@ fn separated(list: &str, by: &[char]) -> Vec<String> {
     }
     values.push(unquoted(list.get(from..).unwrap_or_default()));
     values
+}
+
+/// Where the first `quote` from `from` is that neither is doubled within single quotes nor
+/// has a backslash within double quotes; the length of the list if there is none.
+fn unpaired(list: &str, from: usize, quote: char) -> usize {
+    let mut rest = list.get(from..).unwrap_or_default().char_indices();
+    let mut rest = std::iter::from_fn(|| rest.next()).peekable();
+    while let Some((at, c)) = rest.next() {
+        if quote == '"' && c == '\\' {
+            rest.next();
+        } else if c == quote && (quote == '"' || rest.next_if(|(_, c)| *c == quote).is_none()) {
+            return from + at;
+        }
+    }
+    list.len()
 }
 
 fn unquoted(value: &str) -> String {
@@ -1538,6 +1567,31 @@ mod tests {
             Body::Page(page) => page.parts.len(),
             Body::Ready => 0,
         }
+    }
+
+    #[test]
+    fn a_quote_that_is_not_closed_is_a_word() {
+        for (list, want) in [
+            ("'90s, music", &["'90s", "music"][..]),
+            ("'90s, music, 'rock'", &["'90s", "music", "rock"]),
+            ("\"a, b\", c", &["a, b", "c"]),
+            ("'it''s', b", &["it''s", "b"]),
+            ("'a, b' , c", &["a, b", "c"]),
+            ("\"a\\\", b\", c", &["a\\\", b", "c"]),
+            ("\"a, b", &["\"a", "b"]),
+        ] {
+            let got = separated(list, &[',']);
+            let got: Vec<&str> = got.iter().map(|value| value.trim()).collect();
+            assert_eq!(got, want, "{list:?}");
+        }
+    }
+
+    #[test]
+    fn many_quotes_that_are_not_closed_are_read_in_one_pass() {
+        let list = "'', ".repeat(200_000);
+        let start = Instant::now();
+        assert_eq!(separated(&list, &[',']).len(), 200_001);
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

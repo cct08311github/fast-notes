@@ -530,6 +530,31 @@ fn headings_below_a_link_belong_to_it() {
 }
 
 #[test]
+fn a_heading_belongs_to_the_first_project_it_links_to() {
+    let link = |n| format!("[[n:{}]]", id(n));
+    let body = format!(
+        "## {other} {p} {q}\n- [!decision] under\n- [ ] act",
+        other = link(9),
+        p = link(7),
+        q = link(8),
+    );
+    let project_kind = || NoteKind::Project { major: false };
+    let team = team_of(vec![
+        meet(1, "2026-12-17", "s", &body),
+        note(7, project_kind(), "P", ""),
+        note(8, project_kind(), "Q", ""),
+        note(9, NoteKind::Work, "w", ""),
+    ]);
+    let view = project(&team, id(7), today()).unwrap();
+    assert_eq!(view.timeline.len(), 1);
+    assert_eq!(texts(&view.tasks.open), ["act"]);
+    assert!(project(&team, id(8), today()).unwrap().timeline.is_empty());
+    // The agenda still shows the first link.
+    let agenda = meeting(&team, id(1), today()).unwrap().agenda;
+    assert_eq!(agenda[0].link, Some(id(9)));
+}
+
+#[test]
 fn a_heading_that_links_to_no_project_leaves_the_one_above() {
     let link = |n| format!("[[n:{}]]", id(n));
     let body = format!(

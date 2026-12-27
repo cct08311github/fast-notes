@@ -1,6 +1,6 @@
 //! Markdown for other programs, without the fields and ids that only this one reads.
 
-use super::{pieces, rules, Manner, Page};
+use super::{inert_line, pieces, rules, Manner, Page};
 use crate::paragraph::{Kind, Paragraph, Sign};
 
 pub fn write(page: &Page, manner: Manner) -> String {
@@ -67,7 +67,7 @@ pub fn write(page: &Page, manner: Manner) -> String {
                 fence = start.is_none().then_some(signs);
             }
             Kind::Rule => out.push_str("---"),
-            Kind::Code => out.push_str(&(manner.words)(&line.text)),
+            Kind::Code => out.push_str(&inert_line(&(manner.words)(&line.text))),
             Kind::Table => {
                 let cells = line.cells.iter();
                 let cells = cells.map(|cell| words(line, cell.start, cell.end, manner));
@@ -102,6 +102,8 @@ fn words(line: &Paragraph, from: usize, to: usize, manner: Manner) -> String {
     for (piece, run) in pieces(line, from, to) {
         let piece = (manner.words)(piece);
         if run.code {
+            // Others may not take it for code.
+            let piece = inert_line(&piece);
             // A table is cut at its bars before code is looked for.
             let piece = match line.kind {
                 Kind::Table => piece.replace('|', "\\|"),

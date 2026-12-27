@@ -220,7 +220,7 @@ pub fn meeting(team: &TeamSnapshot, id: Id, today: Date) -> Option<MeetingView> 
     agenda.extend(note.headings.iter().map(|h| Agenda {
         heading: Some(line(team, id, &h.at)),
         level: h.level,
-        link: h.link,
+        link: h.links.first().copied(),
         ..Agenda::default()
     }));
     let place = |heading: Option<usize>| heading.map_or(0, |h| h + 1);

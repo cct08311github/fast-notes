@@ -192,6 +192,7 @@ fn one(file: &Source, read: &Value, now: u64) -> Option<(Found, Vec<String>)> {
         tags: Vec::new(),
         cut,
         changed: false,
+        retimed: false,
         unchecked: false,
         body: Body::Ready,
     };

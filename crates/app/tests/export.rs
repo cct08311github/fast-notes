@@ -57,14 +57,14 @@ fn code_with_fences_in_it_stays_code_in_markdown() {
         simplified: false,
     };
     let page = String::from_utf8(export(&note, &Names::new(), manner).unwrap()).unwrap();
-    assert!(page.contains("````\n```\n<b>甲</b>\n````\n"), "{page}");
+    assert!(page.contains("````\n```\n\\<b>甲\\</b>\n````\n"), "{page}");
 }
 
 #[test]
 fn markdown_keeps_the_form_and_escapes_the_words() {
     let page = String::from_utf8(written(Format::Markdown)).unwrap();
     assert!(
-        page.starts_with("# 報告 \\<一\\> ‹202E›反\n\n## 一\n\n段落 **粗** *斜* ~~刪~~ `a<b`\n")
+        page.starts_with("# 報告 \\<一\\> ‹202E›反\n\n## 一\n\n段落 **粗** *斜* ~~刪~~ `a\\<b`\n")
     );
     assert!(page.contains("- 甲 \\& 乙\n    - 內層\n1. 第一\n- [x] 完成 到期 2026-01-05\n- **決議** 用甲案\n\n> 引用\n\n"));
     assert!(page.contains("| 名 | 值 |\n| --- | --- |\n| \\<x\\> | \"1\" |\n"));
@@ -433,7 +433,7 @@ fn blank_lines_at_the_start_of_code_and_signs_after_headings_stay() {
 #[test]
 fn code_with_a_bar_in_a_table_stays_in_its_cell() {
     let markdown = shown("| `a|<b>` |\n", Format::Markdown);
-    assert!(markdown.contains("`a\\|<b>`"), "{markdown}");
+    assert!(markdown.contains("`a\\|\\<b>`"), "{markdown}");
 }
 
 #[test]
@@ -448,4 +448,82 @@ fn a_cell_is_counted_as_excel_counts_it() {
     );
     let units = sheet.matches('😀').count() * 2;
     assert!(units < 32_767 && units > 32_700, "{units}");
+}
+
+/// Whether a `<` that could begin HTML, or a `![` that leads elsewhere, is left without a
+/// backslash, wherever it is. It shares nothing with the export.
+fn bare(text: &str) -> bool {
+    text.split('\n').any(|line| {
+        let mut slashes = 0;
+        line.char_indices().any(|(at, c)| {
+            let free = slashes % 2 == 0;
+            slashes = if c == '\\' { slashes + 1 } else { 0 };
+            let rest = &line[at..];
+            let html = rest.strip_prefix('<').is_some_and(|next| {
+                next.starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c))
+            });
+            let local = (rest.starts_with("![[") && rest.contains("]]"))
+                || (rest.contains("](<附件/") && rest.contains(">)"));
+            free && (html || (rest.starts_with("![") && !local))
+        })
+    })
+}
+
+#[test]
+fn one_note_as_markdown_leaves_nothing_to_fetch_in_any_line() {
+    let pieces = [
+        "```",
+        "`",
+        "\n",
+        "\n",
+        " ",
+        "|",
+        "| ",
+        "- ",
+        "> ",
+        "# ",
+        "**",
+        "$$",
+        "[^",
+        "]:",
+        "![",
+        "](",
+        ")",
+        "!",
+        "[",
+        "\\",
+        "\\<",
+        "<",
+        "/",
+        "b",
+        "<img src=x>",
+        "@",
+    ];
+    let manner = Manner {
+        format: Format::Markdown,
+        words: &str::to_string,
+        simplified: false,
+    };
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    let fixed = "```\n$$\n<img src=x> ![a](u)\n```\n`<i>` `![a](u)`\n| `<i>|` | b |\n\
+[^`a]\n[^`a]: <img src=x>`";
+    for round in 0..20_000 {
+        let text: String = match round {
+            0 => fixed.to_string(),
+            _ => (0..next(30)).map(|_| pieces[next(pieces.len())]).collect(),
+        };
+        let mut note = Note::new(1);
+        note.text = text.clone();
+        let Some(page) = export(&note, &Names::new(), manner) else {
+            continue;
+        };
+        let page = String::from_utf8(page).unwrap();
+        assert!(!bare(&page), "{text:?} -> {page:?}");
+    }
 }

@@ -25,8 +25,8 @@ impl Notes {
         self.0.get(&note)?.tasks.get(task)
     }
 
-    /// The project that the headings put a line under: that of the nearest one
-    /// which links to a project. A link to anything else changes nothing.
+    /// The project that the headings put a line under: the first one linked by the
+    /// nearest heading that links to any. A link to anything else changes nothing.
     fn heading_project<'a>(
         &'a self,
         note: &NoteWork,
@@ -35,8 +35,8 @@ impl Notes {
         let above = |index: usize| note.headings.get(index);
         let mut next = heading.and_then(above);
         while let Some(heading) = next {
-            let found = heading.link.and_then(|id| self.0.get(&id));
-            if let Some(found) = found.filter(|n| matches!(n.kind, NoteKind::Project { .. })) {
+            let mut linked = heading.links.iter().filter_map(|id| self.0.get(id));
+            if let Some(found) = linked.find(|n| matches!(n.kind, NoteKind::Project { .. })) {
                 return Some(found);
             }
             next = heading.parent.and_then(above);
