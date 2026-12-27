@@ -1,13 +1,13 @@
 # FastNotes 交接
 
-**接力棒：** 進行中（Claude，2026-12-27 18:50 台灣時間起）。工作分支：claude/project-thread-rg87sw（草稿 PR 1）；目前的修改在 `claude/project-thread-f169yd`，從交接分支接續，審查完一起併回。
+**接力棒：** 進行中（Claude，2026-12-27 起）。工作分支：claude/project-thread-rg87sw（草稿 PR 1）；目前的修改在 `claude/project-thread-g9lrw8`（已含 `claude/project-thread-f169yd`），審查完一起併回。
 
 這裡只寫現況；各功能的位置與做法、歷次審查的逐項處理在 [history.md](history.md)，用 grep 查，不要整份讀。
 
 ## 接手第一件事：併回工作分支
 
-1. 錯誤日誌 PR 2 已合進工作分支（62e482c），也已併入 `claude/project-thread-f169yd`，並為審查修正新增的失敗補了日誌。
-2. 917add7 的審查意見全部處理完、併回的差異有 ai-review 收據後，才把這個分支併回工作分支，再在 PR 1 貼 `check` 跑 Windows 檢查。
+1. 錯誤日誌 PR 2 已合進工作分支（62e482c），也已併入 `claude/project-thread-g9lrw8`，並為審查修正新增的失敗補了日誌。
+2. 917add7 的審查意見已逐項處理；從 62e482c 起的差異有 ai-review 收據後，才把這個分支併回工作分支，再在 PR 1 貼 `check` 跑 Windows 檢查。
 3. 新增失敗時：在說明錯誤的地方用 `desk::note("階段", kind)` 記一次，不寫內容、檔名、路徑。`Io` 已由 vault 的 `disk_failed` 或 `place::failed` 記過。當機由 `win/crash.rs` 處理，不可呼叫 `fast_log::catch_crashes`。
 
 ## 現況
@@ -16,7 +16,9 @@
 
 - 規則：`format.md`（加密）、`team.md` 與 `team-format.md`（同步）、`work.md`、`note-syntax.md`、`exports.md`。入口：`crates/app/src/desk.rs`（不含畫面）、`win/frame.rs`、`win/frame/`。
 - ad578e8：Windows 檢查全部通過（含 `crash`），圖看過。
-- 2026-12-27 的審查修正（備份還原、開庫、共用附件、匯入匯出、作證清單、編輯、工作管理、跳脫）已在 `claude/project-thread-f169yd`；全部測試、兩個目標的 clippy 與 Wine 主視窗 13 項通過。**未在 Windows 驗證。**
+- 917add7 的審查修正都在 `claude/project-thread-g9lrw8`：全部測試 841 項、clippy（兩個目標，加上不含測試功能的正式程式）與 Wine 主視窗測試通過。**未在 Windows 驗證。**
+- Wine 的 `window` 測試有 5 項失敗，因為 Wine 沒有文字點選定位；其中 `a_page_down_skips_nothing_of_a_long_paragraph` 與 `the_caret_goes_through_the_pieces_of_a_long_line` 是新的，要看 Windows 檢查的結果。
+- 貼 `check` 只跑測試；測試版程式要貼 `check-release` 才會產生。
 
 ## 審查
 
@@ -28,18 +30,18 @@
 | f740ac8 到 8ce5b08 | Fable 複查過 |
 | core 的 syntax、edit、work（73f8927） | 外部審查由 Claude 審完，意見已修 |
 | core 其餘（73f8927） | 外部審查由 Claude 審完，意見已修 |
-| 917add7 的全部程式（不含測試檔、圖片、docx 範本） | ai-review 審完 20 份，**有意見待修，沒有通過** |
+| 917add7 的全部程式（不含測試檔、圖片、docx 範本） | ai-review 審完 20 份，沒有通過；意見已處理，待複審 |
 | 917add7 之後的修正 | 待複審 |
 | 其他範圍 | 見 history.md「審查狀態」 |
 
 ## 下一步（併回之後）
 
-1. 處理 917add7 的審查意見。明細不在儲存庫，因為有些還沒修；Claude 的討論串從私人專案檔案讀，其他人請向使用者索取。已修的看提交紀錄。
+1. 917add7 的意見裡刻意不改的小項與理由在私人專案檔案，其他人請向使用者索取。
 2. 接 `fast-protocol`（fast-common 的 `protocol/SPEC.md`）；接好前不要列進 `--capabilities`，細節在 history.md「其他」。
 3. 從損壞檔案救援；假磁碟測試（`storage-tests.md` 第 2 節）；偵測網路磁碟與同步資料夾。
 4. 真機測試：強制關機、共用資料夾、鎖定與睡眠、拖放、Word 與 Excel 開啟匯出檔；注音組字到一半就用滑鼠按「記下」、或在「新增工作」按 Ctrl+1／2。
 5. 內文圖片、PDF 與圖片文字：等隔離讀取程式在目標電腦的結果。
-6. 正式版前處理 `--measure`、`--png`、`--trial`，重跑 `cargo deny`。完整 1.0 並經 ai-review 完整審查通過，才請使用者測試。
+6. 正式版前處理 `--measure`、`--png`、`--trial`，並確認檢查的 `supply-chain` 通過（`deny.toml` 有一項附理由的例外）。完整 1.0 並經 ai-review 完整審查通過，才請使用者測試。
 
 ## 還沒做
 
