@@ -197,6 +197,20 @@ impl<D: Disk> Library<D> {
         let change = Change::Put(space.id(), Object::Space(Box::new(space)));
         self.commit(vec![change], clock, rng)
     }
+
+    /// Lets go of a space with nothing in it that anyone could miss. Its key stays in the
+    /// history.
+    pub fn drop_space(
+        &mut self,
+        space: Id,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<(), SaveError> {
+        if !self.spaces().any(|there| there.id() == space) {
+            return Err(Error::new(ErrorKind::NotFound).into());
+        }
+        self.commit(vec![Change::Delete(space)], clock, rng)
+    }
 }
 
 impl<D: Disk> Library<D, Team> {

@@ -1,0 +1,445 @@
+//! Several computers with a vault each on the disk, and a folder between them: from an
+//! invitation to notes that come and go.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use fastnotes_app::desk::Desk;
+use fastnotes_app::place::{Place, Secret};
+use fastnotes_app::share::{invited_to, Arrival, Asks, ShareError, Standing};
+use fastnotes_app::vaults::Home;
+use fastnotes_core::id::Id;
+use fastnotes_note::library::SaveError;
+use fastnotes_team::folder::Answer;
+use fastnotes_team::roster::Role;
+use fastnotes_vault::env::{SystemClock, SystemRng};
+use fastnotes_vault::real_disk::RealDisk;
+use fastnotes_vault::ErrorKind;
+use zeroize::Zeroizing;
+
+const PASSWORD: &str = "夠長的主密碼 一二三四五六";
+
+type Notes = Desk<RealDisk, SystemClock, SystemRng>;
+
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
+}
+
+struct Computer {
+    place: Place,
+    desk: Option<Notes>,
+}
+
+impl Computer {
+    fn new(root: &Path) -> Computer {
+        let place = Place::new(root, 256 << 20);
+        let (made, _) = place.create(PASSWORD).unwrap();
+        let mut desk = Desk::new(made, SystemClock, SystemRng, 0);
+        desk.start_writing(false).unwrap();
+        Computer {
+            place,
+            desk: Some(desk),
+        }
+    }
+
+    fn desk(&mut self) -> &mut Notes {
+        self.desk.as_mut().unwrap()
+    }
+
+    /// Locks it and unlocks it again.
+    fn again(&mut self) {
+        self.desk = None;
+        let secret = Secret::Password(Zeroizing::new(PASSWORD.into()));
+        let opened = self.place.unlock(&secret).unwrap();
+        assert_eq!(opened.trouble, None);
+        let mut desk = Desk::new(opened, SystemClock, SystemRng, 0);
+        desk.start_writing(false).unwrap();
+        self.desk = Some(desk);
+    }
+
+    fn trip(&mut self) -> Arrival {
+        let Some(trip) = self.desk().trip().unwrap() else {
+            return Arrival::default();
+        };
+        let brought = trip.run(move_new);
+        let desk = self.desk.as_mut().unwrap();
+        desk.arrive(&self.place, brought).unwrap()
+    }
+
+    fn sync(&mut self) {
+        for _ in 0..50 {
+            if !self.trip().again {
+                return;
+            }
+        }
+        panic!("it goes on and on");
+    }
+
+    fn write(&mut self, title: &str, text: &str) -> Id {
+        let desk = self.desk();
+        let id = desk.begin(Home::Team).unwrap();
+        self.type_in(title, text).unwrap();
+        id
+    }
+
+    fn type_in(&mut self, title: &str, text: &str) -> Result<(), SaveError> {
+        let now = Instant::now();
+        self.desk().touched(now);
+        self.desk().save(title, text, now)
+    }
+
+    fn text(&mut self, id: Id) -> Option<String> {
+        Some(self.desk().vaults().note(id)?.text.clone())
+    }
+}
+
+fn folder(name: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&path);
+    path
+}
+
+/// A manager who shares a space, and the folder.
+fn shared(name: &str) -> (PathBuf, Computer) {
+    let root = folder(name);
+    let share = root.join("share");
+    std::fs::create_dir_all(&share).unwrap();
+    let mut manager = Computer::new(&root.join("manager"));
+    let place = manager.place.clone();
+    manager.desk().found(&place).unwrap();
+    // Before there is a name nobody could tell who shares it.
+    let path = share.to_str().unwrap();
+    assert_eq!(manager.desk().share(path), Err(ShareError::NotOwner));
+    manager.desk().add_person("王主任").unwrap();
+    assert_eq!(manager.desk().standing(), Standing::Alone);
+    assert_eq!(manager.desk().share("共用"), Err(ShareError::NoFolder));
+    manager.desk().share(path).unwrap();
+    assert_eq!(manager.desk().standing(), Standing::Shared);
+    (root, manager)
+}
+
+/// Lets another computer in, all the way.
+fn join(root: &Path, manager: &mut Computer, name: &str, reads: bool) -> Computer {
+    let mut other = Computer::new(&root.join(format!("{name}{}", rand())));
+    let handed = manager.desk().invite(name, reads).unwrap();
+    let place = other.place.clone();
+    other.desk().ask_in(&place, &handed).unwrap();
+    manager.sync();
+    other.sync();
+    manager.sync();
+    let invite = manager.desk().invites().pop().unwrap().invite;
+    manager.desk().admit(invite).unwrap();
+    manager.sync();
+    other.sync();
+    assert_eq!(other.desk().standing(), Standing::Shared);
+    other
+}
+
+fn rand() -> Id {
+    fastnotes_note::library::new_id(&mut SystemRng).unwrap()
+}
+
+#[test]
+fn from_an_invitation_to_notes_that_come_and_go() {
+    let (root, mut manager) = shared("share-round");
+    // What was written before there was anyone to read it goes, too.
+    let first = manager.write("週會", "討論時程");
+    manager.sync();
+    assert!(manager.desk().troubles().is_empty() && !manager.desk().unsent());
+
+    let handed = manager.desk().invite("李美玲", false).unwrap();
+    assert_eq!(
+        invited_to(&handed).as_deref(),
+        root.join("share").to_str(),
+        "the user sees where it leads"
+    );
+    let mut other = Computer::new(&root.join("other"));
+    let place = other.place.clone();
+    let cut = &handed[..handed.len() - 1];
+    assert_eq!(other.desk().ask_in(&place, cut), Err(ShareError::NoInvite));
+    other.desk().ask_in(&place, &handed).unwrap();
+    assert_eq!(other.desk().standing(), Standing::Waits(None));
+    // The manager was not there yet, and the space is no secret kept from its own user.
+    assert!(!other.desk().vaults().shut());
+    other.trip();
+    let Standing::Waits(Some(Answer::Waits(words))) = other.desk().standing() else {
+        panic!("{:?}", other.desk().standing());
+    };
+    // Waiting goes on after locking, with the same letters.
+    other.again();
+    other.trip();
+    let same = Standing::Waits(Some(Answer::Waits(words.clone())));
+    assert_eq!(other.desk().standing(), same);
+
+    assert_eq!(manager.desk().invites()[0].request, Asks::Nothing);
+    manager.sync();
+    let open = manager.desk().invites().pop().unwrap();
+    assert_eq!((open.name.as_str(), open.ended), ("李美玲", false));
+    assert_eq!(open.request, Asks::Someone("李美玲".into(), words));
+    manager.desk().admit(open.invite).unwrap();
+    assert!(manager.desk().invites().is_empty());
+    manager.sync();
+
+    assert!(other.trip().joined);
+    other.sync();
+    assert_eq!(other.text(first).as_deref(), Some("討論時程"));
+    let members = other.desk().vaults().members();
+    let me = other.desk().vaults().me(Home::Team);
+    let of = |name: &str| members.iter().find(|m| m.name == name).unwrap();
+    assert!(of("王主任").manager && !of("李美玲").manager);
+    assert_eq!(of("李美玲").id, me);
+    assert!(!other.desk().lets_in());
+
+    // Both ways, after locking, too.
+    other.again();
+    other.desk().open(first).unwrap();
+    other.type_in("週會", "討論時程\n預算").unwrap();
+    assert!(other.desk().unsent());
+    other.sync();
+    assert!(!other.desk().unsent());
+    manager.again();
+    manager.sync();
+    assert_eq!(manager.text(first).as_deref(), Some("討論時程\n預算"));
+    let seated = manager.desk().seated();
+    assert_eq!(seated.len(), 2);
+    assert!(seated[0].here && seated[0].role == Role::Owner);
+    assert!(seated[1].name == "李美玲" && seated[1].heard_ms.is_some());
+}
+
+#[test]
+fn only_the_manager_says_who_is_in_the_team() {
+    let (root, mut manager) = shared("share-people");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    let read_only = |error: SaveError| match error {
+        SaveError::Store(error) => assert_eq!(error.kind, ErrorKind::ReadOnly),
+        _ => panic!("{error:?}"),
+    };
+    read_only(other.desk().add_person("陳").unwrap_err());
+    assert_eq!(other.desk().invite("陳", false), Err(ShareError::NotOwner));
+    let me = other.desk().vaults().me(Home::Team);
+    other.desk().open(me).unwrap();
+    read_only(other.type_in("李經理", "").unwrap_err());
+    other.desk().abandon();
+    other.sync();
+    assert!(other.desk().troubles().is_empty());
+
+    // Who may only read changes nothing at all.
+    let mut reader = join(&root, &mut manager, "陳", true);
+    reader.desk().begin(Home::Team).unwrap();
+    read_only(reader.type_in("a", "b").unwrap_err());
+    reader.desk().abandon();
+    let id = manager.write("公告", "內容");
+    manager.sync();
+    reader.sync();
+    assert_eq!(reader.text(id).as_deref(), Some("內容"));
+    assert_eq!(manager.desk().seated()[2].role, Role::Reader);
+}
+
+#[test]
+fn another_computer_of_the_manager_is_a_manager() {
+    let (root, mut manager) = shared("share-twice");
+    let mut second = join(&root, &mut manager, "王主任", false);
+    assert!(second.desk().vaults().members()[0].manager);
+    let me = second.desk().vaults().me(Home::Team);
+    assert_eq!(me, manager.desk().vaults().me(Home::Team));
+    // People may be added on both, but only one has the key that lets them in.
+    second.desk().add_person("陳").unwrap();
+    assert!(!second.desk().lets_in());
+    second.sync();
+    manager.sync();
+    assert_eq!(manager.desk().vaults().members().len(), 2);
+}
+
+#[test]
+fn a_code_is_good_for_one() {
+    let (root, mut manager) = shared("share-code");
+    manager.sync();
+    let handed = manager.desk().invite("李美玲", false).unwrap();
+    let mut one = Computer::new(&root.join("one"));
+    let mut two = Computer::new(&root.join("two"));
+    for computer in [&mut one, &mut two] {
+        let place = computer.place.clone();
+        computer.desk().ask_in(&place, &handed).unwrap();
+        computer.trip();
+    }
+    assert_eq!(
+        two.desk().standing(),
+        Standing::Waits(Some(Answer::Taken)),
+        "the user hears that someone was faster"
+    );
+    manager.sync();
+    let old = manager.desk().invites()[0].invite;
+    // Asking again gives another code, and then that of before is good for nothing.
+    let handed = manager.desk().invite("李美玲", false).unwrap();
+    assert_eq!(manager.desk().admit(old), Err(ShareError::NoRequest));
+    assert_eq!(manager.desk().invites().len(), 1);
+    let place = two.place.clone();
+    two.desk().ask_in(&place, &handed).unwrap();
+    two.trip();
+    manager.sync();
+    let invite = manager.desk().invites()[0].invite;
+    manager.desk().admit(invite).unwrap();
+    manager.sync();
+    assert!(two.trip().joined && !one.trip().joined);
+
+    // No longer waiting leaves nothing behind.
+    let place = one.place.clone();
+    one.desk().stop_asking(&place).unwrap();
+    assert_eq!(one.desk().standing(), Standing::None);
+    let spaces = std::fs::read_dir(root.join("one/spaces")).unwrap();
+    assert_eq!(spaces.count(), 0);
+    one.again();
+}
+
+#[test]
+fn a_space_of_ones_own_makes_room_if_nothing_is_in_it() {
+    let (root, mut manager) = shared("share-own");
+    manager.sync();
+    let handed = manager.desk().invite("李美玲", false).unwrap();
+    let mut other = Computer::new(&root.join("other"));
+    let place = other.place.clone();
+    // As someone does who types their name where it says so.
+    other.desk().found(&place).unwrap();
+    other.desk().add_person("李美玲").unwrap();
+    other.desk().ask_in(&place, &handed).unwrap();
+    other.again();
+    assert_eq!(other.desk().standing(), Standing::Waits(None));
+
+    let mut full = Computer::new(&root.join("full"));
+    let place = full.place.clone();
+    full.desk().found(&place).unwrap();
+    full.desk().add_person("李美玲").unwrap();
+    let id = full.write("內容", "不可以不見");
+    let asked = full.desk().ask_in(&place, &handed);
+    assert_eq!(asked, Err(ShareError::HasNotes));
+    full.desk().delete(id).unwrap();
+    let asked = full.desk().ask_in(&place, &handed);
+    assert_eq!(asked, Err(ShareError::HasNotes), "it can be brought back");
+}
+
+#[test]
+fn a_folder_that_is_away_only_delays() {
+    let (root, mut manager) = shared("share-away");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    std::fs::rename(root.join("share"), root.join("moved")).unwrap();
+    let id = other.write("筆記", "先留著");
+    other.sync();
+    assert!(other.desk().unsent());
+    let troubles = other.desk().troubles();
+    assert!(troubles.len() == 1 && troubles[0].contains("連不上"));
+    // Nothing is made where the folder should be.
+    assert!(!root.join("share").exists());
+    let invite = manager.desk().invite("陳", false);
+    assert!(invite.is_ok());
+
+    let moved = root.join("moved");
+    other.desk().move_folder(moved.to_str().unwrap()).unwrap();
+    other.again();
+    other.sync();
+    assert!(other.desk().troubles().is_empty() && !other.desk().unsent());
+    manager.desk().move_folder(moved.to_str().unwrap()).unwrap();
+    manager.sync();
+    assert_eq!(manager.text(id).as_deref(), Some("先留著"));
+}
+
+#[test]
+fn what_is_in_the_place_of_an_answer_is_put_aside() {
+    let (root, mut manager) = shared("share-junk");
+    manager.sync();
+    let handed = manager.desk().invite("李美玲", false).unwrap();
+    let invite = manager.desk().invites()[0].invite;
+    let spaces = root.join("share/spaces");
+    let space = std::fs::read_dir(spaces).unwrap().next().unwrap().unwrap();
+    let place = space.path().join("join");
+    std::fs::create_dir_all(&place).unwrap();
+    std::fs::write(place.join(invite.to_string()), "x").unwrap();
+    manager.sync();
+    assert_eq!(manager.desk().invites()[0].request, Asks::Unreadable);
+    assert_eq!(manager.desk().admit(invite), Err(ShareError::NoRequest));
+
+    let mut other = Computer::new(&root.join("other"));
+    let own = other.place.clone();
+    other.desk().ask_in(&own, &handed).unwrap();
+    other.trip();
+    manager.sync();
+    manager.desk().admit(invite).unwrap();
+    manager.sync();
+    assert!(other.trip().joined);
+}
+
+#[test]
+fn letting_in_goes_on_where_it_stopped() {
+    let (root, mut manager) = shared("share-stopped");
+    manager.sync();
+    let handed = manager.desk().invite("李美玲", false).unwrap();
+    let mut other = Computer::new(&root.join("other"));
+    let place = other.place.clone();
+    other.desk().ask_in(&place, &handed).unwrap();
+    other.trip();
+    manager.sync();
+    let invite = manager.desk().invites()[0].invite;
+    // As it was before the personal vault heard that they are in.
+    let copy = |from: &str, to: &str| {
+        let _ = std::fs::remove_dir_all(root.join(to));
+        copy_all(&root.join(from), &root.join(to));
+    };
+    manager.desk = None;
+    copy("manager/vault", "kept");
+    copy("manager/anchors", "kept-anchors");
+    manager.again();
+    manager.sync();
+    manager.desk().admit(invite).unwrap();
+    manager.sync();
+    manager.desk = None;
+    copy("kept", "manager/vault");
+    let anchors = root.join("kept-anchors");
+    for file in std::fs::read_dir(anchors).unwrap().flatten() {
+        // Only the marks of the personal vault are those of before.
+        let there = root.join("manager/anchors").join(file.file_name());
+        if !std::fs::read_dir(root.join("manager/spaces"))
+            .unwrap()
+            .flatten()
+            .any(|space| {
+                let name = space.file_name().to_string_lossy().to_string();
+                file.file_name().to_string_lossy().contains(&name)
+            })
+        {
+            std::fs::copy(file.path(), there).unwrap();
+        }
+    }
+    manager.again();
+    manager.sync();
+    assert!(manager.desk().invites().is_empty(), "it was used");
+
+    // The same on the other side.
+    other.desk = None;
+    copy("other/vault", "kept");
+    copy("other/anchors", "kept-anchors");
+    other.again();
+    assert!(other.trip().joined);
+    other.desk = None;
+    copy("kept", "other/vault");
+    let secret = Secret::Password(Zeroizing::new(PASSWORD.into()));
+    let opened = other.place.unlock(&secret).unwrap();
+    let mut desk = Desk::new(opened, SystemClock, SystemRng, 0);
+    desk.start_writing(true).unwrap();
+    other.desk = Some(desk);
+    assert!(other.trip().joined);
+    other.sync();
+    assert!(other.desk().troubles().is_empty());
+    assert_eq!(other.desk().vaults().members().len(), 2);
+}
+
+fn copy_all(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let to = to.join(entry.file_name());
+        match entry.path().is_dir() {
+            true => copy_all(&entry.path(), &to),
+            false => drop(std::fs::copy(entry.path(), to).unwrap()),
+        }
+    }
+}

@@ -300,6 +300,7 @@ dependencies = [
  "fastnotes-core",
  "fastnotes-edit",
  "fastnotes-note",
+ "fastnotes-team",
  "fastnotes-vault",
  "fastnotes-work",
  "miniz_oxide",

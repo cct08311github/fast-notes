@@ -10,7 +10,7 @@ use fastnotes_core::id::Id;
 use fastnotes_core::search::{byte_ranges, Hit, Query};
 use fastnotes_core::syntax::{Anchor, Document, Inline, InlineKind, VisibleText};
 use fastnotes_note::library::{new_id, Change, Library, SaveError};
-use fastnotes_note::{File, Note, Object, Team};
+use fastnotes_note::{File, Note, Object, Space, Team};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::header::Copies;
@@ -19,6 +19,7 @@ use fastnotes_vault::{Error, ErrorKind};
 use fastnotes_work::NoteKind;
 
 use crate::paragraph::Names;
+use crate::share::Sharing;
 use crate::vaults::{Home, Vaults};
 
 /// Most notes listed; the search still counts the rest.
@@ -134,6 +135,17 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         &mut self.vaults
     }
 
+    /// The vaults and what it takes to write to them.
+    pub(crate) fn parts(&mut self) -> (&mut Vaults<D>, &C, &mut R) {
+        (&mut self.vaults, &self.clock, &mut self.rng)
+    }
+
+    /// Stores what is kept about the team space.
+    pub(crate) fn keep_space(&mut self, space: Space) -> Result<(), SaveError> {
+        let mine = &mut self.vaults.mine;
+        mine.change_space(space, &self.clock, &mut self.rng)
+    }
+
     /// What the user should hear about the vaults, before anything is written to them.
     pub fn warning(&self) -> Option<String> {
         let mine = &self.vaults.mine;
@@ -172,6 +184,21 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             }
         }
         Ok(())
+    }
+
+    /// Closes the vault of the team space.
+    pub(crate) fn leave_team(&mut self) {
+        if self.home() == Some(Home::Team) {
+            self.page = None;
+        }
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|step| step.home == Home::Team)
+        {
+            self.last = None;
+        }
+        (self.vaults.team, self.vaults.sharing) = (None, Sharing::default());
     }
 
     /// The names that marks in a text stand for.
@@ -411,6 +438,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let changed: Vec<Id> = changes.iter().map(Change::id).collect();
         self.vaults
             .save(home, changes, &self.clock, &mut self.rng)?;
+        self.renamed(changed);
+        Ok(())
+    }
+
+    /// These objects were changed or have gone.
+    pub(crate) fn renamed(&mut self, changed: impl IntoIterator<Item = Id>) {
         for id in changed {
             match self.name(id) {
                 Some(name) => self.names.insert(id, name),
@@ -418,7 +451,6 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             };
         }
         self.list();
-        Ok(())
     }
 
     /// Deletes a note, whether stored or only begun.

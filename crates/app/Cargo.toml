@@ -13,6 +13,7 @@ path = "src/main.rs"
 fastnotes-core = { path = "../core" }
 fastnotes-edit = { path = "../edit" }
 fastnotes-note = { path = "../note" }
+fastnotes-team = { path = "../team" }
 fastnotes-vault = { path = "../vault" }
 fastnotes-work = { path = "../work" }
 # To read and fill in templates of Word.

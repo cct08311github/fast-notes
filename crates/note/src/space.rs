@@ -5,7 +5,7 @@ use fastnotes_core::id::Id;
 use zeroize::Zeroizing;
 
 use crate::cbor::{In, Out};
-use crate::{derived, id, Damaged};
+use crate::{derived, id, Damaged, MAX_NAME};
 
 /// The most invitations that wait for an answer.
 pub const MAX_INVITES: usize = 64;
@@ -39,8 +39,17 @@ pub struct Shared {
     pub folder: String,
     /// The invitations of the owner that nobody has used yet.
     pub invites: Vec<Invited>,
-    /// The invitation with which this computer has asked to be let in, until it is.
-    pub asked: Option<Asked>,
+    /// How this computer has asked to be let in, until it is.
+    pub asking: Option<Asking>,
+}
+
+/// Someone who waits to be let in.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Asking {
+    /// The code they were given.
+    pub code: Asked,
+    /// What they call themselves.
+    pub name: String,
 }
 
 /// Someone who was given a code.
@@ -78,15 +87,24 @@ impl Space {
         self.vault == old.vault && self.key == old.key && me
     }
 
+    /// Whether nobody has let the user in yet.
+    pub fn waits(&self) -> bool {
+        self.me == Id([0; 16])
+    }
+
     pub(crate) fn fits(&self) -> bool {
         self.shared.as_ref().is_none_or(|shared| {
-            shared.folder.len() <= MAX_FOLDER && shared.invites.len() <= MAX_INVITES
+            let name = shared.asking.as_ref().map_or(0, |asking| asking.name.len());
+            shared.folder.len() <= MAX_FOLDER
+                && shared.invites.len() <= MAX_INVITES
+                && name <= MAX_NAME
         })
     }
 
     pub(crate) fn size(&self) -> usize {
         let shared = self.shared.as_ref();
-        256 + shared.map_or(0, |s| s.folder.len() + 96 * s.invites.len())
+        let name = |s: &Shared| s.asking.as_ref().map_or(0, |asking| asking.name.len());
+        256 + shared.map_or(0, |s| s.folder.len() + 96 * s.invites.len() + name(s))
     }
 
     pub(crate) fn write(&self, kind: u64, out: &mut Out) {
@@ -95,7 +113,7 @@ impl Space {
             let optional = [
                 shared.owner.is_some(),
                 !shared.invites.is_empty(),
-                shared.asked.is_some(),
+                shared.asking.is_some(),
             ];
             3 + optional.into_iter().filter(|there| *there).count()
         });
@@ -134,11 +152,12 @@ impl Space {
                 out.bool(invited.reads);
             }
         }
-        if let Some(asked) = &shared.asked {
+        if let Some(asking) = &shared.asking {
             out.uint(9);
-            out.array(2);
-            out.bytes(&asked.invite.0);
-            out.bytes(&*asked.password);
+            out.array(3);
+            out.bytes(&asking.code.invite.0);
+            out.bytes(&*asking.code.password);
+            out.text(&asking.name);
         }
     }
 
@@ -166,7 +185,7 @@ impl Space {
             owner: None,
             folder: String::new(),
             invites: Vec::new(),
-            asked: None,
+            asking: None,
         };
         for _ in 6..pairs {
             match input.uint()? {
@@ -186,10 +205,13 @@ impl Space {
                     }
                 }
                 9 => {
-                    if input.array(2)? != 2 {
+                    if input.array(3)? != 3 {
                         return Err(Damaged);
                     }
-                    shared.asked = Some(asked(input)?);
+                    shared.asking = Some(Asking {
+                        code: asked(input)?,
+                        name: input.text(MAX_NAME)?.into(),
+                    });
                 }
                 _ => return Err(Damaged),
             }
@@ -228,4 +250,4 @@ macro_rules! says_its_name {
     )*};
 }
 
-says_its_name!(Space Shared Invited Asked);
+says_its_name!(Space Shared Invited Asking Asked);

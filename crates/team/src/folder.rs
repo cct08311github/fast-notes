@@ -11,8 +11,10 @@ use fastnotes_core::id::Id;
 use fastnotes_vault::env::Rng;
 
 use crate::change::{self, MAX_NUMBER};
+use crate::invite::{self, Invite};
 use crate::roster::{self, Roster};
-use crate::{invite, Hash};
+use crate::seat::SeatKeys;
+use crate::Hash;
 
 /// How many bytes and files one errand brings back, but for the last file.
 const LOAD: usize = 32 << 20;
@@ -410,30 +412,76 @@ pub fn list(share: &mut impl Share, space: Id) -> io::Result<Vec<Vec<u8>>> {
     Ok(entries)
 }
 
-/// Leaves the answer to an invitation. The one that is there already, if any, stays, and
-/// then this gives false.
-pub fn ask(
+/// What became of asking to be let in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// There is no such space in this folder.
+    NoSpace,
+    /// The owner has to let this computer in. Both sides compare these letters.
+    Waits(String),
+    /// Someone else has used the code.
+    Taken,
+    /// This computer has a seat. This is the list.
+    In(Vec<Vec<u8>>),
+}
+
+/// Asks to be let in, or looks what became of it. It may be done again and again.
+pub fn enter(
     share: &mut impl Share,
-    space: Id,
-    invite: Id,
-    file: &[u8],
+    invite: &Invite,
+    keys: &SeatKeys,
+    name: &str,
     rng: &mut impl Rng,
-) -> io::Result<bool> {
-    let path = Spot::Request(invite).path(space);
-    if let Some(there) = share.read(&path, invite::MAX_FILE)? {
-        return Ok(there == file);
+) -> io::Result<Answer> {
+    let other = |_| io::Error::from(io::ErrorKind::Other);
+    let list = list(share, invite.space)?;
+    let mut entries = list.iter();
+    let first = entries
+        .next()
+        .and_then(|first| Roster::begin(invite.space, first).ok());
+    let Some(mut roster) = first else {
+        return Ok(Answer::NoSpace);
+    };
+    for entry in entries {
+        roster
+            .add(entry)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
     }
-    let new = beside(&path, "tmp", rng)?;
-    let done = share
-        .write(&new, file)
-        .and_then(|()| share.rename(&new, &path));
-    if done.is_err() {
-        let _ = share.remove(&new);
+    let public = keys.public();
+    if roster.seat(public.id()).is_some() {
+        return Ok(Answer::In(list));
     }
-    match done {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        done => done.map(|()| true),
+    let used = |seat: &roster::Seat| seat.invite == Some(invite.id);
+    if roster.seats.iter().any(used) {
+        return Ok(Answer::Taken);
     }
+    let path = Spot::Request(invite.id).path(invite.space);
+    // Whoever takes the place again and again only keeps this from being done.
+    for _ in 0..3 {
+        if let Some(there) = share.read(&path, invite::MAX_FILE)? {
+            match invite.read(&roster.owner, &there) {
+                Ok(request) if request.keys == public => {
+                    return Ok(Answer::Waits(invite.words(&roster.owner, &public)));
+                }
+                Ok(_) => return Ok(Answer::Taken),
+                // Not from anyone who has the code.
+                Err(_) => share.rename(&path, &beside(&path, "bad", rng)?)?,
+            }
+        }
+        let file = invite
+            .request(&roster.owner, keys, name, rng)
+            .map_err(other)?;
+        let new = beside(&path, "tmp", rng)?;
+        let done = share.write(&new, &file);
+        let done = done.and_then(|()| share.rename(&new, &path));
+        if let Err(e) = done {
+            let _ = share.remove(&new);
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 /// A folder of the system.
