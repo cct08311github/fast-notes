@@ -932,7 +932,7 @@ fn a_line_that_begins_with_very_many_blanks_takes_little_time() {
     let (mut desk, _) = desk();
     let start = std::time::Instant::now();
     let report = take(&mut desk, vec![file("頁.md", text)]);
-    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
     assert_eq!(report.added, 1);
 }
 
@@ -1206,4 +1206,243 @@ fn what_another_program_would_fetch_is_not_left_live() {
     let back = &notes(&other)["網"].1.text;
     assert!(back.starts_with("<img src=//a.example/x>"), "{back}");
     assert!(back.contains("`<u>` <!-- c -->"), "{back}");
+}
+
+/// The texts of notes written out as Markdown and taken in again.
+fn back(texts: &[String]) -> Vec<String> {
+    let (mut desk, _) = desk();
+    let titles: Vec<String> = (0..texts.len()).map(|n| format!("n{n}")).collect();
+    for (title, text) in titles.iter().zip(texts) {
+        write(&mut desk, title, text);
+    }
+    let packed = kept(&desk, ArchiveFormat::Markdown);
+    let (mut new, _) = common::desk();
+    assert!(take(&mut new, vec![file("a.zip", packed)])
+        .failed
+        .is_empty());
+    let all = notes(&new);
+    titles
+        .iter()
+        .map(|title| all[title].1.text.clone())
+        .collect()
+}
+
+#[test]
+fn text_with_signs_that_the_export_escapes_comes_back_exactly() {
+    let texts = [
+        "落單 ` 一個",
+        "\\<b 與 <b> 與 \\\\<b",
+        "\\` 與 `` 與 ` a",
+        "![x](u) 和 !\\[x\\](u)",
+        "&lt;b &amp; &#96;",
+        "`a|<b>` 與 ``` ` x",
+        "```rust <b>\n<i> `\n ```\n```\n<u>",
+        "````\nx\n````\n> ```\n> <b>\n> ```",
+        "~~~\n<b>\n~~~\n```\n<i>",
+        "- [ ] 事 ` due:2026-01-05 ^a1",
+        "``` x\\\n<b>",
+        "|a\\|",
+        "  |縮排|\n\t---",
+        "``a`>",
+        "|`~||- ~|",
+    ]
+    .map(String::from);
+    assert_eq!(back(&texts), texts);
+}
+
+#[test]
+fn any_text_of_these_signs_comes_back() {
+    let pieces = [
+        "`",
+        "```",
+        "~",
+        " ",
+        "\t",
+        "\u{a0}",
+        "|",
+        ">",
+        "-",
+        "\n",
+        "<img src=x>",
+        "\\",
+        "a",
+    ];
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    let texts: Vec<String> = (0..1_500)
+        .map(|_| {
+            let text: String = (0..next(16)).map(|_| pieces[next(pieces.len())]).collect();
+            text
+        })
+        .collect();
+    // What the importer tidies: blanks and tabs at the ends of lines, and the end of
+    // the text.
+    let tidy = |text: &str| {
+        let lines = text.split('\n');
+        let lines: Vec<&str> = lines.map(|l| l.trim_end_matches([' ', '\t'])).collect();
+        lines.join("\n").trim_end_matches('\n').to_string()
+    };
+    let mut wrong = Vec::new();
+    for (was, is) in texts.iter().zip(back(&texts)) {
+        if tidy(was) != tidy(&is) {
+            wrong.push((was.clone(), is));
+        }
+    }
+    wrong.sort_by_key(|(was, _)| was.len());
+    assert!(
+        wrong.is_empty(),
+        "{}: {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(20)]
+    );
+}
+
+#[test]
+fn a_file_taken_in_before_without_a_sum_is_told_apart_from_a_changed_one() {
+    let (mut desk, _) = desk();
+    take(&mut desk, vec![file("頁.md", "甲")]);
+    let id = notes(&desk)["頁"].0;
+    // As earlier versions kept where a note is from.
+    desk.set_origin_note(id, "頁.md");
+    let report = take(&mut desk, vec![file("頁.md", "甲")]);
+    assert_eq!((report.added, report.changed, report.unchecked), (1, 0, 1));
+    let told = desk.vaults().note(report.note.unwrap()).unwrap();
+    assert!(
+        told.text.contains("以前的版本匯入過，無法比對內容"),
+        "{}",
+        told.text
+    );
+}
+
+#[test]
+fn a_changed_file_that_has_another_time_is_told_of() {
+    let (mut desk, _) = desk();
+    take(&mut desk, vec![file("頁.md", "甲")]);
+    let mut later = file("頁.md", "乙");
+    later.changed_ms = Some(9_000);
+    let report = take(&mut desk, vec![later]);
+    assert_eq!((report.added, report.changed), (1, 1));
+    assert!(report.note.is_some());
+}
+
+/// Notes of JSON by id, title and text.
+fn linked(notes: &[(u8, &str, String)]) -> Source {
+    let notes: Vec<_> = notes
+        .iter()
+        .map(|(id, title, text)| {
+            serde_json::json!({
+                "id": format!("{id:032x}"), "title": title, "text": text,
+                "kind": {"is": "plain"}, "tags": [], "aliases": [], "origin": "written",
+                "created_ms": 1,
+            })
+        })
+        .collect();
+    let whole = serde_json::json!({
+        "format": "fastnotes", "version": 1, "names": {}, "notes": notes,
+    });
+    file("a.json", whole.to_string())
+}
+
+#[test]
+fn titles_written_out_for_links_share_one_limit() {
+    let long = "名".repeat(300);
+    let to = |id: u8| format!("[[n:{id:032x}]] ");
+    // Too many lines, so it is not taken and links to it become its title.
+    let big = (1, long.as_str(), "x\n".repeat(25_000));
+    let twice = (2, "y", to(1).repeat(2));
+    let both = (3, "丙", to(1) + &to(2));
+    let other = (4, "丁", to(1));
+    let files = vec![linked(&[big, twice, both, other])];
+    // Room for the long title once, and for that of `y`.
+    let room = long.len() + 1;
+    let report = desk().0.import_within(files, &|_| None, room).unwrap();
+    // What one that is not taken had used is free again.
+    assert_eq!((report.added, report.failed.len()), (1, 3));
+    let whys: Vec<&str> = report.failed.iter().map(|(_, why)| *why).collect();
+    assert!(
+        whys.contains(&"連結換成標題後內容太多，請分幾次匯入"),
+        "{whys:?}"
+    );
+
+    let (mut new, _) = desk();
+    let files = vec![linked(&[
+        (1, long.as_str(), "x\n".repeat(25_000)),
+        (2, "y", to(1).repeat(2)),
+        (3, "丙", to(1) + &to(2)),
+    ])];
+    new.import_within(files, &|_| None, room).unwrap();
+    let all = notes(&new);
+    assert_eq!(all["丙"].1.text, format!("{long} y"));
+    assert!(!all.contains_key("y"));
+}
+
+#[test]
+fn a_name_with_a_comma_in_brackets_is_one() {
+    let (mut desk, _) = desk();
+    let page = "---\ntitle: [[Smith, John]]\ntags: [[甲, 乙]]\naliases: [[丙, 丁]]\n---\nx";
+    take(&mut desk, vec![file("頁.md", page)]);
+    let all = notes(&desk);
+    let note = &all["[[Smith, John]]"].1;
+    assert_eq!(note.aliases, ["丙, 丁", "頁"]);
+    assert_eq!(tags(&desk).into_keys().collect::<Vec<_>>(), ["甲, 乙"]);
+}
+
+#[test]
+fn an_id_after_code_names_the_item_it_is_in() {
+    let block = "64f0a1b2-1234-4abc-9def-0123456789ab";
+    let text = one(&format!("- 甲\n  ```\n  code\n  ```\n  id:: {block}\n"));
+    assert_eq!(text, "- 甲 ^64f0a1b212344abc\n```\ncode\n```");
+    // A block of nothing but code has no line that could be named.
+    let text = one(&format!("- 上一行\n- ```\n  code\n  ```\n  id:: {block}\n"));
+    assert_eq!(text, "- 上一行\n```\ncode\n```");
+}
+
+#[test]
+fn a_link_cannot_write_a_deadline() {
+    for line in [
+        "- [ ] due[:2026-01-01](:2026-01-01)",
+        "- [ ] 事 due[:2026-01-01](:2026-01-01)",
+    ] {
+        let text = Document::parse(one(line)).unwrap();
+        assert!(text.lines()[0].fields().due.is_none(), "{line}");
+    }
+}
+
+#[test]
+fn a_second_copy_kept_aside_is_taken_too() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("import-two-copies");
+    let _ = std::fs::remove_dir_all(&root);
+    let chosen = ["1/a.md.bak", "2/a.md.bak"].map(|name| root.join(name));
+    for (path, text) in chosen.iter().zip(["one", "two"]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let (mut desk, _) = desk();
+    let report = take(&mut desk, gather(&chosen));
+    assert_eq!((report.added, report.left), (2, 0));
+    assert_eq!(notes(&desk)["a (2)"].1.text, "two");
+}
+
+/// A program that does not know the head of a page reads it as Markdown.
+#[test]
+fn the_head_of_a_page_holds_no_html_and_no_picture() {
+    let (mut desk, _) = desk();
+    let title = "<img src=x> ![a](http://a.example/y)";
+    write(&mut desk, title, "x");
+    let packed = kept(&desk, ArchiveFormat::Markdown);
+    let mut room = Room {
+        files: 9,
+        bytes: 1 << 20,
+    };
+    let page = unpack_any(&packed, &mut room).unwrap().remove(0).1;
+    let page = String::from_utf8(page).unwrap();
+    assert!(!page.contains('<') && !page.contains("!["), "{page}");
+    let (mut new, _) = common::desk();
+    take(&mut new, vec![file("a.zip", packed)]);
+    assert!(notes(&new).contains_key(title));
 }

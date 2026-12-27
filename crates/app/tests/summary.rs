@@ -6,7 +6,10 @@ mod common;
 use std::path::Path;
 
 use common::{team_desk, write_in};
-use fastnotes_app::export::{risky, unpack, write_table, ArchiveFormat, Cell, Table, TableFormat};
+use fastnotes_app::export::{
+    risky, unpack, unpack_any, write_table, ArchiveFormat, Cell, Room, Table, TableFormat,
+};
+use fastnotes_app::relate::Related;
 use fastnotes_app::vaults::Home;
 use fastnotes_core::date::Date;
 
@@ -110,4 +113,47 @@ fn all_notes_go_into_one_file_with_names_and_links() {
     let file = desk.archive(ArchiveFormat::Json).unwrap().content;
     let whole: serde_json::Value = serde_json::from_slice(&file).unwrap();
     assert_eq!(whole["notes"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_file_that_is_not_encrypted_does_not_name_a_sensitive_note() {
+    let mut desk = team_desk();
+    let secret = write_in(&mut desk, Home::Mine, "機密甲", "內容");
+    let goal = write_in(&mut desk, Home::Mine, "機密乙", "");
+    desk.set_kind("目標 2026").unwrap();
+    write_in(&mut desk, Home::Mine, "重點", "");
+    desk.set_kind("重點 1月 機密乙").unwrap();
+    let text = format!("見 [[n:{secret}]]\n- [ ] 回覆 [[n:{secret}]] 與 [[n:{goal}]] 今天看 ^t1\n");
+    write_in(&mut desk, Home::Mine, "一般", &text);
+    for id in [secret, goal] {
+        desk.open(id).unwrap();
+        desk.relate(&Related::Sensitive(false)).unwrap();
+    }
+
+    let table = desk.task_table(Home::Mine).unwrap();
+    let cells = format!("{:?}", table.rows);
+    assert!(!cells.contains("機密"), "{cells}");
+    assert!(
+        cells.contains("回覆 （敏感筆記） 與 （敏感筆記） 今天看"),
+        "{cells}"
+    );
+
+    let json = desk.archive(ArchiveFormat::Json).unwrap().content;
+    let pages = desk.archive(ArchiveFormat::Markdown).unwrap().content;
+    let mut room = Room {
+        files: 9,
+        bytes: 1 << 20,
+    };
+    let pages = unpack_any(&pages, &mut room).unwrap().into_iter();
+    let pages: String = pages
+        .map(|(_, page)| String::from_utf8(page).unwrap())
+        .collect();
+    for out in [String::from_utf8(json).unwrap(), pages] {
+        assert!(!out.contains("機密"), "{out}");
+        assert!(out.contains("（敏感筆記）"), "{out}");
+    }
+    // The one the screen shows is not changed.
+    let names = desk.names_for_files();
+    assert_eq!(names[&secret], "（敏感筆記）");
+    assert_eq!(desk.names()[&secret], "機密甲");
 }

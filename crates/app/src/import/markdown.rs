@@ -8,14 +8,16 @@ use std::collections::HashSet;
 
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{escape, Anchor, Due, Limit, Mark, Repeat, State};
+use fastnotes_core::syntax::{
+    escape, Anchor, Document, Due, InlineKind, Limit, Mark, Repeat, State,
+};
 use fastnotes_note::{File, MAX_ITEMS};
 use fastnotes_vault::Error;
 use serde_json::Value;
 
 use super::shown::decoded;
 use super::{blank, limited, short, stem, Body, Found, Maker, Names, Source};
-use crate::export::FILES;
+use crate::export::{live, FILES};
 use crate::files::is_picture;
 
 /// A line longer than this is taken as plain words, so that nothing can take long.
@@ -39,6 +41,8 @@ enum Part {
     Line(Line),
     /// A block of code with the name of its language.
     Code(String, Vec<String>),
+    /// A line of a block of code, or one of its ends, as this program wrote it.
+    Kept(String),
 }
 
 #[derive(Default)]
@@ -61,7 +65,10 @@ pub fn read(file: &Source, text: &str, now: u64) -> Found {
     let parts = if own {
         // It is set between a blank line and an end.
         let text = text.strip_prefix('\n').unwrap_or(text);
-        own_parts(text.strip_suffix('\n').unwrap_or(text))
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        // Takes back what the export added.
+        let lines = live(text.split('\n').map(String::from).collect());
+        own_parts(&lines.join("\n"))
     } else {
         parts(text, &mut head)
     };
@@ -108,6 +115,7 @@ pub fn read(file: &Source, text: &str, now: u64) -> Found {
         tags,
         cut: cut_aliases + cut_tags,
         changed: false,
+        unchecked: false,
         body: Body::Page(page),
     }
 }
@@ -245,6 +253,11 @@ fn listed(value: &str) -> Vec<String> {
     if value.is_empty() {
         return Vec::new();
     }
+    // One name in `[[ ]]`, such as `[[Smith, John]]`, however many commas it has.
+    let linked = value.strip_prefix("[[").and_then(|v| v.strip_suffix("]]"));
+    if linked.is_some_and(|name| !name.contains(['[', ']'])) {
+        return vec![value.into()];
+    }
     // What this program writes is JSON.
     match serde_json::from_str(value) {
         Ok(Value::String(one)) => return vec![one],
@@ -350,18 +363,22 @@ fn property(line: &str) -> Option<(&str, &str)> {
     (good && apart).then_some((name, value.trim()))
 }
 
-/// The lines of a text that this program wrote; only code is more than a line.
+/// The lines of a text that this program wrote. Code is told apart exactly as the program
+/// does, so it can stay as it is.
 fn own_parts(text: &str) -> Vec<Part> {
     let mut parts = Vec::new();
     let mut lines = text.split('\n');
     while let Some(line) = lines.next() {
         if let Some(('`', count)) = fence(line) {
-            let info = line.trim_start_matches('`').into();
-            let code = lines.by_ref().take_while(|line| {
-                let ticks = line.len() - line.trim_start_matches('`').len();
-                ticks < count || !line.trim_start_matches('`').trim().is_empty()
-            });
-            parts.push(Part::Code(info, code.map(String::from).collect()));
+            parts.push(Part::Kept(line.into()));
+            for line in lines.by_ref() {
+                parts.push(Part::Kept(line.into()));
+                let rest = line.trim_start_matches('`');
+                let closes = rest.trim_start_matches([' ', '\t']).is_empty();
+                if line.len() - rest.len() >= count && closes {
+                    break;
+                }
+            }
             continue;
         }
         parts.push(Part::Line(Line {
@@ -376,6 +393,9 @@ fn parts(text: &str, head: &mut Head) -> Vec<Part> {
     let mut parts: Vec<Part> = Vec::new();
     // The last line in them with words, so that a property need not look for it.
     let mut last: Option<usize> = None;
+    // The list item that is read: how far it is set in, and its first line, which it
+    // does not have if it begins with code.
+    let mut within: Option<(usize, Option<usize>)> = None;
     let mut lines = text.trim_end().split('\n');
     // Until something else is said, properties are of the page.
     let mut begun = false;
@@ -396,10 +416,16 @@ fn parts(text: &str, head: &mut Head) -> Vec<Part> {
         }
         let item = marker(bare).unwrap_or_default();
         let after = bare.get(item.len()..).unwrap_or_default();
+        let indent = line.len() - line.trim_start().len();
+        if !item.is_empty() {
+            let first = fence(after).is_none().then_some(parts.len());
+            within = Some((indent, first));
+        } else if !bare.is_empty() && within.is_some_and(|(set, _)| indent <= set) {
+            within = None;
+        }
         if let Some((mark, count)) = fence(after) {
             begun = true;
             let info = after.trim_start_matches(mark).trim().to_string();
-            let indent = line.len() - line.trim_start().len();
             let mut code = Vec::new();
             for line in lines.by_ref() {
                 let inner = line.trim();
@@ -418,7 +444,12 @@ fn parts(text: &str, head: &mut Head) -> Vec<Part> {
             continue;
         }
         if let Some((name, value)) = property(after) {
-            let above = match last.and_then(|at| parts.get_mut(at)) {
+            // An id is that of the whole item, so it goes to its first line.
+            let named = match within.filter(|_| name == "id") {
+                Some((_, first)) => first,
+                None => last,
+            };
+            let above = match named.and_then(|at| parts.get_mut(at)) {
                 Some(Part::Line(line)) => Some(line),
                 _ => None,
             };
@@ -428,6 +459,8 @@ fn parts(text: &str, head: &mut Head) -> Vec<Part> {
                     true
                 }
                 ("collapsed" | "heading" | "background-color", _) => true,
+                // There is no line of this item to call by it.
+                ("id", None) if item.is_empty() && matches!(within, Some((_, None))) => true,
                 _ if name.starts_with("logseq.") => true,
                 _ if !begun => {
                     let values = separated(value, &[',', '，']);
@@ -550,7 +583,7 @@ impl Page {
                 let block = line.block.as_ref()?;
                 Some((block.clone(), block_name(block)?))
             }
-            Part::Code(..) => None,
+            Part::Code(..) | Part::Kept(_) => None,
         })
     }
 
@@ -579,6 +612,7 @@ impl Page {
                     }
                     out.push_str(&ticks);
                 }
+                Part::Kept(line) => out.push_str(line),
                 Part::Line(line) => {
                     let mut writer = Writer {
                         page,
@@ -589,9 +623,10 @@ impl Page {
                         own: self.own,
                         seen: 0,
                         begun: Begun::Marks,
+                        added: Vec::new(),
                     };
                     writer.line(line, &mut open, &mut taken)?;
-                    out.push_str(&writer.out);
+                    out.push_str(&writer.finish());
                 }
             }
             out.push('\n');
@@ -619,6 +654,8 @@ struct Writer<'a, 'b> {
     /// How much of `out` has gone into `begun`.
     seen: usize,
     begun: Begun,
+    /// Where [`escape`] put backslashes into `out`.
+    added: Vec<usize>,
 }
 
 /// What a line has begun with so far, as far as escaping what follows cares.
@@ -663,20 +700,42 @@ struct Fields {
 }
 
 impl Writer<'_, '_> {
+    /// The line. Where this program wrote it, it is left without the backslashes added
+    /// here if that reads the same: the same words shown, the same marks and fields.
+    fn finish(self) -> String {
+        if !self.own || self.added.is_empty() {
+            return self.out;
+        }
+        let mut added = self.added.iter().peekable();
+        let without = self.out.char_indices();
+        let without = without.filter(|(at, _)| added.next_if(|next| *next == at).is_none());
+        let without: String = without.map(|(_, c)| c).collect();
+        match reading(&without) == reading(&self.out) {
+            true => without,
+            false => self.out,
+        }
+    }
+
     fn line(
         &mut self,
         line: &Line,
         open: &mut Vec<usize>,
         taken: &mut HashSet<Anchor>,
     ) -> Result<(), Error> {
-        let text = line.text.trim_end();
+        // Its own lines keep blanks of other kinds, which mean something to it.
+        let text = match self.own {
+            true => line.text.trim_end_matches([' ', '\t']),
+            false => line.text.trim_end(),
+        };
         let bare = text.trim_start_matches([' ', '\t']);
         if bare.is_empty() {
             return Ok(());
         }
         let blanks = text.get(..text.len() - bare.len()).unwrap_or_default();
         let set: usize = blanks.bytes().map(|b| if b == b'\t' { 4 } else { 1 }).sum();
-        if self.rule(bare) {
+        // This program reads no rule and no table in a line that is set in.
+        let set_in = self.own && set > 0;
+        if !set_in && self.rule(bare) {
             open.clear();
             self.out.push_str("---");
             return Ok(());
@@ -692,8 +751,14 @@ impl Writer<'_, '_> {
                 true => self.out.push_str(blanks),
                 false => self.out.push_str(&"  ".repeat((open.len() - 1).min(DEEP))),
             }
-            self.out.push_str(item.trim_end());
-            self.out.push(' ');
+            // As it is, or with one blank.
+            match self.own && item.ends_with([' ', '\t']) {
+                true => self.out.push_str(item),
+                false => {
+                    self.out.push_str(item.trim_end());
+                    self.out.push(' ');
+                }
+            }
             rest = bare.get(item.len()..).unwrap_or_default();
             if !self.own {
                 rest = rest.trim_start();
@@ -721,7 +786,7 @@ impl Writer<'_, '_> {
         } else if let Some(words) = text.strip_prefix("> ").filter(|_| self.own) {
             self.out.push_str("> ");
             rest = words;
-        } else if bare.len() >= 2 && bare.starts_with('|') && bare.ends_with('|') {
+        } else if !set_in && bare.len() >= 2 && bare.starts_with('|') && bare.ends_with('|') {
             return self.table(bare);
         } else if self.own {
             self.out.push_str(blanks);
@@ -778,7 +843,10 @@ impl Writer<'_, '_> {
         let mut fields = Fields::default();
         let mut left = text;
         loop {
-            let end = left.trim_end();
+            let end = match self.own {
+                true => left.trim_end_matches([' ', '\t']),
+                false => left.trim_end(),
+            };
             match self.field(end, state, &mut fields) {
                 Some(before) => left = before,
                 None => return (end, fields),
@@ -881,21 +949,38 @@ impl Writer<'_, '_> {
     }
 
     fn table(&mut self, row: &str) -> Result<(), Error> {
-        let inner = row.get(1..row.len() - 1).unwrap_or_default();
+        let mut inner = row.get(1..row.len() - 1).unwrap_or_default();
+        // Its own row may end with a bar that is a word: then no bar closes it.
+        let slashes = inner.len() - inner.trim_end_matches('\\').len();
+        let closed = !(self.own && slashes % 2 == 1);
+        if !closed {
+            inner = row.get(1..).unwrap_or_default();
+        }
         self.out.push('|');
         let mut from = 0;
         let mut code = false;
         let mut skip = false;
+        // Where code ends that this program wrote, whose bars are no cuts.
+        let mut within = 0;
         for (at, c) in inner.char_indices().chain([(inner.len(), '|')]) {
-            if std::mem::take(&mut skip) {
+            // The end of the row is one even after a backslash.
+            if std::mem::take(&mut skip) && at < inner.len() || at < within {
                 continue;
             }
             match c {
                 '\\' => skip = true,
+                '`' if self.own => {
+                    let rest = inner.get(at..).unwrap_or_default();
+                    let ticks = rest.len() - rest.trim_start_matches('`').len();
+                    let code = piece(rest, None).map_or(ticks, |(_, len)| len);
+                    within = at + code;
+                }
                 '`' => code = !code,
                 '|' if !code || at == inner.len() => {
                     self.words(inner.get(from..at).unwrap_or_default(), 0)?;
-                    self.out.push('|');
+                    if closed || at < inner.len() {
+                        self.out.push('|');
+                    }
                     from = at + 1;
                 }
                 _ => {}
@@ -911,6 +996,7 @@ impl Writer<'_, '_> {
             self.begun = self.begun.after(c);
         }
         self.seen = self.out.len();
+        let raw = words;
         let words = match self.begun {
             Begun::Marks => escape("", words),
             Begun::Digits => escape("1", words),
@@ -925,7 +1011,27 @@ impl Writer<'_, '_> {
                 escape(&format!("x{end}"), words)
             }
         };
+        (self.added).extend(backslashes(raw, &words).map(|at| self.out.len() + at));
         self.out.push_str(&words);
+    }
+
+    /// The title of a note that is not taken, where a link to it was. A file can ask for
+    /// a long one any number of times, so there is a limit to all of them together.
+    fn title(&mut self, title: &str) {
+        if self.names.over {
+            return;
+        }
+        let (words, added) = (self.out.len(), self.added.len());
+        self.plain(title);
+        let len = self.out.len() - words;
+        if self.names.room.lend(len) {
+            self.names.used += len;
+        } else {
+            self.names.over = true;
+            self.out.truncate(words);
+            self.added.truncate(added);
+            self.seen = self.seen.min(words);
+        }
     }
 
     /// Words with marks and formats in them.
@@ -960,7 +1066,11 @@ impl Writer<'_, '_> {
                 _ => true,
             });
             let Some((piece, len)) = piece else {
-                at += c.len_utf8();
+                // A run of backticks that begins nothing does so as a whole.
+                at += match c {
+                    '`' => rest.len() - rest.trim_start_matches('`').len(),
+                    c => c.len_utf8(),
+                };
                 continue;
             };
             let known = match piece {
@@ -988,7 +1098,7 @@ impl Writer<'_, '_> {
                 if let Piece::Note(name, _, _) = piece {
                     if let Some(title) = self.names.lost(name).filter(|_| self.own) {
                         self.plain(text.get(from..at).unwrap_or_default());
-                        self.plain(&title);
+                        self.title(&title);
                         at += len;
                         from = at;
                         continue;
@@ -1001,20 +1111,18 @@ impl Writer<'_, '_> {
             at += len;
             from = at;
             let written = text.get(at - len..at).unwrap_or_default();
-            let next = text.get(at..).and_then(|rest| rest.chars().next());
-            self.piece(piece, known, (written, next), depth)?;
+            self.piece(piece, known, written, depth)?;
         }
         self.plain(text.get(from..).unwrap_or_default());
         Ok(())
     }
 
-    /// Writes a piece that was written like this, before this character, and leads here
-    /// if it leads anywhere.
+    /// Writes a piece that was written like this and leads here if it leads anywhere.
     fn piece(
         &mut self,
         piece: Piece<'_>,
         known: Option<(Id, Option<Anchor>)>,
-        (written, next): (&str, Option<char>),
+        written: &str,
         depth: usize,
     ) -> Result<(), Error> {
         if let Piece::Picture(label, target) | Piece::Address(label, target) = piece {
@@ -1026,7 +1134,10 @@ impl Writer<'_, '_> {
             // The file that a note of this program had is not there.
             Piece::Picture(label, _) | Piece::Address(label, _) if self.own => {
                 self.names.left += 1;
+                // These words are not what the line said, so they stay escaped.
+                let added = self.added.len();
                 self.plain(&format!("（附件：{}）", unescaped(label)));
+                self.added.truncate(added);
             }
             Piece::Note(name, _, label) => {
                 // What this program writes there is only the title.
@@ -1045,9 +1156,6 @@ impl Writer<'_, '_> {
                 Some(tag) => self.out.push_str(&format!("#[t:{tag}]")),
                 None => self.plain(written),
             },
-            // The export of this program put that backslash there.
-            Piece::Raw("\\<") if self.own && next.is_some_and(html) => self.out.push('<'),
-            Piece::Raw("\\[") if self.own && bang(&self.out) => self.out.push('['),
             Piece::Raw(raw) => self.out.push_str(raw),
             Piece::Format(mark, inner) => {
                 self.out.push_str(mark);
@@ -1167,14 +1275,43 @@ enum Piece<'a> {
     Address(&'a str, &'a str),
 }
 
-/// Whether a text ends with a `!` that stands for itself.
-fn bang(text: &str) -> bool {
-    text.ends_with('!') && !text.ends_with("\\!")
+/// Where `escaped` has backslashes that `words` had not.
+fn backslashes<'a>(words: &'a str, escaped: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let mut words = words.bytes().peekable();
+    let escaped = escaped.bytes().enumerate();
+    escaped
+        .filter(move |(_, c)| words.next_if_eq(c).is_none() && *c == b'\\')
+        .map(|(at, _)| at)
 }
 
-/// Whether a `<` before this could begin HTML.
-fn html(c: char) -> bool {
-    c.is_ascii_alphabetic() || "/!?".contains(c)
+/// What the program makes of a line.
+fn reading(line: &str) -> Option<impl PartialEq> {
+    let document = Document::parse(line.into()).ok()?;
+    let [one] = document.lines() else {
+        return None;
+    };
+    let marks = one.inlines.iter().filter(|inline| {
+        matches!(
+            inline.kind,
+            InlineKind::Note { .. }
+                | InlineKind::Tag(_)
+                | InlineKind::Person(_)
+                | InlineKind::Attachment { .. }
+        )
+    });
+    let marks: Vec<InlineKind> = marks
+        .map(|inline| match &inline.kind {
+            // Where its words are moves with the backslashes before it.
+            InlineKind::Attachment { id, image, .. } => InlineKind::Attachment {
+                id: *id,
+                image: *image,
+                label: 0..0,
+            },
+            kind => kind.clone(),
+        })
+        .collect();
+    let shown = document.visible_text().text;
+    Some((one.kind, one.fields().clone(), shown, marks))
 }
 
 /// Whether an address says by what means it is reached, or names another machine.

@@ -28,6 +28,13 @@ pub fn gather(chosen: &[PathBuf]) -> Vec<Source> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let mut own = name.to_string();
         let end = name.rfind('.').filter(|at| *at > 0 && !path.is_dir());
+        // `a.md.bak` is a copy of `a.md`, so both ends stay.
+        let end = match end {
+            Some(at) if name[at..].eq_ignore_ascii_case(".bak") => {
+                name[..at].rfind('.').filter(|at| *at > 0).or(end)
+            }
+            end => end,
+        };
         let (stem, end) = name.split_at(end.unwrap_or(name.len()));
         let mut number = 1;
         while !taken.insert(own.to_lowercase()) {

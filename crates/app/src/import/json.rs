@@ -32,6 +32,22 @@ impl Default for Room {
 }
 
 impl Room {
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn of(len: usize) -> Self {
+        Room(len)
+    }
+
+    /// Takes room for this many if there is that much, for what may be given back.
+    pub(super) fn lend(&mut self, len: usize) -> bool {
+        let left = self.0.checked_sub(len);
+        self.0 = left.unwrap_or(self.0);
+        left.is_some()
+    }
+
+    pub(super) fn put_back(&mut self, len: usize) {
+        self.0 += len;
+    }
+
     /// Takes room for this many; nothing is left once there was not enough.
     fn take(&mut self, len: usize) -> bool {
         let left = self.0.checked_sub(len);
@@ -176,6 +192,7 @@ fn one(file: &Source, read: &Value, now: u64) -> Option<(Found, Vec<String>)> {
         tags: Vec::new(),
         cut,
         changed: false,
+        unchecked: false,
         body: Body::Ready,
     };
     Some((found, tags))

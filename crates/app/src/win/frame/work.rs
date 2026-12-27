@@ -2128,7 +2128,7 @@ impl Work {
             simplified: choice.simplified,
         };
         let note = self.desk.vaults().note(id);
-        let names = self.desk.names();
+        let names = &self.desk.names_for_files();
         let day = template_day(choice.template.as_deref(), self.desk.today());
         let template = match day {
             Ok(template) => template,

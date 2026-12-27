@@ -43,6 +43,8 @@ const NAMED: usize = 200;
 /// How long the list of files in the report may be.
 const LISTED: usize = 1 << 20;
 
+/// Why a note is not taken whose links would take too much room as titles.
+const TOO_WIDE: &str = "連結換成標題後內容太多，請分幾次匯入";
 /// Why a file is not read.
 const TOO_MANY: &str = "一次匯入太多，請分幾次";
 
@@ -73,6 +75,9 @@ pub struct Report {
     pub cut: usize,
     /// Notes that were taken in before from a file that now says something else.
     pub changed: usize,
+    /// Notes of files that were taken in before, when not enough was kept to tell
+    /// whether they say the same.
+    pub unchecked: usize,
     /// The note that tells of what is above, if there is something to tell.
     pub note: Option<Id>,
 }
@@ -93,6 +98,8 @@ struct Found {
     cut: usize,
     /// The file was taken in before and said something else then.
     changed: bool,
+    /// The file was taken in before, and what it said then is not known.
+    unchecked: bool,
     body: Body,
 }
 
@@ -127,7 +134,17 @@ struct Names {
     shown: Shown,
     /// How many files are shown that are not brought in.
     left: usize,
+    /// How much all that names add to the texts may still be.
+    room: json::Room,
+    /// What the text that is being written has used of it, and whether that was not
+    /// enough.
+    used: usize,
+    over: bool,
 }
+
+/// The text of a page, the files it shows, what it used of the room for names, and why
+/// its note is not taken for that.
+type Text = (String, Vec<File>, usize, Option<&'static str>);
 
 /// What the notes that were there before are called.
 struct Before {
@@ -274,6 +291,15 @@ impl Names {
         Ok(Some(tag))
     }
 
+    /// Writes the text of a page. Gives also what that used of the room for names, or
+    /// why the note is not taken, with the room as it was before.
+    fn write(&mut self, page: &Page, file: &str, make: &mut dyn Maker) -> Result<Text, Error> {
+        (self.used, self.over) = (0, false);
+        let (text, files) = page.write(file, self, make)?;
+        let why = self.over.then_some(TOO_WIDE);
+        Ok((text, files, self.used, why))
+    }
+
     /// Takes back the tags of a note that is not taken, which are those after these.
     fn forget(&mut self, made: usize, refused: usize) {
         for (_, name) in self.new_tags.drain(made..) {
@@ -293,6 +319,36 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         files: Vec<Source>,
         decode: &dyn Fn(&[u8]) -> Option<String>,
     ) -> Result<Report, SaveError> {
+        self.import_in(files, decode, json::Room::default())
+    }
+
+    /// [`Desk::import`] with less room for the names that are written out.
+    #[cfg(feature = "test-hooks")]
+    pub fn import_within(
+        &mut self,
+        files: Vec<Source>,
+        decode: &dyn Fn(&[u8]) -> Option<String>,
+        room: usize,
+    ) -> Result<Report, SaveError> {
+        self.import_in(files, decode, json::Room::of(room))
+    }
+
+    /// Makes a note say that it is from this, as earlier versions wrote it.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_origin_note(&mut self, id: Id, origin: &str) {
+        let Some(mut note) = self.vaults().note(id).cloned() else {
+            return;
+        };
+        note.origin_note = origin.into();
+        let _ = self.store(Home::Mine, id, Object::Note(Box::new(note)));
+    }
+
+    fn import_in(
+        &mut self,
+        files: Vec<Source>,
+        decode: &dyn Fn(&[u8]) -> Option<String>,
+        mut room: json::Room,
+    ) -> Result<Report, SaveError> {
         if self.unsaved() {
             return Err(Error::new(ErrorKind::Cancelled).into());
         }
@@ -301,7 +357,6 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let now = self.now_ms();
         let (files, shown) = opened(files, &mut report);
         let mut read_before = HashSet::new();
-        let mut room = json::Room::default();
         for file in files {
             let bytes = match &file.bytes {
                 Ok(bytes) => bytes,
@@ -358,6 +413,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             refused_names: HashSet::new(),
             shown,
             left: 0,
+            room,
+            used: 0,
+            over: false,
         };
         let mut was = Before {
             notes: HashMap::new(),
@@ -365,7 +423,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         };
         // The time is part of it, as a file may be another by the same name, or changed.
         let mut before: HashSet<(&str, &str, u64)> = HashSet::new();
-        let mut named: HashSet<(&str, &str, u64)> = HashSet::new();
+        // By file and title alone, as the time changes with what a file says.
+        let mut named: HashSet<(&str, &str)> = HashSet::new();
+        // Those of which not even a sum of what they said was kept.
+        let mut unsummed: HashSet<(&str, &str)> = HashSet::new();
         for (id, object) in here {
             match object {
                 Object::Note(note) => {
@@ -377,9 +438,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                         was.ids.entry(old).or_insert(id);
                     } else if note.origin == Origin::Imported {
                         let origin: &str = &note.origin_note;
-                        let file = origin.rsplit_once('\n').map_or(origin, |(file, _)| file);
                         before.insert((origin, &note.title, note.created_ms));
-                        named.insert((file, &note.title, note.created_ms));
+                        match origin.rsplit_once('\n') {
+                            Some((file, _)) => named.insert((file, &note.title)),
+                            None => unsummed.insert((origin, &note.title)),
+                        };
                     }
                 }
                 Object::Tag { name } => {
@@ -396,7 +459,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 None => {
                     let (title, made) = (one.note.title.as_str(), one.note.created_ms);
                     let known = before.contains(&(&*one.note.origin_note, title, made));
-                    one.changed = !known && named.contains(&(&*one.file, title, made));
+                    let name = (&*one.file, title);
+                    one.changed = !known && named.contains(&name);
+                    one.unchecked = !known && !one.changed && unsummed.contains(&name);
                     known
                 }
             };
@@ -414,7 +479,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         names.register(&was, &notes, &rejected);
 
         // Each note as it is to be stored, with the other new notes that it leads to.
-        let mut written: Vec<Option<(Note, Vec<Id>, usize)>> = Vec::with_capacity(notes.len());
+        // With that, the files it shows that are not there and the room it used.
+        type Written = Option<(Note, Vec<Id>, usize, usize)>;
+        let mut written: Vec<Written> = Vec::with_capacity(notes.len());
         let new_ids: HashSet<Id> = notes.iter().map(|(id, _)| *id).collect();
         let leads = |text: &str| -> Vec<Id> {
             let ids = marked(text, "n:").filter(|id| new_ids.contains(id));
@@ -424,8 +491,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             let mut note = one.note.clone();
             let (made, refused) = (names.new_tags.len(), names.refused.len());
             let left = names.left;
+            let (mut used, mut wide) = (0, None);
             if let Body::Page(page) = &one.body {
-                (note.text, note.files) = page.write(&one.file, &mut names, self)?;
+                (note.text, note.files, used, wide) = names.write(page, &one.file, self)?;
             }
             if let Some(old) = one.id {
                 note.origin_note = old.to_string();
@@ -441,15 +509,16 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                     note.tags.push(tag);
                 }
             }
-            if let Some(why) = unfit(&note) {
+            if let Some(why) = wide.or_else(|| unfit(&note)) {
                 report.failed.push((one.file.clone(), why));
+                names.room.put_back(used);
                 names.forget(made, refused);
                 rejected.insert(*id);
                 written.push(None);
                 continue;
             }
             let to = leads(&note.text);
-            written.push(Some((note, to, names.left - left)));
+            written.push(Some((note, to, names.left - left, used)));
         }
         // A link to a note that is not taken has to be the words it was again. That makes
         // a text longer, so another may no longer fit.
@@ -458,21 +527,24 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             names.register(&was, &notes, &rejected);
             let gone = std::mem::take(&mut lost);
             for ((id, one), place) in notes.iter().zip(&mut written) {
-                let Some((note, to, left)) = place else {
+                let Some((note, to, left, used)) = place else {
                     continue;
                 };
                 if !to.iter().any(|to| gone.contains(to)) {
                     continue;
                 }
+                let mut wide = None;
                 if let Body::Page(page) = &one.body {
                     names.left -= *left;
                     let before = names.left;
-                    (note.text, note.files) = page.write(&one.file, &mut names, self)?;
+                    names.room.put_back(*used);
+                    (note.text, note.files, *used, wide) = names.write(page, &one.file, self)?;
                     *left = names.left - before;
                 }
                 *to = leads(&note.text);
-                if let Some(why) = unfit(note) {
+                if let Some(why) = wide.or_else(|| unfit(note)) {
                     report.failed.push((one.file.clone(), why));
+                    names.room.put_back(*used);
                     rejected.insert(*id);
                     lost.insert(*id);
                     *place = None;
@@ -495,6 +567,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             report.added += 1;
             report.cut += one.cut;
             report.changed += usize::from(one.changed);
+            report.unchecked += usize::from(one.unchecked);
             changes.push(Change::Put(*id, Object::Note(Box::new(note))));
         }
         report.left += names.left;
@@ -506,8 +579,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let made = names.new_tags.into_iter();
         let made = made.filter(|(id, _)| tags.contains(id));
         changes.extend(made.map(|(id, name)| Change::Put(id, Object::Tag { name })));
-        let lacking =
-            report.left > 0 || report.untagged > 0 || report.cut > 0 || report.changed > 0;
+        let doubted = report.changed + report.unchecked;
+        let lacking = report.left > 0 || report.untagged > 0 || report.cut > 0 || doubted > 0;
         if !report.failed.is_empty() || (lacking && report.added > 0) {
             let id = self.note_id()?;
             let mut note = Note::new(now);
@@ -538,6 +611,12 @@ fn told(report: &Report) -> String {
         let changed = report.changed;
         out.push_str(&format!(
             "{changed} 則和以前匯入的檔案同名但內容不同，另外匯入了一則，舊的沒有改動。\n"
+        ));
+    }
+    if report.unchecked > 0 {
+        let unchecked = report.unchecked;
+        out.push_str(&format!(
+            "{unchecked} 則以前的版本匯入過，無法比對內容，另外匯入了一則，舊的沒有改動。\n"
         ));
     }
     if report.left > 0 {
@@ -731,6 +810,7 @@ fn plain(file: &Source, text: &str, now: u64) -> Found {
         tags: Vec::new(),
         cut: 0,
         changed: false,
+        unchecked: false,
         body: Body::Ready,
     }
 }
