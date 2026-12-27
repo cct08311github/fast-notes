@@ -123,7 +123,7 @@ impl Place {
 
     /// Makes a new vault. The recovery key is given out this once.
     pub fn create(&self, password: &str) -> Result<(Notes, Zeroizing<String>), Error> {
-        std::fs::create_dir_all(&self.vault).map_err(failed)?;
+        std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
         if !self.is_empty()? {
             return Err(ErrorKind::Exists.into());
@@ -230,7 +230,7 @@ impl Place {
             shared: None,
         };
         let root = self.spaces.join(folder(&space.vault));
-        std::fs::create_dir_all(&root).map_err(failed)?;
+        std::fs::create_dir_all(&root).map_err(|e| failed(e))?;
         let layout = Layout::new(&root, &self.anchors, &space.vault);
         let lock = RealDisk.lock(&layout.lock)?;
         let now = SystemClock.now_ms();

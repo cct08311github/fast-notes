@@ -64,7 +64,7 @@ fn failed(error: std::io::Error) -> &'static str {
 
 fn read_one(path: &Path, room: &mut usize) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     const TOO_LONG: &str = "一次最多加入 200 MB";
-    let found = std::fs::metadata(path).map_err(failed)?;
+    let found = std::fs::metadata(path).map_err(|e| failed(e))?;
     if !found.is_file() {
         return Err("資料夾不能當附件");
     }
@@ -74,9 +74,9 @@ fn read_one(path: &Path, room: &mut usize) -> Result<Zeroizing<Vec<u8>>, &'stati
     }
     // With room for one more, so that nothing is left behind by growing.
     let mut bytes = Zeroizing::new(Vec::with_capacity(len + 1));
-    let file = Disked::open(path).map_err(failed)?;
+    let file = Disked::open(path).map_err(|e| failed(e))?;
     let read = file.take(len as u64 + 1).read_to_end(&mut bytes);
-    if read.map_err(failed)? != len {
+    if read.map_err(|e| failed(e))? != len {
         return Err("檔案正在被修改，請稍後再試");
     }
     *room -= len;

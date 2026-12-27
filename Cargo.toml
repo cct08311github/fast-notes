@@ -9,7 +9,7 @@ license = "MIT"
 
 # Notes errors on this computer, without contents. Works everywhere, and does nothing until started.
 [workspace.dependencies]
-fast-log = { git = "https://github.com/cct08311github/fast-common", rev = "aeecc284a81ef37e4114999bf9bcb56b2d98cb98" }
+fast-log = { git = "https://github.com/cct08311github/fast-common", rev = "9f8e8acca1431dd24e900d07b151a04c0d834bf5" }
 
 [profile.release]
 opt-level = 3

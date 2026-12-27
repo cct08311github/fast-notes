@@ -167,12 +167,12 @@ fn unreadable(error: std::io::Error) -> TemplateError {
 /// Reads the file of a template.
 pub fn read_template(path: &Path) -> Result<Vec<u8>, TemplateError> {
     let mut content = Vec::new();
-    let file = fs::File::open(path).map_err(unreadable)?;
+    let file = fs::File::open(path).map_err(|e| unreadable(e))?;
     // One byte more than is taken tells that it is too large.
     let read = file
         .take(template::LARGEST as u64 + 1)
         .read_to_end(&mut content);
-    read.map_err(unreadable)?;
+    read.map_err(|e| unreadable(e))?;
     Ok(content)
 }
 
