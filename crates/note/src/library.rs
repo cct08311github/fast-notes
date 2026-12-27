@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
+use std::path::PathBuf;
 
 use fastnotes_core::fold::fold_unit;
 use fastnotes_core::id::Id;
@@ -11,7 +12,7 @@ use fastnotes_core::search::{Entry, Highlights, Index, Query, Results};
 use fastnotes_core::syntax::{Anchor, Document, InlineKind, SyntaxError};
 use fastnotes_vault::attachment::{self, Attachment, Stored};
 use fastnotes_vault::backup::Backup;
-use fastnotes_vault::compact::read_older;
+use fastnotes_vault::compact::{compact, due, read_older, Task};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::header::{Copies, Header, Unlocked};
@@ -118,6 +119,8 @@ struct Place {
     generation: u64,
     /// When it was deleted, if it is.
     gone_ms: Option<u64>,
+    /// The bytes it takes on the disk.
+    len: u64,
 }
 
 /// An object as it is shown.
@@ -143,6 +146,11 @@ pub struct Library<D: Disk, S = Personal> {
     held: BTreeMap<Id, Held>,
     unreadable: Vec<Id>,
     index: Index,
+    /// The files that something has named, or that were stored, since it was opened. The
+    /// user may still take back what no longer names them.
+    named: BTreeSet<Id>,
+    /// What should be deleted for good and could not be yet.
+    left: Vec<PathBuf>,
     shelf: S,
 }
 
@@ -217,6 +225,31 @@ impl<D: Disk> Library<D> {
     ) -> Result<(), SaveError> {
         let change = Change::Put(Settings::id(), Object::Settings(settings));
         self.commit(vec![change], clock, rng)
+    }
+
+    /// Removes objects that were deleted for good, with all that they were before. What
+    /// could not be deleted, as another program has it open, is tried again by
+    /// [`Library::compact`]; gives how many files that are. Backups still have it. For what
+    /// errors mean see [`Library::compact`].
+    pub fn purge(
+        &mut self,
+        ids: &[Id],
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<usize, Error> {
+        let gone = |id: &Id| self.places.get(id).is_some_and(|p| p.gone_ms.is_some());
+        if !ids.iter().all(gone) {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let purge: Vec<[u8; 16]> = ids.iter().map(|id| id.0).collect();
+        let task = Task {
+            purge: &purge,
+            all_history: true,
+        };
+        self.write_anew(task, clock, rng, &|| false)?;
+        self.places.retain(|id, _| !ids.contains(id));
+        self.held.retain(|id, _| !ids.contains(id));
+        Ok(self.left.len())
     }
 
     /// Lets go of a space with nothing in it that anyone could miss. Its key stays in the
@@ -368,6 +401,8 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             held: BTreeMap::new(),
             unreadable: Vec::new(),
             index: Index::new(),
+            named: BTreeSet::new(),
+            left: Vec::new(),
             shelf,
         };
         let mut parts = BTreeSet::new();
@@ -387,8 +422,11 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         let place = Place {
             generation: record.object_generation,
             gone_ms: gone.then_some(record.time_ms),
+            len: record.stored_len(),
         };
         self.places.insert(at, place);
+        self.named
+            .extend(record.attachments.iter().copied().map(Id));
         if gone {
             return None;
         }
@@ -588,12 +626,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             let generation = last.map_or(0, |place| place.generation).checked_add(1);
             let generation = generation.ok_or(Error::new(ErrorKind::Overflow))?;
             let gone = write.content.is_none();
-            let place = Place {
-                generation,
-                gone_ms: gone.then_some(time_ms),
-            };
-            places.insert(at, place);
-            records.push(Record {
+            let record = Record {
                 kind: match gone {
                     false => RecordKind::Put,
                     true => RecordKind::Delete,
@@ -604,11 +637,20 @@ impl<D: Disk, S: Shelf> Library<D, S> {
                 version: None,
                 attachments: write.files.iter().map(|id| id.0).collect(),
                 content: write.content.unwrap_or_default(),
-            });
+            };
+            let place = Place {
+                generation,
+                gone_ms: gone.then_some(time_ms),
+                len: record.stored_len(),
+            };
+            places.insert(at, place);
+            records.push(record);
             stored.push(write.stored);
         }
         writer.commit(&mut self.disk, &self.unlocked.key, &records, clock, rng)?;
         self.places.append(&mut places);
+        let files = records.iter().flat_map(|record| &record.attachments);
+        self.named.extend(files.copied().map(Id));
         let taken = stored
             .into_iter()
             .map(|part| self.shelf.take(part, time_ms));
@@ -631,6 +673,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         }
         let Stored { id, len } =
             attachment::add(&mut self.disk, &self.layout, &self.unlocked, bytes, rng)?;
+        self.named.insert(Id(id));
         Ok(File {
             id: Id(id),
             len,
@@ -658,7 +701,9 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         if self.writer.is_none() {
             return Err(ErrorKind::ReadOnly.into());
         }
-        attachment::put(&mut self.disk, &self.layout, &id.0, sealed)
+        attachment::put(&mut self.disk, &self.layout, &id.0, sealed)?;
+        self.named.insert(id);
+        Ok(())
     }
 
     /// The same file again, which holds this many bytes.
@@ -683,7 +728,89 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             return Err(ErrorKind::ReadOnly.into());
         }
         let (disk, layout) = (&mut self.disk, &self.layout);
-        backup.restore_attachment(from, folder, part, &id.0, disk, layout)
+        backup.restore_attachment(from, folder, part, &id.0, disk, layout)?;
+        self.named.insert(id);
+        Ok(())
+    }
+
+    /// Writes the vault anew without what is out of date, if that is worth it. Gives
+    /// whether it did. After [`ErrorKind::Unusable`] nothing is saved until it is opened
+    /// again; after any other error it is as before.
+    pub fn compact(
+        &mut self,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<bool, Error> {
+        if self.writer.is_none() {
+            return Ok(false);
+        }
+        let disk = &mut self.disk;
+        self.left.retain(|path| disk.remove(path).is_err());
+        let current = self.places.values().map(|place| place.len).sum();
+        let Some(task) = due(&mut self.disk, &self.layout, &self.opened, current)? else {
+            return Ok(false);
+        };
+        self.write_anew(task, clock, rng, cancel)?;
+        Ok(true)
+    }
+
+    fn write_anew(
+        &mut self,
+        task: Task,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), Error> {
+        let writer = self.writer.as_ref().ok_or(ErrorKind::ReadOnly)?;
+        let (at, now_ms) = (writer.position(), clock.now_ms());
+        let (disk, layout, unlocked) = (&mut self.disk, &self.layout, &self.unlocked);
+        let done = compact(disk, layout, unlocked, &at, task, now_ms, rng, cancel);
+        let mut opened = match done {
+            Ok(done) => {
+                self.left.extend(done.left_behind);
+                done.opened
+            }
+            Err(error) => {
+                if error.kind == ErrorKind::Unusable {
+                    self.writer = None;
+                }
+                return Err(error);
+            }
+        };
+        self.writer = None;
+        // All of it is held here. The user has heard, too, what there was to say.
+        opened.objects.clear();
+        std::mem::swap(&mut opened.findings, &mut self.opened.findings);
+        self.opened = opened;
+        self.start_writing(true, clock)
+            .map_err(|_| ErrorKind::Unusable)?;
+        Ok(())
+    }
+
+    /// Puts files aside that nothing names any more, and no older version either. Gives how
+    /// many. Reads the whole vault if there may be any.
+    pub fn put_files_aside(&mut self, clock: &impl Clock) -> Result<usize, Error> {
+        let mut keep: BTreeSet<[u8; 16]> = self.named.iter().map(|id| id.0).collect();
+        let (disk, layout) = (&mut self.disk, &self.layout);
+        if self.writer.is_none() || attachment::others(disk, layout, &keep)?.is_empty() {
+            return Ok(0);
+        }
+        let (older, whole) = read_older(disk, layout, &self.unlocked)?;
+        if !whole {
+            return Err(ErrorKind::Damaged.into());
+        }
+        keep.extend(older.iter().flat_map(|record| &record.attachments));
+        attachment::discard(disk, layout, &keep, clock.now_ms())
+    }
+
+    /// Deletes the files that were put aside before that time. Nothing goes while the clock
+    /// does not agree with when the notes were written.
+    pub fn drop_files(&mut self, until_ms: u64, clock: &impl Clock) -> Result<(), Error> {
+        if self.writer.is_none() || !self.opened.clock_agrees(clock.now_ms()) {
+            return Ok(());
+        }
+        attachment::empty_trash(&mut self.disk, &self.layout, until_ms)
     }
 
     /// Records how far the vault has got; called every minute and before

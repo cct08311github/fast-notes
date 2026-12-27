@@ -82,6 +82,8 @@ const BACKED: u32 = WM_APP + 6;
 const ACTIVE: Duration = Duration::from_secs(60);
 /// Locks after so long without keyboard and mouse.
 const IDLE: Duration = Duration::from_secs(10 * 60);
+/// The vaults are tidied when nobody has done anything for so long.
+const REST: Duration = Duration::from_secs(60);
 /// Looks at least so often whether that time has come.
 const LOOK: Duration = Duration::from_secs(20);
 
@@ -186,6 +188,8 @@ struct App {
     /// When the notes were unlocked, which counts as doing something: programs that
     /// type for the user may leave the system's own count alone.
     unlocked: Instant,
+    /// Whether the vaults were tidied since something was done.
+    tidied: bool,
 }
 
 /// The looks of the edit controls, apart from the state because they ask for them
@@ -829,7 +833,17 @@ impl App {
         if let Screen::Busy(_) = self.screen {
             self.arrived();
         }
-        if idle().min(self.unlocked.elapsed()) >= IDLE {
+        let quiet = idle().min(self.unlocked.elapsed());
+        if quiet >= IDLE {
+            return self.lock();
+        }
+        let begins = quiet >= REST && !self.tidied;
+        self.tidied = quiet >= REST;
+        if let (true, Screen::Work(work)) = (begins, &mut self.screen) {
+            // Nobody waits for the window meanwhile, and whoever comes back ends it.
+            work.tidy(&|| idle() < REST);
+        }
+        if matches!(&self.screen, Screen::Work(work) if work.is_closed()) {
             self.lock();
         }
     }
@@ -1407,6 +1421,7 @@ pub fn create(root: &Path) -> Result<HWND> {
         found: None,
         count: 0,
         unlocked: Instant::now(),
+        tidied: false,
     };
     app.restyle();
     app.first();

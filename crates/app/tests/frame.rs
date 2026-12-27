@@ -619,6 +619,23 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     frame.key(VK_ESCAPE, false);
     frame.key(VK_Z, true);
     assert_eq!(frame.read(3), "週會紀錄");
+
+    // Or it is removed for good, which takes a second press that is not made at once.
+    frame.key(VK_DELETE, false);
+    frame.key(VK_TAB, false);
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(text(), whole);
+    frame.key(VK_RETURN, false);
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(text(), whole);
+    frame.picture("77-sure");
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    frame.key(VK_RETURN, false);
+    assert_ne!(text(), whole);
+    frame.picture("78-wiped");
 }
 
 #[test]

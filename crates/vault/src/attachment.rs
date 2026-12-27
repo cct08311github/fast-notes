@@ -395,29 +395,36 @@ pub(crate) fn copies<D: Disk>(disk: &mut D, layout: &Layout, id: &Id) -> Result<
 }
 
 /// Moves every attachment that is not in `keep` to the trash and returns how
-/// many. `keep` must hold what a compaction of all history found and whatever
-/// was added since and is not referred to yet.
+/// many. `keep` must hold what any version refers to, also in the history, and whatever
+/// was added and is not referred to yet.
 pub fn discard<D: Disk>(
     disk: &mut D,
     layout: &Layout,
     keep: &BTreeSet<Id>,
     now_ms: u64,
 ) -> Result<usize> {
-    let keep: BTreeSet<PathBuf> = keep.iter().map(|id| path(layout, id)).collect();
-    let mut moved = 0;
-    for folder in 0..=u8::MAX {
-        for from in disk.list(&layout.attachments.join(format!("{folder:02x}")))? {
-            if keep.contains(&from) || from.extension().is_none_or(|e| e != "fna") {
-                continue;
-            }
-            let trash = trash(layout);
-            disk.create_dir(&trash)?;
-            let name = from.file_name().unwrap_or_default().to_string_lossy();
-            disk.rename(&from, &trash.join(format!("{now_ms:016x}-{name}")))?;
-            moved += 1;
-        }
+    let others = others(disk, layout, keep)?;
+    let trash = trash(layout);
+    if !others.is_empty() {
+        disk.create_dir(&trash)?;
     }
-    Ok(moved)
+    for from in &others {
+        let name = from.file_name().unwrap_or_default().to_string_lossy();
+        disk.rename(from, &trash.join(format!("{now_ms:016x}-{name}")))?;
+    }
+    Ok(others.len())
+}
+
+/// The files of the attachments that are not in `keep`.
+pub fn others<D: Disk>(disk: &mut D, layout: &Layout, keep: &BTreeSet<Id>) -> Result<Vec<PathBuf>> {
+    let keep: BTreeSet<PathBuf> = keep.iter().map(|id| path(layout, id)).collect();
+    let mut others = Vec::new();
+    for folder in 0..=u8::MAX {
+        let mut files = disk.list(&layout.attachments.join(format!("{folder:02x}")))?;
+        files.retain(|file| !keep.contains(file) && file.extension().is_some_and(|e| e == "fna"));
+        others.append(&mut files);
+    }
+    Ok(others)
 }
 
 /// Deletes what has been in the trash since before `until_ms`.

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use fastnotes_vault::checkpoint::{Checkpoint, Listed};
-use fastnotes_vault::compact::{self, read_history, read_older, thin, worthwhile, Task};
+use fastnotes_vault::compact::{self, due, read_history, read_older, thin, Task};
 use fastnotes_vault::disk::{Disk, Fault, MemDisk};
 use fastnotes_vault::env::{Clock, CountingRng, Rng, SystemRng};
 use fastnotes_vault::header::{new_team, open_team, Unlocked};
@@ -725,7 +725,7 @@ fn a_purged_object_is_nowhere() {
         all_history: false,
     };
     let done = tidy(&mut disk, &l, &u, task, &never).unwrap();
-    assert_eq!(done.left_behind, 0);
+    assert!(done.left_behind.is_empty());
     assert_eq!(
         contents(&done.opened),
         Model::from([(2, b"two again".to_vec())])
@@ -955,7 +955,9 @@ fn after_compacting_it_is_not_worth_it_again() {
     let values: Vec<(u8, &[u8])> = (0..6).map(|_| (1, &big[..])).collect();
     let at = session(&mut disk, &l, &u, 10, &values);
     let opened = open(&mut disk, &l, &u).unwrap();
-    assert!(worthwhile(&mut disk, &l, &opened, &opened.objects, false).unwrap());
+    let current: u64 = opened.objects.values().map(Record::stored_len).sum();
+    let task = due(&mut disk, &l, &opened, current).unwrap().unwrap();
+    assert!(task.all_history);
     let rng = &mut Seeded(30);
     let done = compact::compact(&mut disk, &l, &u, &at, Task::default(), NOW, rng, &|| false);
     let mut opened = done.unwrap().opened;
@@ -966,7 +968,7 @@ fn after_compacting_it_is_not_worth_it_again() {
         .map(|path| disk.bytes(path).unwrap().len())
         .sum();
     assert!(size > 7 << 20);
-    assert!(!worthwhile(&mut disk, &l, &opened, &opened.objects, false).unwrap());
+    assert!(due(&mut disk, &l, &opened, current).unwrap().is_none());
 }
 
 #[test]

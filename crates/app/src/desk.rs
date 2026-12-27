@@ -21,6 +21,7 @@ use fastnotes_work::NoteKind;
 use crate::backup::Backing;
 use crate::paragraph::Names;
 use crate::share::Sharing;
+use crate::tidy::Tidying;
 use crate::vaults::{Home, Vaults};
 
 /// Most notes listed; the search still counts the rest.
@@ -93,6 +94,7 @@ pub struct Desk<D: Disk, C, R> {
     names: Names,
     marked: Option<Instant>,
     backing: Backing,
+    tidying: Tidying,
 }
 
 impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
@@ -111,6 +113,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             names: Names::default(),
             marked: None,
             backing: Backing::begin(),
+            tidying: Tidying::default(),
         };
         desk.name_all();
         desk.names
@@ -144,6 +147,14 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     pub(crate) fn backing_mut(&mut self) -> &mut Backing {
         &mut self.backing
+    }
+
+    pub(crate) fn tidying(&self) -> Tidying {
+        self.tidying
+    }
+
+    pub(crate) fn set_tidying(&mut self, tidying: Tidying) {
+        self.tidying = tidying;
     }
 
     /// The vaults and what it takes to write to them.
@@ -507,6 +518,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         self.change(home, changes)?;
         self.last = Some(Step { home, parts });
         Ok(())
+    }
+
+    /// The last step cannot be taken back any more.
+    pub(crate) fn forget_step(&mut self) {
+        self.last = None;
     }
 
     /// Takes back the last deletion or action on a task, unless the note was changed

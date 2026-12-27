@@ -24,6 +24,8 @@ use crate::{Error, ErrorKind, Id, Result};
 const BATCH: u64 = 4 << 20;
 /// Below this many bytes `live/` is never worth compacting.
 const SMALL: u64 = 4 << 20;
+/// With so many files of older versions they are made into one again.
+const PIECES: usize = 8;
 
 const MINUTE: u64 = 60 * 1000;
 const HOUR: u64 = 60 * MINUTE;
@@ -48,19 +50,21 @@ pub struct Compacted {
     /// not in it, and not waiting to be referred to, is waste.
     pub referenced: Option<BTreeSet<Id>>,
     /// Files that a purge should have removed but could not.
-    pub left_behind: usize,
+    pub left_behind: Vec<PathBuf>,
 }
 
-/// Whether compacting is worth it: more than half of `live/` is out of date,
-/// or when closing, more than three quarters. The generation before, which a
+/// What compacting is to do, if it is worth it: more than half of `live/` is out of
+/// date, where the present versions take `current` bytes. The generation before, which a
 /// compaction leaves until the vault is opened again, does not count.
-pub fn worthwhile<D: Disk>(
+///
+/// The history of before is written anew only while it is no more than what was replaced
+/// since, or is in many files. So a long history is not written again every time.
+pub fn due<D: Disk>(
     disk: &mut D,
     layout: &Layout,
     opened: &Opened,
-    objects: &Objects,
-    closing: bool,
-) -> Result<bool> {
+    current: u64,
+) -> Result<Option<Task<'static>>> {
     let mut live = 0u64;
     let mut files = disk.list(&layout.live)?;
     files.retain(|path| !opened.tidy.older.contains(path));
@@ -68,9 +72,13 @@ pub fn worthwhile<D: Disk>(
         let file = disk.open(&path)?;
         live = live.saturating_add(disk.len(&file)?);
     }
-    let current: u64 = objects.values().map(Record::stored_len).sum();
-    let times = if closing { 4 } else { 2 };
-    Ok(live > SMALL && live > current.saturating_mul(times))
+    let history = &opened.checkpoint.history;
+    let kept: u64 = history.iter().map(|listed| listed.len).sum();
+    let task = Task {
+        purge: &[],
+        all_history: history.len() >= PIECES || kept <= live.saturating_sub(current),
+    };
+    Ok((live > SMALL && live > current.saturating_mul(2)).then_some(task))
 }
 
 /// Which of one object's versions are kept, given their times: the last of
@@ -401,7 +409,7 @@ pub fn compact<D: Disk>(
     {
         return Err(ErrorKind::Unusable.into());
     }
-    let mut left_behind = 0;
+    let mut left_behind = Vec::new();
     if task.purge.is_empty() {
         opened.keep_older = true;
     } else {
@@ -425,7 +433,9 @@ pub fn compact<D: Disk>(
             }
         }
         for path in gone {
-            left_behind += usize::from(disk.remove(&path).is_err());
+            if disk.remove(&path).is_err() {
+                left_behind.push(path);
+            }
         }
     }
     Ok(Compacted {
