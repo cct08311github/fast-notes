@@ -1,6 +1,6 @@
 # FastNotes 交接
 
-**接力棒：** 可接手（Claude 於 2026-12-25 15:15 台灣時間停手，最快 2026-12-27 16:10 回來；回來時先看這一行，Codex 進行中就不動）。工作分支：claude/project-thread-rg87sw。
+**接力棒：** 進行中（Claude，2026-12-27 13:55 台灣時間起）。工作分支：claude/project-thread-rg87sw。
 
 最後更新：2026-12-25 15:10 台灣時間，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
 
