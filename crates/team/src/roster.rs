@@ -97,7 +97,7 @@ enum Entry {
 }
 
 /// Someone to be let in.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Admission<'a> {
     /// The keys of the computer.
     pub keys: SeatPublic,
@@ -109,6 +109,13 @@ pub struct Admission<'a> {
     pub name: &'a str,
     /// The invitation, if there was one.
     pub invite: Option<Id>,
+}
+
+/// Without what is in it.
+impl std::fmt::Debug for Admission<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Admission({})", self.person)
+    }
 }
 
 /// The members of a space, as far as the entries were checked.

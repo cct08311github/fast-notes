@@ -154,8 +154,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             Related::Other(id) => (name(id), "Enter 在游標處插入連結"),
             Related::File(id) => self.tell_file(*id),
             Related::AddFile => ("加入檔案".into(), "加密存進筆記庫，也可以把檔案拖到內文"),
-            Related::Sensitive(true) => ("已標為敏感".into(), "不會和其他筆記一起匯出，Enter 取消"),
-            Related::Sensitive(false) => ("標為敏感".into(), "之後不會和其他筆記一起匯出"),
+            Related::Sensitive(true) => (
+                "已標為敏感".into(),
+                "不列入今天、總表，也不一起匯出，Enter 取消",
+            ),
+            Related::Sensitive(false) => ("標為敏感".into(), "之後不列入今天、總表，也不一起匯出"),
         }
     }
 

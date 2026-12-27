@@ -36,12 +36,19 @@ impl std::fmt::Debug for Invite {
 }
 
 /// Who asks, as the owner reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     /// The keys of their computer.
     pub keys: SeatPublic,
     /// What they call themselves. Only the letters both sides see tell who it is.
     pub name: String,
+}
+
+/// Without what is in it.
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Request")
+    }
 }
 
 impl Invite {

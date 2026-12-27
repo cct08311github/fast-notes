@@ -140,3 +140,32 @@ fn the_oldest_steps_are_dropped_at_the_limit() {
     }
     assert!(note.text() == full);
 }
+
+#[test]
+fn writing_the_same_over_a_selection_keeps_redo() {
+    let composed: fn(&mut Editor) = |editor| {
+        editor.handle_ime(ImeEvent::Start).unwrap();
+        editor.handle_ime(ImeEvent::Commit("甲".into())).unwrap();
+    };
+    let ways: [fn(&mut Editor); 3] = [
+        |editor| {
+            editor.insert("甲").unwrap();
+        },
+        |editor| {
+            editor.paste("甲").unwrap();
+        },
+        composed,
+    ];
+    for way in ways {
+        let mut editor = editor("甲 due:2026-12-31");
+        editor.select("甲".len(), "甲".len()).unwrap();
+        type_in(&mut editor, "乙");
+        editor.undo().unwrap();
+        editor.select(0, "甲".len()).unwrap();
+        way(&mut editor);
+        assert_eq!(editor.text(), "甲 due:2026-12-31");
+        assert_eq!(editor.selection(), Selection::caret("甲".len()));
+        editor.redo().unwrap();
+        assert_eq!(editor.text(), "甲乙 due:2026-12-31");
+    }
+}

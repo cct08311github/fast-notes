@@ -23,6 +23,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     pub fn undecided(&self) -> Vec<(Id, String)> {
         let team = self.vaults().team.iter();
         let ids = team.flat_map(|team| team.open_choices());
+        let ids = ids.filter(|id| self.has_choice(**id));
         let ids = ids.filter(|id| self.vaults().may_change(Home::Team, **id, None));
         let named = ids.filter_map(|id| Some((*id, title_of(self.vaults().note(*id)?))));
         let mut named: Vec<_> = named.collect();
@@ -39,9 +40,16 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// Whether there is something to choose in the open note.
     pub fn is_undecided(&self) -> bool {
+        self.open_note().is_some_and(|id| self.has_choice(id))
+    }
+
+    /// Whether there is something to choose from in a note. One can still count as open
+    /// for what is shown when its lines no longer leave anything to choose.
+    fn has_choice(&self, id: Id) -> bool {
         let team = self.vaults().team.as_ref();
-        let open = self.open_note().zip(team);
-        open.is_some_and(|(id, team)| team.open_choices().contains(&id))
+        team.is_some_and(|team| {
+            team.open_choices().contains(&id) && !team.joined(id).open.is_empty()
+        })
     }
 
     /// What there is to choose from for the open note.
@@ -142,8 +150,10 @@ fn tell_picked(joined: &Joined, object: &Object, pick: Pick) -> String {
         }),
     });
     let sides: Vec<_> = sides.collect();
-    if let Some(first) = sides.first() {
-        let mut words = match first {
+    if !sides.is_empty() {
+        // This side may have nothing at the first place and its words at another one.
+        let words = sides.iter().find_map(|line| line.as_ref());
+        let mut words = match words {
             Some(line) => format!("「{}」", shown(line)),
             None => "刪掉這一行".into(),
         };
@@ -168,4 +178,32 @@ fn shown(line: &str) -> String {
     let document = Document::parse(line.trim_start().into());
     let words = document.map(|document| document.visible_text().text);
     words.unwrap_or_default().trim().to_string()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_choice_is_told_by_the_first_words_that_side_has() {
+        let choice = |first: Option<&str>, second: Option<&str>| Part::Choice {
+            first: first.map(String::from),
+            second: second.map(String::from),
+        };
+        let joined = Joined {
+            object: None,
+            open: vec![Open::Lines],
+            parts: vec![choice(None, Some("取消")), choice(Some("改期"), None)],
+        };
+        let note = Object::Note(Box::new(Note::new(0)));
+        let told = |pick| tell_picked(&joined, &note, pick);
+        assert_eq!(told(Pick::First), "「改期」等 2 處");
+        assert_eq!(told(Pick::Second), "「取消」等 2 處");
+        let joined = Joined {
+            parts: vec![choice(None, Some("取消"))],
+            ..joined
+        };
+        assert_eq!(tell_picked(&joined, &note, Pick::First), "刪掉這一行");
+    }
 }

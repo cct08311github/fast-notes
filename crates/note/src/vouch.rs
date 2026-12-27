@@ -7,7 +7,7 @@ use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Anchor, Document};
 use fastnotes_work::{NoteKind, NoteWork};
 
-use crate::{derived, Damaged};
+use crate::{derived, Damaged, MAX_VOUCHED};
 
 /// Stands for one log, exactly as it is written, below one task, by one person.
 pub(crate) type Print = [u8; 16];
@@ -118,6 +118,11 @@ fn print_of(line: &str) -> Print {
     derived(b"fastnotes/v1/team-line", &[line.as_bytes()]).0
 }
 
+/// The most `^` in one line that are read as names.
+const MAX_SIGNS: usize = 32;
+/// One more than the longest name of a line.
+const LONGEST_SIGN: usize = 17;
+
 /// The lines in which something like the name of a line is, whatever else they are, by
 /// the name and with how often they are there.
 type Lines = BTreeMap<String, BTreeMap<Print, usize>>;
@@ -126,9 +131,17 @@ fn named(text: &str) -> Lines {
     let mut found = Lines::new();
     for line in text.split('\n').filter(|line| line.contains('^')) {
         let print = print_of(bare(line));
-        for rest in line.split('^').skip(1) {
+        let crowded = line.matches('^').take(MAX_SIGNS + 1).count() > MAX_SIGNS;
+        let signs = if crowded { 1 } else { MAX_SIGNS };
+        for rest in line.split('^').skip(1).take(signs) {
             let end = rest.find(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit());
             let name = rest.get(..end.unwrap_or(rest.len())).unwrap_or_default();
+            // Longer than any name of a line: what is after that tells nothing.
+            let name = name.get(..LONGEST_SIGN).unwrap_or(name);
+            // A line with too many signs, or one more name than is kept, counts as a sign
+            // without a name, which stands for all of them.
+            let full = found.len() >= MAX_VOUCHED && !found.contains_key(name);
+            let name = if crowded || full { "" } else { name };
             // Also with no name after the sign: the rest of it may be on another line.
             let lines = found.entry(name.into()).or_default();
             *lines.entry(print).or_default() += 1;
@@ -537,5 +550,19 @@ mod tests {
         assert_eq!(valid(&text, &next), []);
         let next = mine.next(&logs(&text), ME, Cause::Written);
         assert_eq!(valid(&text, &next), [("a".into(), false)]);
+    }
+
+    #[test]
+    fn many_signs_are_not_kept_one_by_one() {
+        let line = |n: usize| (0..n).map(|n| format!("^x{n} ")).collect::<String>();
+        assert_eq!(named(&line(MAX_SIGNS)).len(), MAX_SIGNS);
+        let crowded = named(&line(100_000));
+        assert_eq!(crowded.keys().collect::<Vec<_>>(), [""]);
+        // Which stands for every name, so hiding one among many does not help.
+        let mut mine = Mine::default();
+        show(&mut mine, &line(MAX_SIGNS + 1), &[], false);
+        assert!(mine.brought(Anchor::parse("t").unwrap()));
+        let long = named(&format!("^{}", "a".repeat(1_000)));
+        assert!(long.keys().all(|name| name.len() == LONGEST_SIGN));
     }
 }

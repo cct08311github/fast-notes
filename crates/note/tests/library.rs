@@ -606,3 +606,95 @@ fn what_was_removed_and_not_synced_is_let_go_once_the_folder_is() {
     library.compact(&Fixed, &mut rng, &never).unwrap();
     assert_eq!(library.purge(&[TAG], &Fixed, &mut rng).unwrap(), 0);
 }
+
+#[test]
+fn a_sensitive_note_is_not_part_of_the_work() {
+    let text = format!("看 [[n:{A}]]\n- [ ] 約談 due:2026-01-02\n");
+    let marked = |sensitive| match note("面談", &text) {
+        Object::Note(mut note) => {
+            note.sensitive = sensitive;
+            Change::Put(B, Object::Note(note))
+        }
+        other => unreachable!("{other:?}"),
+    };
+    let tasks = |library: &Library<MemDisk>| {
+        let notes = library.work().notes();
+        notes.map(|note| note.tasks.len()).sum::<usize>()
+    };
+    let mut library = read(&saved(vec![vec![
+        Change::Put(A, note("系統升級", "")),
+        marked(true),
+    ]]));
+    assert_eq!(tasks(&library), 0);
+    // It links to notes and is found as before.
+    assert_eq!(library.links_of(B), [A]);
+    assert_eq!(library.linked_from(A), [B]);
+    assert_eq!(words(&library, "約談"), [B]);
+
+    // Marking and unmarking count at once.
+    library.start_writing(false, &Fixed).unwrap();
+    let mut rng = Seeded(3);
+    for (sensitive, seen) in [(false, 1), (true, 0), (false, 1)] {
+        library
+            .save(vec![marked(sensitive)], &Fixed, &mut rng)
+            .unwrap();
+        assert_eq!(tasks(&library), seen);
+        assert_eq!(library.linked_from(A), [B]);
+    }
+    library.save(vec![marked(true)], &Fixed, &mut rng).unwrap();
+    library
+        .save(vec![Change::Delete(B)], &Fixed, &mut rng)
+        .unwrap();
+    assert_eq!(library.linked_from(A), []);
+}
+
+#[test]
+fn a_history_that_cannot_all_be_read_is_not_said_to_be_whole() {
+    let mut disk = saved(vec![vec![Change::Put(A, note("甲", "舊"))]]);
+    let unlocked = new_team(&mut CountingRng(0)).unwrap();
+    let mut opened = open(&mut disk, &layout(), &unlocked).unwrap();
+    let mut writer = opened
+        .start_writing(&mut disk, &layout(), &unlocked, false, NOW)
+        .unwrap();
+    let good = note("甲", "新").to_bytes().unwrap();
+    for (generation, content) in [(7, b"from a later version".to_vec()), (8, good.to_vec())] {
+        let record = Record {
+            kind: RecordKind::Put,
+            object: A.0,
+            object_generation: generation,
+            time_ms: NOW,
+            version: None,
+            attachments: Vec::new(),
+            content: content.into(),
+        };
+        writer
+            .commit(&mut disk, &unlocked.key, &[record], &Fixed, &mut Seeded(4))
+            .unwrap();
+    }
+    let mut library = read(&disk);
+    let (older, whole) = library.older(A).unwrap();
+    assert_eq!((older.len(), whole), (1, false));
+    // What is in it is not shown to whoever looks at a log.
+    assert!(!format!("{older:?}").contains('舊'));
+}
+
+#[test]
+fn what_is_written_out_for_a_log_has_nothing_of_the_content() {
+    let object = Object::Template {
+        name: "範本名稱".into(),
+        text: "範本內文".into(),
+    };
+    let tag = Object::Tag {
+        name: "標籤名稱".into(),
+    };
+    let changes = [Change::Put(A, object.clone()), Change::Put(B, tag.clone())];
+    let file = File {
+        id: FILE,
+        len: 1,
+        name: "檔名".into(),
+    };
+    let told = format!("{changes:?} {object:?} {tag:?} {file:?}");
+    for word in ["範本", "標籤", "檔名"] {
+        assert!(!told.contains(word), "{told}");
+    }
+}

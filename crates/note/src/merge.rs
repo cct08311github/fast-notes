@@ -4,7 +4,7 @@
 
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
-use fastnotes_core::merge::{merge, Part};
+use fastnotes_core::merge::{merge, overlay, Merged, Part};
 use fastnotes_core::syntax::Document;
 use fastnotes_work::query::by_deadline;
 use fastnotes_work::{NoteKind, NoteWork};
@@ -27,7 +27,7 @@ pub enum Open {
 }
 
 /// What is shown of an object that has several states.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Joined {
     /// `None` if it is deleted.
     pub object: Option<Object>,
@@ -35,6 +35,13 @@ pub struct Joined {
     pub open: Vec<Open>,
     /// The lines of the text, if two notes were merged.
     pub parts: Vec<Part>,
+}
+
+/// Without what is in it.
+impl std::fmt::Debug for Joined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Joined({:?}, {} parts)", self.open, self.parts.len())
+    }
 }
 
 /// From which of two states that is taken what someone has to choose.
@@ -134,7 +141,13 @@ pub fn join(base: Option<&Object>, states: &[Option<&Object>]) -> Joined {
 
 /// `None` if what comes out is longer than a note may be.
 fn join_notes(base: &Note, a: &Note, b: &Note) -> Option<Joined> {
-    put_together(base, a, b, preferred)
+    put_together(
+        merge(&base.text, &a.text, &b.text).ok()?,
+        base,
+        a,
+        b,
+        preferred,
+    )
 }
 
 /// What the user did to make `new` of `shown`, done to their own state of the note.
@@ -146,7 +159,8 @@ pub(crate) fn redone(shown: &Note, new: &Note, own: &Note) -> Option<Note> {
     if new == shown {
         return Some(own.clone());
     }
-    match put_together(shown, new, own, |new, _| new)?.object {
+    let merged = overlay(&shown.text, &new.text, &own.text).ok()?;
+    match put_together(merged, shown, new, own, |new, _| new)?.object {
         Some(Object::Note(note)) => Some(*note),
         _ => None,
     }
@@ -155,8 +169,8 @@ pub(crate) fn redone(shown: &Note, new: &Note, own: &Note) -> Option<Note> {
 /// Which of two lines that both changed is in the result; `None` if it is not there.
 type Taken = for<'a> fn(Option<&'a str>, Option<&'a str>) -> Option<&'a str>;
 
-fn put_together(base: &Note, a: &Note, b: &Note, taken: Taken) -> Option<Joined> {
-    let merged = merge(&base.text, &a.text, &b.text).ok()?;
+/// The rest of the notes, with the text that their texts came to.
+fn put_together(merged: Merged, base: &Note, a: &Note, b: &Note, taken: Taken) -> Option<Joined> {
     let lines = merged.0.iter().filter_map(|part| match part {
         Part::Line(line) => Some(line.as_str()),
         Part::Choice { first, second } => taken(first.as_deref(), second.as_deref()),

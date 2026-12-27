@@ -219,7 +219,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         };
         let month = |note: &Note| {
             let made = self.day_of(note.created_ms).map(Date::in_month);
-            let mine = home == Home::Mine || note.title == title;
+            // What is added to a sensitive note would not be seen on the page.
+            let mine = !note.sensitive && (home == Home::Mine || note.title == title);
             note.kind == NoteKind::Work && made == Some(day.in_month()) && mine
         };
         let mut notes = self.vaults().objects().filter_map(|(id, object)| {

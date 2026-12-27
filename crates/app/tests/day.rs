@@ -5,6 +5,7 @@ mod common;
 
 use common::{desk, write, HOUR, NOW};
 use fastnotes_app::day::{explain_day, DayError, Deed, Item};
+use fastnotes_app::relate::Related;
 use fastnotes_app::vaults::Home;
 use fastnotes_work::action::ActionError;
 use fastnotes_work::NoteKind;
@@ -175,4 +176,27 @@ fn a_line_put_in_above_does_not_pass_the_key_to_another_task() {
     let text = "開頭\n新的一行\n- [ ] 甲\n- [ ] 乙\n";
     desk.save("專案甲", text, now).unwrap();
     assert!(desk.page().items.iter().all(|item| item.key != chosen));
+}
+
+#[test]
+fn the_tasks_of_a_sensitive_note_stay_in_it() {
+    let (mut desk, _) = desk();
+    let at = desk.add_task(Home::Mine, "約談 1/2").unwrap();
+    desk.open(at.note).unwrap();
+    desk.relate(&Related::Sensitive(false)).unwrap();
+    assert!(desk.page().items.is_empty());
+    assert_eq!(desk.page().later, 0);
+    let table = desk.task_table(Home::Mine).unwrap();
+    assert!(table.rows.is_empty());
+
+    // What is typed on the page goes where it is seen.
+    let other = desk.add_task(Home::Mine, "寄報告 1/2").unwrap();
+    assert_ne!(other.note, at.note);
+    assert_eq!(desk.page().items.len(), 1);
+
+    // What is in the note can still be done there.
+    desk.act(at, Deed::Report("40%")).unwrap();
+    desk.open(at.note).unwrap();
+    desk.relate(&Related::Sensitive(true)).unwrap();
+    assert_eq!(desk.page().items.len(), 2);
 }

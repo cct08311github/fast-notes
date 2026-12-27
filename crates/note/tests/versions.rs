@@ -13,8 +13,8 @@ use fastnotes_core::merge::Part;
 use fastnotes_core::syntax::Anchor;
 use fastnotes_note::library::{Change, Library};
 use fastnotes_note::merge::{Open, Pick};
-use fastnotes_note::{Arrived, Member, Note, Object, Team, VersionId, Vouch, Write};
-use fastnotes_vault::env::{SystemClock, SystemRng};
+use fastnotes_note::{Arrived, Member, Note, Object, Stored, Team, VersionId, Vouch, Write};
+use fastnotes_vault::env::{Clock, SystemClock, SystemRng};
 use fastnotes_work::{LogState, NoteKind};
 use zeroize::Zeroizing;
 
@@ -836,4 +836,62 @@ fn writing_elsewhere_loses_nothing_of_mine() {
         }
     }
     assert!(with_choices > rounds / 8, "{with_choices}");
+}
+
+/// A clock that was set back long ago.
+struct SetBack;
+
+impl Clock for SetBack {
+    fn now_ms(&self) -> u64 {
+        1_000
+    }
+}
+
+#[test]
+fn an_older_version_is_not_listed_before_what_was_made_from_it() {
+    let kept = kept();
+    let mut space = open(&kept);
+    let mine = |text: &str| Change::Put(NOTE, note(text));
+    receive(
+        &mut space,
+        vec![version(id(HERS, 1), &[], Some(note("一")))],
+    );
+    // Written after that came, by a clock that says otherwise.
+    for text in ["二", "三"] {
+        space
+            .save(vec![mine(text)], &SetBack, &mut SystemRng)
+            .unwrap();
+    }
+    let parents = parents(&space);
+    assert_eq!(parents, [id(HERS, 1)]);
+    let sent = version(id(MINE, 1), &parents, Some(note("三")));
+    receive(&mut space, vec![sent]);
+    save(&mut space, mine("四"));
+    let (older, whole) = space.older(NOTE).unwrap();
+    let texts: Vec<_> = older
+        .iter()
+        .map(|older| match &older.object {
+            Object::Note(note) => note.text.as_str(),
+            _ => "",
+        })
+        .collect();
+    assert!(whole);
+    let at = |text| texts.iter().position(|t| *t == text).unwrap();
+    assert!(at("二") < at("一"), "{texts:?}");
+}
+
+#[test]
+fn what_cannot_be_read_now_is_not_said_to_be_deleted() {
+    let kept = kept();
+    let mut space = open(&kept);
+    for text in ["一", "二"] {
+        save(&mut space, Change::Put(NOTE, note(text)));
+    }
+    drop(space);
+    kept.spoil(Stored::Gone(NOTE, None).record());
+    let mut space = kept.open();
+    assert_eq!(space.unreadable().len(), 1);
+    let (gone, whole) = space.deleted().unwrap();
+    assert!(gone.is_empty() && !whole, "{}", gone.len());
+    assert!(!space.older(NOTE).unwrap().1);
 }

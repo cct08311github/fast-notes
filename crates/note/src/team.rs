@@ -77,7 +77,7 @@ pub struct Member {
 }
 
 /// What the user made of an object and has not sent.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Pending {
     /// The versions whose content is all in this one.
     pub parents: Vec<VersionId>,
@@ -87,8 +87,15 @@ pub struct Pending {
     pub object: Option<Object>,
 }
 
+/// Without what is in it.
+impl std::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Pending({:?})", self.parents)
+    }
+}
+
 /// What is in a record of a team space.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Stored {
     /// A version that was not sent.
     Pending(Id, Pending),
@@ -102,8 +109,22 @@ pub enum Stored {
     Other(Id, Zeroizing<Vec<u8>>),
 }
 
+/// Without what is in it.
+impl std::fmt::Debug for Stored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self {
+            Stored::Pending(..) => "Pending",
+            Stored::Head(..) => "Head",
+            Stored::Signed(..) => "Signed",
+            Stored::Gone(..) => "Gone",
+            Stored::Other(..) => "Other",
+        };
+        write!(f, "{what}({})", self.record())
+    }
+}
+
 /// A version of an object that was sent, by this seat or another, and checked.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Arrived {
     /// Its name.
     pub id: VersionId,
@@ -119,7 +140,14 @@ pub struct Arrived {
     pub content: Option<Object>,
 }
 
-#[derive(Debug, Default)]
+/// Without what is in it.
+impl std::fmt::Debug for Arrived {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Arrived({}, {:?})", self.object, self.id)
+    }
+}
+
+#[derive(Default)]
 struct Versions {
     pending: Option<(Pending, u64)>,
     heads: BTreeMap<VersionId, (Option<Object>, u64)>,
@@ -130,7 +158,6 @@ struct Versions {
 }
 
 /// The vault of a team space.
-#[derive(Debug)]
 pub struct Team {
     pub(crate) work: TeamSnapshot,
     pub(crate) me: Id,
@@ -144,6 +171,13 @@ pub struct Team {
     /// The objects of which someone has to choose between versions.
     open: BTreeSet<Id>,
     others: BTreeMap<Id, Zeroizing<Vec<u8>>>,
+}
+
+/// Without what is in it.
+impl std::fmt::Debug for Team {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Team")
+    }
 }
 
 impl Team {
@@ -472,6 +506,14 @@ impl Shelf for Team {
         (stored.record() == record).then_some(stored).ok_or(Damaged)
     }
 
+    fn follows(stored: &Stored) -> Vec<Id> {
+        let Stored::Pending(id, pending) = stored else {
+            return Vec::new();
+        };
+        let head = |version: &VersionId| Stored::Head(*id, *version, None).record();
+        pending.parents.iter().map(head).collect()
+    }
+
     fn past(stored: Stored) -> Option<(Id, Object, Vec<Vouch>)> {
         match stored {
             Stored::Pending(id, pending) => Some((id, pending.object?, pending.vouched)),
@@ -595,7 +637,8 @@ impl Shelf for Team {
         Ok(vec![Stored::Pending(id, pending).write()?])
     }
 
-    fn show(&mut self, note: NoteWork, document: &Document, shown: Shown) {
+    /// A team has no sensitive notes.
+    fn show(&mut self, note: NoteWork, document: &Document, shown: Shown, _: bool) {
         let id = note.id;
         let logs = written(id, &note.title, document);
         if matches!(shown, Shown::Made | Shown::Chosen) {

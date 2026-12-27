@@ -271,6 +271,9 @@ fn one_whole_percentage_is_progress() {
     assert_eq!(found("0%"), Some(0));
     assert_eq!(found("完成100％了"), Some(100));
     assert_eq!(found("100% 的 %"), Some(100));
+    // A dash that only sets words apart is no range.
+    assert_eq!(found("安裝 - 50%"), Some(50));
+    assert_eq!(found("約 ~50%"), Some(50));
     for text in [
         "",
         "30",
@@ -280,6 +283,14 @@ fn one_whole_percentage_is_progress() {
         "45% 到 50%",
         "-5%",
         "1,000%",
+        "40 ~ 50%",
+        "40～ 50%",
+        "40 - 50%",
+        "40 —50％",
+        "40 – 50%",
+        "−50%",
+        "成長 －50%",
+        "﹣50%",
         "%",
     ] {
         assert_eq!(found(text), None, "{text}");

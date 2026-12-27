@@ -527,8 +527,18 @@ fn copy_all(from: &Path, to: &Path) {
 
 /// Two computers that changed a note at the same time, and the note.
 fn both_changed(name: &str, manager: &str, other: &str) -> (Computer, Computer, Id) {
+    both_changed_from(name, "- [ ] 訂會議室\n預算", manager, other)
+}
+
+/// The same, of a note with that text.
+fn both_changed_from(
+    name: &str,
+    base: &str,
+    manager: &str,
+    other: &str,
+) -> (Computer, Computer, Id) {
     let (root, mut first) = shared(name);
-    let id = first.write("週會", "- [ ] 訂會議室\n預算");
+    let id = first.write("週會", base);
     let mut second = join(&root, &mut first, "李美玲", false);
     second.sync();
     for (computer, text) in [(&mut first, manager), (&mut second, other)] {
@@ -1410,4 +1420,21 @@ fn a_file_that_is_damaged_everywhere_is_told_and_holds_nothing_up() {
     other.sync();
     assert_eq!(other.text(new).as_deref(), Some("二\n"));
     assert!(!manager.trip().again);
+}
+
+/// A note can still count as open for what is shown when its lines no longer leave
+/// anything to choose; it is not listed then, as there is nothing to open.
+#[test]
+fn what_is_listed_to_choose_can_be_opened() {
+    let (mut manager, mut other, id) =
+        both_changed("share-unpaired", "大會議室\n預算", "小會議室\n預算");
+    for computer in [&mut manager, &mut other] {
+        computer.desk().open(id).unwrap();
+        assert!(computer.desk().is_undecided());
+        // One of the two writes the line as it was, so only the other one changed it.
+        computer.type_in("週會", "- [ ] 訂會議室\n預算").unwrap();
+        let listed = !computer.desk().undecided().is_empty();
+        assert_eq!(listed, computer.desk().choices().is_ok());
+        assert_eq!(listed, computer.desk().is_undecided());
+    }
 }

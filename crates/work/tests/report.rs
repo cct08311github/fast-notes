@@ -547,6 +547,35 @@ fn words_about_unnamed_work_follow_it_when_lines_move() {
     let mut saved = Changes::of(&alone("- [ ] a\n- [ ] a"));
     saved.0[0].text = Some("first".to_string());
     saved.0[1].text = Some("second".to_string());
-    let (found, _) = mine("x\nx\n- [ ] a\n- [ ] a", &saved);
-    assert_eq!(found, [new("a"), new("a")]);
+    // As many with the same words as before are paired in the order of their lines.
+    let said = |body: &str, saved: &Changes| {
+        let arranged = apply(&alone(body), saved);
+        let mut found: Vec<(usize, Option<String>)> = arranged
+            .entries(Section::Progress)
+            .iter()
+            .map(|e| (e.entry.items[0].source.line, e.text.clone()))
+            .collect();
+        found.sort();
+        let words: Vec<_> = found.into_iter().map(|(_, text)| text).collect();
+        (words, arranged.changes())
+    };
+    let both = [Some("first".to_string()), Some("second".to_string())];
+    for body in [
+        "- [ ] a\n- [ ] a",
+        "x\n- [ ] a\n- [ ] a",
+        "x\nx\n- [ ] a\n- [ ] a",
+        "- [ ] a\nx\n- [ ] a",
+    ] {
+        assert_eq!(said(body, &saved).0, both, "{body}");
+    }
+    // Which one went, or came, cannot be told.
+    for body in ["- [ ] a", "x\n- [ ] a", "- [ ] a\n- [ ] a\n- [ ] a"] {
+        let (words, next) = said(body, &saved);
+        assert!(words.iter().all(Option::is_none), "{body}: {words:?}");
+        assert!(next.0.iter().all(|c| c.text.is_none()), "{body}");
+    }
+    // What is written on the one that stays is not lost to the records of before.
+    let (_, mut next) = said("- [ ] a", &saved);
+    next.0[0].text = Some("third".to_string());
+    assert_eq!(said("x\n- [ ] a", &next).0, [Some("third".to_string())]);
 }

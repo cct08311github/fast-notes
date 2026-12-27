@@ -69,14 +69,18 @@ impl Changes {
     }
 }
 
+/// The work of one note in one section that says the same.
+type Said<'a> = (Id, Section, &'a str);
+
 /// A line number may name another task in the next period, so work known only
-/// by its line is told by its text too.
+/// by its line is told by its text, and among those that say the same by the
+/// order of their lines.
 #[derive(Default)]
 struct Lines<'a> {
-    /// The only record with this text, `None` if there are several.
-    records: HashMap<(Id, Section, &'a str), Option<usize>>,
-    /// How many entries of this period have this text.
-    entries: HashMap<(Id, Section, &'a str), usize>,
+    /// The line and number of each record with this text, in line order.
+    records: HashMap<Said<'a>, Vec<(usize, usize)>>,
+    /// The lines of the entries of this period with this text, in order.
+    entries: HashMap<Said<'a>, Vec<usize>>,
     /// What each line holds now.
     held: HashMap<(Id, usize), &'a str>,
 }
@@ -89,14 +93,11 @@ impl<'a> Lines<'a> {
     fn of(report: &'a Report, changes: &'a Changes) -> Lines<'a> {
         let mut lines = Lines::default();
         for (number, change) in changes.0.iter().enumerate() {
-            let (Key::Line(note, _), Some(text)) = (change.key, said(change)) else {
+            let (Key::Line(note, line), Some(text)) = (change.key, said(change)) else {
                 continue;
             };
             let key = (note, change.section, text);
-            let only = lines.records.entry(key).or_insert(Some(number));
-            if *only != Some(number) {
-                *only = None;
-            }
+            lines.records.entry(key).or_default().push((line, number));
         }
         for &section in Section::ALL {
             for entry in report.entries(section) {
@@ -104,41 +105,44 @@ impl<'a> Lines<'a> {
                     let at = (item.source.note, item.source.line);
                     lines.held.insert(at, &item.text);
                 }
-                if let (Some(Key::Line(note, _)), Some(item)) = (key(entry), entry.items.first()) {
+                if let (Some(Key::Line(note, line)), Some(item)) = (key(entry), entry.items.first())
+                {
                     let key = (note, section, item.text.as_str());
-                    *lines.entries.entry(key).or_default() += 1;
+                    lines.entries.entry(key).or_default().push(line);
                 }
             }
         }
         lines
+            .records
+            .values_mut()
+            .for_each(|found| found.sort_unstable());
+        lines
+            .entries
+            .values_mut()
+            .for_each(|found| found.sort_unstable());
+        lines
     }
 
-    /// The record of an entry known by its line: the one of the same line if it
-    /// says the same, or else the only one that does, if the entry is the only
-    /// one too.
-    fn record(
-        &self,
-        same_line: Option<usize>,
-        changes: &Changes,
-        note: Id,
-        section: Section,
-        text: &str,
-    ) -> Option<usize> {
-        let says = |&n: &usize| changes.0.get(n).and_then(said) == Some(text);
-        same_line.filter(says).or_else(|| {
-            let key = (note, section, text);
-            let only = self.entries.get(&key) == Some(&1);
-            self.records.get(&key).copied().flatten().filter(|_| only)
-        })
+    /// The record of an entry known by its line. Only if there are as many
+    /// records as entries with its text is it known which belongs to which.
+    fn record(&self, note: Id, line: usize, section: Section, text: &str) -> Option<usize> {
+        let key = (note, section, text);
+        let (records, entries) = (self.records.get(&key)?, self.entries.get(&key)?);
+        let at = entries.iter().position(|&entry| entry == line)?;
+        let known = records.len() == entries.len();
+        records.get(at).filter(|_| known).map(|&(_, number)| number)
     }
 
-    /// Whether the line of a record now holds other work.
+    /// Whether the line of a record now holds other work, or there is work of
+    /// its text that it was not found to be, which it would be taken for later.
     fn stale(&self, change: &Change) -> bool {
         let Key::Line(note, line) = change.key else {
             return false;
         };
         let held = self.held.get(&(note, line));
-        held.is_some_and(|&text| said(change) != Some(text))
+        let there = said(change)
+            .is_some_and(|text| self.entries.contains_key(&(note, change.section, text)));
+        there || held.is_some_and(|&text| said(change) != Some(text))
     }
 }
 
@@ -328,10 +332,10 @@ pub fn apply(report: &Report, changes: &Changes) -> Arranged {
             continue;
         };
         occurred.insert((key, computed));
-        let mut found = records.get(&(key, computed)).copied();
-        if let (Key::Line(note, _), Some(item)) = (key, entry.items.first()) {
-            found = lines.record(found, changes, note, computed, &item.text);
-        }
+        let found = match (key, entry.items.first()) {
+            (Key::Line(note, line), Some(item)) => lines.record(note, line, computed, &item.text),
+            _ => records.get(&(key, computed)).copied(),
+        };
         used.extend(found);
         let before = found.and_then(|n| changes.0.get(n));
         let moved = before.and_then(|c| c.moved);

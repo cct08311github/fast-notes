@@ -209,7 +209,8 @@ pub fn progress(text: &str) -> Option<Percent> {
             continue;
         }
         // A sign, a decimal point or a thousands mark: not a whole number.
-        if found.is_some() || head.ends_with(['.', ',', '-']) || ends_a_range(head) {
+        let signed = head.ends_with(['.', ',', '-', '−', '－', '﹣']);
+        if found.is_some() || signed || ends_a_range(head) {
             return None;
         }
         found = Some(digits.parse().ok().and_then(Percent::new)?);
@@ -217,12 +218,14 @@ pub fn progress(text: &str) -> Option<Percent> {
     found
 }
 
-/// A number and a dash or the like: the digits behind are the end of a range,
-/// or the decimals of a number.
+/// A number and a dash or the like, with or without blanks: the digits behind are the
+/// end of a range. Or a number and a wide point: they are its decimals.
 fn ends_a_range(head: &str) -> bool {
-    let mut before = head.chars().rev();
-    let joins = |c| matches!(c, '~' | '～' | '–' | '—' | '－' | '−' | '．');
-    before.next().is_some_and(joins) && before.next().is_some_and(char::is_numeric)
+    let number = |text: &str| text.ends_with(char::is_numeric);
+    let joins = ['~', '～', '-', '–', '—', '－', '−'];
+    let range = head.trim_end().strip_suffix(joins);
+    range.is_some_and(|before| number(before.trim_end()))
+        || head.strip_suffix('．').is_some_and(number)
 }
 
 /// The line of a task in the personal vault, where everything is its owner's, so that

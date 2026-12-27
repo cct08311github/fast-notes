@@ -39,19 +39,31 @@ impl Merged {
 
 /// Puts two texts together that were both made from `base`. Lines that both added at the
 /// same place are all kept, those of `first` before those of `second`; let it be the one
-/// with the lower version, so that every computer comes to the same text.
+/// with the lower version, so that every computer comes to the same text. Where both
+/// replaced some of the same lines, what each wrote is to be chosen, so that all of one
+/// side's choices give what that side wrote there.
 pub fn merge(base: &str, first: &str, second: &str) -> Result<Merged, SyntaxError> {
+    put_together(base, first, second, true)
+}
+
+/// As [`merge`], but what one side wrote beyond the other in a replaced place is kept as
+/// a plain line. For laying an edit over a text, where nothing may go without being seen.
+pub fn overlay(base: &str, first: &str, second: &str) -> Result<Merged, SyntaxError> {
+    put_together(base, first, second, false)
+}
+
+fn put_together(base: &str, first: &str, second: &str, ask: bool) -> Result<Merged, SyntaxError> {
     let base = Lines::of(base)?;
     let mut sides = [
         Side::of(&base, Lines::of(first)?),
         Side::of(&base, Lines::of(second)?),
     ];
-    let replaced = replaced(base.text.len(), &mut sides);
+    let (replaced, contested) = replaced(&base.text, &mut sides);
     let mut parts = Vec::new();
     for at in 0..=base.text.len() {
         let [first, second] = [0, 1].map(|which| added(&base, &sides, which, at));
         // What both added in the same way, such as a line pasted by both, is there once.
-        let same = |(a, b): &(&New, &New)| a.part == b.part;
+        let same = |(a, b): &(&New, &New)| a.origin == b.origin && a.part == b.part;
         let start = first.iter().zip(&second).take_while(same).count();
         let ends = first.iter().rev().zip(second.iter().rev());
         let most = first.len().min(second.len()) - start;
@@ -63,28 +75,41 @@ pub fn merge(base: &str, first: &str, second: &str) -> Result<Merged, SyntaxErro
         // Where both replaced some of the same lines, the n-th new line of each stands
         // in place of the same one.
         let instead = replaced.get(at) == Some(&true);
-        let fresh = |news: &[New]| news.iter().filter(|new| new.fresh).count();
+        let fresh = |news: &[New]| news.iter().filter(|new| new.fresh()).count();
         let both = if instead {
             fresh(here).min(fresh(own))
         } else {
             0
         };
-        let mut others = own.iter().filter(|new| new.fresh).take(both).peekable();
+        let [ours, theirs] = contested
+            .each_ref()
+            .map(|places| ask && places.get(at) == Some(&true));
+        let mut others = own.iter().filter(|new| new.fresh()).take(both).peekable();
         for new in here {
-            let other = others.next_if(|_| new.fresh);
+            let other = others.next_if(|_| new.fresh());
             parts.push(match (&new.part, other.map(|other| &other.part)) {
-                (Part::Line(first), Some(Part::Line(second))) => Part::Choice {
+                (Part::Line(first), Some(Part::Line(second))) if first != second => Part::Choice {
                     first: Some(first.clone()),
                     second: Some(second.clone()),
+                },
+                (Part::Line(line), None) if new.fresh() && ours => Part::Choice {
+                    first: Some(line.clone()),
+                    second: None,
                 },
                 (part, _) => part.clone(),
             });
         }
         let mut paired = both;
         parts.extend(own.iter().filter_map(|new| {
-            if new.fresh && paired > 0 {
+            if new.fresh() && paired > 0 {
                 paired -= 1;
                 return None;
+            }
+            if let (true, true, Part::Line(line)) = (new.fresh(), theirs, &new.part) {
+                return Some(Part::Choice {
+                    first: None,
+                    second: Some(line.clone()),
+                });
             }
             (!new.twice).then(|| new.part.clone())
         }));
@@ -98,9 +123,11 @@ pub fn merge(base: &str, first: &str, second: &str) -> Result<Merged, SyntaxErro
 }
 
 /// Where both wrote something in place of some of the same lines, puts what they wrote at
-/// one place, and says which places those are.
-fn replaced(lines: usize, sides: &mut [Side; 2]) -> Vec<bool> {
+/// one place, and says which places those are, and for each side the places where it has
+/// lines that replaced some that the other replaced or changed.
+fn replaced(base: &[String], sides: &mut [Side; 2]) -> (Vec<bool>, [Vec<bool>; 2]) {
     let [first, second] = sides;
+    let lines = base.len();
     let mut instead = vec![false; lines + 1];
     // For each line the gap of the first one that took it out.
     let mut taken = vec![None; lines];
@@ -111,10 +138,36 @@ fn replaced(lines: usize, sides: &mut [Side; 2]) -> Vec<bool> {
             }
         }
     }
+    // Where the new lines of each gap are.
+    let starts = |side: &Side| side.gaps.iter().map(|gap| gap.start).collect::<Vec<_>>();
+    let mut places = [starts(first), starts(second)];
+    let mut shared = places.each_ref().map(|places| vec![false; places.len()]);
+    let [ours, theirs] = &mut shared;
+    for (gap, theirs) in second.gaps.iter().zip(theirs) {
+        for number in gap.gone.iter().filter_map(|old| *taken.get(*old)?) {
+            if let Some(ours) = ours.get_mut(number) {
+                (*ours, *theirs) = (true, true);
+            }
+        }
+    }
+    // A line that the other one kept, but changed, was also written over by both.
+    for (which, (side, other)) in [(&*first, &*second), (&*second, &*first)]
+        .into_iter()
+        .enumerate()
+    {
+        let changed = |old: &usize| {
+            let made = other.made(*old);
+            made.is_some() && made != base.get(*old)
+        };
+        let gaps = shared.get_mut(which).into_iter().flatten();
+        for (gap, shared) in side.gaps.iter().zip(gaps) {
+            *shared |= gap.gone.iter().any(changed);
+        }
+    }
     // Each gap has one partner at most, the earliest it can have. Neither the gaps of the
     // first nor those of the second cross, so it does not matter which side is asked.
     let mut free = vec![true; first.gaps.len()];
-    for gap in &second.gaps {
+    for (own, gap) in second.gaps.iter().enumerate() {
         let mut numbers = gap.gone.iter().filter_map(|old| *taken.get(*old)?);
         let Some(number) = numbers.find(|number| free.get(*number) == Some(&true)) else {
             continue;
@@ -128,12 +181,16 @@ fn replaced(lines: usize, sides: &mut [Side; 2]) -> Vec<bool> {
         // The later start is inside the gap that starts earlier, as both took out a line
         // from there on, so the side that starts earlier has nothing there yet.
         let (early, late) = (other.start.min(gap.start), other.start.max(gap.start));
-        let added = if other.start < gap.start {
-            &mut first.added
+        let (added, which, moving) = if other.start < gap.start {
+            (&mut first.added, 0, number)
         } else {
-            &mut second.added
+            (&mut second.added, 1, own)
         };
         if early < late {
+            let place = places.get_mut(which).and_then(|p| p.get_mut(moving));
+            if let Some(place) = place {
+                *place = late;
+            }
             let news = added.get_mut(early).map(std::mem::take);
             if let (Some(news), Some(place)) = (news, added.get_mut(late)) {
                 place.extend(news);
@@ -143,7 +200,17 @@ fn replaced(lines: usize, sides: &mut [Side; 2]) -> Vec<bool> {
             *place = true;
         }
     }
-    instead
+    let contested = [0, 1].map(|which| {
+        let mut contested = vec![false; lines + 1];
+        let gaps = places.get(which).into_iter().zip(shared.get(which));
+        for (place, shared) in gaps.flat_map(|(places, shared)| places.iter().zip(shared)) {
+            if let (true, Some(contested)) = (*shared, contested.get_mut(*place)) {
+                *contested = true;
+            }
+        }
+        contested
+    });
+    (instead, contested)
 }
 
 /// How many lines `other` has that `text` does not, and the other way round. A line that
@@ -273,10 +340,16 @@ impl Side {
 /// A piece that one side has where the base has none.
 struct New {
     part: Part,
-    /// Whether it was not moved here but written.
-    fresh: bool,
+    /// The line of the base that moved here; `None` if it was written.
+    origin: Option<usize>,
     /// Whether both moved it, and the first one said where to.
     twice: bool,
+}
+
+impl New {
+    fn fresh(&self) -> bool {
+        self.origin.is_none()
+    }
 }
 
 /// What one side has before a line of the base that is not from there: its new lines,
@@ -288,12 +361,12 @@ fn added(base: &Lines, sides: &[Side; 2], which: usize, at: usize) -> Vec<New> {
     let news = news.filter_map(|new| match side.origin.get(new) {
         None => Some(New {
             part: Part::Line(side.lines.text.get(*new)?.clone()),
-            fresh: true,
+            origin: None,
             twice: false,
         }),
         Some(old) => Some(New {
             part: combined(base, sides, *old)?,
-            fresh: false,
+            origin: Some(*old),
             twice: which == 1 && first.moved.get(*old).is_some_and(Option::is_some),
         }),
     });

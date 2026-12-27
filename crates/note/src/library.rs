@@ -2,7 +2,8 @@
 //! read for work management. What is saved is written to
 //! the store first and shown only once it is durable.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::io::Read;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -63,7 +64,7 @@ impl From<Error> for SaveError {
 }
 
 /// One thing to save.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Change {
     /// A new object or a new state of one.
     Put(Id, Object),
@@ -75,6 +76,20 @@ pub enum Change {
     Choose(Id, Object),
     /// The object goes; its older versions stay in the history.
     Delete(Id),
+}
+
+/// Without what is in it.
+impl std::fmt::Debug for Change {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self {
+            Change::Put(..) => "Put",
+            Change::Say(..) => "Say",
+            Change::Back(_) => "Back",
+            Change::Choose(..) => "Choose",
+            Change::Delete(_) => "Delete",
+        };
+        write!(f, "{what}({})", self.id())
+    }
 }
 
 impl Change {
@@ -112,7 +127,7 @@ pub struct Jot {
 }
 
 /// An object as it was.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Older {
     /// The object.
     pub id: Id,
@@ -123,6 +138,70 @@ pub struct Older {
     pub object: Object,
     /// What the user vouched for in it.
     pub vouched: Vec<Vouch>,
+}
+
+/// Without what is in it.
+impl std::fmt::Debug for Older {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Older({})", self.id)
+    }
+}
+
+/// A state of an object in a record that is not the present one.
+struct State {
+    /// The id of the record.
+    at: Id,
+    /// The records that hold what it was made from.
+    after: Vec<Id>,
+    older: Older,
+}
+
+/// The states of objects that are in parts, the newest first: those of one record by
+/// their generation, those of different records by their time, but none after what it
+/// was made from, as the clock may have been set back. `states` has those of a record
+/// next to each other, the newest first.
+fn newest_first(states: Vec<State>) -> Vec<State> {
+    let mut newest = HashMap::new();
+    for (number, state) in states.iter().enumerate() {
+        newest.entry(state.at).or_insert(number);
+    }
+    // For each state those that have to come after it, and how many have to come before.
+    let mut later = vec![Vec::new(); states.len()];
+    let mut before = vec![0usize; states.len()];
+    for (number, state) in states.iter().enumerate() {
+        let same = states.get(number + 1).filter(|next| next.at == state.at);
+        let same = same.map(|_| number + 1);
+        let from = state.after.iter().filter_map(|at| newest.get(at).copied());
+        for next in same.into_iter().chain(from) {
+            if let (Some(later), Some(before)) = (later.get_mut(number), before.get_mut(next)) {
+                later.push(next);
+                *before += 1;
+            }
+        }
+    }
+    let ready = |number: usize| {
+        let time = states.get(number).map_or(0, |state| state.older.time_ms);
+        (time, Reverse(number))
+    };
+    let free = before.iter().enumerate().filter(|(_, count)| **count == 0);
+    let mut free: BinaryHeap<_> = free.map(|(number, _)| ready(number)).collect();
+    let mut order = Vec::with_capacity(states.len());
+    while let Some((_, Reverse(number))) = free.pop() {
+        order.push(number);
+        for &next in later.get(number).into_iter().flatten() {
+            if let Some(count) = before.get_mut(next) {
+                *count -= 1;
+                if *count == 0 {
+                    free.push(ready(next));
+                }
+            }
+        }
+    }
+    let mut states: Vec<_> = states.into_iter().map(Some).collect();
+    let taken = order
+        .into_iter()
+        .filter_map(|number| states.get_mut(number)?.take());
+    taken.collect()
 }
 
 /// What is remembered of a record.
@@ -526,10 +605,11 @@ impl<D: Disk, S: Shelf> Library<D, S> {
     ) {
         match (&object, document) {
             (Some(Object::Note(note)), Some(document)) => {
+                let sensitive = note.sensitive;
                 let text = document.visible_text().text;
                 self.index.put(entry(id, note, &document, &text, time_ms));
                 let note = NoteWork::read(id, note.kind.clone(), &note.title, &document);
-                self.shelf.show(note, &document, shown);
+                self.shelf.show(note, &document, shown, sensitive);
             }
             _ => {
                 self.index.remove(id);
@@ -918,11 +998,17 @@ impl<D: Disk, S: Shelf> Library<D, S> {
     }
 
     /// What an object was before, the newest first, and whether that is all: false if a
-    /// part of the history is damaged. Reads the whole vault.
+    /// part of the history is damaged or cannot be read. Reads the whole vault.
     pub fn older(&mut self, id: Id) -> Result<(Vec<Older>, bool), Error> {
         let (mut older, whole) = self.read_older(|at, _| S::PARTS || at == id)?;
         older.retain(|(_, older)| older.id == id);
-        Ok((older.into_iter().map(|(_, older)| older).collect(), whole))
+        // Which object a part that cannot be read belongs to is not known.
+        let unread = match S::PARTS {
+            true => !self.unreadable.is_empty(),
+            false => self.unreadable.contains(&id),
+        };
+        let older = older.into_iter().map(|(_, older)| older).collect();
+        Ok((older, whole && !unread))
     }
 
     /// The last state of every object that was deleted, with the time of that; see
@@ -936,8 +1022,15 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         });
         self.places = places;
         let (mut older, whole) = read?;
+        let whole = whole && self.unreadable.is_empty();
+        // A part that cannot be read may be all that says an object is there. So then
+        // only what is known to be deleted counts.
+        let unsure = S::PARTS && !self.unreadable.is_empty();
         let mut seen = BTreeSet::new();
-        older.retain(|(_, older)| self.object(older.id).is_none() && seen.insert(older.id));
+        older.retain(|(_, older)| {
+            let known = !unsure || self.held.contains_key(&older.id);
+            known && self.object(older.id).is_none() && seen.insert(older.id)
+        });
         let older = older.into_iter().map(|(at, mut older)| {
             // Either there is a version that says so, or the only record has gone.
             let held = self.held.get(&older.id).map(|held| held.time_ms);
@@ -954,12 +1047,16 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         &mut self,
         wanted: impl Fn(Id, &[Id]) -> bool,
     ) -> Result<(Vec<(Id, Older)>, bool), Error> {
-        let (mut records, whole) = read_older(&mut self.disk, &self.layout, &self.unlocked)?;
+        let (mut records, mut whole) = read_older(&mut self.disk, &self.layout, &self.unlocked)?;
         records.retain(|r| r.kind == RecordKind::Put && wanted(Id(r.object), &self.unreadable));
         records.sort_by_key(|r| std::cmp::Reverse((r.object, r.object_generation)));
         let read = records.iter().filter_map(|record| {
             let at = Id(record.object);
-            let stored = self.shelf.read(at, &record.content).ok()?;
+            let Ok(stored) = self.shelf.read(at, &record.content) else {
+                whole = false;
+                return None;
+            };
+            let after = S::follows(&stored);
             let (id, object, vouched) = S::past(stored)?;
             let older = Older {
                 id,
@@ -967,12 +1064,17 @@ impl<D: Disk, S: Shelf> Library<D, S> {
                 object,
                 vouched,
             };
-            shown(&&older.object).then_some((at, older))
+            shown(&&older.object).then_some(State { at, after, older })
         });
-        let mut read: Vec<(Id, Older)> = read.collect();
+        let states: Vec<State> = read.collect();
+        let states = match S::PARTS {
+            true => newest_first(states),
+            false => states,
+        };
+        let mut read: Vec<(Id, Older)> = states.into_iter().map(|s| (s.at, s.older)).collect();
         if S::PARTS {
             // The parts of an object change by turns.
-            read.sort_by_key(|(_, older)| (older.id, std::cmp::Reverse(older.time_ms)));
+            read.sort_by_key(|(_, older)| older.id);
             // A version is there twice, before it was sent and after it.
             read.dedup_by(|(_, older), (_, newer)| {
                 let same = older.id == newer.id && older.object == newer.object;

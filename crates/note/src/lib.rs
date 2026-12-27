@@ -68,7 +68,7 @@ impl std::fmt::Display for TooLong {
 impl std::error::Error for TooLong {}
 
 /// A file that belongs to a note.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct File {
     /// Its id in the store.
     pub id: Id,
@@ -76,6 +76,13 @@ pub struct File {
     pub len: u64,
     /// The name it came with. Never used as a path.
     pub name: String,
+}
+
+/// Without what is in it.
+impl std::fmt::Debug for File {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "File({}, {} bytes)", self.id, self.len)
+    }
 }
 
 /// How a note came to be.
@@ -136,7 +143,7 @@ impl std::fmt::Debug for Note {
 }
 
 /// An object of the store.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Object {
     /// A note.
     Note(Box<Note>),
@@ -162,6 +169,20 @@ pub enum Object {
     Space(Box<Space>),
     /// What the user has set up; only in the personal vault.
     Settings(Settings),
+}
+
+/// Without what is in it.
+impl std::fmt::Debug for Object {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Object::Note(_) => "Note",
+            Object::Tag { .. } => "Tag",
+            Object::Template { .. } => "Template",
+            Object::Merged { .. } => "Merged",
+            Object::Space(_) => "Space",
+            Object::Settings(_) => "Settings",
+        })
+    }
 }
 
 /// What the user has set up on this computer.

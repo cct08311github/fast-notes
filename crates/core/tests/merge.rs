@@ -4,7 +4,7 @@
 mod common;
 
 use common::{rounds, Rng};
-use fastnotes_core::merge::{compare, merge, Merged, Part};
+use fastnotes_core::merge::{compare, merge, overlay, Merged, Part};
 
 fn text(base: &str, first: &str, second: &str) -> String {
     let merged = merge(base, first, second).unwrap();
@@ -367,6 +367,192 @@ fn overlapping_replacements_always_leave_a_choice() {
         assert_eq!(!found.is_empty(), overlap, "{case}");
         let swapped: Vec<_> = choices(&back).into_iter().map(|(a, b)| (b, a)).collect();
         assert_eq!(found, swapped, "{case}");
+    });
+}
+
+#[test]
+fn all_that_a_side_wrote_over_a_range_is_chosen_with_it() {
+    // One replaced two ranges, and the other one replaced all of it with one line.
+    both_ways(
+        "p\nq\nr",
+        "W\nq\nX",
+        "X",
+        &[choice(Some("W"), Some("X")), choice(Some("X"), None)],
+    );
+    both_ways(
+        "p\nq\nr",
+        "P\nq\nR",
+        "X",
+        &[choice(Some("P"), Some("X")), choice(Some("R"), None)],
+    );
+    for (first, second) in [("W\nq\nX", "X"), ("P\nq\nR", "X")] {
+        let merged = merge("p\nq\nr", first, second).unwrap();
+        assert_eq!(picked(&merged, false), second, "{merged:?}");
+    }
+    // What one wrote beyond the lines of the other goes with its side.
+    both_ways(
+        "p",
+        "X\nW",
+        "Y",
+        &[choice(Some("X"), Some("Y")), choice(Some("W"), None)],
+    );
+}
+
+#[test]
+fn what_one_wrote_and_the_other_moved_is_there_twice() {
+    let merged = merge("a ^k\nr", "r\na ^k", "a\nr\na").unwrap();
+    let (one, other) = (picked(&merged, true), picked(&merged, false));
+    for text in [&one, &other] {
+        let count = text
+            .split('\n')
+            .filter(|line| line.starts_with('a'))
+            .count();
+        assert!(count >= 2, "{merged:?}");
+    }
+}
+
+#[test]
+fn the_same_text_written_by_both_in_a_replaced_place_is_no_choice() {
+    let merged = merge("p\nq", "X\nY", "Z\nY").unwrap();
+    assert_eq!(merged.0, [choice(Some("X"), Some("Z")), line("Y")]);
+    let merged = merge("p\nq\nr", "X\nq\nY", "Z\nY").unwrap();
+    assert!(!choices(&merged).iter().any(|(a, b)| a == b), "{merged:?}");
+}
+
+#[test]
+fn what_replaced_a_line_that_the_other_one_changed_goes_with_its_side() {
+    both_ways(
+        "討論新版時程",
+        "討論新版時程表",
+        "取消",
+        &[
+            choice(None, Some("取消")),
+            choice(Some("討論新版時程表"), None),
+        ],
+    );
+    // Also if the changed line went elsewhere.
+    let merged = merge(
+        "甲甲甲甲 ^a\n乙乙乙乙",
+        "乙乙乙乙\n甲甲甲甲改 ^a",
+        "W\n乙乙乙乙",
+    );
+    let merged = merged.unwrap();
+    assert!(!picked(&merged, true).contains('W'), "{merged:?}");
+    // Laid over, it stays a plain line.
+    let merged = overlay("討論新版時程", "討論新版時程表", "取消").unwrap();
+    assert!(merged.0.contains(&line("取消")), "{merged:?}");
+}
+
+/// Long lines of which each side changes a few signs or writes others in their place, so
+/// that what each did is known.
+#[test]
+fn all_of_one_side_has_nothing_that_the_other_wrote_over_a_line_both_touched() {
+    const BASE: [&str; 5] = ["甲甲甲甲", "乙乙乙乙", "丙丙丙丙", "丁丁丁丁", "戊戊戊戊"];
+    struct Did {
+        text: String,
+        changed: Vec<bool>,
+        /// The lines of the base that each range took out, and what it wrote there.
+        gaps: Vec<(Vec<usize>, Vec<String>)>,
+    }
+    fn side(rng: &mut Rng, base: &[&str], who: &str) -> Did {
+        let mut lines = Vec::new();
+        let mut changed = Vec::new();
+        let mut gaps = Vec::new();
+        let (mut gone, mut wrote, mut count) = (Vec::new(), Vec::new(), 0);
+        for at in 0..=base.len() {
+            for _ in 0..rng.below(5).saturating_sub(2) {
+                count += 1;
+                wrote.push(format!("{who}{count}"));
+                lines.extend(wrote.last().cloned());
+            }
+            let kind = rng.below(3);
+            if at < base.len() && kind == 0 {
+                gone.push(at);
+                changed.push(false);
+                continue;
+            }
+            if !gone.is_empty() && !wrote.is_empty() {
+                gaps.push((gone.clone(), wrote.clone()));
+            }
+            gone.clear();
+            wrote.clear();
+            if let Some(line) = base.get(at) {
+                changed.push(kind == 1);
+                let sign = if kind == 1 { who } else { "" };
+                lines.push(format!("{line}{sign}"));
+            }
+        }
+        Did {
+            text: lines.join("\n"),
+            changed,
+            gaps,
+        }
+    }
+    rounds(3_000, |rng| {
+        let base = &BASE[..1 + rng.below(BASE.len())];
+        let (first, second) = (side(rng, base, "1"), side(rng, base, "2"));
+        let base = base.join("\n");
+        // A text without a line is one empty line, which is a line that was written.
+        if first.text.is_empty() || second.text.is_empty() {
+            return;
+        }
+        let merged = merge(&base, &first.text, &second.text).unwrap();
+        let case = format!("{base:?} {:?} {:?}: {merged:?}", first.text, second.text);
+        for (side, own, other) in [(true, &first, &second), (false, &second, &first)] {
+            let got = picked(&merged, side);
+            for (gone, wrote) in &other.gaps {
+                let touched = gone.iter().any(|old| {
+                    own.changed[*old] || own.gaps.iter().any(|(mine, _)| mine.contains(old))
+                });
+                for line in wrote.iter().filter(|_| touched) {
+                    assert!(!got.split('\n').any(|l| l == line), "{line} {case}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn laying_one_over_the_other_drops_no_extra_line() {
+    let merged = overlay("p\nq", "X", "Y\nZ").unwrap();
+    assert_eq!(merged.0, [choice(Some("X"), Some("Y")), line("Z")]);
+}
+
+/// Every part with its sides in order; where lines were added at the same place their
+/// order is that of the sides, so only what is there counts.
+fn sorted(merged: &Merged, swapped: bool) -> Vec<(Option<String>, Option<String>, bool)> {
+    let mut parts: Vec<_> = merged
+        .0
+        .iter()
+        .map(|part| match part.clone() {
+            Part::Line(line) => (Some(line), None, false),
+            Part::Choice { first, second } if swapped => (second, first, true),
+            Part::Choice { first, second } => (first, second, true),
+        })
+        .collect();
+    parts.sort();
+    parts
+}
+
+#[test]
+fn all_of_one_side_has_all_that_it_added() {
+    rounds(3_000, |rng| {
+        let base = some_text(rng);
+        let (first, second) = (edited(rng, &base), edited(rng, &base));
+        let merged = merge(&base, &first, &second).unwrap();
+        let back = merge(&base, &second, &first).unwrap();
+        let case = format!("{base:?} {first:?} {second:?}: {merged:?} {back:?}");
+        let count = |text: &str, line: &str| text.split('\n').filter(|l| *l == line).count();
+        for (side, own) in [(true, &first), (false, &second)] {
+            let got = picked(&merged, side);
+            for line in own.split('\n') {
+                let added = count(own, line).saturating_sub(count(&base, line));
+                assert!(count(&got, line) >= added, "{line:?} {case}");
+            }
+        }
+        // Lines that both moved are where the first one put them.
+        assert_eq!(sorted(&merged, false), sorted(&back, true), "{case}");
+        assert!(!choices(&merged).iter().any(|(a, b)| a == b), "{case}");
     });
 }
 

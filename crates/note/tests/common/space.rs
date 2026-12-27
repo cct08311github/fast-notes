@@ -6,10 +6,11 @@ use fastnotes_core::id::Id;
 use fastnotes_note::library::Library;
 use fastnotes_note::{Space, Team};
 use fastnotes_vault::disk::MemDisk;
-use fastnotes_vault::env::SystemRng;
+use fastnotes_vault::env::{SystemClock, SystemRng};
 use fastnotes_vault::header::{new_team, open_team};
 use fastnotes_vault::keys::MasterKey;
-use fastnotes_vault::open::{create, Layout};
+use fastnotes_vault::open::{create, open, Layout};
+use fastnotes_vault::segment::{Record, RecordKind};
 
 use super::Shared;
 
@@ -50,6 +51,35 @@ pub fn kept_by(me: Id) -> Kept {
 }
 
 impl Kept {
+    /// Writes into a record what no version of the program can read.
+    pub fn spoil(&self, record: Id) {
+        let mut disk = self.disk.clone();
+        let key = MasterKey::from_stored(self.space.key.clone());
+        let unlocked = open_team(&mut disk, &self.layout.header, key).unwrap();
+        let mut opened = open(&mut disk, &self.layout, &unlocked).unwrap();
+        let mut writer = opened
+            .start_writing(&mut disk, &self.layout, &unlocked, false, 1)
+            .unwrap();
+        let spoiled = Record {
+            kind: RecordKind::Put,
+            object: record.0,
+            object_generation: 99,
+            time_ms: 1,
+            version: None,
+            attachments: Vec::new(),
+            content: b"from a later version".to_vec().into(),
+        };
+        writer
+            .commit(
+                &mut disk,
+                &unlocked.key,
+                &[spoiled],
+                &SystemClock,
+                &mut SystemRng,
+            )
+            .unwrap();
+    }
+
     pub fn open(&self) -> Library<Shared, Team> {
         let mut disk = self.disk.clone();
         let key = MasterKey::from_stored(self.space.key.clone());

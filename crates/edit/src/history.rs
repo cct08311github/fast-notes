@@ -85,8 +85,13 @@ pub(crate) struct History {
 }
 
 impl History {
-    /// Adds a new step, which ends every chance to redo.
+    /// Adds a new step, which ends every chance to redo. Writing what was there
+    /// already is none: it leaves undo and redo as they were.
     pub fn record(&mut self, step: Step, group: Option<Group>) {
+        if step.removed == step.inserted {
+            self.open = None;
+            return;
+        }
         self.size -= self.undone.drain(..).map(|step| step.size()).sum::<usize>();
         let joined = match (group, self.done.back_mut()) {
             (Some(group), Some(last)) if self.open == Some(group) => {
