@@ -197,7 +197,14 @@ fn each_error_is_noted_once_and_without_a_name() {
     std::fs::write(&folder, b"in the way").unwrap();
     let report = desk.back_up(true).unwrap().run();
     assert!(desk.backed_up(report).is_none());
-    assert_eq!(noted(), ["Disk vault/real_disk.rs"]);
+    // Windows says that the folder is not found, which the backup notes; elsewhere the disk
+    // fails and notes it itself.
+    let expected = if cfg!(windows) {
+        ["Backup app/backup.rs"]
+    } else {
+        ["Disk vault/real_disk.rs"]
+    };
+    assert_eq!(noted(), expected);
 
     // A disk that does not give back what was written.
     let team = new_team(&mut SystemRng).unwrap();
