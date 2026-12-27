@@ -22,7 +22,7 @@ pub use self::over::Over;
 use crate::change::{Attached, Change, Placed, Version, MAX_FILE, MAX_PARTS};
 use crate::folder::{fork_name, Errand, Found, Spot};
 use crate::receive::{Kept, Received, Refusal, Stop, Wait};
-use crate::record::{Attachment, Entry, Original, Stage, State};
+use crate::record::{Attachment, Entry, Moved, Original, Stage, State};
 use crate::repair::Repair;
 use crate::roster::{Admission, Role, Roster};
 use crate::seat::{SeatKeys, Signing, SpaceKey};
@@ -74,6 +74,10 @@ pub enum Trouble {
     /// This space takes the place of another, but part of it cannot be read here, so that
     /// nobody else can go on in it.
     Unbuilt,
+    /// So many attachments are not in the folder, so that they cannot come from there.
+    Absent(usize),
+    /// A file of this seat that was not sent yet is damaged here.
+    Broken,
 }
 
 /// What is known of the exchange. It lives next to the open vault.
@@ -82,7 +86,7 @@ pub struct Exchange {
     keys: SeatKeys,
     key: SpaceKey,
     received: Received,
-    originals: HashMap<(Id, u64), Original>,
+    pub(crate) originals: HashMap<(Id, u64), Original>,
     state: State,
     /// Whether the last errand saw the files of this seat end where they should.
     clear: bool,
@@ -107,6 +111,10 @@ pub struct Exchange {
     asked: Option<Id>,
     /// Those that are damaged there. They are not brought again and again.
     spoiled: HashSet<Id>,
+    /// Those that are not there. They may still come.
+    absent: HashSet<Id>,
+    /// Whether a file that should go there cannot be read.
+    broken: bool,
     /// How much of attachments came since the last time that nothing was wanted, and
     /// whether the user agreed to more.
     pub(crate) brought: (u64, bool),
@@ -115,6 +123,8 @@ pub struct Exchange {
     repair: Option<Repair>,
     /// The spaces that take the place of this one.
     next: Vec<Next>,
+    /// The highest count of those that were begun.
+    started: u64,
 }
 
 impl Exchange {
@@ -184,7 +194,7 @@ impl Exchange {
         for (seat, stop) in &state.stops {
             received.stop(*seat, *stop);
         }
-        let exchange = Exchange {
+        let mut exchange = Exchange {
             keys,
             key,
             received,
@@ -204,11 +214,15 @@ impl Exchange {
             carried: HashSet::new(),
             asked: None,
             spoiled: HashSet::new(),
+            absent: HashSet::new(),
+            broken: false,
             brought: (0, false),
             gone: false,
             repair: None,
             next: Vec::new(),
+            started: 0,
         };
+        exchange.put_back();
         exchange.tell(library);
         exchange.merge(library)?;
         Ok(exchange)
@@ -284,8 +298,14 @@ impl Exchange {
         if !self.spoiled.is_empty() {
             troubles.push(Trouble::Spoiled(self.spoiled.len()));
         }
+        if !self.absent.is_empty() {
+            troubles.push(Trouble::Absent(self.absent.len()));
+        }
         if self.gone {
             troubles.push(Trouble::Gone);
+        }
+        if self.broken {
+            troubles.push(Trouble::Broken);
         }
         troubles.extend(self.next_trouble());
         if self.is_building() && self.repair.as_ref().is_some_and(|r| r.lost() > 0) {
@@ -334,9 +354,21 @@ impl Exchange {
         self.repair.iter_mut().for_each(Repair::replace);
     }
 
-    /// How far the last repair is, if there was one since the vault was opened.
+    /// How far the last repair is, if the user wanted one since the vault was opened.
     pub fn repaired(&self) -> Option<&Repair> {
-        self.repair.as_ref()
+        self.repair.as_ref().filter(|repair| !repair.quiet)
+    }
+
+    /// After all was taken over from another vault, puts the attachments in the folder that
+    /// are missing there: whoever made this space may not have had them.
+    fn put_back(&mut self) {
+        // One that looks at everything does this as well.
+        let busy = self.repair.as_ref().is_some_and(|repair| repair.left() > 0);
+        if self.state.moved == Some(Moved::Here) && !busy {
+            let files = self.files.values().filter(|file| file.here && !file.new);
+            let files = files.map(|file| Spot::File(file.attached.clone()));
+            self.repair = Some(Repair::fill(files));
+        }
     }
 
     /// An entry of the list.
@@ -423,6 +455,11 @@ impl Exchange {
         self.brought.1 = true;
     }
 
+    /// How many attachments are not in this vault.
+    pub fn lacking(&self) -> usize {
+        self.files.values().filter(|file| !file.here).count()
+    }
+
     /// Whether what is in an attachment is in this vault.
     pub fn has_file(&self, id: Id) -> bool {
         self.files.get(&id).is_some_and(|file| file.here)
@@ -497,15 +534,22 @@ impl Exchange {
         for (seat, number) in &self.split {
             let kept = self.received.file(*seat, *number);
             let kept = kept.ok_or(ErrorKind::Damaged)?;
-            let file = self.original(library, (*seat, *number))?;
-            put.push((Spot::Fork(*seat, *number, kept.hash), file));
+            // Someone else may have it, too.
+            if let Some(file) = readable(self.original(library, (*seat, *number)))? {
+                put.push((Spot::Fork(*seat, *number, kept.hash), file));
+            }
         }
         // Nothing goes there before all that belongs to it is in this vault.
         let writes = self.writes() && self.state.stage != Some(Stage::Gather);
         let mut load = 0;
         let mut number = self.state.uploaded + 1;
+        let mut broken = false;
         while writes && number <= self.last() && load < LOAD {
-            let file = self.original(library, (seat, number))?;
+            let Some(file) = readable(self.original(library, (seat, number)))? else {
+                // The others can still be read.
+                broken = true;
+                break;
+            };
             // Who reads it finds the attachments there already.
             for attached in self.read(seat, number, &file)?.files {
                 let id = attached.id();
@@ -562,6 +606,7 @@ impl Exchange {
             },
             fill,
             look,
+            broken,
             only_next: false,
         }))
     }
@@ -592,8 +637,10 @@ impl Exchange {
             };
             let space = self.received.roster().space;
             let (repair, next) = (self.repair.take(), std::mem::take(&mut self.next));
+            let started = self.started;
             *self = Exchange::open(library, keys, space)?;
-            (self.repair, self.next) = (repair, next);
+            self.repair = repair.or(self.repair.take());
+            (self.next, self.started) = (next, started);
         }
         result
     }
@@ -611,6 +658,7 @@ impl Exchange {
         self.state.retired |= found.copied;
         self.state.uploaded = self.state.uploaded.max(found.uploaded);
         self.clear = found.clear;
+        self.broken = found.broken;
         if found.failed.is_none() {
             self.gone = found.gone;
         }
@@ -620,6 +668,10 @@ impl Exchange {
         if let Some(repair) = &mut self.repair {
             repair.filled(found.filled);
             repair.looked(found.looked);
+        }
+        let left = self.repair.as_ref().map_or(0, Repair::left);
+        if self.state.moved == Some(Moved::Here) && left == 0 {
+            self.state.moved = Some(Moved::Shared);
         }
         let carried = !found.carried.is_empty();
         self.carried.extend(found.carried);
@@ -656,6 +708,12 @@ impl Exchange {
         let brought = !found.attachments.is_empty();
         self.take_files(library, found.attachments, clock, rng)?;
         self.spoiled.extend(found.spoiled);
+        self.absent.extend(found.absent);
+        let still = |id: &Id| {
+            let here = self.files.get(id).is_none_or(|file| file.here);
+            !here && !self.spoiled.contains(id)
+        };
+        self.absent.retain(still);
         self.asked = found.asked.or(self.asked);
         let changed = self.take_changes(library, clock, rng)?;
         if self.wanted().next().is_none() {
@@ -974,8 +1032,11 @@ impl Exchange {
     /// after the user has saved something, too.
     pub fn merge<D: Disk>(&self, library: &mut Library<D, Team>) -> Result<(), Error> {
         for (id, [these, those]) in library.pairs() {
-            if let Some(base) = self.received.base(&these, &those) {
-                let object = self.content(library, base)?;
+            let Some(base) = self.received.base(&these, &those) else {
+                continue;
+            };
+            // Without it they stand next to each other as if they came from nothing.
+            if let Some(object) = readable(self.content(library, base))? {
                 library.base(id, object);
             }
         }
@@ -1121,6 +1182,15 @@ fn write_file(file: &Attachment) -> Write<Stored> {
 fn write(entry: Entry) -> Write<Stored> {
     let bytes = Zeroizing::new(entry.write());
     Write::exchange(entry.record(), bytes, Vec::new())
+}
+
+/// `None` for what is damaged or gone in this vault.
+fn readable<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
+    match result {
+        Ok(there) => Ok(Some(there)),
+        Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn damaged(_: Damaged) -> Error {

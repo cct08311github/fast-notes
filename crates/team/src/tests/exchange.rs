@@ -26,6 +26,7 @@ use crate::receive::{Stop, Wait};
 use crate::roster::{Admission, Role, Roster};
 use crate::seat::{Opening, SeatKeys, Signing, SpaceKey};
 
+const MINE: Id = Id([12; 16]);
 const NOTE: Id = Id([1; 16]);
 
 /// The folder. It can fail at a step, or lose the answer of one that was done.
@@ -1052,4 +1053,65 @@ fn what_was_made_but_never_sent_goes_to_another_seat() {
         assert_eq!(one.exchange.troubles(), []);
         assert_eq!(one.library.pending().count(), 0);
     }
+}
+
+#[test]
+fn another_file_of_the_seat_does_not_hide_the_one_that_belongs_there() {
+    let (folder, mut all) = team(1);
+    all[1].write(NOTE, "one\n");
+    everyone(&mut all);
+    let mut twin = all[1].copied();
+    all[1].write(NOTE, "two\n");
+    all[1].sync();
+    all[0].sync();
+    let (seat, space) = (all[1].seat(), all[1].space);
+    let kept = all[0].exchange.received().last(seat).unwrap().clone();
+    let first = folder.take(space, Spot::Change(seat, kept.number));
+    twin.write(NOTE, "three\n");
+    twin.sync();
+    let other = folder.get(space, Spot::Change(seat, kept.number)).unwrap();
+    let spot = || Spot::Fork(seat, kept.number, kept.hash);
+    folder.put(space, spot(), &other);
+    all[0].exchange.repair();
+    all[0].sync();
+    all[0].sync();
+    assert!(folder.get(space, spot()) == Some(first));
+}
+
+#[test]
+fn a_file_that_is_damaged_here_stops_neither_opening_nor_the_others() {
+    let (_, mut all) = team(1);
+    all[0].write(NOTE, "a\n\nb\n");
+    everyone(&mut all);
+    let seat = all[0].seat();
+    let number = all[1].exchange.received().last(seat).unwrap().number;
+    // What both changes were made from.
+    let base = all[1].exchange.originals[&(seat, number)].id;
+    let path = fastnotes_vault::attachment::path(&all[1].layout, &base.0);
+    all[1].disk.0.borrow_mut().remove(&path).unwrap();
+    all[1].write(NOTE, "A\n\nb\n");
+    all[0].write(NOTE, "a\n\nB\n");
+    all[0].sync();
+    all[1].again();
+    all[1].sync();
+    all[1].again();
+    assert_eq!(all[1].library.states(NOTE).len(), 2);
+    everyone(&mut all);
+    assert_eq!(all[0].text(NOTE), Some("A\n\nB\n"));
+
+    // One of its own that did not go out yet.
+    all[1].write(MINE, "x\n");
+    assert!(all[1].trip());
+    let seat = all[1].seat();
+    let last = all[1].exchange.received().last(seat).unwrap().number;
+    let own = all[1].exchange.originals[&(seat, last)].id;
+    let path = fastnotes_vault::attachment::path(&all[1].layout, &own.0);
+    all[1].disk.0.borrow_mut().remove(&path).unwrap();
+    all[0].write(NOTE, "new\n");
+    all[0].sync();
+    for _ in 0..3 {
+        all[1].trip();
+    }
+    assert_eq!(all[1].text(NOTE), Some("new\n"));
+    assert_eq!(all[1].exchange.troubles(), [Trouble::Broken]);
 }

@@ -2,7 +2,7 @@
 
 **接力棒：** 進行中（Claude，2026-12-27 13:55 台灣時間起）。工作分支：claude/project-thread-rg87sw。
 
-最後更新：2026-12-27 16:20 台灣時間，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
+最後更新：2026-12-27 16:30 台灣時間，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
 
 ## 現況
 
@@ -12,7 +12,7 @@
 - 加密筆記庫（`crates/vault`）：開庫、寫入、中斷後接續、防回退、整理與永久清除、附件、每日備份與還原都已寫好。做法在 `docs/format.md` 第 14、15 節。
 - 物件內容（`crates/note`）：筆記、標籤、範本的存放格式，見 `docs/format.md` 15.9。`Library` 把筆記庫、搜尋、反向連結與工作管理接在一起，是畫面唯一要用的入口。開啟時要交給它 `vault.lock` 的鎖。
 - 團隊庫可以存同一物件的多個版本（`crates/note/src/team.rs`、合併規則 `merge.rs`，`format.md` 15.10）：頭、待送與各席位的作證清單分開存，自動合併顯示，有衝突的列在 `Library::open_choices()`，用 `Change::Choose` 選定。`Library::receive` 收下已驗過的版本。選擇畫面在 `crates/app/src/choice.rs` 與「舊版本」共用的面板（`win/frame/past.rs`）；規則見 `team.md` 第 6 節。還沒送審。
-- 團隊同步（`crates/team`）：名單、邀請碼與申請、異動檔的讀寫，以及「下一檔能不能收」的判斷（`receive.rs`，`team-format.md` 第 5 節）。`folder.rs` 只讀寫共用資料夾，可在背景執行；`exchange.rs` 把收到的寫進團隊庫、把待送的做成檔案。用法是輪流呼叫 `Exchange::errand` → `Errand::run`（背景）→ `Exchange::take` → `Exchange::send`。模擬的多台電腦在記憶體資料夾上測過：每一步資料夾或磁碟失敗、重開、缺檔、佔住檔名、複製的庫、兩份名單、隨機操作後內容一致（1,500 輪）。已接上畫面（見下一項），**Fable 審過 f7a7b6e，正在修正；還沒送 Gemini，也未在 Windows 驗證**；Windows 的「不取代的改名」在 `crates/app/src/win/folder.rs`。固定樣本另用 Python 的 PyNaCl、cryptography、blake3 獨立解過一次，結果相同；四台電腦亂序收檔的模擬通過。
+- 團隊同步（`crates/team`）：名單、邀請碼與申請、異動檔的讀寫，以及「下一檔能不能收」的判斷（`receive.rs`，`team-format.md` 第 5 節）。`folder.rs` 只讀寫共用資料夾，可在背景執行；`exchange.rs` 把收到的寫進團隊庫、把待送的做成檔案。用法是輪流呼叫 `Exchange::errand` → `Errand::run`（背景）→ `Exchange::take` → `Exchange::send`。模擬的多台電腦在記憶體資料夾上測過：每一步資料夾或磁碟失敗、重開、缺檔、佔住檔名、複製的庫、兩份名單、隨機操作後內容一致（1,500 輪）。已接上畫面（見下一項），**Fable 審過 f7a7b6e，修正待複查；還沒送 Gemini，也未在 Windows 驗證**；Windows 的「不取代的改名」在 `crates/app/src/win/folder.rs`。固定樣本另用 Python 的 PyNaCl、cryptography、blake3 獨立解過一次，結果相同；四台電腦亂序收檔的模擬通過。
 - **同事共用**：「團隊」頁右下的「共用」或 Ctrl+4。主管輸入共用資料夾、再輸入姓名邀請（邀請碼自動複製）；同事在「團隊」頁貼上，兩邊核對六個字後由主管核准。流程在 `crates/app/src/share.rs`，畫面文字在 `share/page.rs`（一頁由哪些列組成的型別在 `page.rs`，和備份頁共用），視窗在 `win/frame/sheet.rs`。
   - 同步在背景執行緒讀寫資料夾（`Desk::trip` → `Trip::run`），結果回到視窗執行緒才寫入（`Desk::arrive`）；組字中或有未存檔的修改時先不收。間隔由 `Desk::pause` 決定：失敗 30 秒、有未送出 5 秒、使用中 10 秒、閒置 60 秒。
   - Linux 上測過邀請、核准、收送、離線、衝突選擇（`crates/app/tests/share.rs`），Wine 測過兩台電腦的整段操作。**網路磁碟與真正的 Windows 都還沒測。**
@@ -64,7 +64,7 @@
   - 還沒做：在內文直接顯示圖片（要先經隔離讀取程式解碼）、沒有用到的附件自動回收（`attachment::discard` 還沒有人呼叫）。
 - 加 `--trial yes` 才會開啟原本的試作筆記；`--png`、`--measure` 照舊。正式版前要拿掉或限制這些參數。
 - 量測（Linux 雲端主機 4 核心，1 萬則、每則約 40 行，一次執行）：開啟並建立索引 0.36 秒、存一則中位數 0.18 毫秒、搜尋 3 毫秒。這台主機的強制寫入很快，不能當成目標電腦的成績。
-- 測試：f7a7b6e 在 Linux 執行 `cargo test --locked --workspace`，501 項通過、0 項失敗。加上備份畫面後只重跑受影響的 `-p fastnotes-note -p fastnotes-vault -p fastnotes-app`（236 項通過）、合併的 9 項與改過的 2 項同步測試；兩個目標的 clippy 都通過。
+- 測試：f7a7b6e 在 Linux 執行 `cargo test --locked --workspace`，501 項通過、0 項失敗。加上備份畫面後跑過 `-p fastnotes-note -p fastnotes-vault -p fastnotes-app`（236 項通過）與合併的 9 項；修正同步引擎後跑過 `-p fastnotes-team`（67 項）與 `-p fastnotes-app --test share`（21 項），都通過；兩個目標的 clippy 都通過。
 - f7a7b6e 的 Windows 檢查有 2 項失敗（`two_copies_that_write_at_once_are_found`、`what_is_damaged_here_is_not_put_there`），原因是測試比對路徑時只認 `/`，已改，還沒在 Windows 重跑。
 - GitHub 檢查 2026-12-25 10:14 起恢復，費用由使用者的每月上限支付。推送不再觸發檢查，改用標籤，規則見 AGENTS.md。
 - 不花檢查額度也能測主視窗：`scripts/wine-test.sh` 在 Linux 用 Wine 執行同一份測試，約 40 秒，圖放在 `.work/pics`。Wine 畫不出含工作或連結的筆記本文（整塊黑），輸入框的中文是方塊；這兩點以 Windows 檢查的圖為準。
@@ -90,7 +90,7 @@
 | `shelf.rs`、`Library` 分兩種庫、`vaults.rs`、`team.rs`、`place.rs` 的空間、團隊畫面（d897127） | Fable 第五輪審過，沒查到金鑰外洩、個人與團隊互串或資料遺失；3 中、4 低，見第三張表。修正經第六輪複查成立 |
 | `draft.rs`、`export/`、`win/frame/save.rs`、CI 設定（98fded3） | Fable 第六輪審過，2 高、3 中、4 低，見第四張表；修正經第七輪複查，又找到 2 高、1 中，見第五張表；改寫後（`fields.rs`）第八輪攻不破，但在範本其他地方找到 8 項，見第六張表；修正待複查 |
 | `export/table.rs`、`export/archive.rs`、`summary.rs`（工作總表、多則匯出） | Fable 第七輪審過，2 中低級問題已修，見第五張表 |
-| `crates/team`（f7a7b6e） | Fable 第十一輪審過，修正中，待複查 |
+| `crates/team`（f7a7b6e） | Fable 第十一輪審過：1 高、3 中、7 低，修正與測試已寫，待複查 |
 | 共用、重建、備份與還原的程式（`share.rs`、`share/`、`backup.rs`、`place.rs`） | 未審 |
 | 全部程式與文件 | 待 Gemini 審查 |
 
@@ -205,6 +205,19 @@ Fable 2026-12-25 的 9 項：
 | T3、T4 低：附件代號相撞、兩份文件不一致 | 文件已改 |
 | V2 備註：同名的兩行沒看過的紀錄會一起作證 | 不改（代號是亂數，猜不到） |
 
+第十一輪（f7a7b6e，同步引擎），修正都有測試，待複查：
+
+| 項目 | 處理 |
+|---|---|
+| 高：重建時主管沒有的附件無聲消失 | 已修：開始前說明缺幾個；換過去的人自動補上；共用資料夾沒有的附件會警告 |
+| 中：舊庫沒刪掉時，下次又把舊內容搬來蓋掉新的 | 已修：同一個交易記下「已搬完」 |
+| 中：席位分岔後重建，手上是另一份檔的人換不過去 | 已修：可以換過去並說明；依據不明的並列 |
+| 中：錯過兩次重建的人，已上傳但沒進快照的修改遺失 | 已修：只有主管表示看過的才算送到 |
+| 低：檔案的位置上放一個資料夾會讓全員停住 | 已修：當成無效檔 |
+| 低：沒有內容的空間重建時訊息不對；快照寫到一半；`fork/` 的檔名被佔住；沒完成的後繼沒算進編號 | 已修 |
+| 低：一份原文損壞就打不開 | 已修：照開並列；自動再取一份還沒做 |
+| 低：改成只能看又有沒送出的修改，或附件損壞，會一直搬不完 | 已修：保留在本機並說明 |
+
 記憶體裡的明文（畫面字串、剪貼簿、輸入框）不會全部清除，這是已知限制，正式版的說明要寫明。
 
 Fable 另外建議的整併還沒做：位元組讀取器有 4 份、`hex` 3 份、HMAC 建構 4 份；開庫對不在鏈上的分段讀兩次。未證實的疑慮：非 NTFS 上對資料夾強制寫入可能失敗；時鐘往回調時，同一天的兩份備份可能留下較舊的。
@@ -238,7 +251,7 @@ Fable 另外建議的整併還沒做：位元組讀取器有 4 份、`hex` 3 份
 ## 未解決與待確認
 
 - 本機的 `main` 與 `local/search` 舊提交含私人信箱，不可直接推送。
-- 對外溝通用 fast-common 的 `fast-protocol`（`ecdac1a`），要處理 `capture`、`show_results`、`open_item`、`lock`、`show`。`show_results` 的回覆不可帶標題或筆數。
+- 對外溝通用 fast-common 的 `fast-protocol`（`ecdac1a`），要處理 `capture`、`show_results`、`open_item`、`lock`、`show`；`3778f46` 起另有 `hide_results`（關掉面板；最前面的視窗不屬於本程式或要求者時、以及鎖定時也要自己關）與 `quick_note`（空白的「記一筆」，鎖定時先要密碼），接好前不要列進 `--capabilities`。`show_results` 的回覆不可帶標題或筆數。
 - 三份 Word 範例在 `docs/templates/`，會編進程式；其他格式由使用者自己放入範本。
 - 可以操作的畫面示意在 `docs/preview/index.html`，內容是虛構的；使用者已看過並同意。
 - 驗收標準：經辦更新一件工作 10 秒內；主管一個畫面看到卡住與逾期；月報草稿小改就能交。

@@ -8,10 +8,13 @@ use fastnotes_note::library::{Library, SaveError};
 use fastnotes_note::{Object, Pending, Team, VersionId, MAX_PARENTS};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
-use fastnotes_vault::{Error, ErrorKind};
+use fastnotes_vault::Error;
 
-use super::{write, write_file, Exchange, LOAD};
-use crate::record::{Attachment, Entry, Stage};
+use super::next::is_split;
+use super::{readable, write, write_file, Exchange, LOAD};
+use crate::receive::Stop;
+use crate::record::{Attachment, Entry, Moved, Stage};
+use crate::roster::Role;
 use crate::Hash;
 
 /// How far [`Exchange::take_over`] came.
@@ -29,6 +32,8 @@ pub enum Over {
 struct Known {
     /// Its files with their hashes, or only the number of the last if the space is another.
     files: Result<HashMap<u64, Hash>, u64>,
+    /// Whether that is a guess, as nobody says which of its files they have.
+    guessed: bool,
     /// What the versions that it may have written from are called here.
     versions: HashMap<VersionId, VersionId>,
 }
@@ -76,7 +81,7 @@ impl Exchange {
         {
             return Ok(Over::Again);
         }
-        if self.state.stage == Some(Stage::Gather) {
+        if self.state.stage == Some(Stage::Gather) && self.received.is_whole() {
             let mut state = self.state.clone();
             state.stage = Some(Stage::Check);
             let record = write(Entry::State(state.clone()));
@@ -87,10 +92,13 @@ impl Exchange {
         if self.is_building() || !self.received.is_whole() {
             return Ok(Over::Later);
         }
+        if self.state.moved.is_some() {
+            // What was written here since must not give way to what is there.
+            return Ok(Over::Done(BTreeSet::new()));
+        }
         let known = self.known_of(library, from)?;
         let mut left = from.left(there, &known)?;
-        // It may have stopped here before, with all of this done. In another space, what
-        // is there already does not have to be said again either.
+        // What is here already does not have to be said again.
         left.retain(|(id, pending)| {
             let own = |(version, content): (Option<VersionId>, Option<&Object>)| {
                 let here = version.is_none_or(|version| version.seat == self.seat());
@@ -98,9 +106,6 @@ impl Exchange {
             };
             !library.states(*id).into_iter().any(own)
         });
-        if !left.is_empty() && !self.may_write() {
-            return Err(Error::new(ErrorKind::ReadOnly).into());
-        }
         if library
             .pending()
             .any(|(id, _)| left.iter().any(|(other, _)| *other == id))
@@ -120,8 +125,11 @@ impl Exchange {
             let Some(file) = file else {
                 continue;
             };
-            // Without it the note is of use all the same, but then it stays there, too.
-            library.put_sealed(id, &self.carry(from, there, file, rng)?)?;
+            // Without one that is damaged there, too, the note is still of use.
+            let Some(sealed) = readable(self.carry(from, there, file, rng))? else {
+                continue;
+            };
+            library.put_sealed(id, &sealed)?;
             let file = Attachment {
                 attached: file.attached.clone(),
                 here: true,
@@ -130,8 +138,19 @@ impl Exchange {
             writes.push(write_file(&file));
             new.push((id, file));
         }
+        let builder = self.received.roster().builder().map(|seat| seat.id);
+        let made = !same && builder == Some(self.seat());
+        let mut state = self.state.clone();
+        state.moved = Some(match made || !self.may_write() {
+            true => Moved::Shared,
+            false => Moved::Here,
+        });
+        writes.push(write(Entry::State(state.clone())));
+        // Who may only read now keeps what they had not sent, but it stays here.
         let changed = library.take_over(left, writes, clock, rng)?;
+        self.state = state;
         self.files.extend(new);
+        self.put_back();
         self.merge(library)?;
         Ok(Over::Done(changed))
     }
@@ -173,7 +192,10 @@ impl Exchange {
                 if load >= LOAD {
                     return Ok(true);
                 }
-                let file = from.original(there, (seat, number))?;
+                // It may still come from the folder.
+                let Some(file) = readable(from.original(there, (seat, number)))? else {
+                    break;
+                };
                 load += file.len() as u64;
                 self.here.insert((seat, number), file);
             }
@@ -201,7 +223,7 @@ impl Exchange {
                 continue;
             }
             // One that is damaged there may still come from the folder.
-            if let Ok(sealed) = self.carry(from, there, file, rng) {
+            if let Some(sealed) = readable(self.carry(from, there, file, rng))? {
                 load += sealed.len() as u64;
                 brought.push((*id, sealed));
             }
@@ -228,6 +250,7 @@ impl Exchange {
             let versions = from.versions().filter(known);
             return Ok(Known {
                 files: Ok(files.collect()),
+                guessed: false,
                 versions: versions.map(|id| (id, id)).collect(),
             });
         }
@@ -236,12 +259,19 @@ impl Exchange {
             .origin
             .is_some_and(|origin| origin.space == from.key.space);
         let Some((done, builder)) = done.zip(roster.builder()).filter(|_| direct) else {
-            // There was another space between them, which had what the others had.
+            // There was another space between them, which was made from what its owner had.
             return Ok(Known {
-                files: Err(from.state.uploaded),
+                files: Err(from.seen_by_owner()),
+                guessed: true,
                 versions: HashMap::new(),
             });
         };
+        let taken = done.taken.iter();
+        let split = taken.filter(|seen| is_split(&from.received, seen));
+        let mut split: BTreeSet<Id> = split.map(|seen| seen.seat).collect();
+        let stops = from.received.stops();
+        let forked = stops.filter(|(_, stop)| *stop == Stop::Forked);
+        split.extend(forked.map(|(seat, _)| seat));
         let mut versions = HashMap::new();
         for number in 1..=done.last {
             let change = self.change(library, (builder.id, number))?;
@@ -251,14 +281,34 @@ impl Exchange {
                     number,
                     index,
                 };
-                versions.extend(version.copied.map(|copied| (copied.from, here)));
+                // With two files of one name nobody knows from which one this is.
+                let copied = version.copied.filter(|c| !split.contains(&c.from.seat));
+                versions.extend(copied.map(|copied| (copied.from, here)));
             }
         }
         let taken = done.taken.iter().find(|seen| seen.seat == seat);
+        let taken = taken.map_or(0, |seen| seen.number);
+        // Another vault may have written those after it for this seat.
+        let last = match from.state.retired {
+            _ if split.contains(&seat) => 0,
+            true => taken.min(from.state.uploaded),
+            false => taken,
+        };
         Ok(Known {
-            files: Err(taken.map_or(0, |seen| seen.number)),
+            files: Err(last),
+            guessed: split.contains(&seat),
             versions,
         })
+    }
+
+    /// The last file of this seat that an owner is known to have had.
+    fn seen_by_owner(&self) -> u64 {
+        let seats = self.received.roster().seats.iter();
+        let owners = seats.filter(|seat| seat.role == Role::Owner && seat.id != self.seat());
+        let files = owners.filter_map(|seat| self.received.last(seat.id));
+        let seen = files.flat_map(|file| &file.seen);
+        let ours = seen.filter(|seen| seen.seat == self.seat());
+        ours.map(|seen| seen.number).max().unwrap_or(0)
     }
 
     /// Every version that was taken in.
@@ -311,6 +361,14 @@ impl Exchange {
                 ..pending.clone()
             };
             left.insert(id, pending);
+        }
+        if others.guessed {
+            // Whoever has changed it since had it, and brings theirs.
+            let own = |version: Option<VersionId>| version.is_none_or(|id| id.seat == seat);
+            left.retain(|id, _| {
+                let states = library.states(*id);
+                states.into_iter().any(|(version, _)| own(version))
+            });
         }
         // Who deleted what nobody else has leaves nothing to say.
         left.retain(|_, pending| pending.object.is_some() || !pending.parents.is_empty());

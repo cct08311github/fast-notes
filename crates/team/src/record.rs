@@ -29,6 +29,8 @@ pub(crate) struct State {
     pub retired: bool,
     /// How far this seat is with the copy of another space that it makes.
     pub stage: Option<Stage>,
+    /// Whether all that was in the vault before this one is here.
+    pub moved: Option<Moved>,
 }
 
 /// What is still to be done before others may go on in the copy of another space.
@@ -38,6 +40,15 @@ pub(crate) enum Stage {
     Gather = 1,
     /// All of it goes to the folder and is looked at there.
     Check,
+}
+
+/// What became of what was in the vault whose place this one takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Moved {
+    /// It is all here. What others may lack of its attachments goes to the folder.
+    Here = 1,
+    /// That is done, too.
+    Shared,
 }
 
 /// Where in the vault the bytes of a file are.
@@ -98,6 +109,7 @@ impl Entry {
                     state.halted,
                     state.retired,
                     state.stage.is_some(),
+                    state.moved.is_some(),
                 ];
                 out.map(1 + there.into_iter().filter(|there| *there).count());
                 out.uint(0);
@@ -124,6 +136,10 @@ impl Entry {
                 if let Some(stage) = state.stage {
                     out.uint(5);
                     out.uint(stage as u64);
+                }
+                if let Some(moved) = state.moved {
+                    out.uint(6);
+                    out.uint(moved as u64);
                 }
             }
             Entry::Change(kept, original) => {
@@ -251,6 +267,13 @@ fn state(input: &mut In, pairs: usize) -> Result<State, Damaged> {
                 state.stage = match input.uint()? {
                     1 => Some(Stage::Gather),
                     2 => Some(Stage::Check),
+                    _ => return Err(Damaged),
+                }
+            }
+            6 => {
+                state.moved = match input.uint()? {
+                    1 => Some(Moved::Here),
+                    2 => Some(Moved::Shared),
                     _ => return Err(Damaged),
                 }
             }

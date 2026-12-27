@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 
 use super::{damaged, refused, room, write, Batch, Exchange, Trouble, BATCH, CONTENT};
 use crate::change::{Change, Copied, Head, Version, MAX_PARTS};
+use crate::receive::Received;
 use crate::record::{Entry, Stage};
 use crate::roster::{Admission, Done, Origin, Role, Roster, Seen};
 use crate::seat::{SeatKeys, Signing};
@@ -49,9 +50,27 @@ impl Next {
 
     /// How often this was done before, with this time.
     pub fn count(&self) -> u64 {
-        let origin = self.roster.origin.and_then(|origin| origin.rebuilt);
-        origin.unwrap_or(0)
+        count(&self.roster)
     }
+
+    /// The seats of which another file is in it than what came here.
+    pub(super) fn split_from(&self, received: &Received) -> BTreeSet<Id> {
+        let taken = self.roster.done.iter().flat_map(|done| &done.taken);
+        let split = taken.filter(|seen| is_split(received, seen));
+        split.map(|seen| seen.seat).collect()
+    }
+}
+
+/// How often a space was made anew, up to this one.
+fn count(roster: &Roster) -> u64 {
+    let origin = roster.origin.and_then(|origin| origin.rebuilt);
+    origin.unwrap_or(0)
+}
+
+/// Whether another file of the seat came here than this one.
+pub(super) fn is_split(received: &Received, seen: &Seen) -> bool {
+    let ours = received.file(seen.seat, seen.number);
+    ours.is_some_and(|ours| ours.hash != seen.hash)
 }
 
 /// A space that was made from another and is not in any vault or folder yet.
@@ -82,12 +101,16 @@ impl Exchange {
     /// was made from this one.
     pub fn next(&self) -> Option<&Next> {
         let (next, only) = self.newest()?;
-        let fits = |seen: &Seen| {
-            let ours = self.received.file(seen.seat, seen.number);
-            ours.is_none_or(|ours| ours.hash == seen.hash)
-        };
-        let mut taken = next.roster.done.iter().flat_map(|done| &done.taken);
-        (only && taken.all(fits)).then_some(next)
+        // A seat with two files is why it was made, and only one of them can be in it.
+        let known =
+            |seat: &Id| next.roster.seat(*seat).is_none() || self.received.stopped(*seat).is_some();
+        let split = next.split_from(&self.received);
+        (only && split.iter().all(known)).then_some(next)
+    }
+
+    /// The seats of which something else is in it than here.
+    pub fn split_in(&self, next: &Next) -> BTreeSet<Id> {
+        next.split_from(&self.received)
     }
 
     /// That with the highest count, and whether there is but one such.
@@ -121,6 +144,12 @@ impl Exchange {
 
     pub(super) fn note_next(&mut self, found: Vec<(Id, Vec<Vec<u8>>)>) {
         let before = self.received.roster();
+        // Those that never were finished count as well.
+        let started = found.iter().filter_map(|(space, list)| {
+            let first = Roster::begin(*space, list.first()?).ok()?;
+            first.goes_on_from(before).then(|| count(&first))
+        });
+        self.started = started.fold(self.started, u64::max);
         let next = found
             .into_iter()
             .filter_map(|(space, list)| Next::read(space, list, before));
@@ -146,11 +175,12 @@ impl Exchange {
         keep: &[(Id, Role)],
         rng: &mut impl Rng,
     ) -> Result<Built, Error> {
+        if library.sent().is_empty() {
+            return Err(ErrorKind::NotFound.into());
+        }
         let roster = self.received.roster();
         let own = roster.seat(self.seat()).ok_or(ErrorKind::Damaged)?;
-        let counts = self.next.iter().map(Next::count);
-        let before = roster.origin.and_then(|origin| origin.rebuilt).unwrap_or(0);
-        let count = counts.fold(before, u64::max).saturating_add(1);
+        let count = count(roster).max(self.started).saturating_add(1);
         let name = roster.name(own, &self.key).map_err(damaged)?;
         let first = Admission {
             keys: keys.public(),
@@ -291,7 +321,8 @@ impl Exchange {
     /// Has the copy looked at once it is in the folder, and lets the others go there when
     /// all of it is right. Gives whether there is more to do.
     pub(super) fn see_to_copy(&mut self) -> bool {
-        if self.state.stage != Some(Stage::Check) || !self.is_uploaded() {
+        let ready = self.received.is_whole() && self.is_uploaded();
+        if self.state.stage != Some(Stage::Check) || !ready {
             return false;
         }
         match &mut self.repair {
