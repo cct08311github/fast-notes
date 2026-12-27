@@ -6,6 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_ENDSESSION,
+};
+
 /// Closes the program also when the test fails.
 struct Running(Child);
 
@@ -66,6 +72,47 @@ fn a_plain_end_is_not_noted() {
         assert_eq!(std::fs::read(logs.join("running")).unwrap(), b"");
         assert_eq!(std::fs::read(logs.join("errors.log")).unwrap(), b"");
     }
+}
+
+/// The window of the program, once there is one.
+fn window(program: &Running) -> Option<HWND> {
+    let mut last = None;
+    loop {
+        // SAFETY: the texts live through the calls, and `owner` outlives its own.
+        unsafe {
+            let next = FindWindowExW(None, last, w!("FastNotes"), None).ok()?;
+            let mut owner = 0;
+            GetWindowThreadProcessId(next, Some(&mut owner));
+            if owner == program.0.id() {
+                return Some(next);
+            }
+            last = Some(next);
+        }
+    }
+}
+
+#[test]
+fn the_end_of_the_session_is_a_plain_end() {
+    let folder = empty("log-session");
+    let logs = folder.join("FastNotes").join("Logs");
+    let mut first = start(&folder);
+    let marked = || std::fs::read(logs.join("running")).is_ok_and(|mark| !mark.is_empty());
+    until(&mut first, "no log was started", marked);
+    let begun = Instant::now();
+    let window = loop {
+        match window(&first) {
+            Some(window) => break window,
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+        assert!(begun.elapsed() < Duration::from_secs(30), "no window");
+    };
+    // SAFETY: only numbers are handed over.
+    unsafe { PostMessageW(Some(window), WM_ENDSESSION, WPARAM(1), LPARAM(0)) }.unwrap();
+    until(&mut first, "the end was not marked", || !marked());
+    // Windows ends the program right after this.
+    drop(first);
+    close(start(&folder));
+    assert_eq!(std::fs::read(logs.join("errors.log")).unwrap(), b"");
 }
 
 #[test]

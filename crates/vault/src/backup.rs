@@ -9,6 +9,7 @@ use sha2::Sha256;
 
 use crate::attachment;
 use crate::disk::{Disk, MemDisk};
+use crate::error::disk_failed;
 use crate::header::{self, Header, HeaderPaths, Kind, Unlocked, HEADER_LEN};
 use crate::keys::{sub_key, MasterKey, Purpose};
 use crate::open::{open, save_mark, Layout, MarkCheck};
@@ -183,7 +184,7 @@ fn place_new<D: Disk>(
     disk.sync_file(&file)?;
     drop(file);
     if holds(disk, &new, len, hash)? != Some(true) {
-        return Err(ErrorKind::Io.into());
+        return Err(disk_failed("ReadBack"));
     }
     disk.rename(&new, path)?;
     disk.sync_dir(path.parent().unwrap_or(Path::new(".")))

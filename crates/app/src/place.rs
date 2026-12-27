@@ -73,7 +73,7 @@ pub enum Secret {
 }
 
 #[track_caller]
-fn failed(error: std::io::Error) -> Error {
+pub(crate) fn failed(error: std::io::Error) -> Error {
     fast_log::error("Place", &error);
     ErrorKind::Io.into()
 }

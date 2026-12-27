@@ -1320,8 +1320,14 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => drop(update(App::lock)),
         // The session ends in a moment: there is no time to ask.
         WM_ENDSESSION if wparam.0 != 0 => {
-            update(App::lock);
-            fast_log::end();
+            let stored = update(|app| {
+                app.lock();
+                app.kept.is_none()
+            });
+            // With a note that could not be stored this is no plain end.
+            if stored == Some(true) {
+                fast_log::end();
+            }
         }
         WM_CLOSE => {
             close(hwnd);

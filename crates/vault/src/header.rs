@@ -8,6 +8,7 @@ use sha2::Sha256;
 
 use crate::disk::Disk;
 use crate::env::Rng;
+use crate::error::disk_failed;
 use crate::keys::{self, Argon2Params, MasterKey, Password, Purpose, Secret};
 use crate::recovery::RecoveryKey;
 use crate::{Error, ErrorKind, Id, Result, FORMAT_VERSION};
@@ -621,7 +622,7 @@ fn write_copy<D: Disk>(disk: &mut D, path: &Path, bytes: &[u8]) -> Result<()> {
     let mut back = [0u8; HEADER_LEN + 1];
     let n = disk.read_at(&file, 0, &mut back)?;
     if back.get(..n) != Some(bytes) {
-        return Err(ErrorKind::Io.into());
+        return Err(disk_failed("ReadBack"));
     }
     Ok(())
 }

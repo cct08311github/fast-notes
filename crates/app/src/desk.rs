@@ -733,15 +733,16 @@ pub fn explain_store(kind: ErrorKind) -> &'static str {
     }
 }
 
-/// The name of an error that is more than a mistyped password or a second window.
+/// The name of an error that is more than a mistyped password or a second window. Whatever
+/// says [`ErrorKind::Io`] has noted it already, with the number of the system.
 fn unexpected(kind: ErrorKind) -> Option<&'static str> {
     Some(match kind {
         ErrorKind::WrongSecretOrDamaged
         | ErrorKind::BadRecoveryKey
         | ErrorKind::PasswordTooShort
         | ErrorKind::Locked
-        | ErrorKind::Cancelled => return None,
-        ErrorKind::Io => "Io",
+        | ErrorKind::Cancelled
+        | ErrorKind::Io => return None,
         ErrorKind::Exists => "Exists",
         ErrorKind::NotFound => "NotFound",
         ErrorKind::Random => "Random",
@@ -793,17 +794,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_the_user_did_is_no_error_for_the_log() {
+    fn what_the_user_did_or_was_noted_before_is_not_noted() {
         for kind in [
             ErrorKind::WrongSecretOrDamaged,
             ErrorKind::BadRecoveryKey,
             ErrorKind::PasswordTooShort,
             ErrorKind::Locked,
             ErrorKind::Cancelled,
+            // Noted where it happened.
+            ErrorKind::Io,
         ] {
             assert_eq!(unexpected(kind), None, "{kind:?}");
         }
-        assert_eq!(unexpected(ErrorKind::Io), Some("Io"));
         assert_eq!(unexpected(ErrorKind::Damaged), Some("Damaged"));
     }
 }

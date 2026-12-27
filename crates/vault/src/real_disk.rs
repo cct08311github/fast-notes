@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::disk::Disk;
+use crate::error::disk_failed;
 use crate::{Error, ErrorKind, Result};
 
 /// The operating system's files.
@@ -14,16 +15,11 @@ pub struct RealDisk;
 #[track_caller]
 fn failed(error: io::Error) -> Error {
     match error.kind() {
-        io::ErrorKind::NotFound => ErrorKind::NotFound,
-        io::ErrorKind::AlreadyExists => ErrorKind::Exists,
-        io::ErrorKind::WouldBlock => ErrorKind::Locked,
-        _ => {
-            // The number of the system goes no further than here.
-            fast_log::error("Disk", &error);
-            ErrorKind::Io
-        }
+        io::ErrorKind::NotFound => ErrorKind::NotFound.into(),
+        io::ErrorKind::AlreadyExists => ErrorKind::Exists.into(),
+        io::ErrorKind::WouldBlock => ErrorKind::Locked.into(),
+        _ => disk_failed(&error),
     }
-    .into()
 }
 
 #[cfg(windows)]
@@ -118,7 +114,7 @@ impl Disk for RealDisk {
         let mut done = 0usize;
         while let Some(rest) = data.get(done..).filter(|r| !r.is_empty()) {
             match seek_write(file, rest, offset.saturating_add(done as u64)) {
-                Ok(0) => return Err(ErrorKind::Io.into()),
+                Ok(0) => return Err(disk_failed("WriteZero")),
                 Ok(n) => done += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(failed(e)),

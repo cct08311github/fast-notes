@@ -517,7 +517,7 @@ pub struct Found {
 impl Found {
     /// Looks in a folder that was set for backups, or in that of one vault below it.
     pub fn look(place: &Path) -> Result<Found, Error> {
-        let below = std::fs::read_dir(place).map_err(|_| Error::new(ErrorKind::Io))?;
+        let below = std::fs::read_dir(place).map_err(|e| crate::place::failed(e))?;
         let below = below.flatten().map(|entry| entry.path());
         let below = below.filter(|path| path.is_dir());
         let mut found: Vec<(String, PathBuf)> = Vec::new();
