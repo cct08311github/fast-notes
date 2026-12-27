@@ -1,15 +1,14 @@
 # FastNotes 交接
 
-**接力棒：** 進行中（Claude，2026-12-27 18:50 台灣時間起）。工作分支：claude/project-thread-rg87sw（草稿 PR 1）；目前的修改在 `claude/project-thread-f169yd`，從交接分支接續，等 PR 2 合併後一起併回。
+**接力棒：** 進行中（Claude，2026-12-27 18:50 台灣時間起）。工作分支：claude/project-thread-rg87sw（草稿 PR 1）；目前的修改在 `claude/project-thread-f169yd`，從交接分支接續，審查完一起併回。
 
 這裡只寫現況；各功能的位置與做法、歷次審查的逐項處理在 [history.md](history.md)，用 grep 查，不要整份讀。
 
 ## 接手第一件事：併回工作分支
 
-1. 錯誤日誌 PR 2（目標是工作分支）由日誌討論串合併。看 `gh api repos/cct08311github/fast-notes/pulls/2 --jq '[.state,.merged,.head.sha]'`。
-2. 合併後：切到工作分支、`git merge --no-edit origin/claude/project-thread-f169yd`（已包含交接分支）。預期會衝突的檔：`crates/app/src/win/frame.rs`、`win/frame/work.rs`、`place.rs`、`crates/note/src/library.rs`。兩邊的行為都要保留。
-3. 為下列失敗補日誌（在處理錯誤的地方記，不寫內容、檔名、路徑）：`Desk::tidy_up`、`Desk::wipe`、更改主密碼的 `Unsure`／`Changed` 失敗、短密碼設定失敗、備份、同步、`App::jot`、`collect_jots`、`header::catch_up`。
-4. 跑 AGENTS.md 的全部測試與 Wine，把合併差異送 Fable，修完才推工作分支並貼 `check`。合併與發布前依審查關卡要有審查收據。
+1. 錯誤日誌 PR 2 已合進工作分支（62e482c），也已併入 `claude/project-thread-f169yd`，並為審查修正新增的失敗補了日誌。
+2. Fable 複查完、外部審查有收據後，才把這個分支併回工作分支，再在 PR 1 貼 `check` 跑 Windows 檢查。
+3. 新增失敗時：在說明錯誤的地方用 `desk::note("階段", kind)` 記一次，不寫內容、檔名、路徑。`Io` 已由 vault 的 `disk_failed` 或 `place::failed` 記過。當機由 `win/crash.rs` 處理，不可呼叫 `fast_log::catch_crashes`。
 
 ## 現況
 
@@ -17,7 +16,7 @@
 
 - 規則：`format.md`（加密）、`team.md` 與 `team-format.md`（同步）、`work.md`、`note-syntax.md`、`exports.md`。入口：`crates/app/src/desk.rs`（不含畫面）、`win/frame.rs`、`win/frame/`。
 - ad578e8：Windows 檢查全部通過（含 `crash`），圖看過。
-- 2026-12-27 的八批審查修正（備份還原、開庫、共用附件、匯入匯出、作證清單、編輯、工作管理、跳脫）已在 `claude/project-thread-f169yd`；全部測試、兩個目標的 clippy 與 Wine 主視窗 13 項通過。**未在 Windows 驗證。**
+- 2026-12-27 的審查修正（備份還原、開庫、共用附件、匯入匯出、作證清單、編輯、工作管理、跳脫）已在 `claude/project-thread-f169yd`；全部測試、兩個目標的 clippy 與 Wine 主視窗 13 項通過。**未在 Windows 驗證。**
 
 ## 審查
 
