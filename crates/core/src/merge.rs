@@ -2,7 +2,7 @@
 //! (`docs/team.md` §6). Only what both changed in different ways is left for a person to
 //! choose from. The outcome depends on nothing but the three texts and their order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::syntax::{Anchor, Document, SyntaxError};
 
@@ -42,10 +42,11 @@ impl Merged {
 /// with the lower version, so that every computer comes to the same text.
 pub fn merge(base: &str, first: &str, second: &str) -> Result<Merged, SyntaxError> {
     let base = Lines::of(base)?;
-    let sides = [
+    let mut sides = [
         Side::of(&base, Lines::of(first)?),
         Side::of(&base, Lines::of(second)?),
     ];
+    let replaced = replaced(base.text.len(), &mut sides);
     let mut parts = Vec::new();
     for at in 0..=base.text.len() {
         let [first, second] = [0, 1].map(|which| added(&base, &sides, which, at));
@@ -59,10 +60,9 @@ pub fn merge(base: &str, first: &str, second: &str) -> Result<Merged, SyntaxErro
         let (same, here) = here.split_at(start);
         parts.extend(same.iter().map(|new| new.part.clone()));
         let own = second.get(start..second.len() - end).unwrap_or_default();
-        // Where both took out the line that was here, the n-th new line of each stands
+        // Where both replaced some of the same lines, the n-th new line of each stands
         // in place of the same one.
-        let gone = |side: &Side| at < base.text.len() && side.made(at).is_none();
-        let instead = sides.iter().all(gone);
+        let instead = replaced.get(at) == Some(&true);
         let fresh = |news: &[New]| news.iter().filter(|new| new.fresh).count();
         let both = if instead {
             fresh(here).min(fresh(own))
@@ -97,6 +97,55 @@ pub fn merge(base: &str, first: &str, second: &str) -> Result<Merged, SyntaxErro
     Ok(Merged(parts))
 }
 
+/// Where both wrote something in place of some of the same lines, puts what they wrote at
+/// one place, and says which places those are.
+fn replaced(lines: usize, sides: &mut [Side; 2]) -> Vec<bool> {
+    let [first, second] = sides;
+    let mut instead = vec![false; lines + 1];
+    // For each line the gap of the first one that took it out.
+    let mut taken = vec![None; lines];
+    for (number, gap) in first.gaps.iter().enumerate() {
+        for old in &gap.gone {
+            if let Some(place) = taken.get_mut(*old) {
+                *place = Some(number);
+            }
+        }
+    }
+    // Each gap has one partner at most, the earliest it can have. Neither the gaps of the
+    // first nor those of the second cross, so it does not matter which side is asked.
+    let mut free = vec![true; first.gaps.len()];
+    for gap in &second.gaps {
+        let mut numbers = gap.gone.iter().filter_map(|old| *taken.get(*old)?);
+        let Some(number) = numbers.find(|number| free.get(*number) == Some(&true)) else {
+            continue;
+        };
+        let Some(other) = first.gaps.get(number) else {
+            continue;
+        };
+        if let Some(free) = free.get_mut(number) {
+            *free = false;
+        }
+        // The later start is inside the gap that starts earlier, as both took out a line
+        // from there on, so the side that starts earlier has nothing there yet.
+        let (early, late) = (other.start.min(gap.start), other.start.max(gap.start));
+        let added = if other.start < gap.start {
+            &mut first.added
+        } else {
+            &mut second.added
+        };
+        if early < late {
+            let news = added.get_mut(early).map(std::mem::take);
+            if let (Some(news), Some(place)) = (news, added.get_mut(late)) {
+                place.extend(news);
+            }
+        }
+        if let Some(place) = instead.get_mut(late) {
+            *place = true;
+        }
+    }
+    instead
+}
+
 /// How many lines `other` has that `text` does not, and the other way round. A line that
 /// was changed counts for both.
 pub fn compare(text: &str, other: &str) -> Result<(usize, usize), SyntaxError> {
@@ -116,9 +165,15 @@ pub fn compare(text: &str, other: &str) -> Result<(usize, usize), SyntaxError> {
 struct Lines {
     text: Vec<String>,
     names: Vec<Option<Anchor>>,
+    /// Every name, also those on more than one line.
+    named: HashSet<Anchor>,
 }
 
 impl Lines {
+    fn parts(&self) -> (&[String], &[Option<Anchor>], &HashSet<Anchor>) {
+        (&self.text, &self.names, &self.named)
+    }
+
     fn of(text: &str) -> Result<Lines, SyntaxError> {
         let document = Document::parse(text.to_string())?;
         let lines = document.lines().iter();
@@ -133,6 +188,7 @@ impl Lines {
         Ok(Lines {
             text: text.split('\n').map(String::from).collect(),
             names,
+            named: count.into_keys().collect(),
         })
     }
 }
@@ -148,6 +204,17 @@ struct Side {
     added: Vec<Vec<usize>>,
     /// For each line the one of the base that moved there.
     origin: HashMap<usize, usize>,
+    /// Where it wrote something in place of lines of the base, in order.
+    gaps: Vec<Gap>,
+}
+
+/// Lines of the base between two that stayed, of which some are nowhere any more, with
+/// new lines written there.
+struct Gap {
+    /// The line of the base before which the new lines are.
+    start: usize,
+    /// Those that are nowhere any more: one moved elsewhere was not replaced.
+    gone: Vec<usize>,
 }
 
 impl Side {
@@ -156,11 +223,13 @@ impl Side {
         let mut added = vec![Vec::new(); base.text.len() + 1];
         let mut from = (0, 0);
         let end = (base.text.len(), lines.text.len());
-        let pairs = align::align((&base.text, &base.names), (&lines.text, &lines.names));
+        let pairs = align::align(base.parts(), lines.parts());
+        let mut between = Vec::new();
         for (old, new) in pairs.into_iter().chain([end]) {
             if let Some(room) = added.get_mut(from.0) {
                 room.extend(from.1..new);
             }
+            between.push((from.0..old, from.1..new));
             if let Some(place) = became.get_mut(old) {
                 *place = Some(new);
             }
@@ -175,8 +244,17 @@ impl Side {
         let moved: Vec<Option<usize>> = moved.collect();
         let origin = moved.iter().enumerate();
         let origin = origin.filter_map(|(old, new)| Some(((*new)?, old)));
+        let origin: HashMap<usize, usize> = origin.collect();
+        let gaps = between.into_iter().filter_map(|(old, mut new)| {
+            new.any(|new| !origin.contains_key(&new)).then_some(())?;
+            let start = old.start;
+            let gone = old.filter(|old| moved.get(*old) == Some(&None));
+            let gone: Vec<usize> = gone.collect();
+            (!gone.is_empty()).then_some(Gap { start, gone })
+        });
         Side {
-            origin: origin.collect(),
+            gaps: gaps.collect(),
+            origin,
             lines,
             became,
             moved,

@@ -4,11 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use fastnotes_core::fold::fold_unit;
 use fastnotes_core::id::Id;
-use fastnotes_core::search::{Entry, Highlights, Index, Query, Results};
+use fastnotes_core::search::{Entry, Index, Query, Results};
 use fastnotes_core::syntax::{Anchor, Document, InlineKind, SyntaxError};
 use fastnotes_vault::attachment::{self, Attachment, Stored};
 use fastnotes_vault::backup::Backup;
@@ -981,9 +982,9 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         self.index.search(query, limit)
     }
 
-    /// Where the words of a query are in one note.
-    pub fn highlights(&self, id: Id, query: &Query, limit: usize) -> Option<Highlights> {
-        self.index.highlights(id, query, limit)
+    /// Where the words of a query are in the title of one note.
+    pub fn title_marks(&self, id: Id, query: &Query, limit: usize) -> Option<Vec<Range<usize>>> {
+        self.index.title_marks(id, query, limit)
     }
 
     /// The notes that link to this one, by id.

@@ -75,12 +75,12 @@ fn script_width_and_case_do_not_matter_when_searching() {
 #[test]
 fn positions_are_those_of_the_original_after_surrogate_pairs() {
     let body = "😀😀 台灣 end";
-    let index = index_of(&[("t😀", body)]);
+    let index = index_of(&[(body, body)]);
     let hit = &index.search(&text("台湾"), 1).hits[0];
     assert_eq!(hit.body_at, Some(5));
-    let marks = index.highlights(id(0), &text("台湾 END"), 10).unwrap();
-    assert_eq!(marks.body, [5..7, 8..11]);
-    let bytes = byte_ranges(body, &marks.body);
+    let marks = index.title_marks(id(0), &text("台湾 END"), 10).unwrap();
+    assert_eq!(marks, [5..7, 8..11]);
+    let bytes = byte_ranges(body, &marks);
     assert_eq!(&body[bytes[0].clone()], "台灣");
     assert_eq!(&body[bytes[1].clone()], "end");
 }

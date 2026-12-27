@@ -14,7 +14,7 @@ use fastnotes_core::search::{Index, Results};
 fn empty_index_limit_zero_and_large_limit() {
     let empty = Index::new();
     assert_eq!(empty.search(&text("a"), 10), Results::default());
-    assert_eq!(empty.highlights(id(0), &text("a"), 10), None);
+    assert_eq!(empty.title_marks(id(0), &text("a"), 10), None);
 
     let index = index_of(&[("", ""), ("a", "a")]);
     let none = index.search(&text(""), 0);
@@ -44,14 +44,15 @@ fn quickly(what: &str, run: impl FnOnce()) {
 fn repeated_bytes_stay_fast() {
     // U+4E4E is the bytes 4E 4E, so a hit can start at every byte.
     let body = "\u{4E4E}".repeat(2_000_000);
-    let index = index_of(&[("", &body)]);
+    // In the title too, which is what gets marked.
+    let index = index_of(&[(&body, &body)]);
     let long = "\u{4E4E}".repeat(1000);
     quickly("4E4E", || {
         assert!(found(&index, &format!("{long}甲")).is_empty());
         assert!(found(&index, &format!("甲{long}")).is_empty());
         assert_eq!(found(&index, &long), [id(0)]);
-        let marks = index.highlights(id(0), &text(&long), 5).unwrap();
-        assert_eq!(marks.body, [0..2_000_000]);
+        let marks = index.title_marks(id(0), &text(&long), 5).unwrap();
+        assert_eq!(marks, [0..2_000_000]);
     });
 }
 

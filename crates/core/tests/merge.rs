@@ -228,3 +228,173 @@ fn the_longest_texts_take_no_time() {
     merge(&same, &same.replacen("同\n", "", 700), &format!("{same}同")).unwrap();
     assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
 }
+
+fn line(text: &str) -> Part {
+    Part::Line(text.into())
+}
+
+fn choice(first: Option<&str>, second: Option<&str>) -> Part {
+    Part::Choice {
+        first: first.map(String::from),
+        second: second.map(String::from),
+    }
+}
+
+/// Merges both ways round; the other way only the sides of each choice change places.
+fn both_ways(base: &str, first: &str, second: &str, wanted: &[Part]) {
+    let merged = merge(base, first, second).unwrap();
+    assert_eq!(merged.0, wanted, "{base:?} {first:?} {second:?}");
+    let swapped = wanted.iter().map(|part| match part.clone() {
+        Part::Choice { first, second } => Part::Choice {
+            first: second,
+            second: first,
+        },
+        line => line,
+    });
+    let back = merge(base, second, first).unwrap();
+    assert_eq!(
+        back.0,
+        swapped.collect::<Vec<_>>(),
+        "{base:?} {second:?} {first:?}"
+    );
+}
+
+/// The text with every choice taken from one side.
+fn picked(merged: &Merged, first_side: bool) -> String {
+    let lines = merged.0.iter().filter_map(|part| match part {
+        Part::Line(line) => Some(line.as_str()),
+        Part::Choice { first, second } => if first_side { first } else { second }.as_deref(),
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn replacements_that_overlap_but_start_apart_are_to_be_chosen() {
+    both_ways("p\nq", "X", "p\nY", &[choice(Some("X"), Some("Y"))]);
+    both_ways("p\nq\nr", "X", "p\nY\nr", &[choice(Some("X"), Some("Y"))]);
+}
+
+#[test]
+fn the_same_written_over_overlapping_lines_is_there_once() {
+    both_ways("p\nq", "X", "p\nX", &[line("X")]);
+}
+
+#[test]
+fn a_range_of_which_the_first_line_was_moved_is_still_replaced() {
+    both_ways(
+        "標題 ^a\nq\nr\nz",
+        "X\nz\n標題 ^a",
+        "Y\nz",
+        // Moved by one and deleted by the other is deleted.
+        &[choice(Some("X"), Some("Y")), line("z")],
+    );
+    // The other one kept the moved line.
+    both_ways(
+        "標題 ^a\nq\nz",
+        "X\nz\n標題 ^a",
+        "標題 ^a\nY\nz",
+        &[choice(Some("X"), Some("Y")), line("z"), line("標題 ^a")],
+    );
+}
+
+#[test]
+fn lines_put_into_a_replaced_range_are_no_conflict() {
+    both_ways("p\nq", "X", "p\nZ\nq", &[line("X"), line("Z")]);
+    // Nor is only deleting.
+    both_ways("p\nq", "X", "p", &[line("X")]);
+}
+
+#[test]
+fn all_of_one_side_gives_its_text() {
+    let check = |base: &str, first: &str, second: &str, wanted: [&str; 2]| {
+        for (a, b, wanted) in [
+            (first, second, wanted),
+            (second, first, [wanted[1], wanted[0]]),
+        ] {
+            let merged = merge(base, a, b).unwrap();
+            let got = [picked(&merged, true), picked(&merged, false)];
+            assert_eq!(got, wanted, "{merged:?}");
+        }
+    };
+    let (base, first, second) = ("alpha beta\nq", "X", "alpha beta!\nY");
+    check(base, first, second, [first, second]);
+    check("p\nq", "X\nW", "Y\nZ", ["X\nW", "Y\nZ"]);
+    // A line that one left alone and the other took out is gone whatever is chosen.
+    check("p\nq", "X", "p\nY", ["X", "Y"]);
+}
+
+/// Lines that are never alike: every line of the base once, and each side writes its own.
+/// So what each took out is plain to see, without the crate's own comparison.
+#[test]
+fn overlapping_replacements_always_leave_a_choice() {
+    const BASE: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+    fn side(rng: &mut Rng, base: &[&str], own: [&str; 2]) -> (String, Vec<bool>) {
+        let mut lines = Vec::new();
+        let mut replaced = vec![false; base.len()];
+        // Since the last line that stayed.
+        let (mut gone, mut wrote) = (Vec::new(), false);
+        for at in 0..=base.len() {
+            for _ in 0..rng.below(6).saturating_sub(3) {
+                lines.push(own[rng.below(2)]);
+                wrote = true;
+            }
+            if at < base.len() && rng.below(2) == 0 {
+                gone.push(at);
+                continue;
+            }
+            for old in gone.drain(..) {
+                replaced[old] = wrote;
+            }
+            wrote = false;
+            lines.extend(base.get(at));
+        }
+        (lines.join("\n"), replaced)
+    }
+    rounds(3_000, |rng| {
+        let base = &BASE[..rng.below(BASE.len() + 1)];
+        let (first, one) = side(rng, base, ["1", "2"]);
+        let (second, other) = side(rng, base, ["3", "4"]);
+        let base = base.join("\n");
+        // A text without a line is one empty line, which counts as one of the base.
+        if base.is_empty() || first.is_empty() || second.is_empty() {
+            return;
+        }
+        let overlap = one.iter().zip(&other).any(|(a, b)| *a && *b);
+        let merged = merge(&base, &first, &second).unwrap();
+        let back = merge(&base, &second, &first).unwrap();
+        let found = choices(&merged);
+        let case = format!("{base:?} {first:?} {second:?}: {merged:?} {back:?}");
+        assert_eq!(!found.is_empty(), overlap, "{case}");
+        let swapped: Vec<_> = choices(&back).into_iter().map(|(a, b)| (b, a)).collect();
+        assert_eq!(found, swapped, "{case}");
+    });
+}
+
+#[test]
+fn a_name_given_by_one_does_not_double_a_line() {
+    let (named, more) = ("買牛奶 ^a", "買牛奶和蛋");
+    both_ways("買牛奶", named, "買牛奶", &[line(named)]);
+    let merged = merge("買牛奶", named, more).unwrap();
+    assert_eq!(merged.0, [choice(Some(named), Some(more))]);
+    let merged = merge("買牛奶", more, named).unwrap();
+    assert_eq!(merged.0, [choice(Some(more), Some(named))]);
+    both_ways(
+        "頭\n買牛奶",
+        "頭\n買牛奶 ^a",
+        "頭",
+        &[line("頭"), choice(Some(named), None)],
+    );
+    let other = "買牛奶 ^b";
+    let merged = merge("買牛奶", named, other).unwrap();
+    assert_eq!(merged.0, [choice(Some(named), Some(other))]);
+    let merged = merge("買牛奶", other, named).unwrap();
+    assert_eq!(merged.0, [choice(Some(other), Some(named))]);
+    // A name that the other text has elsewhere is followed there.
+    both_ways(
+        "買牛奶\n其他 ^a",
+        "買牛奶 ^a\n其他",
+        "買牛奶\n其他 ^a",
+        &[line("買牛奶 ^a"), line("其他")],
+    );
+    assert_eq!(compare("買牛奶", "買牛奶 ^a").unwrap(), (1, 1));
+}

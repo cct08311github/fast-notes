@@ -1,8 +1,10 @@
 //! The personal vault and that of the team space next to each other. A note is in one of
 //! them and never moves by itself; ids are random, so that one finds its vault.
 
+use std::ops::Range;
+
 use fastnotes_core::id::Id;
-use fastnotes_core::search::{Highlights, Hit, Query, Results};
+use fastnotes_core::search::{Hit, Query, Results};
 use fastnotes_note::library::{Change, Library, Older, SaveError};
 use fastnotes_note::{File, Note, Object, Shelf, Space, Team};
 use fastnotes_vault::disk::Disk;
@@ -153,14 +155,14 @@ impl<D: Disk> Vaults<D> {
         found
     }
 
-    /// Where the words of a query are in one note.
-    pub fn highlights(&self, id: Id, query: &Query, limit: usize) -> Option<Highlights> {
+    /// Where the words of a query are in the title of one note.
+    pub fn title_marks(&self, id: Id, query: &Query, limit: usize) -> Option<Vec<Range<usize>>> {
         let team = || {
             let team = self.team.as_ref()?;
-            team.highlights(id, &tagged(team, query), limit)
+            team.title_marks(id, &tagged(team, query), limit)
         };
         let mine = tagged(&self.mine, query);
-        self.mine.highlights(id, &mine, limit).or_else(team)
+        self.mine.title_marks(id, &mine, limit).or_else(team)
     }
 
     /// The notes of both that link to this one, or to one that was taken into it.

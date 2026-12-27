@@ -84,15 +84,6 @@ pub struct Results {
     pub hits: Vec<Hit>,
 }
 
-/// Where the words are in one note: ascending ranges that do not touch.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Highlights {
-    /// Ranges in the title.
-    pub title: Vec<Range<usize>>,
-    /// Ranges in the body.
-    pub body: Vec<Range<usize>>,
-}
-
 /// The notes to search, in memory.
 #[derive(Default)]
 pub struct Index {
@@ -178,33 +169,31 @@ impl Index {
         self.search_on(threads, query, limit)
     }
 
-    /// Where the words of the query are in one note, at most `limit` ranges in
-    /// the title and in the body. The filters of the query are not applied.
-    pub fn highlights(&self, id: Id, query: &Query, limit: usize) -> Option<Highlights> {
+    /// Where the words of the query are in the title of one note: at most `limit`
+    /// ascending ranges that do not touch. The filters of the query are not applied.
+    pub fn title_marks(&self, id: Id, query: &Query, limit: usize) -> Option<Vec<Range<usize>>> {
         let note = self.notes.get(*self.places.get(&id)?)?;
-        let terms = terms(&query.text);
-        Some(Highlights {
-            title: marked(&note.title, &terms, limit),
-            body: marked(&note.body, &terms, limit),
-        })
+        Some(marked(&note.title, &terms(&query.text), limit))
     }
 
     fn search_on(&self, threads: usize, query: &Query, limit: usize) -> Results {
         let terms = terms(&query.text);
         let next = AtomicUsize::new(0);
         let work = || self.scan(&next, query, &terms, limit);
-        let parts = if threads <= 1 {
-            vec![work()]
-        } else {
-            std::thread::scope(|scope| {
-                let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        let parts = std::thread::scope(|scope| {
+            // This thread works too, so it can do all of it if the system gives no more.
+            let workers: Vec<_> = (1..threads)
+                .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+                .collect();
+            let mut parts = vec![work()];
+            parts.extend(
                 workers
                     .into_iter()
                     // A worker's panic is passed on as it is.
-                    .map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                    .collect()
-            })
-        };
+                    .map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))),
+            );
+            parts
+        });
 
         let (mut total, mut best) = (0, Vec::new());
         for (count, part) in parts {
@@ -467,5 +456,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// No thread can be started with a stack larger than the address space. The size is
+    /// read once in a process, so this runs itself again with it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_search_goes_on_when_no_thread_can_be_started() {
+        const CHILD: &str = "FASTNOTES_NO_THREADS";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::env::current_exe().and_then(|test| {
+                let name = "search::tests::a_search_goes_on_when_no_thread_can_be_started";
+                std::process::Command::new(test)
+                    .args([name, "--exact", "--test-threads=1"])
+                    .env(CHILD, "1")
+                    .env("RUST_MIN_STACK", (1u64 << 50).to_string())
+                    .status()
+            });
+            assert!(status.is_ok_and(|status| status.success()));
+            return;
+        }
+        assert!(std::thread::Builder::new().spawn(|| {}).is_err());
+        let mut index = Index::new();
+        for n in 0..=u8::MAX {
+            index.put(Entry {
+                id: Id([n; 16]),
+                title: "丁",
+                body: "",
+                kind: 0,
+                date: 0,
+                tags: Vec::new(),
+                people: Vec::new(),
+                project: None,
+            });
+        }
+        let found = index.search_on(8, &Query::default(), usize::MAX);
+        assert_eq!(found.total, 256);
+        assert_eq!(found, index.search_on(1, &Query::default(), usize::MAX));
     }
 }

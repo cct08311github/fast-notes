@@ -1,11 +1,11 @@
 //! Which lines of two texts are the same paragraph.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::syntax::Anchor;
 
-/// Lines and the names that only one of them has.
-type Lines<'a> = (&'a [String], &'a [Option<Anchor>]);
+/// Lines, the names that only one of them has, and every name written in them.
+type Lines<'a> = (&'a [String], &'a [Option<Anchor>], &'a HashSet<Anchor>);
 
 /// Largest table of lines by lines that is filled in to compare them; beyond that they
 /// count as different, which only makes more to choose from.
@@ -22,7 +22,7 @@ pub fn align(old: Lines, new: Lines) -> Vec<(usize, usize)> {
     let mut known: HashMap<Key, usize> = HashMap::new();
     let mut numbers = |own: Lines, other: Lines| -> Vec<usize> {
         let others: Vec<&Anchor> = other.1.iter().flatten().collect();
-        let others: std::collections::HashSet<_> = others.into_iter().collect();
+        let others: HashSet<_> = others.into_iter().collect();
         let lines = own.0.iter().zip(own.1);
         let keys = lines.map(|(text, name)| match name {
             Some(name) if others.contains(name) => Key::Name(*name),
@@ -178,7 +178,8 @@ fn best(rows: usize, columns: usize, worth: impl Fn(usize, usize) -> u32) -> Vec
     pairs
 }
 
-/// Pairs lines without names that are mostly alike.
+/// Pairs lines that are mostly alike. At most one of the two may have a name, and only
+/// one that the other text has nowhere, as a name given to a line does not make it another.
 fn changed(
     old: Lines,
     new: Lines,
@@ -190,20 +191,25 @@ fn changed(
     if rows == 0 || columns == 0 || rows.saturating_mul(columns) > ALIKE {
         return;
     }
-    let line = |(texts, names): Lines<'_>, at: usize| -> Option<Vec<char>> {
-        // A name that the other text does not have belongs to another paragraph; one that
-        // it has elsewhere was moved.
-        let free = names.get(at)?.is_none();
-        free.then(|| {
-            texts
-                .get(at)
-                .map(|text| text.trim().chars().take(400).collect())
-        })?
+    let line = |(texts, names, _): Lines<'_>, other: Lines<'_>, at: usize| {
+        let mut text = texts.get(at)?.as_str();
+        let name = *names.get(at)?;
+        if let Some(name) = name {
+            // A name that the other text has elsewhere was moved there.
+            if other.2.contains(&name) {
+                return None;
+            }
+            // It is the last thing on its line.
+            let bare = text.strip_suffix(name.as_str());
+            text = bare.and_then(|bare| bare.strip_suffix('^'))?;
+        }
+        let words: Vec<char> = text.trim().chars().take(400).collect();
+        Some((name.is_some(), words))
     };
-    let olds: Vec<_> = (from.0..to.0).map(|at| line(old, at)).collect();
-    let news: Vec<_> = (from.1..to.1).map(|at| line(new, at)).collect();
+    let olds: Vec<_> = (from.0..to.0).map(|at| line(old, new, at)).collect();
+    let news: Vec<_> = (from.1..to.1).map(|at| line(new, old, at)).collect();
     let worth = |i: usize, j: usize| match (olds.get(i), news.get(j)) {
-        (Some(Some(a)), Some(Some(b))) => alike(a, b),
+        (Some(Some((one, a))), Some(Some((other, b)))) if !(*one && *other) => alike(a, b),
         _ => 0,
     };
     // Counted once, as the table asks for each of them again.

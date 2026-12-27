@@ -10,7 +10,7 @@ use std::ops::Range;
 use common::{id, round_count, Rng};
 use fastnotes_core::fold::fold_unit;
 use fastnotes_core::id::Id;
-use fastnotes_core::search::{Entry, Highlights, Hit, Index, Query, Results};
+use fastnotes_core::search::{Entry, Hit, Index, Query, Results};
 
 /// Few characters, so that hits, overlaps and hits across two units are frequent.
 const ALPHABET: &[&str] = &[
@@ -42,8 +42,10 @@ fn some_ids(random: &mut Rng, most: usize) -> Vec<Id> {
 }
 
 fn random_note(random: &mut Rng) -> Note {
+    // Some titles are long, so that marking meets everything a long text holds.
+    let title = if random.below(3) == 0 { 60 } else { 6 };
     Note {
-        title: random_text(random, 6),
+        title: random_text(random, title),
         body: random_text(random, 60),
         kind: random.below(3) as u8,
         date: random.below(10) as i64,
@@ -189,11 +191,10 @@ fn random_operations_agree_with_the_model() {
                 4 => {
                     let query = random_query(&mut random);
                     let limit = random.below(6);
-                    let wanted = model.get(&id(n)).map(|note| Highlights {
-                        title: marks(&note.title, &query, limit),
-                        body: marks(&note.body, &query, limit),
-                    });
-                    let got = index.highlights(id(n), &query, limit);
+                    let wanted = model
+                        .get(&id(n))
+                        .map(|note| marks(&note.title, &query, limit));
+                    let got = index.title_marks(id(n), &query, limit);
                     assert_eq!(got, wanted, "{context} {query:?}");
                 }
                 _ => {

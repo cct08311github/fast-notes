@@ -298,8 +298,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let marked = if note.title.trim().is_empty() || self.query.text.trim().is_empty() {
             Vec::new()
         } else {
-            let found = self.vaults.highlights(hit.id, &self.query, 20);
-            byte_ranges(&title, &found.map(|f| f.title).unwrap_or_default())
+            let found = self.vaults.title_marks(hit.id, &self.query, 20);
+            byte_ranges(&title, &found.unwrap_or_default())
         };
         let detail = match hit.body_at.filter(|_| hit.title_terms == 0) {
             Some(at) => around(&note.text, at, &self.names),
