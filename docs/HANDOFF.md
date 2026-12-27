@@ -17,7 +17,7 @@
 
 - 規則：`format.md`（加密）、`team.md` 與 `team-format.md`（同步）、`work.md`、`note-syntax.md`、`exports.md`。入口：`crates/app/src/desk.rs`（不含畫面）、`win/frame.rs`、`win/frame/`。
 - ad578e8：Windows 檢查全部通過（含 `crash`），圖看過。
-- 審查修正都在 `claude/project-thread-g9lrw8`。dd5bad4：Linux 全部測試 886 項、兩個目標的 clippy、不含測試功能的 clippy、加長隨機測試（每項 10,000 輪）與 Wine 主視窗測試通過；Windows 檢查只有一個測試失敗（測試移動了開著檔案的資料夾；下一個提交已改寫法），畫面圖看過；Ubuntu 與 `supply-chain` 通過。
+- 審查修正都在 `claude/project-thread-g9lrw8`。b058432：Linux 888 項、Windows 943 項測試全部通過，畫面圖看過；兩個目標的 clippy、不含測試功能的 clippy、加長隨機測試（dd5bad4，每項 10,000 輪）、Wine 主視窗與 `supply-chain` 通過。Windows 全部檢查超過 20 分鐘，所以時限改成 40 分鐘。
 - Wine 的 `window` 測試有 5 項失敗，因為 Wine 沒有文字點選定位；真的 Windows 上都通過。
 - 貼 `check` 只跑測試；測試版程式要貼 `check-release` 才會產生。
 
