@@ -581,10 +581,12 @@ fn refused(e: &Error) -> bool {
 }
 
 /// The keys derived from one secret while a vault is unlocked, so that each salt and
-/// setting is derived once. They are cleared when this is dropped: keep it no longer than
-/// that one unlocking, and do not use it for another secret.
+/// setting is derived once. Given another secret, or one of the other kind, it forgets them.
+/// All is cleared when this is dropped: keep it no longer than that one unlocking.
 #[derive(Default)]
 pub struct Derived {
+    /// What the keys are of, and whether that is a short password.
+    secret: Option<(bool, Password)>,
     keys: Vec<([u8; 16], Argon2Params, Secret)>,
     made: usize,
 }
@@ -598,7 +600,20 @@ impl Derived {
         self.made
     }
 
-    pub(crate) fn of(
+    /// Goes before [`Derived::of`], with what was typed.
+    fn bind(&mut self, short: bool, typed: &str) {
+        let password = Password::new(typed);
+        let same = self
+            .secret
+            .as_ref()
+            .is_some_and(|(kind, held)| *kind == short && held.same(&password));
+        if !same {
+            self.keys.clear();
+            self.secret = Some((short, password));
+        }
+    }
+
+    fn of(
         &mut self,
         salt: &[u8; 16],
         params: Argon2Params,
@@ -638,6 +653,7 @@ pub fn open_with_password_again<D: Disk>(
     physical_memory: u64,
     derived: &mut Derived,
 ) -> Result<Unlocked> {
+    derived.bind(false, password);
     let password = Password::new(password);
     choose(disk, paths, |header| {
         let slot = header.password.ok_or(ErrorKind::WrongSecretOrDamaged)?;
@@ -682,6 +698,7 @@ pub fn open_with_quick_again<D: Disk>(
     physical_memory: u64,
     derived: &mut Derived,
 ) -> Result<Unlocked> {
+    derived.bind(true, short);
     let (salt, params) = quick.setting()?;
     let kek = derived.of(&salt, params, || quick.kek(short, physical_memory))?;
     choose(disk, paths, |header| quick.open(&kek, &header.vault))

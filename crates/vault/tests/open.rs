@@ -1096,6 +1096,43 @@ fn one_derivation_of_a_short_password_serves_every_claimed_vault() {
 }
 
 #[test]
+fn what_was_derived_from_one_password_opens_nothing_for_another() {
+    let (mut disk, l, recovery) = renamed_and_old([0xaa, 0xbb]);
+    let mut derived = Derived::default();
+    open_with_password_again(&mut disk, &l.header, PASSWORD, 8 << 30, &mut derived).unwrap();
+    let wrong = "some other password";
+    let wrong = open_with_password_again(&mut disk, &l.header, wrong, 8 << 30, &mut derived);
+    assert_eq!(wrong.unwrap_err().kind, ErrorKind::WrongSecretOrDamaged);
+
+    let unlocked = open_with_recovery(&mut disk, &l.header, &recovery).unwrap();
+    let quick = Quick::new(&unlocked, "123456", 8 << 30, &mut Seeded(5)).unwrap();
+    let mut derived = Derived::default();
+    let mut short = |typed: &str, derived: &mut Derived| {
+        open_with_quick_again(&mut disk, &l.header, &quick, typed, 8 << 30, derived)
+            .map(|_| ())
+            .map_err(|error| error.kind)
+    };
+    short("123456", &mut derived).unwrap();
+    assert_eq!(
+        short("654321", &mut derived),
+        Err(ErrorKind::WrongSecretOrDamaged)
+    );
+}
+
+#[test]
+fn keys_of_a_password_and_of_a_short_one_are_not_kept_together() {
+    let (mut disk, l, recovery) = renamed_and_old([0xaa, 0xbb]);
+    let unlocked = open_with_recovery(&mut disk, &l.header, &recovery).unwrap();
+    let quick = Quick::new(&unlocked, PASSWORD, 8 << 30, &mut Seeded(5)).unwrap();
+    let mut derived = Derived::default();
+    let paths = &l.header;
+    open_with_password_again(&mut disk, paths, PASSWORD, 8 << 30, &mut derived).unwrap();
+    open_with_quick_again(&mut disk, paths, &quick, PASSWORD, 8 << 30, &mut derived).unwrap();
+    open_with_password_again(&mut disk, paths, PASSWORD, 8 << 30, &mut derived).unwrap();
+    assert_eq!(derived.made(), 3);
+}
+
+#[test]
 fn a_wrong_secret_is_tried_once_when_all_files_name_one_vault() {
     let (mut disk, ..) = sample();
     let mut tried = 0;

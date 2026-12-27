@@ -24,7 +24,8 @@
 |---|---|
 | 73f8927 以前的全部程式 | Fable 審過（含 6691d4c 到 d227ed2），意見已修 |
 | 73f8927 到 9299f0d 的修正 | Fable 複查過，意見已修 |
-| 9299f0d 之後的修正 | 待 Fable 複查 |
+| 9299f0d 到 f740ac8 的修正與日誌合併 | Fable 複查過，意見已修 |
+| f740ac8 之後的小修正 | 待 Fable 確認 |
 | core 的 syntax、edit、work（73f8927） | 外部審查由 Claude 審完，意見已修；不算 Gemini |
 | core 其餘、note、vault、team、app | 待外部審查 |
 | 其他範圍 | 見 history.md「審查狀態」 |

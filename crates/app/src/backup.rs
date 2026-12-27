@@ -653,6 +653,8 @@ pub struct Found {
     lists: Vec<PathBuf>,
     at: usize,
     chosen: Backup,
+    /// What could not be listed while looking: there may be more than these.
+    failure: Option<Error>,
 }
 
 impl Found {
@@ -668,17 +670,27 @@ impl Found {
     /// The newest that can be read. If none can and there was an error on the way to
     /// them, that is told rather than that there are none.
     fn newest(lists: Vec<PathBuf>, failure: Option<Error>) -> Result<Found, Error> {
-        Found::from(lists, 0).map_err(|error| match failure {
-            Some(failure) if error.kind == ErrorKind::NotFound => failure,
-            _ => error,
-        })
+        match Found::from(lists, 0) {
+            Ok(found) => Ok(Found { failure, ..found }),
+            Err(error) => Err(match failure {
+                Some(failure) if error.kind == ErrorKind::NotFound => failure,
+                _ => error,
+            }),
+        }
     }
 
     /// The first from this one on that can be read.
     fn from(lists: Vec<PathBuf>, at: usize) -> Result<Found, Error> {
         for (at, list) in lists.iter().enumerate().skip(at) {
             match Backup::read(&mut RealDisk, list) {
-                Ok(chosen) => return Ok(Found { at, chosen, lists }),
+                Ok(chosen) => {
+                    return Ok(Found {
+                        at,
+                        chosen,
+                        lists,
+                        failure: None,
+                    })
+                }
                 Err(error) => note("Restore", error.kind),
             }
         }
@@ -731,7 +743,15 @@ impl Found {
                     continue;
                 };
                 match tries.unlock(&chosen, most) {
-                    Ok(_) => return Ok(Found { at, chosen, lists }),
+                    Ok(_) => {
+                        let failure = self.failure;
+                        return Ok(Found {
+                            at,
+                            chosen,
+                            lists,
+                            failure,
+                        });
+                    }
                     Err(error) => match error.kind {
                         ErrorKind::WrongSecretOrDamaged
                         | ErrorKind::ParamsOutOfRange
@@ -743,7 +763,9 @@ impl Found {
                 }
             }
         }
-        Err(ErrorKind::WrongSecretOrDamaged.into())
+        // The one that it opens may be among what could not be listed.
+        let none = ErrorKind::WrongSecretOrDamaged.into();
+        Err(self.failure.unwrap_or(none))
     }
 
     /// What to say when `other` takes the place of this one.
@@ -768,7 +790,11 @@ impl Found {
 
     /// The one before this one.
     pub fn earlier(&self) -> Result<Found, Error> {
-        Found::from(self.lists.clone(), self.at + 1)
+        let found = Found::from(self.lists.clone(), self.at + 1)?;
+        Ok(Found {
+            failure: self.failure,
+            ..found
+        })
     }
 
     /// Which one it is, in words. `zone_ms` is local time less UTC.
@@ -952,6 +978,20 @@ mod trying {
         let ours = found.another_with(&mut tries).unwrap();
         assert_eq!(ours.backup().1, mixed.join("own"));
         assert_eq!(tries.derived(), 2);
+    }
+
+    #[test]
+    fn what_could_not_be_listed_is_told_rather_than_a_wrong_secret() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/another-unlisted");
+        let _ = std::fs::remove_dir_all(&root);
+        let theirs = list_of(&root.join("theirs"), "別人的主密碼 一二三四五六");
+        let found = Found::newest(vec![theirs], Some(ErrorKind::Io.into())).unwrap();
+        let secret = Secret::Password(zeroize::Zeroizing::new("自己的主密碼 一二三四五六".into()));
+        let place = Place::new(&root.join("new"), MEMORY);
+        let told = place.another(&found, &secret).unwrap_err();
+        assert_eq!(told.kind, ErrorKind::Io);
+        let told = found.opened_by(&secret, MEMORY).unwrap_err();
+        assert_eq!(told.kind, ErrorKind::Io);
     }
 
     #[test]

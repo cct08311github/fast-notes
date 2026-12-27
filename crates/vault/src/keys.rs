@@ -151,6 +151,10 @@ impl Password {
         Ok(password)
     }
 
+    pub(crate) fn same(&self, other: &Password) -> bool {
+        *self.0 == *other.0
+    }
+
     pub(crate) fn chars(&self) -> usize {
         self.0.chars().count()
     }

@@ -204,14 +204,24 @@ impl Place {
         let own = found.unlock(secret, self.memory)?;
         std::fs::create_dir_all(&self.root).map_err(|e| failed(e))?;
         let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
-        self.put_locked(backup, from, own)
+        self.put_locked(backup, from, own, |folder| RealDisk.sync_dir(folder))
     }
 
     /// What is done of [`Place::restore`] while [`RESTORES`] is held.
-    fn put_locked(&self, backup: &Backup, from: &Path, own: Unlocked) -> Result<Restored, Error> {
+    fn put_locked(
+        &self,
+        backup: &Backup,
+        from: &Path,
+        own: Unlocked,
+        sync: impl FnMut(&Path) -> Result<(), Error>,
+    ) -> Result<Restored, Error> {
         // Another may have stopped half way since, and what it copied is about to be
         // removed. Goes before the vault is made, as it may have to be moved here.
-        self.go_on()?;
+        self.go_on_by(sync)?;
+        // Still marked: the moves are not known to be on the disk, so nothing is removed.
+        if self.marked().map_err(|e| failed(e))? {
+            return Err(ErrorKind::Io.into());
+        }
         std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
         let had = !self.is_empty()?;
@@ -317,10 +327,15 @@ impl Place {
     /// Goes on with a restore if one is still marked. [`RESTORES`] must be held: only then
     /// does the mark stay as it is seen.
     fn go_on(&self) -> Result<bool, Error> {
+        self.go_on_by(|folder| RealDisk.sync_dir(folder))
+    }
+
+    /// [`Place::go_on`] with this way of putting a folder on the disk.
+    fn go_on_by(&self, sync: impl FnMut(&Path) -> Result<(), Error>) -> Result<bool, Error> {
         if !self.marked().map_err(|e| failed(e))? {
             return Ok(false);
         }
-        self.swap()
+        self.swap_by(|from, to| std::fs::rename(from, to), sync)
     }
 
     /// Whether a restore is still to be gone on with.
@@ -349,9 +364,7 @@ impl Place {
         [&self.anchors, &self.spaces, &self.vault]
     }
 
-    /// Moves what is here aside and what was restored to here, or nothing. What was done
-    /// already is not done again, as nothing of it is there any more. False if the mark
-    /// is not one of this program.
+    /// [`Place::swap_by`] with the disk as it is.
     fn swap(&self) -> Result<bool, Error> {
         self.swap_by(
             |from, to| std::fs::rename(from, to),
@@ -359,10 +372,13 @@ impl Place {
         )
     }
 
+    /// Moves what is here aside and what was restored to here, or nothing. What was done
+    /// already is not done again, as nothing of it is there any more. False if the mark
+    /// is not one of this program.
     fn swap_by(
         &self,
         mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
-        sync: impl FnOnce(&Path) -> Result<(), Error>,
+        mut sync: impl FnMut(&Path) -> Result<(), Error>,
     ) -> Result<bool, Error> {
         let there = self.next();
         let whole = there.root.join(WHOLE);
@@ -389,6 +405,8 @@ impl Place {
                 moves.push((new, here));
             }
         }
+        // All of it was moved by an earlier run, and what is here may be in use since.
+        let was_done = moves.is_empty() && self.parts().iter().all(|part| part.exists());
         for (at, (from, to)) in moves.iter().enumerate() {
             if let Err(error) = rename(from, to) {
                 let mut back = true;
@@ -404,7 +422,15 @@ impl Place {
             }
         }
         // The moves must last before the mark goes; if not, the next start goes on.
-        sync(&self.root)?;
+        let mut moved_between = [&self.root, &old.root, &there.root].into_iter();
+        if let Err(error) = moved_between.try_for_each(|folder| sync(folder)) {
+            if !was_done {
+                return Err(error);
+            }
+            // That must not keep the user out of the notes for good.
+            fast_log::error("Restore", "Unsynced");
+            return Ok(true);
+        }
         // It is empty by now, and does no harm.
         let _ = remove_all(&there.root);
         Ok(true)
@@ -743,10 +769,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_restore_that_stopped_since_is_ended_before_its_copy_is_removed() {
+    /// A backup of new notes, and what opens it.
+    fn backed(name: &str) -> (Found, Secret) {
         const PASSWORD: &str = "夠長的主密碼 一二三四五六";
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/put-late");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        let root = root.join(name);
         let _ = std::fs::remove_dir_all(&root);
         let backups = root.join("backups");
         std::fs::create_dir_all(&backups).unwrap();
@@ -759,12 +786,80 @@ mod tests {
         desk.backed_up(report);
         let found = Found::look(&backups).unwrap();
         let secret = Secret::Password(Zeroizing::new(PASSWORD.into()));
+        (found, secret)
+    }
+
+    fn no_sync(_: &Path) -> Result<(), Error> {
+        Err(ErrorKind::Io.into())
+    }
+
+    /// Everything was moved, and the folders could not be put on the disk.
+    fn moved_but_unsynced(name: &str) -> Place {
+        let place = stopped(name);
+        let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
+        assert!(place.swap_by(rename, no_sync).is_err());
+        place
+    }
+
+    #[test]
+    fn all_three_folders_are_on_the_disk_before_the_mark_goes() {
+        let place = stopped("swap-three");
+        let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
+        let mut synced = Vec::new();
+        let done = place.swap_by(rename, |folder| {
+            assert!(place.next().root.join(WHOLE).exists());
+            synced.push(folder.to_path_buf());
+            Ok(())
+        });
+        assert!(done.unwrap());
+        let old = place.root.join("before-restore-1");
+        assert_eq!(synced, [place.root.clone(), old, place.next().root]);
+    }
+
+    #[test]
+    fn folders_that_never_sync_do_not_keep_the_notes_shut() {
+        let place = moved_but_unsynced("swap-never");
+        assert!(place.go_on_by(no_sync).unwrap());
+        assert!(place.unfinished());
+        // The notes are used, and the next start must leave them alone.
+        std::fs::write(place.vault.join("x"), "written since").unwrap();
+        assert!(place.go_on_by(no_sync).unwrap());
+        assert_eq!(
+            std::fs::read(place.vault.join("x")).unwrap(),
+            b"written since"
+        );
+        assert!(place.settle().unwrap());
+        assert!(!place.unfinished() && !place.next().root.exists());
+        assert_eq!(
+            std::fs::read(place.vault.join("x")).unwrap(),
+            b"written since"
+        );
+        let old = place.root.join("before-restore-1/vault/x");
+        assert_eq!(std::fs::read(old).unwrap(), b"here");
+    }
+
+    #[test]
+    fn no_restore_begins_while_one_is_still_marked() {
+        let (found, secret) = backed("put-marked");
+        let (backup, from) = found.backup();
+        let own = found.unlock(&secret, 256 << 20).unwrap();
+        let place = moved_but_unsynced("put-marked/notes");
+        let refused = place.put_locked(backup, from, own, no_sync).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::Io);
+        assert!(place.unfinished());
+        assert_eq!(std::fs::read(place.vault.join("x")).unwrap(), b"restored");
+    }
+
+    #[test]
+    fn a_restore_that_stopped_since_is_ended_before_its_copy_is_removed() {
+        let (found, secret) = backed("put-late");
         let (backup, from) = found.backup();
         let own = found.unlock(&secret, 256 << 20).unwrap();
 
         // Marked after it was looked for, and before the lock was held.
         let place = stopped("put-late/notes");
-        let restored = place.put_locked(backup, from, own).unwrap();
+        let sync = |folder: &Path| RealDisk.sync_dir(folder);
+        let restored = place.put_locked(backup, from, own, sync).unwrap();
         let ended = place.root.join("before-restore-1/vault/x");
         assert_eq!(std::fs::read(ended).unwrap(), b"here");
         let old = restored.old.unwrap();
