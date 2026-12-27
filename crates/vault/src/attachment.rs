@@ -26,6 +26,11 @@ pub const CHUNK: usize = 1 << 20;
 /// The largest attachment.
 pub const MAX_LEN: u64 = 2 << 30;
 
+/// In a header: its key comes from that of the vault.
+const OWN: u8 = 1;
+/// In a header: it has a key of its own, and the id of a space in place of the vault's.
+const SHARED: u8 = 2;
+
 type Stream = StreamBE32<XChaCha20Poly1305>;
 
 /// A stored attachment, as a record refers to it.
@@ -55,18 +60,23 @@ fn stream(unlocked: &Unlocked, id: &Id, prefix: &[u8; PREFIX]) -> Result<Stream>
         Purpose::Attachment,
         id,
     )?;
-    let cipher = XChaCha20Poly1305::new((&*key).into());
-    Ok(Stream::from_aead(
-        cipher,
-        Nonce::<_, Stream>::from_slice(prefix),
-    ))
+    Ok(stream_with(&key, prefix))
+}
+
+fn stream_with(key: &[u8; 32], prefix: &[u8; PREFIX]) -> Stream {
+    let cipher = XChaCha20Poly1305::new(key.into());
+    Stream::from_aead(cipher, Nonce::<_, Stream>::from_slice(prefix))
 }
 
 fn header(vault: &Id, id: &Id, prefix: &[u8; PREFIX]) -> Vec<u8> {
+    header_of(OWN, vault, id, prefix)
+}
+
+fn header_of(kind: u8, vault: &Id, id: &Id, prefix: &[u8; PREFIX]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    out.push(1);
+    out.push(kind);
     out.extend_from_slice(vault);
     out.extend_from_slice(id);
     out.extend_from_slice(prefix);
@@ -246,6 +256,121 @@ impl<F> Attachment<F> {
             .map(Zeroizing::new)
             .map_err(|_| damaged())
     }
+}
+
+/// An attachment that several vaults have, as the same bytes in each: with a key of its
+/// own (`docs/team-format.md` §6). They are small enough to be in memory.
+#[derive(Clone, Copy)]
+pub struct Shared<'a> {
+    /// The space it belongs to.
+    pub space: &'a Id,
+    /// Its id.
+    pub id: &'a Id,
+    /// Its key, with which nothing else may ever be encrypted.
+    pub key: &'a [u8; 32],
+}
+
+/// Without the key.
+impl std::fmt::Debug for Shared<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Shared")
+    }
+}
+
+/// How long the file of an attachment of this clear length is.
+pub fn file_len(len: u64) -> u64 {
+    let chunks = len.div_ceil(CHUNK as u64).max(1);
+    len.saturating_add(chunks.saturating_mul(TAG as u64))
+        .saturating_add(HEADER as u64)
+}
+
+impl Shared<'_> {
+    /// The whole file that holds these bytes.
+    pub fn seal(&self, clear: &[u8], rng: &mut impl Rng) -> Result<Vec<u8>> {
+        let mut prefix = [0u8; PREFIX];
+        rng.fill(&mut prefix)?;
+        let aad = header_of(SHARED, self.space, self.id, &prefix);
+        let stream = stream_with(self.key, &prefix);
+        let whole = usize::try_from(file_len(clear.len() as u64));
+        let mut file = Vec::with_capacity(whole.map_err(|_| ErrorKind::TooLarge)?);
+        file.extend_from_slice(&aad);
+        // Nothing at all is one chunk, too.
+        let mut chunks = clear.chunks(CHUNK).peekable();
+        let mut msg = chunks.next().unwrap_or_default();
+        for position in 0u32.. {
+            let next = chunks.next();
+            let payload = Payload { msg, aad: &aad };
+            let sealed = stream.encrypt(position, next.is_none(), payload);
+            file.extend(sealed.map_err(|_| Error::new(ErrorKind::TooLarge))?);
+            match next {
+                Some(next) => msg = next,
+                None => break,
+            }
+        }
+        Ok(file)
+    }
+
+    /// What is in a file that must hold this many bytes.
+    pub fn open(&self, file: &[u8], len: u64) -> Result<Zeroizing<Vec<u8>>> {
+        let damaged = || Error::new(ErrorKind::Damaged);
+        if file.len() as u64 != file_len(len) {
+            return Err(damaged());
+        }
+        let (aad, sealed) = file.split_at_checked(HEADER).ok_or_else(damaged)?;
+        let prefix = aad.last_chunk::<PREFIX>().ok_or_else(damaged)?;
+        if aad != header_of(SHARED, self.space, self.id, prefix) {
+            return Err(damaged());
+        }
+        let stream = stream_with(self.key, prefix);
+        let len = usize::try_from(len).map_err(|_| damaged())?;
+        let mut clear = Zeroizing::new(Vec::with_capacity(len));
+        let mut chunks = (0u32..).zip(sealed.chunks(CHUNK + TAG)).peekable();
+        while let Some((position, msg)) = chunks.next() {
+            let last = chunks.peek().is_none();
+            let part = stream.decrypt(position, last, Payload { msg, aad });
+            clear.extend_from_slice(&Zeroizing::new(part.map_err(|_| damaged())?));
+        }
+        Ok(clear)
+    }
+}
+
+/// Puts the file of a shared attachment in its place and makes it durable. Only then may
+/// a record refer to it. One that is there is replaced: it can only hold the same.
+pub fn put<D: Disk>(disk: &mut D, layout: &Layout, id: &Id, file: &[u8]) -> Result<()> {
+    let path = path(layout, id);
+    let folder = path.parent().unwrap_or(&layout.attachments).to_path_buf();
+    disk.create_dir(&folder)?;
+    // What was left by one that was not finished is in the way.
+    let new = path.with_extension("tmp");
+    if disk.list(&folder)?.contains(&new) {
+        disk.remove(&new)?;
+    }
+    let to = disk.create_new(&new)?;
+    let written = disk
+        .write_at(&to, 0, file)
+        .and_then(|()| disk.sync_file(&to));
+    drop(to);
+    if let Err(error) = written.and_then(|()| disk.rename(&new, &path)) {
+        let _ = disk.remove(&new);
+        return Err(error);
+    }
+    disk.sync_dir(&folder)?;
+    disk.sync_dir(&layout.attachments)
+}
+
+/// The whole file of an attachment of this clear length, as it is on the disk.
+pub fn get<D: Disk>(disk: &mut D, layout: &Layout, stored: &Stored) -> Result<Vec<u8>> {
+    let file = disk.open(&path(layout, &stored.id))?;
+    let len = file_len(stored.len);
+    if stored.len > MAX_LEN || disk.len(&file)? != len {
+        return Err(ErrorKind::Damaged.into());
+    }
+    let len = usize::try_from(len).map_err(|_| ErrorKind::TooLarge)?;
+    let mut bytes = vec![0; len];
+    let read = disk.read_at(&file, 0, &mut bytes)?;
+    (read == len)
+        .then_some(bytes)
+        .ok_or(ErrorKind::Damaged.into())
 }
 
 /// `att/trash/`. Its files are named by when they came there.

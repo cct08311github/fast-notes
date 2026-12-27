@@ -8,6 +8,7 @@ use fastnotes_note::{
     read_vouched, vouched_bytes, Damaged, Object, VersionId, Vouch, MAX_OBJECT, MAX_PARENTS,
     MAX_VOUCHED,
 };
+use fastnotes_vault::attachment::Shared;
 use fastnotes_vault::env::Rng;
 use fastnotes_vault::{Error, ErrorKind};
 use zeroize::Zeroizing;
@@ -24,8 +25,8 @@ pub const MAX_FILE: usize = 16 << 20;
 pub const MAX_NUMBER: u64 = 9_999_999_999_999;
 /// The most versions, and the most new attachments, of one file.
 pub const MAX_PARTS: usize = 10_000;
-/// The longest attachment.
-pub const MAX_ATTACHMENT: u64 = 4 << 30;
+/// The longest attachment. One is in memory as a whole while it is brought.
+pub const MAX_ATTACHMENT: u64 = 256 << 20;
 
 /// One version of an object.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +78,36 @@ impl Attached {
             b"fastnotes/v1/team-file-id",
             &[&*self.key, &len, &self.content],
         )
+    }
+
+    /// A new one that holds these bytes, and its file.
+    pub fn new(space: Id, bytes: &[u8], rng: &mut impl Rng) -> Result<(Self, Vec<u8>), Error> {
+        let len = bytes.len() as u64;
+        if len > MAX_ATTACHMENT {
+            return Err(ErrorKind::TooLarge.into());
+        }
+        let mut key = Zeroizing::new([0; 32]);
+        rng.fill(&mut *key)?;
+        let content = *blake3::hash(bytes).as_bytes();
+        let attached = Attached { len, key, content };
+        let id = attached.id();
+        let file = attached.shared(&space, &id).seal(bytes, rng)?;
+        Ok((attached, file))
+    }
+
+    fn shared<'a>(&'a self, space: &'a Id, id: &'a Id) -> Shared<'a> {
+        Shared {
+            space: &space.0,
+            id: &id.0,
+            key: &self.key,
+        }
+    }
+
+    /// What is in its file, if that is the right one.
+    pub fn open(&self, space: Id, file: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let bytes = self.shared(&space, &self.id()).open(file, self.len)?;
+        let right = *blake3::hash(&bytes).as_bytes() == self.content;
+        right.then_some(bytes).ok_or(ErrorKind::Damaged.into())
     }
 }
 

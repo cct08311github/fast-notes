@@ -3,9 +3,10 @@
 use fastnotes_core::id::Id;
 use fastnotes_note::cbor::{In, Out};
 use fastnotes_note::{Damaged, VersionId, MAX_PARENTS};
+use zeroize::Zeroizing;
 
 use crate::bytes::{exactly, Head};
-use crate::change::MAX_PARTS;
+use crate::change::{Attached, MAX_PARTS};
 use crate::receive::{Kept, Made, Stop};
 use crate::roster::{self, Seen, MAX_SEATS};
 use crate::{derived, Hash};
@@ -13,6 +14,7 @@ use crate::{derived, Hash};
 const STATE: u64 = 19;
 const CHANGE: u64 = 20;
 const MEMBER: u64 = 21;
+const FILE: u64 = 22;
 
 /// Where the exchange stands, besides what was taken in.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,6 +40,16 @@ pub(crate) struct Original {
     pub time_ms: u64,
 }
 
+/// An attachment of the space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Attachment {
+    pub attached: Attached,
+    /// Its file is in this vault.
+    pub here: bool,
+    /// None of the files with changes names it yet.
+    pub new: bool,
+}
+
 /// A record about the exchange.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Entry {
@@ -45,6 +57,7 @@ pub(crate) enum Entry {
     Change(Kept, Original),
     /// An entry of the list of members, as it was signed.
     Member(u32, Vec<u8>),
+    File(Attachment),
 }
 
 impl Entry {
@@ -59,6 +72,7 @@ impl Entry {
             Entry::Member(number, _) => {
                 derived(b"fastnotes/v1/team-member", &[&number.to_le_bytes()])
             }
+            Entry::File(file) => derived(b"fastnotes/v1/team-file", &[&file.attached.id().0]),
         }
     }
 
@@ -130,6 +144,25 @@ impl Entry {
                 out.uint(2);
                 out.bytes(file);
             }
+            Entry::File(file) => {
+                out.map(5 + usize::from(file.here) + usize::from(file.new));
+                out.uint(0);
+                out.uint(FILE);
+                out.uint(1);
+                out.bytes(&file.attached.id().0);
+                out.uint(2);
+                out.uint(file.attached.len);
+                out.uint(3);
+                out.bytes(&*file.attached.key);
+                out.uint(4);
+                out.bytes(&file.attached.content);
+                for (key, there) in [(5, file.here), (6, file.new)] {
+                    if there {
+                        out.uint(key);
+                        out.uint(1);
+                    }
+                }
+            }
         }
         bytes
     }
@@ -148,6 +181,26 @@ impl Entry {
                     return Err(Damaged);
                 }
                 Entry::Member(number, file.to_vec())
+            }
+            FILE => {
+                input.key(1)?.bytes()?;
+                let len = input.key(2)?.uint()?;
+                let key = Zeroizing::new(exactly(input.key(3)?.bytes()?)?);
+                let content = exactly(input.key(4)?.bytes()?)?;
+                let mut file = Attachment {
+                    attached: Attached { len, key, content },
+                    here: false,
+                    new: false,
+                };
+                // The id, the order and the rest are checked when it is written again.
+                for _ in 5..pairs {
+                    match (input.uint()?, input.uint()?) {
+                        (5, 1) => file.here = true,
+                        (6, 1) => file.new = true,
+                        _ => return Err(Damaged),
+                    }
+                }
+                Entry::File(file)
             }
             _ => return Ok(None),
         };

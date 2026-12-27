@@ -658,7 +658,11 @@ impl Work {
                 Ok("好，開始接收")
             }
             Ask::TakeBack(Of::Invite(id)) => self.desk.withdraw(id).map(|()| "已取消邀請"),
-            Ask::TakeBack(Of::Seat(_)) => return,
+            Ask::Agree(Of::Files) => {
+                self.desk.allow_files();
+                Ok("好，開始下載")
+            }
+            Ask::TakeBack(Of::Seat(_) | Of::Files) => return,
             Ask::Stop => {
                 let done = self.desk.stop_asking(&self.place);
                 done.map(|()| "已取消申請，沒有留下團隊的內容")
@@ -1612,7 +1616,10 @@ impl Work {
     pub fn takes_in(&mut self, first: &Path, more: bool, now: Instant) -> Option<Id> {
         let note = self.desk.open_note()?;
         if self.fixed.is_none() && !self.desk.takes_files() {
-            let words = "團隊筆記還不能加入檔案，請先放在個人筆記";
+            let words = match self.locked() {
+                true => "這則筆記您只能看，不能加入檔案",
+                false => "團隊空間開始共用後，才能在團隊筆記加入檔案",
+            };
             self.toast.show(words, None, now);
             return None;
         }
@@ -1670,11 +1677,17 @@ impl Work {
 
     /// Writes a file of the open note somewhere.
     pub fn give_out(&mut self, id: Id, path: &Path, now: Instant) {
+        if self.desk.awaits_file(id) {
+            let words = "這個檔案還沒從共用資料夾送來，請稍後再試";
+            return self.toast.show(words, None, now);
+        }
+        let team = self.desk.home() == Some(Home::Team);
         let words = match self.desk.read_file(id) {
             Ok(mut bytes) => {
                 self.put(path, Some(std::mem::take(&mut *bytes)), now);
                 return;
             }
+            Err(_) if team => "這個檔案在這台電腦上損壞了，會重新下載",
             Err(error) if error.kind == ErrorKind::NotFound => "找不到這個檔案，可能要從備份還原",
             Err(error) if error.kind == ErrorKind::Damaged => "這個檔案損壞了，請從備份還原",
             Err(error) => explain_store(error.kind),

@@ -601,6 +601,21 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         Ok(bytes)
     }
 
+    /// Stores a file that is encrypted already, as it is, for something that is saved with
+    /// it afterwards.
+    pub fn put_sealed(&mut self, id: Id, sealed: &[u8]) -> Result<(), Error> {
+        if self.writer.is_none() {
+            return Err(ErrorKind::ReadOnly.into());
+        }
+        attachment::put(&mut self.disk, &self.layout, &id.0, sealed)
+    }
+
+    /// The same file again, which holds this many bytes.
+    pub fn sealed(&mut self, id: Id, len: u64) -> Result<Vec<u8>, Error> {
+        let stored = Stored { id: id.0, len };
+        attachment::get(&mut self.disk, &self.layout, &stored)
+    }
+
     /// Records how far the vault has got; called every minute and before
     /// locking or closing.
     pub fn save_mark(&mut self) -> Result<(), Error> {

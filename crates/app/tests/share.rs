@@ -285,7 +285,7 @@ fn the_page_leads_from_one_step_to_the_next() {
 fn manager_invite(of: &Of) -> Id {
     match of {
         Of::Invite(id) => *id,
-        Of::Seat(_) => panic!("{of:?}"),
+        Of::Seat(_) | Of::Files => panic!("{of:?}"),
     }
 }
 
@@ -642,4 +642,34 @@ fn a_note_someone_deleted_and_someone_changed_stays_or_goes() {
     manager.sync();
     other.sync();
     assert_eq!(other.text(id), None);
+}
+
+#[test]
+fn a_file_goes_with_the_note() {
+    let (root, mut manager) = shared("share-file");
+    let id = manager.write("週會", "");
+    let bytes = Zeroizing::new("時程表".as_bytes().to_vec());
+    let files = manager
+        .desk()
+        .attach(&[("時程.txt".into(), bytes)])
+        .unwrap();
+    let file = files[0].id;
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    let mut reader = join(&root, &mut manager, "陳大文", true);
+    for computer in [&mut other, &mut reader] {
+        computer.sync();
+        computer.again();
+        computer.desk().open(id).unwrap();
+        assert!(!computer.desk().awaits_file(file));
+        let bytes = computer.desk().read_file(file).unwrap();
+        assert_eq!(*bytes, "時程表".as_bytes());
+    }
+    assert!(other.desk().takes_files() && !reader.desk().takes_files());
+    // Before a space is shared there is nobody to have the key.
+    let mut alone = Computer::new(&root.join("alone"));
+    let place = alone.place.clone();
+    alone.desk().found(&place).unwrap();
+    alone.desk().add_person("王主任").unwrap();
+    alone.write("週會", "");
+    assert!(!alone.desk().takes_files());
 }

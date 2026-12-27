@@ -38,9 +38,9 @@ impl Items for Told<'_> {
     }
 
     fn id(&self, index: usize) -> u64 {
-        self.0.get(index).map_or(0, |row| {
-            let (Of::Seat(id) | Of::Invite(id)) = row.of;
-            super::work::number(id)
+        self.0.get(index).map_or(0, |row| match row.of {
+            Of::Seat(id) | Of::Invite(id) => super::work::number(id),
+            Of::Files => 1,
         })
     }
 
@@ -51,7 +51,7 @@ impl Items for Told<'_> {
         let icon = match (row.agree, row.of) {
             (Some(_), _) => Icon::Info,
             (None, Of::Seat(_)) => Icon::Person,
-            (None, Of::Invite(_)) => Icon::Plus,
+            (None, Of::Invite(_) | Of::Files) => Icon::Plus,
         };
         widgets::Row::new(row.title.as_str())
             .detail(row.detail.as_str())

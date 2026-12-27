@@ -265,6 +265,32 @@ impl Computer {
         self.exchange.merge(&mut self.library).unwrap();
     }
 
+    /// Gives a note a file that holds its own name.
+    fn attach(&mut self, id: Id, name: &str) -> Id {
+        let file = (name.to_string(), Zeroizing::new(name.as_bytes().to_vec()));
+        let (library, env) = (&mut self.library, (&SystemClock, &mut SystemRng));
+        let files = self.exchange.add_files(library, &[file], env.0, env.1);
+        let files = files.unwrap();
+        let mut note = self.library.note(id).cloned().unwrap_or(Note::new(0));
+        note.files.extend(files.iter().cloned());
+        self.save(Change::Put(id, Object::Note(Box::new(note))));
+        files[0].id
+    }
+
+    /// Whether every file of every note is here and is the right one.
+    fn has_all_files(&mut self) -> bool {
+        let objects = self.library.objects();
+        let files = objects.filter_map(|(_, object, _)| match object {
+            Object::Note(note) => Some(note.files.clone()),
+            _ => None,
+        });
+        let files: Vec<_> = files.flatten().collect();
+        files.iter().all(|file| {
+            let bytes = self.exchange.read_file(&mut self.library, file.id);
+            bytes.is_ok_and(|bytes| *bytes == file.name.as_bytes())
+        })
+    }
+
     fn text(&self, id: Id) -> Option<&str> {
         Some(&self.library.note(id)?.text)
     }
@@ -480,6 +506,10 @@ fn whatever_they_do_all_come_to_the_same() {
                     }
                 }
                 7 => one.again(),
+                9 => {
+                    let name = random.below(1000).to_string();
+                    one.attach(id, &name);
+                }
                 8 => {
                     let mut inner = folder.0.borrow_mut();
                     inner.fail_at = Some((inner.steps + random.below(20), random.below(2) == 0));
@@ -496,6 +526,7 @@ fn whatever_they_do_all_come_to_the_same() {
             assert_eq!(one.exchange.troubles(), [], "{round}");
             assert_eq!(one.library.pending().count(), 0);
         }
+        assert!(all.iter_mut().all(Computer::has_all_files), "{round}");
     }
 }
 
@@ -518,6 +549,7 @@ fn a_folder_that_fails_only_delays() {
             let (folder, mut all) = team(1);
             all[0].write(NOTE, "one\n");
             all[1].write(NOTE, "two\n");
+            all[0].attach(Id([2; 16]), "plan");
             {
                 let mut inner = folder.0.borrow_mut();
                 inner.fail_at = Some((inner.steps + at, done));
@@ -538,6 +570,7 @@ fn a_folder_that_fails_only_delays() {
                 .into_iter()
                 .filter(|name| name.contains(".tmp"));
             assert_eq!(left.count(), 0, "{at}");
+            assert!(all.iter_mut().all(Computer::has_all_files), "{at}");
             if !failed {
                 break;
             }
@@ -590,8 +623,8 @@ fn what_is_in_the_way_gets_another_name() {
     assert_eq!(bad.count(), 1);
     // The list, too.
     let member = Spot::Member(all[0].exchange.received().roster().len());
-    let entry = folder.get(space, member).unwrap();
-    folder.put(space, member, b"junk");
+    let entry = folder.get(space, member.clone()).unwrap();
+    folder.put(space, member.clone(), b"junk");
     all[0].sync();
     assert_eq!(folder.get(space, member), Some(entry));
 }
@@ -604,7 +637,7 @@ fn a_file_that_is_missing_holds_up_who_wrote_after_it() {
     all[1].write(NOTE, "one\n");
     all[1].sync();
     all[2].sync();
-    let file = folder.take(space, spot);
+    let file = folder.take(space, spot.clone());
     all[2].write(NOTE, "two\n");
     all[2].sync();
     all[0].sync();
@@ -743,4 +776,92 @@ fn much_at_once_is_asked_about() {
     everyone(&mut all);
     assert_eq!(all[0].exchange.troubles(), []);
     same(&all);
+}
+
+#[test]
+fn an_attachment_goes_before_the_note_and_comes_after_it() {
+    let (folder, mut all) = team(1);
+    let space = all[0].space;
+    let id = all[0].attach(NOTE, "plan");
+    assert!(all[0].exchange.has_file(id) && all[0].has_all_files());
+    // It is there as the same bytes, and nothing in clear.
+    all[0].sync();
+    let at =
+        |id: Id| Path::new("spaces").join(format!("{space}/att/{}/{id}", &id.to_string()[..2]));
+    let there = folder.0.borrow().files.get(&at(id)).cloned().unwrap();
+    assert_eq!(all[0].library.sealed(id, 4).unwrap(), there);
+    assert!(!there.windows(4).any(|part| part == b"plan"));
+
+    // Without it the note is there all the same, and who writes in it loses nothing.
+    folder.0.borrow_mut().files.remove(&at(id));
+    all[1].sync();
+    assert_eq!(all[1].library.note(NOTE).unwrap().files.len(), 1);
+    assert!(!all[1].exchange.has_file(id) && !all[1].has_all_files());
+    all[1].write(NOTE, "one\n");
+    all[1].sync();
+
+    // Another one in its place is not taken, and not brought again and again.
+    folder
+        .0
+        .borrow_mut()
+        .files
+        .insert(at(id), vec![7; there.len()]);
+    all[1].sync();
+    assert_eq!(all[1].exchange.troubles(), [Trouble::Spoiled(1)]);
+    folder.0.borrow_mut().files.insert(at(id), there);
+    all[1].again();
+    everyone(&mut all);
+    assert!(all.iter_mut().all(Computer::has_all_files));
+    assert_eq!(all[1].exchange.troubles(), []);
+    all[1].again();
+    assert!(all[1].has_all_files());
+    same(&all);
+}
+
+#[test]
+fn one_that_was_lost_here_is_brought_again() {
+    let (_, mut all) = team(1);
+    let id = all[0].attach(NOTE, "plan");
+    everyone(&mut all);
+    let path = fastnotes_vault::attachment::path(&all[1].layout, &id.0);
+    all[1].disk.0.borrow_mut().remove(&path).unwrap();
+    assert!(!all[1].has_all_files());
+    all[1].sync();
+    assert!(all[1].has_all_files());
+}
+
+#[test]
+fn who_sends_very_much_in_attachments_is_not_followed_without_asking() {
+    let (_, mut all) = team(1);
+    all[0].attach(NOTE, "plan");
+    all[1].exchange.brought.0 = (1 << 30) - 1;
+    everyone(&mut all);
+    assert_eq!(all[1].exchange.troubles(), [Trouble::MuchFiles(4)]);
+    assert!(!all[1].has_all_files());
+    all[1].exchange.allow_files();
+    everyone(&mut all);
+    assert!(all[1].has_all_files());
+    assert_eq!(all[1].exchange.brought, (0, false));
+}
+
+#[test]
+fn many_attachments_go_in_several_trips() {
+    let (_, mut all) = team(1);
+    let big = |n: u8| (format!("{n}"), Zeroizing::new(vec![n; 20 << 20]));
+    let files: Vec<_> = (0..4).map(big).collect();
+    let one = &mut all[0];
+    let env = (&SystemClock, &mut SystemRng);
+    let added = one
+        .exchange
+        .add_files(&mut one.library, &files, env.0, env.1);
+    let mut note = Note::new(0);
+    note.files = added.unwrap();
+    let ids: Vec<Id> = note.files.iter().map(|file| file.id).collect();
+    one.save(Change::Put(NOTE, Object::Note(Box::new(note))));
+    everyone(&mut all);
+    for (n, id) in ids.iter().enumerate() {
+        let one = &mut all[1];
+        let bytes = one.exchange.read_file(&mut one.library, *id).unwrap();
+        assert!(bytes.len() == 20 << 20 && bytes.iter().all(|b| usize::from(*b) == n));
+    }
 }

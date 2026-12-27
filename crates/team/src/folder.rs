@@ -8,9 +8,10 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use fastnotes_core::id::Id;
+use fastnotes_vault::attachment::file_len;
 use fastnotes_vault::env::Rng;
 
-use crate::change::{self, MAX_NUMBER};
+use crate::change::{self, Attached, MAX_NUMBER};
 use crate::invite::{self, Invite};
 use crate::roster::{self, Roster};
 use crate::seat::SeatKeys;
@@ -42,7 +43,7 @@ pub trait Share {
 }
 
 /// Where a file belongs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Spot {
     /// An entry of the list of members.
     Member(u32),
@@ -52,6 +53,8 @@ pub(crate) enum Spot {
     Change(Id, u64),
     /// One of two files that a seat signed with the same number.
     Fork(Id, u64, Hash),
+    /// An attachment.
+    File(Attached),
 }
 
 impl Spot {
@@ -69,6 +72,11 @@ impl Spot {
                 let seat = path.join("fork").join(seat.to_string());
                 seat.join(fork_name(*number, hash))
             }
+            Spot::File(attached) => {
+                let name = attached.id().to_string();
+                let folder = name.get(..2).unwrap_or_default();
+                path.join("att").join(folder).join(&name)
+            }
         }
     }
 
@@ -82,6 +90,10 @@ impl Spot {
             Spot::Change(seat, number) | Spot::Fork(seat, number, _) => {
                 roster.genuine(*seat, *number, file)
             }
+            Spot::File(attached) => {
+                let open = attached.open(roster.space, file);
+                open.is_ok().then_some(attached.content)
+            }
         }
     }
 
@@ -90,6 +102,7 @@ impl Spot {
             Spot::Member(_) => roster::MAX_FILE,
             Spot::Request(_) => invite::MAX_FILE,
             Spot::Change(..) | Spot::Fork(..) => change::MAX_FILE,
+            Spot::File(attached) => usize::try_from(file_len(attached.len)).unwrap_or(0),
         }
     }
 }
@@ -128,6 +141,8 @@ pub struct Errand {
     pub(crate) forks: HashSet<String>,
     /// The invitations that may have been answered.
     pub(crate) invites: Vec<Id>,
+    /// The attachments that are wanted.
+    pub(crate) get: Vec<Attached>,
 }
 
 /// What an errand brought back. Nothing in it is to be trusted.
@@ -149,6 +164,14 @@ pub struct Found {
     pub(crate) forks: Vec<(Id, u64, String, Vec<u8>)>,
     /// The answers to invitations.
     pub(crate) requests: Vec<(Id, Vec<u8>)>,
+    /// The attachments of this seat that are known to be there now.
+    pub(crate) carried: Vec<Id>,
+    /// Attachments, each with its file, which is the right one.
+    pub(crate) attachments: Vec<(Id, Vec<u8>)>,
+    /// The last attachment that was looked for.
+    pub(crate) asked: Option<Id>,
+    /// Attachments in whose place is something else.
+    pub(crate) spoiled: Vec<Id>,
     /// How many files were in the way and have another name now.
     pub(crate) aside: usize,
     /// Whether there may be more.
@@ -191,12 +214,15 @@ impl Errand {
             if found.copied {
                 return Ok(());
             }
-            let there = self.put(share, rng, spot, &bytes, found)?;
-            if let Spot::Change(_, number) = spot {
-                match there {
-                    There::It => found.uploaded = number,
-                    There::Other => found.copied = true,
-                }
+            if let Spot::File(_) = &spot {
+                self.tidy(share, &spot)?;
+            }
+            let there = self.put(share, rng, &spot, &bytes, found)?;
+            match (spot, there) {
+                (Spot::Change(_, number), There::It) => found.uploaded = number,
+                (Spot::Change(..), There::Other) => found.copied = true,
+                (Spot::File(attached), _) => found.carried.push(attached.id()),
+                _ => {}
             }
         }
         found.clear = self.own.is_some() && !found.copied;
@@ -208,7 +234,7 @@ impl Errand {
                 found.requests.push((*invite, file));
             }
         }
-        Ok(())
+        self.attachments(share, found)
     }
 
     /// The list: that it is what is known here, and what came after that.
@@ -225,7 +251,7 @@ impl Errand {
         if hash.is_none() {
             for (number, entry) in (1..).zip(std::mem::take(&mut self.entries)) {
                 let spot = Spot::Member(number);
-                if self.put(share, rng, spot, &entry, found)? == There::Other {
+                if self.put(share, rng, &spot, &entry, found)? == There::Other {
                     found.split = true;
                 }
             }
@@ -271,13 +297,26 @@ impl Errand {
         Ok(false)
     }
 
+    /// Clears away what this seat did not finish. Nobody else has the file by now.
+    fn tidy(&self, share: &mut impl Share, spot: &Spot) -> io::Result<()> {
+        let path = spot.path(self.roster.space);
+        let whole = path.file_name().unwrap_or_default().to_string_lossy();
+        let folder = path.parent().unwrap_or(&path);
+        for name in share.names(folder)? {
+            if name.starts_with(&*whole) && name.ends_with(".tmp") {
+                let _ = share.remove(&folder.join(&name));
+            }
+        }
+        Ok(())
+    }
+
     /// Sees to it that a file is where it belongs. What is in the way and is not from who
     /// writes there gets another name.
     fn put(
         &self,
         share: &mut impl Share,
         rng: &mut impl Rng,
-        spot: Spot,
+        spot: &Spot,
         bytes: &[u8],
         found: &mut Found,
     ) -> io::Result<There> {
@@ -336,6 +375,29 @@ impl Errand {
                 found.files.push((seat, number, file));
             }
             seats = there;
+        }
+        Ok(())
+    }
+
+    /// The attachments that are there, last of all as they are the longest. Who waits for
+    /// one that is not there yet reads the notes meanwhile.
+    fn attachments(&mut self, share: &mut impl Share, found: &mut Found) -> io::Result<()> {
+        let mut load = 0;
+        for attached in std::mem::take(&mut self.get) {
+            if load >= LOAD {
+                found.more = true;
+                break;
+            }
+            let (id, spot) = (attached.id(), Spot::File(attached));
+            found.asked = Some(id);
+            let Some(file) = share.read(&spot.path(self.roster.space), spot.most())? else {
+                continue;
+            };
+            load += file.len();
+            match spot.genuine(&self.roster, &file) {
+                Some(_) => found.attachments.push((id, file)),
+                None => found.spoiled.push(id),
+            }
         }
         Ok(())
     }

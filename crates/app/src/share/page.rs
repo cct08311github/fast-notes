@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 
 use super::{invited_to, whole_path, Asks, Open, Seated, ShareError, Standing};
 use crate::desk::Desk;
+use crate::files::size;
 use crate::place::Place;
 
 /// What is typed in the line.
@@ -42,6 +43,8 @@ pub enum Of {
     Seat(Id),
     /// An invitation.
     Invite(Id),
+    /// Attachments that wait for the user to agree.
+    Files,
 }
 
 /// A row of the page.
@@ -130,6 +133,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                     .iter()
                     .map(|open| self.invite_row(open))
                     .collect();
+                page.rows.extend(self.much_files().map(|len| Row {
+                    of: Of::Files,
+                    title: "很多附件等著下載".into(),
+                    detail: format!("共 {}，會存在這台電腦", size(len)),
+                    agree: Some("下載"),
+                    take_back: None,
+                }));
                 let much = self.much();
                 let seated = self.seated();
                 let seated = seated

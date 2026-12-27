@@ -1,5 +1,5 @@
 //! Files that belong to a note: taken into the vault, named in its text, and given out
-//! again. For now only in the user's own vault, as the team's need keys of their own.
+//! again. Those of the team go to the others with the notes, once the space is shared.
 
 use std::fs::File as Disked;
 use std::io::Read;
@@ -79,7 +79,7 @@ fn read_one(path: &Path, room: &mut usize) -> Result<Zeroizing<Vec<u8>>, &'stati
 }
 
 /// How much that is, in words.
-fn size(len: u64) -> String {
+pub(crate) fn size(len: u64) -> String {
     let tenths = |unit: u64| {
         let all = len.saturating_mul(10).div_ceil(unit);
         format!("{}.{}", all / 10, all % 10)
@@ -121,7 +121,10 @@ pub fn mark(file: &File) -> String {
 impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// Whether the open note can be given files.
     pub fn takes_files(&self) -> bool {
-        self.home() == Some(Home::Mine)
+        match self.home() {
+            Some(Home::Team) => self.vaults().sharing.exchange.is_some() && self.may_edit(),
+            home => home == Some(Home::Mine),
+        }
     }
 
     /// Takes files into the open note, all or none. Save it first. Its text does not name
@@ -133,7 +136,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let open = self
             .open_note()
             .filter(|_| self.takes_files() && !self.unsaved());
-        let id = open.ok_or(Error::new(ErrorKind::Cancelled))?;
+        let open = open.zip(self.home());
+        let (id, home) = open.ok_or(Error::new(ErrorKind::Cancelled))?;
         if files.is_empty() {
             return Ok(Vec::new());
         }
@@ -142,14 +146,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if note.files.len() + files.len() > MAX_ITEMS {
             return Err(SaveError::TooLong);
         }
-        let mut new = Vec::with_capacity(files.len());
-        for (name, bytes) in files {
-            // One that is stored although a later one fails is waste, which the store
-            // finds when it is tidied up.
-            new.push(self.keep_file(name, bytes)?);
-        }
+        // One that is stored although a later one fails is waste, which the store finds
+        // when it is tidied up.
+        let (vaults, clock, rng) = self.parts();
+        let new = vaults.keep_files(home, files, clock, rng)?;
         note.files.extend(new.iter().cloned());
-        self.step(Home::Mine, id, Object::Note(Box::new(note)))?;
+        self.step(home, id, Object::Note(Box::new(note)))?;
         Ok(new)
     }
 
@@ -168,7 +170,14 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// What is in a file of the open note.
     pub fn read_file(&mut self, id: Id) -> Result<Zeroizing<Vec<u8>>, Error> {
         let file = self.file(id).cloned().ok_or(ErrorKind::NotFound)?;
-        self.vaults_mut().mine.read_file(&file)
+        let home = self.home().ok_or(ErrorKind::NotFound)?;
+        self.vaults_mut().read_file(home, &file)
+    }
+
+    /// Whether a file of the open note has yet to come from the shared folder.
+    pub fn awaits_file(&self, id: Id) -> bool {
+        let home = self.home();
+        home.is_some_and(|home| self.vaults().awaits_file(home, id))
     }
 
     /// How a file reads in a list.
@@ -176,6 +185,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let words = self.file(id);
         let words = words.map(|file| format!("{}　{}", file.name, size(file.len)));
         let does = match self.names_file(id) {
+            _ if self.awaits_file(id) => "附件，還在等共用資料夾送來",
             true => "附件，Enter 另存成檔案",
             false => "附件，內文沒有用到，Enter 拿掉",
         };

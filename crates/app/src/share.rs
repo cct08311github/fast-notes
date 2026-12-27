@@ -26,6 +26,7 @@ use fastnotes_vault::{Error, ErrorKind};
 use zeroize::Zeroizing;
 
 use crate::desk::{explain, Desk};
+use crate::files::size;
 use crate::place::Place;
 use crate::vaults::{Home, Vaults};
 
@@ -612,6 +613,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         }
     }
 
+    /// Brings all attachments, however much they are.
+    pub fn allow_files(&mut self) {
+        if let Some(exchange) = &mut self.vaults_mut().sharing.exchange {
+            exchange.allow_files();
+        }
+    }
+
     /// Whether something was written that the others do not have yet.
     pub fn unsent(&self) -> bool {
         let vaults = self.vaults();
@@ -754,7 +762,23 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 let name = self.names().get(id).cloned().unwrap_or_default();
                 format!("「{name}」無法送給同事，修改只留在這台電腦。")
             }
+            Trouble::MuchFiles(len) => {
+                format!("還有 {} 的附件，要下載嗎？請按「共用」。", size(*len))
+            }
+            Trouble::Spoiled(n) => {
+                format!("共用資料夾裡有 {n} 個附件損壞，請加入那些附件的人重新加入一次。")
+            }
         }
+    }
+
+    /// How long the attachments are that wait for the user to agree, if there are any.
+    pub fn much_files(&self) -> Option<u64> {
+        let exchange = self.vaults().sharing.exchange.iter();
+        let mut troubles = exchange.flat_map(Exchange::troubles);
+        troubles.find_map(|trouble| match trouble {
+            Trouble::MuchFiles(len) => Some(len),
+            _ => None,
+        })
     }
 
     /// The seats that sent so much that the user is asked.
