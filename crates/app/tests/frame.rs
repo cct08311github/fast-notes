@@ -13,14 +13,16 @@ use fastnotes_app::share::Standing;
 use fastnotes_app::win::clipboard;
 use fastnotes_app::win::frame::{
     back_up_into, backing, controls, create, dispatch, drop_files, end, export_file, export_listed,
-    export_open, export_tasks, import_files, restore_out_of, sharing, showing, stored, Choice,
+    export_open, export_tasks, import_files, restore_out_of, settled, sharing, showing, stored,
+    Choice,
 };
 use fastnotes_app::win::window::with_view;
 use fastnotes_core::id::Id;
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -96,6 +98,13 @@ impl Frame {
 
     /// A key for whichever window has the keyboard, by the way of the message loop.
     fn key(&self, key: VIRTUAL_KEY, ctrl: bool) {
+        self.press(key, ctrl);
+        self.run();
+    }
+
+    /// The same, without handing on the messages that come of it. What a thread has done
+    /// is only taken in by one of those, so right after this the window is still busy.
+    fn press(&self, key: VIRTUAL_KEY, ctrl: bool) {
         let mut keys = [0u8; 256];
         keys[usize::from(VK_CONTROL.0)] = if ctrl { 0x80 } else { 0 };
         // SAFETY: the arrays outlive the calls.
@@ -114,7 +123,6 @@ impl Frame {
             });
             SetKeyboardState(&[0; 256]).unwrap();
         }
-        self.run();
     }
 
     fn focus(&self, hwnd: HWND) {
@@ -156,27 +164,54 @@ impl Drop for Frame {
 }
 
 /// The window as it is on the screen, as a BMP file.
-/// Waits on another thread for a dialog, which holds up this one, and dismisses it.
+/// Waits on another thread for a dialog, which holds up this one, and dismisses it. Only
+/// windows of the calling thread count, as other tests open dialogs of the same name.
 fn close_dialog(title: &'static str) -> std::thread::JoinHandle<bool> {
+    // SAFETY: no pointers.
+    let thread = unsafe { GetCurrentThreadId() };
     std::thread::spawn(move || {
-        let units: Vec<u16> = title.encode_utf16().chain([0]).collect();
-        for _ in 0..300 {
+        let start = Instant::now();
+        let mut dismissed = false;
+        while start.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(100));
-            // SAFETY: the text ends with a zero and outlives the call.
-            if let Ok(dialog) = unsafe { FindWindowW(None, PCWSTR(units.as_ptr())) } {
+            if let Some(dialog) = window_of(thread, title) {
                 let cancel = WPARAM(IDCANCEL.0 as usize);
                 // SAFETY: no pointers.
                 let _ = unsafe { PostMessageW(Some(dialog), WM_COMMAND, cancel, LPARAM(0)) };
+                dismissed = true;
                 // It may not have been ready; once it is gone it is not found again.
                 std::thread::sleep(Duration::from_millis(500));
-                // SAFETY: as above.
-                if unsafe { FindWindowW(None, PCWSTR(units.as_ptr())) }.is_err() {
-                    return true;
-                }
+            }
+            if dismissed && window_of(thread, title).is_none() {
+                return true;
             }
         }
         false
     })
+}
+
+/// The visible window of a thread that has this title.
+fn window_of(thread: u32, title: &str) -> Option<HWND> {
+    unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: the value given to `EnumThreadWindows` below, which outlives the call.
+        let (title, found) = unsafe { &mut *(found.0 as *mut (&str, Option<HWND>)) };
+        let mut text = [0; 128];
+        // Unlike `GetWindowTextW` it does not wait for the thread of the window, which
+        // may itself be waiting for this one.
+        // SAFETY: the length goes with the slice.
+        let length = unsafe { InternalGetWindowText(window, &mut text) };
+        let text = String::from_utf16_lossy(&text[..length.max(0) as usize]);
+        // SAFETY: no pointers.
+        if text == *title && unsafe { IsWindowVisible(window) }.as_bool() {
+            *found = Some(window);
+        }
+        found.is_none().into()
+    }
+    let mut found = (title, None);
+    let to = LPARAM(&mut found as *mut (&str, Option<HWND>) as isize);
+    // SAFETY: `found` outlives the call, and only `each` uses it meanwhile.
+    let _ = unsafe { EnumThreadWindows(thread, Some(each), to) };
+    found.1
 }
 
 fn bitmap(hwnd: HWND) -> Vec<u8> {
@@ -481,7 +516,9 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
 
     frame.write(0, "not the password");
     frame.focus(frame.control(0));
-    frame.key(VK_RETURN, false);
+    frame.press(VK_RETURN, false);
+    // Ending now would cut off what the thread is at.
+    assert_eq!((showing(), settled()), ("busy", Some(false)));
     frame.until("refused", || showing() == "password");
     frame.picture("5-wrong");
 
@@ -1003,6 +1040,7 @@ fn what_cannot_be_stored_is_locked_all_the_same() {
         assert!(!visible.as_bool(), "control {control}");
     }
     frame.picture("15-kept");
+    assert_eq!(settled(), Some(false));
     for password in ["not the password", PASSWORD] {
         frame.write(0, password);
         frame.focus(frame.control(0));
@@ -1023,6 +1061,9 @@ fn what_cannot_be_stored_is_locked_all_the_same() {
     frame.key(VK_RETURN, false);
     frame.until_shown("notes");
     assert_eq!((stored(), frame.read(3)), (Some(1), "短標題".into()));
+    assert_eq!(settled(), Some(true));
+    frame.key(VK_L, true);
+    assert_eq!((showing(), settled()), ("password", Some(true)));
 }
 
 #[test]

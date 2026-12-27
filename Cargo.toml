@@ -7,12 +7,17 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+# Notes errors on this computer, without contents. Works everywhere, and does nothing until started.
+[workspace.dependencies]
+fast-log = { git = "https://github.com/cct08311github/fast-common", rev = "3778f46905b18446cae5973dc80ca6ef36ff0280" }
+
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
-strip = true
+# Only the lines, in a file of their own next to the program: with it the calls in the log can be named.
+debug = "line-tables-only"
 overflow-checks = true
 
 # Key derivation and ciphers are far too slow to test without optimisation.

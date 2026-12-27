@@ -181,8 +181,9 @@ impl App {
             self.repaint();
             return Ok(());
         }
-        if ended.is_ok() {
-            self.frames += 1;
+        match &ended {
+            Ok(()) => self.frames += 1,
+            Err(error) => fast_log::error("Draw", error.code().0),
         }
         ended
     }

@@ -27,7 +27,7 @@ use fastnotes_vault::{Error, ErrorKind};
 use fastnotes_work::input::Member;
 use zeroize::Zeroizing;
 
-use crate::desk::{explain, Desk};
+use crate::desk::{explain, note, Desk};
 use crate::files::size;
 use crate::place::Place;
 use crate::vaults::{Home, Vaults};
@@ -187,6 +187,16 @@ impl Leg {
                 Back::Enter(enter(share, &invite, &keys, &name, &mut SystemRng))
             }
         };
+        // The folder of a team is often out of reach; the log counts what repeats.
+        match &back {
+            Back::Round(found) => {
+                if let Some(kind) = found.failed() {
+                    fast_log::error("Share", kind);
+                }
+            }
+            Back::Enter(Err(error)) => fast_log::error("Join", error),
+            Back::Enter(Ok(_)) => {}
+        }
         Part {
             of: self.of,
             entries: self.entries,
@@ -1099,7 +1109,10 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
                 self.vaults_mut().sharing.stuck = true;
                 Ok((changed, true))
             }
-            Err(_) => {
+            Err(error) => {
+                if let SaveError::Store(error) = error {
+                    note("Share", error.kind);
+                }
                 self.vaults_mut().sharing.stuck = true;
                 Ok(nothing())
             }

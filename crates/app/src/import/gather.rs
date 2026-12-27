@@ -102,7 +102,10 @@ impl Gathered {
             Ok(found) if found.is_dir() && depth < DEEP => return self.folder(path, name, depth),
             Ok(found) if found.is_file() => found,
             Ok(_) => return self.failed(name, "不是一般的檔案"),
-            Err(_) => return self.failed(name, "無法讀取檔案"),
+            Err(error) => {
+                fast_log::error("Import", &error);
+                return self.failed(name, "無法讀取檔案");
+            }
         };
         let changed = found.modified().ok();
         let changed = changed.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
@@ -122,15 +125,32 @@ impl Gathered {
     }
 
     fn folder(&mut self, path: &Path, name: &str, depth: usize) {
-        let Ok(entries) = fs::read_dir(path) else {
-            return self.failed(name, "無法讀取資料夾");
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                fast_log::error("Import", &error);
+                return self.failed(name, "無法讀取資料夾");
+            }
         };
-        let mut entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        let mut found = Vec::new();
+        let mut failed = false;
+        for entry in entries {
+            match entry {
+                Ok(entry) => found.push(entry.path()),
+                Err(error) => {
+                    fast_log::error("Import", &error);
+                    failed = true;
+                }
+            }
+        }
         // The order of the disk is any.
-        entries.sort();
-        for path in entries {
+        found.sort();
+        for path in found {
             let file = path.file_name().unwrap_or_default().to_string_lossy();
             self.add(&path, &format!("{name}/{file}"), depth + 1);
+        }
+        if failed {
+            self.failed(name, "無法讀取資料夾裡的部分項目");
         }
     }
 
@@ -149,7 +169,10 @@ fn read(path: &Path, room: &mut usize) -> Result<Vec<u8>, &'static str> {
     // One more shows that it is too long, whatever its size was said to be.
     let most = *room as u64 + 1;
     let file = File::open(path).and_then(|file| file.take(most).read_to_end(&mut bytes));
-    file.map_err(|_| "無法讀取檔案")?;
+    file.map_err(|error| {
+        fast_log::error("Import", &error);
+        "無法讀取檔案"
+    })?;
     *room = room.checked_sub(bytes.len()).ok_or(TOO_MANY)?;
     Ok(bytes)
 }

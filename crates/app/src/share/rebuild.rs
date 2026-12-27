@@ -16,7 +16,7 @@ use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::{Error, ErrorKind};
 
 use super::{keys, share_with, Seated, ShareError};
-use crate::desk::Desk;
+use crate::desk::{note, Desk};
 use crate::page::{Of, Row};
 use crate::place::Place;
 use crate::vaults::Home;
@@ -283,7 +283,9 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         let left = gone.into_iter().filter_map(|id| self.person_left(id, true));
         let left: Vec<Change> = left.collect();
         if !left.is_empty() {
-            let _ = self.steps(Home::Team, left);
+            if let Err(SaveError::Store(error)) = self.steps(Home::Team, left) {
+                note("Share", error.kind);
+            }
         }
         Ok(())
     }
