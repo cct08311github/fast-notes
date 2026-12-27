@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use fastnotes_core::id::Id;
 use fastnotes_note::library::{Change, SaveError};
 use fastnotes_note::Shared;
-use fastnotes_team::exchange::Exchange;
+use fastnotes_team::exchange::{Exchange, Gap};
 use fastnotes_team::invite::Invite;
 use fastnotes_team::roster::Role;
 use fastnotes_team::seat::{SeatKeys, Signing};
@@ -31,11 +31,33 @@ pub(crate) struct Plan {
     /// It is another space, to which everyone has to be invited, with this user as its
     /// manager.
     apart: bool,
+    /// What had not all come when the user was told of it.
+    told: Option<BTreeSet<Gap>>,
 }
 
 impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// Whether this vault is complete, so that another space may be made from it.
     fn may_plan(&self) -> Result<(), ShareError> {
+        self.may_leave()?;
+        match self.is_out() {
+            true => Err(ShareError::NotYet),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether this computer can go to the space that was made from this one. One that
+    /// was put back can, if the user has the key of the list: it sends nothing there
+    /// before it has another seat.
+    fn may_go_on(&self) -> Result<(), ShareError> {
+        self.may_leave()?;
+        match self.is_out() && self.vaults().owner().is_none() {
+            true => Err(ShareError::NotYet),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether all that is needed to leave this space is here.
+    fn may_leave(&self) -> Result<(), ShareError> {
         let vaults = self.vaults();
         let sharing = &vaults.sharing;
         let exchange = sharing.exchange.as_ref().ok_or(ShareError::NotOwner)?;
@@ -47,7 +69,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             .as_ref()
             .is_some_and(|team| !team.sent().is_empty());
         // Otherwise there may be something in the folder that is not here.
-        if sharing.reached_ms.is_none() || sharing.failed.is_some() || self.is_out() || !sent {
+        if sharing.reached_ms.is_none() || sharing.failed.is_some() || !sent {
             return Err(ShareError::NotYet);
         }
         Ok(())
@@ -58,12 +80,21 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     pub fn plan(&mut self, apart: bool) -> Result<(), ShareError> {
         self.may_plan()?;
         let apart = apart || !self.lets_in();
+        if !apart && self.is_made_anew() {
+            return Err(ShareError::GoOn);
+        }
         let plan = Plan {
             apart,
             ..Plan::default()
         };
         self.vaults_mut().sharing.plan = Some(plan);
         Ok(())
+    }
+
+    /// Whether there is one space that was made from this one, to which the others go.
+    fn is_made_anew(&self) -> bool {
+        let exchange = self.vaults().sharing.exchange.as_ref();
+        exchange.and_then(Exchange::next).is_some()
     }
 
     /// Forgets the plan.
@@ -81,6 +112,19 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let exchange = self.vaults().sharing.exchange.as_ref();
         let next = exchange.and_then(|exchange| Some((exchange, exchange.next()?)));
         next.is_some_and(|(exchange, next)| exchange.is_in(next))
+    }
+
+    /// Who or what has not all come, by name.
+    fn lacks(&self, gaps: BTreeSet<Gap>) -> String {
+        let names: Vec<String> = gaps
+            .into_iter()
+            .map(|gap| match gap {
+                Gap::Seat(seat) => self.seat_name(seat),
+                Gap::More => "共用資料夾裡還沒收完的內容".into(),
+                Gap::Copy => "上次重建前的內容".into(),
+            })
+            .collect();
+        names.join("、")
     }
 
     /// Takes a computer out of the plan, or back into it.
@@ -147,8 +191,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             return Vec::new();
         };
         if let Some(next) = exchange.next().filter(|next| exchange.is_in(next)) {
-            let names: Vec<_> = exchange.people(next).into_values().collect();
-            let names: Vec<&str> = names.iter().map(|name| name.as_str()).collect();
+            let people = exchange.people(next).into_iter();
+            let names: Vec<_> = people
+                .map(|(person, name)| self.labelled(person, &name))
+                .collect();
             let mut detail = format!("留下的人：{}。沒送出的修改會一起帶過去", names.join("、"));
             if exchange.is_behind(next) {
                 detail += "；原來的空間還有沒收到的修改，可以等一下再換";
@@ -156,7 +202,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             if !exchange.split_in(next).is_empty() {
                 detail += "；有人的檔案出現過兩個版本，以主管那台電腦的為準";
             }
-            let agree = (!self.is_out() && self.may_plan().is_ok()).then_some("換過去");
+            if self.is_out() {
+                detail += "；換過去以後，還要按「重新加入」才能送出修改";
+            }
+            let agree = self.may_go_on().is_ok().then_some("換過去");
             let title = "主管重建了團隊空間";
             return vec![row(Of::Next, title, detail, agree, None)];
         }
@@ -169,8 +218,27 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 ["缺附件仍要重建", "缺附件仍要另建"],
             ),
         };
+        // Said again as long as the user has been told and it is still so.
+        let told = sharing.plan.as_ref().and_then(|plan| plan.told.as_ref());
+        let gaps = told.map(|_| exchange.gaps()).unwrap_or_default();
+        let (lacking, start) = match gaps.is_empty() {
+            true => (lacking, start),
+            false => {
+                let words = format!(
+                    "還沒收齊：{}。重建後這些還沒收到的內容不會帶過去，仍留在他們的電腦。{lacking}",
+                    self.lacks(gaps)
+                );
+                let start = match exchange.lacking() {
+                    0 => ["仍要重建", "仍要另建"],
+                    _ => start,
+                };
+                (words, start)
+            }
+        };
+        let anew = exchange.next().is_some();
         match &sharing.plan {
             _ if busy => Vec::new(),
+            Some(plan) if !plan.apart && anew => Vec::new(),
             Some(plan) if plan.apart => {
                 let detail = format!(
                     "{lacking}由你當主管，現有內容都帶過去，每個人都要重新邀請。修改歷史留不下來"
@@ -202,7 +270,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                     ),
                 ]
             }
-            None if self.lets_in() => {
+            None if self.lets_in() && !anew => {
                 let detail = "有人離開、電腦遺失或要改權限時使用。先選誰留下，再開始";
                 let title = "重建團隊空間";
                 vec![row(
@@ -239,6 +307,15 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         self.may_plan()?;
         let plan = self.vaults().sharing.plan.clone();
         let plan = plan.ok_or(ShareError::NotYet)?;
+        if !plan.apart && !self.lets_in() {
+            self.drop_plan();
+            return Err(ShareError::PlanLost);
+        }
+        if !plan.apart && self.is_made_anew() {
+            self.drop_plan();
+            return Err(ShareError::GoOn);
+        }
+        self.all_is_here(&plan)?;
         let (vault, old) = self.current()?;
         let (owner, keys) = match plan.apart {
             // Whoever may have the keys of before must not have these.
@@ -290,15 +367,36 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         Ok(())
     }
 
+    /// Whether what this computer wrote is in the folder, and what the others wrote is
+    /// here, or the user has been told what is not and asks again.
+    fn all_is_here(&mut self, plan: &Plan) -> Result<(), ShareError> {
+        let exchange = self.vaults().sharing.exchange.as_ref();
+        let exchange = exchange.ok_or(ShareError::NotOwner)?;
+        // What cannot go, as it is damaged or must not, is not waited for.
+        let goes = exchange.writes() && !exchange.is_halted() && !exchange.is_broken();
+        if goes && !exchange.is_uploaded() {
+            return Err(ShareError::NotYet);
+        }
+        let gaps = exchange.gaps();
+        let told = plan.told.as_ref();
+        if gaps.is_empty() || told.is_some_and(|told| gaps.is_subset(told)) {
+            return Ok(());
+        }
+        if let Some(plan) = &mut self.vaults_mut().sharing.plan {
+            plan.told = Some(gaps);
+        }
+        Err(ShareError::Uncollected)
+    }
+
     /// Goes to the space that the manager has made from this one.
     pub fn go_on(&mut self, place: &Place) -> Result<(), ShareError> {
         if self.unsaved() {
             return Err(Error::new(ErrorKind::Cancelled).into());
         }
-        self.may_plan()?;
+        self.may_go_on()?;
         let exchange = self.vaults().sharing.exchange.as_ref();
-        let next = exchange.and_then(Exchange::next).cloned();
-        let next = next.ok_or(ShareError::NoRequest)?;
+        let next = exchange.and_then(|e| e.next().filter(|next| e.is_in(next)));
+        let next = next.cloned().ok_or(ShareError::NoRequest)?;
         let (vault, old) = self.current()?;
         let mut shared = share_with(next.space(), &keys(&old), old.folder);
         shared.owner = old.owner;

@@ -58,7 +58,7 @@ impl<D: Disk> Vaults<D> {
     /// What is kept about the team space that is shown, or that could not be opened.
     pub fn space(&self) -> Option<&Space> {
         let open = self.team.as_ref().map(|team| team.header().vault());
-        let spaces = self.mine.spaces();
+        let spaces = self.spaces();
         let mut spaces = spaces.filter(|space| open.is_none_or(|vault| space.vault == vault));
         let first = spaces.next()?;
         // One that cannot be opened comes before one that takes its place later.
@@ -66,16 +66,21 @@ impl<D: Disk> Vaults<D> {
         Some(rest.unwrap_or(first))
     }
 
+    /// The spaces that are in use.
+    fn spaces(&self) -> impl Iterator<Item = &Space> {
+        self.mine.spaces().filter(|space| !is_archived(space))
+    }
+
     /// The space that the user has asked to be let into.
     pub(crate) fn waiting(&self) -> Option<&Space> {
-        self.mine.spaces().find(|space| space.waits())
+        self.spaces().find(|space| space.waits())
     }
 
     /// The space whose place the one that is open takes.
     pub(crate) fn leaving(&self) -> Option<&Space> {
         let instead = self.space().filter(|_| self.team.is_some())?;
         let instead = instead.shared.as_ref()?.instead?;
-        self.mine.spaces().find(|space| space.vault == instead)
+        self.spaces().find(|space| space.vault == instead)
     }
 
     /// Whether the user may change this object, or make it, as this kind of note.
@@ -318,6 +323,13 @@ impl<D: Disk> Vaults<D> {
         });
         people.collect()
     }
+}
+
+/// Whether this space is only kept for what could not be brought out of its vault. It
+/// says that it took its own place, so that it counts as one that another has taken.
+pub(crate) fn is_archived(space: &Space) -> bool {
+    let shared = space.shared.as_ref();
+    shared.is_some_and(|shared| shared.instead == Some(space.vault))
 }
 
 /// The query with words such as `#採購` as tags, where the vault has a tag of that name.

@@ -79,3 +79,15 @@ fn a_folder_or_a_file_in_the_way_does_not_stop_the_reading() {
     share.rename(place, Path::new("x/a.2.bad")).unwrap();
     share.write(below, b"1").unwrap();
 }
+
+#[test]
+fn a_folder_with_too_many_names_is_not_listed_in_part() {
+    let root = empty("many");
+    let mut share = RealShare::new(root.clone(), move_new);
+    for name in ["a", "b", "c"] {
+        share.write(&Path::new("x").join(name), b"1").unwrap();
+    }
+    assert_eq!(share.names_up_to(Path::new("x"), 3).unwrap().len(), 3);
+    let error = share.names_up_to(Path::new("x"), 2).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ArgumentListTooLong);
+}

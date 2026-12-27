@@ -115,7 +115,9 @@ impl Exchange {
 
     /// That with the highest count, and whether there is but one such.
     fn newest(&self) -> Option<(&Next, bool)> {
-        let count = self.next.iter().map(Next::count).max()?;
+        // One from before the newest that was ever seen is not gone to.
+        let count = self.next.iter().map(Next::count).max();
+        let count = count.filter(|count| *count >= self.state.replaced)?;
         let mut all = self.next.iter().filter(|next| next.count() == count);
         Some((all.next()?, all.next().is_none()))
     }
@@ -154,10 +156,15 @@ impl Exchange {
             .into_iter()
             .filter_map(|(space, list)| Next::read(space, list, before));
         self.next = next.collect();
+        // Once seen, it has taken the place of this one, whether it stays or not.
+        let seen = self.next.iter().map(Next::count).max();
+        self.state.replaced = self.state.replaced.max(seen.unwrap_or(0));
     }
 
     pub(super) fn next_trouble(&self) -> Option<Trouble> {
-        let (_, only) = self.newest()?;
+        let Some((_, only)) = self.newest() else {
+            return (self.state.replaced > 0).then_some(Trouble::Replaced);
+        };
         match self.next() {
             _ if !only => Some(Trouble::TwoNext),
             None => Some(Trouble::OtherNext),
@@ -333,13 +340,22 @@ impl Exchange {
             return false;
         }
         match &mut self.repair {
-            None => self.repair(),
+            None => self.check_copy(),
             Some(repair) if repair.left() > 0 => {}
+            // One that began before all was there does not say that all of it is.
+            Some(repair) if !repair.last => self.check_copy(),
             // Nobody else has anything to do there yet.
             Some(repair) if repair.wrong() > 0 => repair.replace(),
             Some(repair) if repair.lost() > 0 => return false,
             Some(_) => (self.state.stage, self.repair) = (None, None),
         }
         true
+    }
+
+    /// Begins the check after which the others may go on in the copy.
+    fn check_copy(&mut self) {
+        self.repair = None;
+        self.repair();
+        self.repair.iter_mut().for_each(|repair| repair.last = true);
     }
 }

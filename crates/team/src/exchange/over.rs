@@ -68,6 +68,17 @@ impl Exchange {
     pub fn take_over<D: Disk>(
         &mut self,
         library: &mut Library<D, Team>,
+        from: (&Exchange, &mut Library<D, Team>),
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<Over, SaveError> {
+        let taken = self.take_from(library, from, clock, rng);
+        self.kept(library, taken)
+    }
+
+    fn take_from<D: Disk>(
+        &mut self,
+        library: &mut Library<D, Team>,
         (from, there): (&Exchange, &mut Library<D, Team>),
         clock: &impl Clock,
         rng: &mut impl Rng,
@@ -89,12 +100,15 @@ impl Exchange {
         if self.is_building() || !self.received.is_whole() {
             return Ok(Over::Later);
         }
+        let known = self.known_of(library, from)?;
+        let (mut left, unread) = from.left(there, &known)?;
+        // Counted anew each time, so that it is told again if the program stopped
+        // before the old vault was put away.
+        self.left_behind = unread;
         if self.state.moved.is_some() {
             // What was written here since must not give way to what is there.
             return Ok(Over::Done(BTreeSet::new()));
         }
-        let known = self.known_of(library, from)?;
-        let mut left = from.left(there, &known)?;
         // What is here already does not have to be said again.
         left.retain(|(id, pending)| {
             let own = |(version, content): (Option<VersionId>, Option<&Object>)| {
@@ -310,22 +324,39 @@ impl Exchange {
         })
     }
 
-    /// What this seat wrote and others do not have, by what they have.
+    /// What this seat wrote and others do not have, by what they have, and how many of
+    /// its files cannot be read.
     fn left<D: Disk>(
         &self,
         library: &mut Library<D, Team>,
         others: &Known,
-    ) -> Result<Vec<(Id, Pending)>, Error> {
+    ) -> Result<(Vec<(Id, Pending)>, usize), Error> {
         let seat = self.seat();
         // Versions that nobody has, with what they were made from.
         let mut lost: HashMap<VersionId, Vec<VersionId>> = HashMap::new();
         let mut left: BTreeMap<Id, Pending> = BTreeMap::new();
+        let mut unread = 0;
         for number in 1..=self.last() {
-            let ours = self.received.file(seat, number).map(|kept| kept.hash);
-            if others.has(number, ours) {
+            let kept = self.received.file(seat, number);
+            if others.has(number, kept.map(|kept| kept.hash)) {
                 continue;
             }
-            for (index, version) in (0..).zip(self.change(library, (seat, number))?.versions) {
+            let Some(change) = readable(self.change(library, (seat, number)))? else {
+                unread += 1;
+                // What was made from what is still needed for what comes after.
+                let made = kept.map_or(&[][..], |kept| &kept.versions);
+                for (index, version) in (0..).zip(made) {
+                    let parents = others.from(&lost, &version.parents);
+                    let id = VersionId {
+                        seat,
+                        number,
+                        index,
+                    };
+                    lost.insert(id, parents);
+                }
+                continue;
+            };
+            for (index, version) in (0..).zip(change.versions) {
                 let parents = others.from(&lost, &version.parents);
                 let id = VersionId {
                     seat,
@@ -350,6 +381,6 @@ impl Exchange {
         }
         // Who deleted what nobody else has leaves nothing to say.
         left.retain(|_, pending| pending.object.is_some() || !pending.parents.is_empty());
-        Ok(left.into_iter().collect())
+        Ok((left.into_iter().collect(), unread))
     }
 }

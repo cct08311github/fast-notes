@@ -493,3 +493,25 @@ fn the_order_of_arrival_does_not_matter() {
     );
     assert!(end.iter().all(|one| *one == end[0]));
 }
+
+#[test]
+fn what_is_wrong_already_does_not_wait_for_the_list() {
+    let space = space();
+    let mut to = Received::new(space.roster.clone());
+    send(&space, &mut to, 0, &[version(NOTE, &[])]);
+    send(&space, &mut to, 1, &[version(NOTE, &[])]);
+    let other = space.seats[1].public().id();
+    let mut later = head(&to, other);
+    later.roster += 1;
+    // It only waits while it may still be right.
+    let bytes = file(&space, &to, 1, &later, &[version(NOTE, &[])]);
+    let waits = Err(Refusal::Wait(Wait::Roster(later.roster)));
+    assert_eq!(check(&space, &to, 1, &bytes), waits);
+    // It has seen less than the file before it, whatever the list will say.
+    later.seen.clear();
+    let bytes = file(&space, &to, 1, &later, &[version(NOTE, &[])]);
+    assert_eq!(
+        check(&space, &to, 1, &bytes),
+        Err(Refusal::Stop(Stop::Seen))
+    );
+}

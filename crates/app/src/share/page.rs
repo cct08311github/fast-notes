@@ -91,7 +91,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                         page.letters = Some(letters);
                     }
                 }
-                if self.may_come_back() {
+                // Not while the space that was made anew is there to go to.
+                if self.may_come_back() && !self.has_next() {
                     let (title, detail, agree) = match self.is_out() {
                         true => (
                             "這台電腦要重新加入",
@@ -148,6 +149,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             Standing::None => vec![
                 said("還沒有團隊空間。"),
                 said("主管請在左邊輸入自己的姓名建立；同事請在下面貼上主管給的邀請。"),
+                said("邀請裡的名稱和資料夾是給邀請的人寫的，請當面或打電話確認是主管給的。"),
             ],
             Standing::Alone => vec![
                 said("團隊空間目前只在這台電腦上，同事還看不到。"),
@@ -321,7 +323,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     pub fn preview_share(&self, line: Line, text: &str) -> Result<String, ShareError> {
         if line != Line::Person {
             if let Some(folder) = invited_to(text) {
-                return Ok(format!("Enter 申請加入，會連到：{folder}"));
+                return Ok(super::will_ask(&folder));
             }
         }
         match line {

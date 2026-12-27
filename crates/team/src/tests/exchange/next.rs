@@ -573,3 +573,203 @@ fn many_attachments_go_into_several_files_of_the_copy() {
         assert_eq!(one.exchange.troubles(), []);
     }
 }
+
+/// Takes the space out of the folder, and gives what was there.
+fn remove_space(folder: &Folder, space: Id) -> BTreeMap<PathBuf, Vec<u8>> {
+    let spot = Spot::Member(1).path(space);
+    let root = spot.parent().unwrap().parent().unwrap();
+    let files = &mut folder.0.borrow_mut().files;
+    let taken: BTreeMap<_, _> = files
+        .iter()
+        .filter(|(path, _)| path.starts_with(root))
+        .map(|(path, file)| (path.clone(), file.clone()))
+        .collect();
+    files.retain(|path, _| !path.starts_with(root));
+    taken
+}
+
+#[test]
+fn nothing_more_goes_into_a_space_that_another_took_the_place_of() {
+    let (folder, mut all) = team(2);
+    all[1].write(NOTE, "one\n");
+    everyone(&mut all);
+    let mut left = all.pop().unwrap();
+    let mut old = all.remove(0);
+    // The owner also has what was here before the space was made anew.
+    let mut back = old.copied();
+    let owner = old.owner.as_ref().unwrap();
+    back.owner = Some(Signing::from_stored(owner.stored()));
+    let mut new = build(&mut old, &seats(&all));
+    new.sync();
+    let mut member = all.remove(0);
+    member.sync();
+    left.sync();
+    assert!(member.exchange.next().is_some());
+    remove_space(&folder, new.space);
+    for one in [&mut member, &mut left] {
+        let before = folder.names();
+        one.sync();
+        one.write(NOTE, "two\n");
+        one.sync();
+        one.again();
+        one.sync();
+        assert!(!one.exchange.writes());
+        assert!(one.exchange.troubles().contains(&Trouble::Replaced));
+        assert_eq!(one.library.pending().count(), 1);
+        assert_eq!(folder.names(), before);
+    }
+    // The owner can still make another, which counts further, and those who saw the
+    // first go there.
+    back.again();
+    back.sync();
+    let keep = [(member.seat(), Role::Editor)];
+    let mut again = build(&mut back, &keep);
+    again.sync();
+    let new = follow(&mut member);
+    assert_eq!(new.exchange.troubles(), []);
+    assert_eq!(new.exchange.received().roster().space, again.space);
+}
+
+#[test]
+fn an_owner_who_saw_the_space_that_is_gone_counts_past_it() {
+    let (folder, mut all) = team(1);
+    all[0].write(NOTE, "one\n");
+    everyone(&mut all);
+    let mut back = all[0].copied();
+    let mut old = all.remove(0);
+    let mut new = build(&mut old, &seats(&all));
+    new.sync();
+    back.sync();
+    let first = back.exchange.next().unwrap().count();
+    remove_space(&folder, new.space);
+    back.again();
+    back.sync();
+    assert!(back.exchange.troubles().contains(&Trouble::Replaced));
+    back.owner = new.owner.take();
+    let mut next = build(&mut back, &seats(&all));
+    next.sync();
+    all[0].sync();
+    assert_eq!(all[0].exchange.next().unwrap().count(), first + 1);
+}
+
+#[test]
+fn a_check_that_was_under_way_is_not_the_last_one() {
+    let (folder, mut all) = team(1);
+    all[0].write(NOTE, "one\n");
+    everyone(&mut all);
+    let mut old = all.remove(0);
+    let mut new = build(&mut old, &seats(&all));
+    // The user asks for a check before anything of it is in the folder.
+    new.exchange.repair();
+    new.trip();
+    assert!(new.exchange.is_building());
+    let own = Spot::Change(new.seat(), 1);
+    let file = folder.take(new.space, own.clone());
+    folder.put(new.space, own.clone(), b"x");
+    new.sync();
+    assert!(!new.exchange.is_building());
+    assert_eq!(folder.get(new.space, own), Some(file));
+}
+
+#[test]
+fn a_disk_that_fails_leaves_what_was_known_of_the_folder() {
+    use fastnotes_vault::disk::Fault;
+    let (_, mut all) = team(1);
+    all[0].write(NOTE, "one\n");
+    everyone(&mut all);
+    let mut old = all.remove(0);
+    let mut new = build(&mut old, &seats(&all));
+    new.sync();
+    let mut member = all.remove(0);
+    member.sync();
+    new.write(MADE, "made\n");
+    member.exchange.repair();
+    member.write(NOTE, "one\ntwo\n");
+    assert!(member.exchange.next().is_some());
+    let errand = member
+        .exchange
+        .errand(&mut member.library, false, Vec::new());
+    let mut found = errand
+        .unwrap()
+        .unwrap()
+        .run(&mut member.folder, &mut SystemRng);
+    // Something that has to be stored, so that the disk is asked.
+    found.copied = true;
+    member.disk.0.borrow_mut().fail_at(0, Fault::Stop);
+    let env = (&SystemClock, &mut SystemRng);
+    let taken = member
+        .exchange
+        .take(&mut member.library, found, env.0, env.1);
+    assert!(taken.is_err());
+    member.disk.0.borrow_mut().heal();
+    assert!(member.exchange.next().is_some());
+    assert!(member.exchange.repaired().is_some());
+}
+
+#[test]
+fn what_cannot_be_read_of_the_old_space_is_left_and_the_rest_comes() {
+    let (_, mut all) = team(1);
+    all[1].write(NOTE, "one\n");
+    everyone(&mut all);
+    all[1].write(NOTE, "two\n");
+    // Made into a file, and not in the folder yet.
+    assert!(all[1].trip());
+    all[1].write(MINE, "waits\n");
+    let mut old = all.remove(0);
+    let mut new = build(&mut old, &seats(&all));
+    new.sync();
+    let mut member = all.remove(0);
+    let seat = member.seat();
+    let number = member.exchange.received().next(seat) - 1;
+    let original = member.exchange.originals[&(seat, number)].id;
+    let path = fastnotes_vault::attachment::path(&member.layout, &original.0);
+    member.disk.0.borrow_mut().remove(&path).unwrap();
+    member.sync();
+    let list = member.exchange.next().unwrap().list().to_vec();
+    let space = member.exchange.next().unwrap().space();
+    let mut there = Computer::new(
+        &member.folder.clone(),
+        member.me,
+        copy(&member.keys),
+        space,
+        &list,
+    );
+    settle(&mut there, &mut member);
+    assert_eq!(there.exchange.left_behind(), 1);
+    assert_eq!(there.text(NOTE), Some("one\n"));
+    assert_eq!(there.text(MINE), Some("waits\n"));
+    // Also when it is done once more, as after a crash.
+    there.again();
+    assert!(matches!(there.take_over(&mut member), Over::Done(_)));
+    assert_eq!(there.exchange.left_behind(), 1);
+}
+
+#[test]
+fn no_seat_is_let_into_a_space_that_another_took_the_place_of() {
+    let (_, mut all) = team(1);
+    all[0].write(NOTE, "one\n");
+    everyone(&mut all);
+    let mut back = all[0].copied();
+    let owner = all[0].owner.as_ref().unwrap();
+    let owner = Signing::from_stored(owner.stored());
+    let mut old = all.remove(0);
+    let mut new = build(&mut old, &seats(&all));
+    new.sync();
+    back.sync();
+    let keys = SeatKeys::random(&mut SystemRng).unwrap();
+    let who = Admission {
+        keys: keys.public(),
+        role: Role::Editor,
+        person: back.me,
+        name: "a",
+        invite: None,
+    };
+    let env = (&SystemClock, &mut SystemRng);
+    let done = back
+        .exchange
+        .admit(&mut back.library, &owner, &who, env.0, env.1);
+    let Err(fastnotes_note::library::SaveError::Store(error)) = done else {
+        panic!("{done:?}");
+    };
+    assert_eq!(error.kind, ErrorKind::ReadOnly);
+}

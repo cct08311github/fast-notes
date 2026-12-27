@@ -83,6 +83,19 @@ pub enum Trouble {
     Passed,
     /// This seat has seen more of the list than is in the folder.
     ShortList(Id),
+    /// A space that took the place of this one was seen, and is not there now.
+    Replaced,
+}
+
+/// What of the others has not all come here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Gap {
+    /// Something of this seat waits, or is more than is taken in without asking.
+    Seat(Id),
+    /// The folder had more than the last trip brought.
+    More,
+    /// This space takes the place of another, and not all of that is here.
+    Copy,
 }
 
 /// What is known of the exchange. It lives next to the open vault.
@@ -105,7 +118,7 @@ pub struct Exchange {
     split: BTreeSet<(Id, u64)>,
     /// Those that were put there.
     shown: BTreeSet<(Id, u64)>,
-    forks: HashMap<String, (Id, u64)>,
+    forks: HashMap<(Id, String), (Id, u64)>,
     /// How much came from a seat since it last had nothing more.
     pub(crate) load: BTreeMap<Id, (u64, u64)>,
     allowed: HashSet<Id>,
@@ -125,6 +138,10 @@ pub struct Exchange {
     pub(crate) brought: (u64, u64),
     /// Whether something was missing the last time.
     gone: bool,
+    /// Whether the folder had more than the last trip brought.
+    more: bool,
+    /// How much of the vault before this one could not be read, so that it stayed there.
+    left_behind: usize,
     repair: Option<Repair>,
     /// The spaces that take the place of this one.
     next: Vec<Next>,
@@ -140,6 +157,29 @@ impl Exchange {
         keys: SeatKeys,
         space: Id,
         list: &[Vec<u8>],
+        env: (&impl Clock, &mut impl Rng),
+    ) -> Result<Self, SaveError> {
+        Exchange::join(library, keys, space, list, false, env)
+    }
+
+    /// The same for a seat that another computer may be using by now, as it comes from a
+    /// vault that was put back from a copy. It sends nothing, from the start on.
+    pub fn begin_retired<D: Disk>(
+        library: &mut Library<D, Team>,
+        keys: SeatKeys,
+        space: Id,
+        list: &[Vec<u8>],
+        env: (&impl Clock, &mut impl Rng),
+    ) -> Result<Self, SaveError> {
+        Exchange::join(library, keys, space, list, true, env)
+    }
+
+    fn join<D: Disk>(
+        library: &mut Library<D, Team>,
+        keys: SeatKeys,
+        space: Id,
+        list: &[Vec<u8>],
+        retired: bool,
         (clock, rng): (&impl Clock, &mut impl Rng),
     ) -> Result<Self, SaveError> {
         let mut entries = list.iter();
@@ -151,7 +191,16 @@ impl Exchange {
         roster.key_for(&keys).map_err(damaged)?;
         let writes = (1..).zip(list);
         let writes = writes.map(|(number, file)| write(Entry::Member(number, file.clone())));
-        library.receive(Vec::new(), writes.collect(), clock, rng)?;
+        let mut writes: Vec<_> = writes.collect();
+        if retired {
+            let state = State {
+                retired,
+                ..State::default()
+            };
+            // In one go with the list, so that there is no time when it may send.
+            writes.push(write(Entry::State(state)));
+        }
+        library.receive(Vec::new(), writes, clock, rng)?;
         Ok(Exchange::open(library, keys, space)?)
     }
 
@@ -223,10 +272,13 @@ impl Exchange {
             broken: false,
             brought: (0, 0),
             gone: false,
+            more: false,
+            left_behind: 0,
             repair: None,
             next: Vec::new(),
             started: 0,
         };
+        exchange.started = exchange.state.replaced;
         exchange.put_back();
         exchange.tell(library);
         exchange.merge(library)?;
@@ -263,7 +315,82 @@ impl Exchange {
 
     /// Whether this vault may still write for its seat.
     pub fn writes(&self) -> bool {
-        self.may_write() && !self.state.retired
+        // Who is in the space that took its place may not read what goes here, and who
+        // was left out of it still may.
+        self.may_write() && !self.state.retired && self.state.replaced == 0
+    }
+
+    /// Whether a finished space that took the place of this one was ever seen.
+    pub fn is_replaced(&self) -> bool {
+        self.state.replaced > 0
+    }
+
+    /// Takes over what another vault of the same space has seen of those that took its
+    /// place, so that a new seat of this computer does not forget it.
+    pub fn saw_replaced<D: Disk>(
+        &mut self,
+        library: &mut Library<D, Team>,
+        before: &Exchange,
+        (clock, rng): (&impl Clock, &mut impl Rng),
+    ) -> Result<(), SaveError> {
+        let same = self.received.roster().space == before.received.roster().space;
+        if !same || before.state.replaced <= self.state.replaced {
+            return Ok(());
+        }
+        let mut state = self.state.clone();
+        state.replaced = before.state.replaced;
+        let record = write(Entry::State(state.clone()));
+        library.receive(Vec::new(), vec![record], clock, rng)?;
+        (self.state, self.started) = (state, self.started.max(before.state.replaced));
+        Ok(())
+    }
+
+    /// Whether this vault is a copy of one that went on.
+    pub fn is_retired(&self) -> bool {
+        self.state.retired
+    }
+
+    /// Whether a file of this seat that should go to the folder cannot be read.
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    /// Whether there are two lists, so that nothing is exchanged any more.
+    pub fn is_halted(&self) -> bool {
+        self.state.halted
+    }
+
+    /// Whose files, or what else, has not all come here. Those from whom nothing more is
+    /// taken are not among them.
+    pub fn gaps(&self) -> BTreeSet<Gap> {
+        let seats = self.waits.keys().copied().chain(self.much());
+        let seats = seats.filter(|seat| self.received.stopped(*seat).is_none());
+        let mut gaps: BTreeSet<Gap> = seats.map(Gap::Seat).collect();
+        gaps.extend(self.more.then_some(Gap::More));
+        gaps.extend((!self.received.is_whole()).then_some(Gap::Copy));
+        gaps
+    }
+
+    /// How many things of the vault that [`Exchange::take_over`] took from could not be
+    /// read, so that they are not here.
+    pub fn left_behind(&self) -> usize {
+        self.left_behind
+    }
+
+    /// Forgets what was seen in the folder, as another one takes its place.
+    pub fn forget_folder(&mut self) {
+        (self.clear, self.gone, self.broken, self.more) = (false, false, false, false);
+        (self.list, self.repair, self.asked) = (None, None, None);
+        self.waits.clear();
+        self.here.clear();
+        self.forks.clear();
+        self.split.clear();
+        self.shown.clear();
+        self.carried.clear();
+        self.spoiled.clear();
+        self.absent.clear();
+        self.next.clear();
+        self.put_back();
     }
 
     /// Whether another computer with the key of the list has written in it, so that this one
@@ -336,7 +463,7 @@ impl Exchange {
         }
         troubles.extend(self.short().map(Trouble::ShortList));
         troubles.extend(self.next_trouble());
-        if self.is_building() && self.repair.as_ref().is_some_and(|r| r.lost() > 0) {
+        if self.is_building() && self.repair.as_ref().is_some_and(|r| r.last && r.lost() > 0) {
             troubles.push(Trouble::Unbuilt);
         }
         troubles
@@ -396,7 +523,7 @@ impl Exchange {
     fn put_back(&mut self) {
         // One that looks at everything does this as well.
         let busy = self.repair.as_ref().is_some_and(|repair| repair.left() > 0);
-        if self.state.moved == Some(Moved::Here) && !busy {
+        if self.state.moved == Some(Moved::Here) && !busy && !self.state.retired {
             let files = self.files.values().filter(|file| file.here && !file.new);
             let files = files.map(|file| Spot::File(file.attached.clone()));
             self.repair = Some(Repair::fill(files));
@@ -427,15 +554,16 @@ impl Exchange {
         hash.ok_or(ErrorKind::Damaged.into())
     }
 
-    /// What the repair needs: what to put there and what to look at.
+    /// What the repair needs: what to put there and what to look at, and whether something
+    /// to put there cannot be read just now.
     #[allow(clippy::type_complexity)]
     fn to_repair<D: Disk>(
         &self,
         library: &mut Library<D, Team>,
-    ) -> Result<(Vec<(Spot, Vec<u8>, Hash, bool)>, Vec<(Spot, Hash)>), Error> {
-        let (mut fill, mut look) = (Vec::new(), Vec::new());
+    ) -> Result<(Vec<(Spot, Vec<u8>, Hash, bool)>, Vec<(Spot, Hash)>, bool), Error> {
+        let (mut fill, mut look, mut stalled) = (Vec::new(), Vec::new(), false);
         let Some(repair) = &self.repair else {
-            return Ok((fill, look));
+            return Ok((fill, look, stalled));
         };
         let mut load = 0;
         for (spot, instead) in repair.to_fill() {
@@ -448,7 +576,12 @@ impl Exchange {
                 Spot::File(attached) => library.sealed(attached.id(), attached.len),
                 Spot::Request(_) | Spot::Fork(..) => Err(ErrorKind::NotFound.into()),
             };
-            // One that is damaged here counts as lost, and does not hold up the rest.
+            // One that is damaged here counts as lost, and does not hold up the rest. Any
+            // other may be read the next time, and they are seen to in their order.
+            let Ok(file) = readable(file) else {
+                stalled = true;
+                break;
+            };
             let file = file.unwrap_or_default();
             load += file.len() as u64;
             fill.push((spot.clone(), file, self.hash(spot)?, *instead));
@@ -456,7 +589,7 @@ impl Exchange {
         for spot in repair.to_look() {
             look.push((spot.clone(), self.hash(spot)?));
         }
-        Ok((fill, look))
+        Ok((fill, look, stalled))
     }
 
     /// The attachments that are not in this vault yet.
@@ -641,14 +774,19 @@ impl Exchange {
             .filter(|seat| self.received.stopped(*seat).is_some() || held(seat))
             .collect();
         skip.extend(self.much());
-        skip.insert(seat);
+        // Its own files are in this vault, but for one that was retired from the start:
+        // there the copy of the space is this seat's, and not all of it is here yet.
+        if !self.state.retired || self.received.is_whole() {
+            skip.insert(seat);
+        }
         let next = self.received.roster().seats.iter();
-        let (fill, look) = self.to_repair(library)?;
+        let (fill, look, stalled) = self.to_repair(library)?;
         Ok(Some(Errand {
             roster: roster.clone(),
             key,
             entries,
             own: writes.then(|| (seat, self.last())),
+            uploaded: self.state.uploaded,
             put,
             next: next
                 .map(|seat| (seat.id, self.received.next(seat.id)))
@@ -664,6 +802,7 @@ impl Exchange {
             look,
             broken,
             damaged,
+            stalled,
             only_next: false,
         }))
     }
@@ -693,11 +832,12 @@ impl Exchange {
                 opening: crate::seat::Opening::from_stored(self.keys.opening.stored()),
             };
             let space = self.received.roster().space;
-            let (repair, next) = (self.repair.take(), std::mem::take(&mut self.next));
-            let started = self.started;
-            *self = Exchange::open(library, keys, space)?;
-            self.repair = repair.or(self.repair.take());
-            (self.next, self.started) = (next, started);
+            // If it cannot be read just now, this one stays as it is.
+            let new = Exchange::open(library, keys, space)?;
+            let old = std::mem::replace(self, new);
+            self.repair = old.repair.or(self.repair.take());
+            self.next = old.next;
+            self.started = self.started.max(old.started);
         }
         result
     }
@@ -716,9 +856,9 @@ impl Exchange {
         self.state.uploaded = self.state.uploaded.max(found.uploaded);
         self.clear = found.clear;
         self.broken = found.broken;
-        if found.failed.is_none() {
-            self.gone = found.gone;
-        }
+        self.more = found.more;
+        // What an errand that stopped did not see may still be missing.
+        self.gone = found.gone || found.failed.is_some() && self.gone;
         if let Some(next) = found.next {
             self.note_next(next);
         }
@@ -727,7 +867,7 @@ impl Exchange {
             repair.looked(found.looked);
         }
         let left = self.repair.as_ref().map_or(0, Repair::left);
-        if self.state.moved == Some(Moved::Here) && left == 0 {
+        if self.state.moved == Some(Moved::Here) && left == 0 && !self.state.retired {
             self.state.moved = Some(Moved::Shared);
         }
         let carried = !found.carried.is_empty();
@@ -803,7 +943,9 @@ impl Exchange {
         self.merge(library)?;
         let went_on = self.originals.len() > files || entered > known || brought || carried;
         let repairs = self.repair.as_ref().is_some_and(|repair| repair.left() > 0);
-        let sends = self.writes() && !self.is_uploaded();
+        let repairs = repairs && !found.stalled;
+        // What cannot be read is tried again after the usual pause.
+        let sends = self.writes() && !self.is_uploaded() && !self.broken;
         let sends = sends && self.state.stage != Some(Stage::Gather);
         let again = found.more && went_on || sends || repairs || built;
         let more = again && found.failed.is_none() && !self.state.halted;
@@ -852,7 +994,7 @@ impl Exchange {
             }
             // Those that say nothing are not looked at again either.
             let place = genuine.map_or((seat, 0), |_| (seat, number));
-            self.forks.insert(name, place);
+            self.forks.insert((seat, name), place);
         }
     }
 
@@ -943,7 +1085,7 @@ impl Exchange {
         // Another one with this number was there before this one came.
         let name = fork_name(kept.number, &kept.hash);
         let mut others = self.forks.iter();
-        if others.any(|(other, at)| *at == place && *other != name) {
+        if others.any(|((_, other), at)| *at == place && *other != name) {
             self.received.stop(kept.seat, Stop::Forked);
             self.show(place);
         }
@@ -965,7 +1107,7 @@ impl Exchange {
         }
         batch.versions.extend(arrived(place, change));
         let entry = Entry::Change(kept, original);
-        let bytes = Zeroizing::new(entry.write());
+        let bytes = entry.write();
         let files = vec![original.id];
         let write = Write::exchange(entry.record(), bytes, files);
         batch.files.push(write);
@@ -1188,8 +1330,9 @@ impl Exchange {
         rng: &mut impl Rng,
     ) -> Result<(), SaveError> {
         // Nobody may keep the owner's own computer from coming, not by what they say either.
-        let short = who.role != Role::Owner && self.is_short();
-        if self.state.halted || self.is_building() || short {
+        // Who was left out of the space that took its place still has the key of this one.
+        let unfit = who.role != Role::Owner && (self.is_short() || self.is_replaced());
+        if self.state.halted || self.is_building() || unfit {
             return Err(Error::new(ErrorKind::ReadOnly).into());
         }
         let roster = self.received.roster();
@@ -1260,11 +1403,11 @@ fn arrived((seat, number): (Id, u64), change: Change) -> impl Iterator<Item = Ar
 fn write_file(file: &Attachment) -> Write<Stored> {
     let files = file.here.then(|| file.attached.id()).into_iter().collect();
     let entry = Entry::File(file.clone());
-    Write::exchange(entry.record(), Zeroizing::new(entry.write()), files)
+    Write::exchange(entry.record(), entry.write(), files)
 }
 
 fn write(entry: Entry) -> Write<Stored> {
-    let bytes = Zeroizing::new(entry.write());
+    let bytes = entry.write();
     Write::exchange(entry.record(), bytes, Vec::new())
 }
 

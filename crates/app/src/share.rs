@@ -59,6 +59,13 @@ pub struct Sharing {
     listed: u32,
     /// What stopped the last trip.
     failed: Option<io::ErrorKind>,
+    /// What stopped the last attempt to ask to be let in.
+    asking_failed: Option<io::ErrorKind>,
+    /// The user was told what it means to take over while the list of members here lacks
+    /// its end.
+    warned_short: bool,
+    /// What to say about what stayed in the vault before this one.
+    left: Option<String>,
     /// What became of asking to be let in.
     answer: Option<Answer>,
     /// What was not sent from the vault before this one cannot be read, or not be sent here.
@@ -69,6 +76,30 @@ pub struct Sharing {
     plan: Option<rebuild::Plan>,
     /// The answers to invitations, those that cannot be read, too.
     requests: BTreeMap<Id, Answered>,
+}
+
+impl Sharing {
+    /// Clears the warning about a list that lacks its end, once it does not.
+    fn list_is(&mut self, short: bool) {
+        self.warned_short &= short;
+    }
+
+    /// Whether the user has to be told first, as the list lacks its end.
+    fn warns(&mut self, short: bool) -> bool {
+        self.list_is(short);
+        short && !std::mem::replace(&mut self.warned_short, true)
+    }
+
+    /// Forgets what was seen in the folder, as another one takes its place.
+    fn forget_folder(&mut self) {
+        (self.reached_ms, self.failed, self.asking_failed) = (None, None, None);
+        (self.listed, self.answer, self.plan) = (0, None, None);
+        self.warned_short = false;
+        self.requests.clear();
+        if let Some(exchange) = &mut self.exchange {
+            exchange.forget_folder();
+        }
+    }
 }
 
 /// What has come in answer to an invitation since the program was started.
@@ -140,6 +171,18 @@ pub enum ShareError {
     Busy,
     /// Part of the list of members is missing.
     ShortList,
+    /// Not all of what others wrote is here. Asked once more, it is done all the same.
+    Uncollected,
+    /// The list of members here lacks its end. Asked once more, it is done all the same.
+    Behind,
+    /// Another computer looks after the list now, so what was planned was dropped.
+    PlanLost,
+    /// Several people go by this name.
+    SameName,
+    /// Another space has taken the place of this one, where nobody is let in any more.
+    Replaced,
+    /// A space that was made anew is there to go to first.
+    GoOn,
 }
 
 impl From<SaveError> for ShareError {
@@ -171,6 +214,12 @@ pub fn explain_share(error: &ShareError) -> &'static str {
         ShareError::Seated => "這台電腦已經在這個團隊空間裡，不用重新加入。",
         ShareError::ShortList => "有同事看過比較新的成員名單，這裡還缺一部分，先不能核准。請對方選「檢查共用資料夾」補回；補不回來時請重建團隊空間。",
         ShareError::Busy => "上一次的內容還在搬，請等一下再試。",
+        ShareError::Uncollected => "有些內容還沒收齊。重建後這些還沒收到的內容不會帶過去，仍留在他們的電腦。確定要重建，請再按一次。",
+        ShareError::Behind => "有一筆比較新的成員名單還沒收到。現在接手，那筆之後加入的人要重新邀請。再按一次就接手。",
+        ShareError::PlanLost => "成員名單已在別台電腦改過，這台不能重建了，剛才的選擇已取消。要改由這台管理，請按「由這台接手」。",
+        ShareError::Replaced => "這個團隊空間已經重建過，舊的空間不能再核准成員。請確認共用資料夾；救不回來時，請重建團隊空間後再邀請。",
+        ShareError::GoOn => "團隊空間已經重建過，請先按「換過去」。沒有這個按鈕時，代表重建好的空間裡沒有這台電腦：請主管重新邀請，主管自己則改用「另建團隊空間」。",
+        ShareError::SameName => "有兩位以上同名，請照清單上括號裡的代號輸入，例如「李美玲（1a2b）」。",
     }
 }
 
@@ -203,6 +252,7 @@ pub struct Brought(Vec<Part>);
 struct Part {
     /// That of [`Leg`].
     of: Id,
+    folder: PathBuf,
     entries: u32,
     back: Back,
 }
@@ -249,6 +299,7 @@ impl Leg {
         }
         Part {
             of: self.of,
+            folder: self.folder,
             entries: self.entries,
             back,
         }
@@ -359,16 +410,23 @@ pub fn invited_to(line: &str) -> Option<String> {
     Handed::parse(line).map(|handed| handed.folder)
 }
 
+/// What Enter does with an invitation, in words.
+pub(crate) fn will_ask(folder: &str) -> String {
+    format!("Enter 申請加入，會連到：{folder}（邀請內容是對方寫的，請先向主管確認）")
+}
+
 /// A path that means the same wherever the program was started, and is that of a folder
 /// and not of a device.
 fn whole_path(path: &str) -> Option<String> {
     let path = path.trim().trim_matches('"');
-    let device = [r"\\.\", r"\\?\", "//./", "//?/"];
+    // Windows takes either slash for the other.
+    let unified = path.replace('/', r"\");
+    let device = [r"\\.\", r"\\?\"];
     let good = Path::new(path).is_absolute()
         && path.len() <= MAX_FOLDER
         && !path.contains(BAR)
         && !path.contains(|c: char| c.is_control() || hostile(c))
-        && !device.iter().any(|start| path.starts_with(start));
+        && !device.iter().any(|start| unified.starts_with(start));
     good.then(|| path.into())
 }
 
@@ -451,7 +509,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// put back from a copy, or was copied.
     pub fn is_out(&self) -> bool {
         let exchange = self.vaults().sharing.exchange.as_ref();
-        exchange.is_some_and(|exchange| exchange.may_write() && !exchange.writes())
+        exchange.is_some_and(|exchange| exchange.may_write() && exchange.is_retired())
     }
 
     /// Whether the user has the key of the list of members here, and this computer is the
@@ -532,7 +590,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// Goes to the shared folder by another path from now on.
     pub fn move_folder(&mut self, folder: &str) -> Result<(), ShareError> {
         let folder = whole_path(folder).ok_or(ShareError::NoFolder)?;
-        self.change_space(|shared| shared.folder = folder)
+        let other = self.folder() != Some(&*folder);
+        self.change_space(|shared| shared.folder = folder)?;
+        if other {
+            self.vaults_mut().sharing.forget_folder();
+        }
+        Ok(())
     }
 
     /// Makes an invitation for a person of the team, or a new one: that of before is good
@@ -544,17 +607,20 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             return Err(ShareError::NotOwner);
         }
         let find = |desk: &Self| {
-            let members = desk.vaults().members();
-            members.into_iter().find(|member| member.name == name)
+            let mut members = desk.vaults().members();
+            members.retain(|m| m.name == name || desk.labelled(m.id, &m.name) == name);
+            members
         };
-        let person = match find(self) {
-            Some(member) => member,
-            None => {
-                self.add_person(name)?;
-                find(self).ok_or(Error::new(ErrorKind::NotFound))?
-            }
-        };
-        self.invite_member(&person, reads)
+        let mut found = find(self);
+        if found.is_empty() {
+            self.add_person(name)?;
+            found = find(self);
+        }
+        match &found[..] {
+            [person] => self.invite_member(person, reads),
+            [] => Err(Error::new(ErrorKind::NotFound).into()),
+            _ => Err(ShareError::SameName),
+        }
     }
 
     /// Makes an invitation for who has this seat, so that they come back as who they are
@@ -637,7 +703,20 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let seat = exchange.and_then(|e| e.received().roster().seat(id));
         let noted = seat.and_then(|seat| self.names().get(&seat.person).cloned());
         let listed = || Some(exchange?.name(id)?.to_string());
-        noted.or_else(listed).unwrap_or_else(|| "成員".into())
+        let name = noted.or_else(listed).unwrap_or_else(|| "成員".into());
+        match seat {
+            Some(seat) => self.labelled(seat.person, &name),
+            None => name,
+        }
+    }
+
+    /// The name of a person, with their id if another person goes by it too.
+    pub(crate) fn labelled(&self, person: Id, name: &str) -> String {
+        let members = self.vaults().members();
+        match members.iter().any(|m| m.id != person && m.name == name) {
+            true => format!("{name}（{:.4}）", person.to_string()),
+            false => name.into(),
+        }
     }
 
     /// The invitations that wait, for the owner.
@@ -662,8 +741,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 name: self
                     .names()
                     .get(&invited.person)
-                    .cloned()
-                    .unwrap_or_default(),
+                    .map_or_else(String::new, |name| self.labelled(invited.person, name)),
                 reads: invited.reads,
                 until_ms: invited.until_ms,
                 ended: invited.until_ms <= self.now_ms(),
@@ -728,6 +806,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     fn may_admit(&self) -> Result<(), ShareError> {
         self.has_reached()?;
         let sharing = &self.vaults().sharing;
+        if sharing.exchange.as_ref().is_some_and(Exchange::is_replaced) {
+            return Err(ShareError::Replaced);
+        }
         let short = sharing.exchange.as_ref().is_some_and(Exchange::is_short);
         (!short).then_some(()).ok_or(ShareError::ShortList)
     }
@@ -794,7 +875,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         both.is_some_and(|(team, exchange)| {
             let writes = team.pending().next().is_some() || !exchange.is_uploaded();
             let lists = vaults.sharing.listed != exchange.listed() || exchange.is_building();
-            exchange.writes() && writes || self.lets_in() && lists
+            // Also while it cannot go: it is still only here.
+            let may = exchange.may_write() && !exchange.is_retired();
+            may && writes || self.lets_in() && lists
         })
     }
 
@@ -806,9 +889,14 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if !asks && (vaults.sharing.exchange.is_none() || !vaults.team.as_ref()?.writes()) {
             return None;
         }
+        let sharing = &vaults.sharing;
+        // What cannot go for now is not worth hurrying for.
+        let held = sharing.exchange.as_ref().is_some_and(|exchange| {
+            exchange.is_broken() || exchange.may_write() && !exchange.writes()
+        });
         Some(match active {
-            _ if vaults.sharing.failed.is_some() => FAILED,
-            _ if self.unsent() => UNSENT,
+            _ if sharing.failed.is_some() || sharing.asking_failed.is_some() => FAILED,
+            _ if !held && self.unsent() => UNSENT,
             true => ACTIVE,
             false => QUIET,
         })
@@ -871,6 +959,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let (changed, more) = exchange.take(team, found, clock, rng)?;
         let sent = exchange.send(team, clock, rng)?;
         let now = clock.now_ms();
+        let short = exchange.is_short();
+        vaults.sharing.list_is(short);
         vaults.sharing.failed = failed;
         if failed.is_none() {
             vaults.sharing.reached_ms = Some(now);
@@ -909,8 +999,14 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     pub fn troubles(&self) -> Vec<String> {
         let sharing = &self.vaults().sharing;
         let mut said = Vec::new();
-        if let Some(kind) = sharing.failed {
-            said.push(unreached(kind).to_string());
+        for kind in [sharing.failed, sharing.asking_failed]
+            .into_iter()
+            .flatten()
+        {
+            let words = unreached(kind).to_string();
+            if !said.contains(&words) {
+                said.push(words);
+            }
         }
         let troubles = sharing.exchange.iter().flat_map(Exchange::troubles);
         said.extend(troubles.map(|trouble| self.tell_trouble(&trouble)));
@@ -918,6 +1014,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             let words = "換過來以前沒送出的修改有些帶不過來，舊的檔案都保留著，請不要刪除。";
             said.push(words.into());
         }
+        said.extend(sharing.left.clone());
         if let Some((team, exchange)) = self.vaults().team.as_ref().zip(sharing.exchange.as_ref()) {
             let kept = team.pending().count();
             if kept > 0 && !exchange.may_write() {
@@ -987,7 +1084,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 of(seat)
             ),
             Trouble::Broken => {
-                "這台電腦有還沒送出的檔案損壞，之後的修改送不出去。請從每日備份還原，再重新加入。"
+                "這台電腦有還沒送出的檔案讀不出來，之後的修改暫時送不出去，下次同步會再試。一直出現時，請從每日備份還原，再重新加入。"
+                    .into()
+            }
+            Trouble::Replaced => {
+                "重建過的團隊空間現在找不到，修改先留在這台電腦。請主管確認共用資料夾，救不回來時，請主管重新邀請。"
                     .into()
             }
             Trouble::Spoiled(n) => {
@@ -1019,6 +1120,35 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     }
 }
 
+/// Whether a vault that does not open for this reason never will by itself.
+fn hopeless(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::Damaged
+            | ErrorKind::Unusable
+            | ErrorKind::NotFound
+            | ErrorKind::WrongSecretOrDamaged
+    )
+}
+
+/// Whether what failed for this reason may well work the next time.
+fn passing(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::NewerVersion
+            | ErrorKind::Locked
+            | ErrorKind::Io
+            | ErrorKind::Cancelled
+            | ErrorKind::OutOfMemory
+    )
+}
+
+/// Whether a seat that goes on to another space starts out retired there. `before` says
+/// whether it was retired, if the old vault can tell.
+fn born_retired(same_seat: bool, before: Option<bool>) -> bool {
+    same_seat && before.unwrap_or(true)
+}
+
 /// Whether a note has nothing but its name.
 fn says_nothing(note: &Note) -> bool {
     note.text.trim().is_empty()
@@ -1035,6 +1165,9 @@ fn unreached(kind: io::ErrorKind) -> &'static str {
             "共用資料夾已滿，修改先留在這台電腦。"
         }
         io::ErrorKind::InvalidInput => "共用資料夾裡有捷徑或連結，為了安全沒有使用。",
+        io::ErrorKind::ArgumentListTooLong => {
+            "共用資料夾裡有資料夾的檔案超過 10 萬個，已停止同步。請主管清掉不相關的檔案。"
+        }
         _ => "目前連不上共用資料夾，修改先留在這台電腦，連上後會自動送出。",
     }
 }
@@ -1099,7 +1232,8 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
     pub fn stop_asking(&mut self, place: &Place) -> Result<(), ShareError> {
         let space = self.vaults().waiting().cloned();
         let space = space.ok_or(ShareError::NoRequest)?;
-        self.vaults_mut().sharing.answer = None;
+        let sharing = &mut self.vaults_mut().sharing;
+        (sharing.answer, sharing.asking_failed) = (None, None);
         Ok(place.drop_space(self.personal(), &space)?)
     }
 
@@ -1113,6 +1247,19 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         self.has_reached()?;
         if !self.may_come_back() {
             return Err(ShareError::Seated);
+        }
+        // What is still to be brought over would be left behind.
+        if self.vaults().leaving().is_some() {
+            return Err(ShareError::Busy);
+        }
+        // A new seat here would have no place in the space that was made from this one.
+        if self.has_next() {
+            return Err(ShareError::GoOn);
+        }
+        let exchange = self.vaults().sharing.exchange.as_ref();
+        let short = exchange.is_some_and(Exchange::is_short);
+        if self.vaults_mut().sharing.warns(short) {
+            return Err(ShareError::Behind);
         }
         let old = self.vaults().space().cloned();
         let (space, old) = old
@@ -1156,15 +1303,26 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         Ok(exchange.list(team)?)
     }
 
+    /// Keeps the vault of a space where it is, out of use. As it says that it took its
+    /// own place, it is neither opened nor copied any more.
+    fn set_aside(&mut self, mut space: Space) -> Result<(), SaveError> {
+        let vault = space.vault;
+        if let Some(shared) = &mut space.shared {
+            shared.instead = Some(vault);
+        }
+        self.keep_space(space)
+    }
+
     /// Brings over what was not sent from the vault whose place this one has taken, once
-    /// everything has come. Then nothing is left there that anyone could miss. Gives what
-    /// changed, and whether there is more to do at once.
+    /// everything has come. Then nothing is left there that anyone could miss, or else
+    /// it is kept. Gives what changed, and whether there is more to do at once.
     fn take_over(&mut self, place: &Place) -> Result<(BTreeSet<Id>, bool), SaveError> {
         let nothing = || (BTreeSet::new(), false);
         let exchange = self.vaults().sharing.exchange.as_ref();
         let ready = exchange.is_some_and(Exchange::is_settled) && !self.vaults().sharing.stuck;
         let old = self.vaults().leaving().filter(|_| ready).cloned();
-        let Some((old, shared)) = old.and_then(|old| Some((old.clone(), old.shared?))) else {
+        let kept = old.and_then(|old| Some((old.shared.clone()?, old)));
+        let Some((shared, old)) = kept else {
             return Ok(nothing());
         };
         let (vaults, clock, rng) = self.parts();
@@ -1172,29 +1330,53 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         let Some((team, exchange)) = both else {
             return Ok(nothing());
         };
-        let mut take = || {
+        let open = || {
             let mut from = place.open_space(&old)?;
             let there = Exchange::open(&mut from, keys(&shared), shared.space)?;
-            let whole = from.unreadable().is_empty();
-            let taken = exchange.take_over(team, (&there, &mut from), clock, rng)?;
-            Ok::<_, SaveError>((taken, whole))
+            Ok::<_, Error>((from, there))
         };
-        match take() {
-            Ok((Over::Done(changed), true)) => {
+        let (mut from, there) = match open() {
+            Ok(opened) => opened,
+            Err(error) => {
+                note("Share", error.kind);
+                if hopeless(error.kind) {
+                    self.set_aside(old)?;
+                    let words =
+                        "換過來以前的內容打不開，沒送出的修改沒有帶過來，舊的檔案仍留在這台電腦。";
+                    self.vaults_mut().sharing.left = Some(words.into());
+                } else {
+                    self.vaults_mut().sharing.stuck |= !passing(error.kind);
+                }
+                return Ok(nothing());
+            }
+        };
+        let unread = from.unreadable().len();
+        let taken = exchange.take_over(team, (&there, &mut from), clock, rng);
+        let unread = unread + exchange.left_behind();
+        // Nothing can be moved or removed while it is open.
+        drop(from);
+        match taken {
+            Ok(Over::Done(changed)) if unread == 0 => {
                 place.drop_space(self.personal(), &old)?;
                 Ok((changed, true))
             }
-            Ok((Over::Again, _)) => Ok((BTreeSet::new(), true)),
-            Ok((Over::Later, _)) => Ok(nothing()),
-            Ok((Over::Done(changed), false)) => {
-                self.vaults_mut().sharing.stuck = true;
+            Ok(Over::Again) => Ok((BTreeSet::new(), true)),
+            Ok(Over::Later) => Ok(nothing()),
+            Ok(Over::Done(changed)) => {
+                self.set_aside(old)?;
+                let words = format!(
+                    "換過來以前有 {unread} 份修改讀不出來，沒有帶過去，舊的檔案仍留在這台電腦。"
+                );
+                self.vaults_mut().sharing.left = Some(words);
                 Ok((changed, true))
             }
             Err(error) => {
+                let mut again = false;
                 if let SaveError::Store(error) = error {
                     note("Share", error.kind);
+                    again = passing(error.kind);
                 }
-                self.vaults_mut().sharing.stuck = true;
+                self.vaults_mut().sharing.stuck |= !again;
                 Ok(nothing())
             }
         }
@@ -1261,7 +1443,10 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             Back::Round(_) => self.vaults().space(),
             Back::Enter(_) => self.vaults().waiting(),
         };
-        if space.map(Space::id) != Some(part.of) {
+        let folder = space.and_then(|space| space.shared.as_ref());
+        // Or to another folder.
+        let folder = folder.is_some_and(|shared| Path::new(&shared.folder) == part.folder);
+        if space.map(Space::id) != Some(part.of) || !folder {
             return Ok(Arrival::default());
         }
         match part.back {
@@ -1277,13 +1462,17 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
                 Ok(arrival)
             }
             Back::Enter(Err(error)) => {
-                self.vaults_mut().sharing.failed = Some(error.kind());
+                self.vaults_mut().sharing.asking_failed = Some(error.kind());
                 Ok(Arrival::default())
             }
             Back::Enter(Ok(answer)) => {
                 let now = self.now_ms();
                 let sharing = &mut self.vaults_mut().sharing;
-                (sharing.failed, sharing.reached_ms) = (None, Some(now));
+                sharing.asking_failed = None;
+                // With an exchange, only its own trips say when the folder was reached.
+                if sharing.exchange.is_none() {
+                    sharing.reached_ms = Some(now);
+                }
                 sharing.answer = Some(answer);
                 let sharing = &mut self.vaults_mut().sharing;
                 if let Some(Answer::In(list)) = &mut sharing.answer {
@@ -1324,6 +1513,22 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         })
     }
 
+    /// Whether the seat for this new space is one that was retired in the space whose
+    /// place it takes.
+    fn seat_was_retired(&self, shared: &Shared) -> bool {
+        let old = shared.instead.and_then(|instead| {
+            let mut spaces = self.vaults().mine.spaces();
+            spaces.find(|space| space.vault == instead)?.shared.as_ref()
+        });
+        let Some(old) = old else {
+            return false;
+        };
+        let here = self.vaults().sharing.exchange.as_ref();
+        let here = here.filter(|exchange| exchange.received().roster().space == old.space);
+        let same_seat = old.space != shared.space && old.seat == shared.seat;
+        born_retired(same_seat, here.map(Exchange::is_retired))
+    }
+
     /// The owner has let this computer in, or this is a space that was made here, with what
     /// is in it. It may have stopped here before.
     fn come_in(
@@ -1348,12 +1553,21 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             }),
             ..space
         };
+        let retired = self.seat_was_retired(&shared);
         let mut team = place.open_space(&space)?;
         let (_, clock, rng) = self.parts();
         team.start_writing(false, clock)?;
-        let mut exchange = Exchange::begin(&mut team, keys, shared.space, list, (clock, rng))?;
+        let begin = match retired {
+            true => Exchange::begin_retired,
+            false => Exchange::begin,
+        };
+        let mut exchange = begin(&mut team, keys, shared.space, list, (clock, rng))?;
         if let Some(built) = built {
             exchange.adopt(&mut team, built, clock, rng)?;
+        }
+        let (vaults, clock, rng) = self.parts();
+        if let Some(before) = &vaults.sharing.exchange {
+            exchange.saw_replaced(&mut team, before, (clock, rng))?;
         }
         self.keep_space(space)?;
         let reached_ms = self.vaults().sharing.reached_ms;
@@ -1387,7 +1601,10 @@ mod tests {
 
     use fastnotes_team::seat::SeatPublic;
 
-    use super::{applicant, Answered, Request};
+    use super::{
+        applicant, born_retired, hopeless, passing, whole_path, Answered, ErrorKind, Request,
+        Sharing,
+    };
 
     fn asked(key: u8, name: &str) -> Request {
         let keys = SeatPublic {
@@ -1407,6 +1624,51 @@ mod tests {
         assert_eq!(applicant(&"長".repeat(50)), "長".repeat(40));
         assert_eq!(applicant(" 「」\n"), "沒有名字");
         assert!(!applicant("王\u{202e}明").contains('\u{202e}'));
+    }
+
+    #[test]
+    fn a_device_is_no_folder_however_its_slashes_lean() {
+        let paths = [
+            r"\\.\pipe\x",
+            r"\\?\c:\x",
+            "//./pipe/x",
+            r"/\?\x",
+            r"\/.\x",
+            "//?\\x",
+        ];
+        for path in paths {
+            assert_eq!(whole_path(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_lacks_its_end_again_is_told_again() {
+        let mut sharing = Sharing::default();
+        assert!(sharing.warns(true));
+        assert!(!sharing.warns(true));
+        sharing.list_is(true);
+        assert!(!sharing.warns(true));
+        sharing.list_is(false);
+        assert!(sharing.warns(true));
+    }
+
+    #[test]
+    fn a_retired_seat_stays_so_where_it_goes_on() {
+        assert!(born_retired(true, Some(true)));
+        assert!(born_retired(true, None));
+        assert!(!born_retired(true, Some(false)));
+        assert!(!born_retired(false, Some(true)));
+    }
+
+    #[test]
+    fn what_may_work_later_is_not_given_up() {
+        use ErrorKind::*;
+        for kind in [NewerVersion, Locked, Io, Cancelled, OutOfMemory] {
+            assert!(passing(kind) && !hopeless(kind), "{kind:?}");
+        }
+        for kind in [Damaged, Unusable, NotFound, WrongSecretOrDamaged] {
+            assert!(hopeless(kind) && !passing(kind), "{kind:?}");
+        }
     }
 
     #[test]

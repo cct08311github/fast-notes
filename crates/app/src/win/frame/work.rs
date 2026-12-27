@@ -66,7 +66,9 @@ use crate::past::{explain_wipe, Pasts};
 use crate::place::{self, Place};
 use crate::relate::{explain_merge, Related};
 use crate::share::page::Did;
-use crate::share::{explain_share, invited_to, Asks, Brought, ShareError, Standing, Trip};
+use crate::share::{
+    explain_share, invited_to, will_ask, Asks, Brought, ShareError, Standing, Trip,
+};
 use crate::summary::Archive;
 use crate::team::{person_line, Board};
 use crate::tidy::explain_tidy;
@@ -647,7 +649,7 @@ impl Work {
     fn preview(&self, line: &str) -> Result<String, DayError> {
         if self.founds() {
             return Ok(match invited_to(line) {
-                Some(folder) => format!("Enter 申請加入，會連到：{folder}"),
+                Some(folder) => will_ask(&folder),
                 None => format!("Enter 建立團隊空間，主管：{line}"),
             });
         }
@@ -858,7 +860,10 @@ impl Work {
                 let had = self.desk.open_note().is_some();
                 let done = self.desk.go_on(&self.place);
                 self.left_page(had);
-                done.map(|()| "已換過去，正在接收團隊的內容")
+                done.map(|()| match self.desk.is_out() {
+                    true => "已換過去。還要按「重新加入」才能送出修改",
+                    false => "已換過去，正在接收團隊的內容",
+                })
             }
             Ask::Agree(Of::Seat(id)) if self.desk.much().contains(&id) => {
                 self.desk.allow(id);

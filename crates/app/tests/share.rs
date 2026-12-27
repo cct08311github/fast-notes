@@ -1472,3 +1472,467 @@ fn what_is_listed_to_choose_can_be_opened() {
         assert_eq!(listed, computer.desk().is_undecided());
     }
 }
+
+/// The folders in the shared folder, one for each space.
+fn space_dirs(share: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(share.join("spaces")).unwrap();
+    entries.map(|entry| entry.unwrap().path()).collect()
+}
+
+/// The files of this kind below a folder.
+fn files_in(folder: &Path, part: &str, found: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => files_in(&path, part, found),
+            false if path.components().any(|p| p.as_os_str() == part) => found.push(path),
+            false => {}
+        }
+    }
+}
+
+#[test]
+fn what_has_not_all_come_is_told_before_the_space_is_made_anew() {
+    let (root, mut manager) = shared("share-uncollected");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    other.write("週會", "一\n");
+    other.sync();
+    manager.sync();
+    // The next file of theirs is not all there.
+    let mut files = Vec::new();
+    files_in(&space_dirs(&root.join("share"))[0], "new", &mut files);
+    let seat = seat_of(&mut manager, "李美玲").to_string();
+    files.retain(|path| path.to_str().unwrap().contains(&seat));
+    files.sort();
+    let last = files.last().unwrap();
+    let number: u64 = last.file_name().unwrap().to_str().unwrap().parse().unwrap();
+    std::fs::write(last.with_file_name(format!("{:020}", number + 1)), "x").unwrap();
+    manager.sync();
+    manager.desk().plan(false).unwrap();
+    let place = manager.place.clone();
+    assert_eq!(manager.desk().rebuild(&place), Err(ShareError::Uncollected));
+    let row = row_of(&mut manager, Of::Plan).unwrap();
+    assert!(row.detail.contains("李美玲"), "{row:?}");
+    assert_eq!(row.agree, Some("仍要重建"));
+    manager.desk().rebuild(&place).unwrap();
+}
+
+#[test]
+fn the_space_is_not_made_anew_while_something_waits_to_go() {
+    let (_, mut manager, _, _, _) = unsent_file("share-unsent-rebuild");
+    manager.desk().plan(false).unwrap();
+    let place = manager.place.clone();
+    assert_eq!(manager.desk().rebuild(&place), Err(ShareError::NotYet));
+    manager.sync();
+    manager.desk().rebuild(&place).unwrap();
+}
+
+#[test]
+fn taking_over_with_a_list_that_lacks_its_end_is_told_first() {
+    let (root, mut manager) = shared("share-behind");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    let at = root.join("manager");
+    manager.desk = None;
+    copy_all(&at, &root.join("copy"));
+    manager.again();
+    manager.write("週會", "一\n");
+    manager.sync();
+    join(&root, &mut manager, "陳大文", false);
+    // Who saw the list with them in it says so.
+    other.sync();
+    other.write("別的", "二\n");
+    other.sync();
+    let space = space_dirs(&root.join("share")).remove(0);
+    let entries = std::fs::read_dir(space.join("members")).unwrap();
+    let mut entries: Vec<_> = entries.map(|e| e.unwrap().path()).collect();
+    entries.sort();
+    std::fs::remove_file(entries.pop().unwrap()).unwrap();
+    restore(&mut manager, &at, &root.join("copy"));
+    manager.write("新的", "三\n");
+    manager.sync();
+    manager.sync();
+    assert!(
+        manager.desk().may_come_back(),
+        "{:?}",
+        manager.desk().troubles()
+    );
+    let place = manager.place.clone();
+    assert_eq!(manager.desk().come_back(&place), Err(ShareError::Behind));
+    manager.desk().come_back(&place).unwrap();
+}
+
+#[test]
+fn what_cannot_be_read_of_the_old_vault_stays_there_and_holds_nothing_up() {
+    let (root, mut manager) = shared("share-set-aside");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    let id = other.write("週會", "一\n");
+    other.sync();
+    manager.sync();
+    let at = root.join(
+        std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .find(|name| name.to_str().unwrap().starts_with("李美玲"))
+            .unwrap(),
+    );
+    let mut before = Vec::new();
+    files_in(&at.join("spaces"), "att", &mut before);
+    // It is made ready to be sent, and goes with the next trip.
+    other.desk().open(id).unwrap();
+    other.type_in("週會", "一\n二\n").unwrap();
+    assert!(other.trip().again);
+    let mut made = Vec::new();
+    files_in(&at.join("spaces"), "att", &mut made);
+    made.retain(|path| !before.contains(path));
+    assert!(!made.is_empty());
+    for path in &made {
+        std::fs::write(path, "x").unwrap();
+    }
+
+    let place = manager.place.clone();
+    for round in 0..2 {
+        manager.desk().plan(false).unwrap();
+        manager.desk().rebuild(&place).unwrap();
+        manager.sync();
+        go_on(&mut other);
+        manager.sync();
+        other.sync();
+        if round == 0 {
+            let troubles = other.desk().troubles();
+            assert!(
+                troubles.iter().any(|t| t.contains("讀不出來")),
+                "{troubles:?}"
+            );
+            // The old vault is kept, and is not missed.
+            assert_eq!(spaces(&at), 2);
+        }
+        other.again();
+        other.sync();
+        assert_eq!(other.desk().troubles(), [""; 0]);
+        assert_eq!(other.desk().standing(), Standing::Shared);
+        assert_eq!(other.text(id).as_deref(), Some("一\n"));
+    }
+    assert_eq!(spaces(&at), 2);
+}
+
+#[test]
+fn another_folder_starts_with_nothing_known_of_it() {
+    let (root, mut manager) = shared("share-moved");
+    manager.sync();
+    assert!(manager.desk().reached_ms().is_some());
+    let trip = manager.desk().trip().unwrap().unwrap();
+    let brought = trip.run(move_new);
+    copy_all(&root.join("share"), &root.join("moved"));
+    let moved = root.join("moved");
+    manager.desk().move_folder(moved.to_str().unwrap()).unwrap();
+    assert_eq!(manager.desk().reached_ms(), None);
+    // What was still under way was for the other folder.
+    let desk = manager.desk.as_mut().unwrap();
+    desk.arrive(&manager.place, brought).unwrap();
+    assert_eq!(manager.desk().reached_ms(), None);
+    manager.sync();
+    assert!(manager.desk().reached_ms().is_some());
+}
+
+#[test]
+fn asking_again_does_not_cover_what_stops_the_exchange() {
+    let (root, mut manager) = shared("share-two-errors");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    // Another team, whose invitation leads to another folder.
+    let (second, mut another) = shared("share-two-errors-second");
+    let handed = another.desk().invite("李美玲", false).unwrap();
+    let place = other.place.clone();
+    other.desk().ask_in(&place, &handed).unwrap();
+    assert!(second.join("share").exists());
+    std::fs::rename(root.join("share"), root.join("away")).unwrap();
+    other.trip();
+    let troubles = other.desk().troubles();
+    assert!(
+        troubles.iter().any(|t| t.contains("連不上")),
+        "{troubles:?}"
+    );
+}
+
+#[test]
+fn a_plan_is_dropped_when_another_computer_has_taken_the_list_over() {
+    let (root, mut first) = shared("share-plan-lost");
+    let at = root.join("manager");
+    let _other = join(&root, &mut first, "李美玲", false);
+    first.desk = None;
+    copy_all(&at, &root.join("new"));
+    first.again();
+    join(&root, &mut first, "陳", false);
+    let place = Place::new(&root.join("new"), 256 << 20);
+    let mut second = Computer { place, desk: None };
+    second.again();
+    second.sync();
+    first.sync();
+    first.desk().plan(false).unwrap();
+    let place = second.place.clone();
+    second.desk().come_back(&place).unwrap();
+    second.sync();
+    first.sync();
+    let place = first.place.clone();
+    assert_eq!(first.desk().rebuild(&place), Err(ShareError::PlanLost));
+    assert!(!first.desk().is_planning());
+}
+
+#[test]
+fn people_of_one_name_are_told_apart() {
+    let (_, mut manager) = shared("share-namesakes");
+    manager.sync();
+    manager.desk().add_person("李美玲").unwrap();
+    manager.desk().add_person("陳大文").unwrap();
+    let members = manager.desk().vaults().members();
+    let second = members.iter().find(|m| m.name == "陳大文").unwrap().id;
+    manager.desk().open(second).unwrap();
+    manager.type_in("李美玲", "").unwrap();
+    assert_eq!(
+        manager.desk().invite("李美玲", false),
+        Err(ShareError::SameName)
+    );
+    let labelled = format!("李美玲（{:.4}）", second.to_string());
+    manager.desk().invite(&labelled, false).unwrap();
+    assert_eq!(manager.desk().invites()[0].name, labelled);
+}
+
+#[test]
+fn an_old_vault_that_does_not_open_stays_there_and_holds_nothing_up() {
+    let (root, mut manager) = shared("share-shut-old");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    let at = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with("李美玲")
+        })
+        .unwrap();
+    let old = std::fs::read_dir(at.join("spaces")).unwrap().next();
+    let old = old.unwrap().unwrap().path();
+
+    let place = manager.place.clone();
+    manager.desk().plan(false).unwrap();
+    manager.desk().rebuild(&place).unwrap();
+    manager.sync();
+    other.sync();
+    let place_of_other = other.place.clone();
+    other.desk().go_on(&place_of_other).unwrap();
+    let mut files = Vec::new();
+    files_in(&old, old.file_name().unwrap().to_str().unwrap(), &mut files);
+    for file in files {
+        std::fs::write(file, "x").unwrap();
+    }
+    other.sync();
+    let troubles = other.desk().troubles();
+    assert!(
+        troubles.iter().any(|t| t.contains("打不開")),
+        "{troubles:?}"
+    );
+    other.again();
+    other.sync();
+    assert_eq!(other.desk().troubles(), [""; 0]);
+    assert_eq!(spaces(&at), 2);
+
+    manager.desk().plan(false).unwrap();
+    manager.desk().rebuild(&place).unwrap();
+    manager.sync();
+    go_on(&mut other);
+    assert_eq!(other.desk().standing(), Standing::Shared);
+    assert_eq!(spaces(&at), 2);
+}
+
+/// A manager who made the space anew, and whose computer was then put back to before
+/// that. A member who has not moved yet, the folder, the space of before, and a note.
+fn put_back_from_before_anew(name: &str) -> (Computer, Computer, PathBuf, PathBuf, Id) {
+    let (root, mut manager) = shared(name);
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    let id = manager.write("週會", "一\n");
+    manager.sync();
+    other.sync();
+    let old = space_dirs(&root.join("share")).remove(0);
+    let at = root.join("manager");
+    manager.desk = None;
+    copy_all(&at, &root.join("copy"));
+    manager.again();
+    manager.write("之後", "備份以後寫的\n");
+    manager.sync();
+    manager.desk().plan(false).unwrap();
+    let place = manager.place.clone();
+    manager.desk().rebuild(&place).unwrap();
+    manager.sync();
+    other.sync();
+    // The computer as it was is kept, too, for those who have it go on.
+    manager.desk = None;
+    copy_all(&at, &root.join("original"));
+    restore(&mut manager, &at, &root.join("copy"));
+    (manager, other, root, old, id)
+}
+
+fn take_over_again(manager: &mut Computer) {
+    manager.write("新的", "還沒送出\n");
+    manager.sync();
+    manager.sync();
+    assert!(
+        manager.desk().may_come_back(),
+        "{:?}",
+        manager.desk().troubles()
+    );
+    let place = manager.place.clone();
+    manager.desk().come_back(&place).unwrap();
+    manager.sync();
+    manager.sync();
+}
+
+#[test]
+fn a_manager_put_back_from_before_makes_the_space_anew_again_if_it_is_gone() {
+    // Whether or not the copy saw the other space before it went.
+    for seen in [false, true] {
+        let name = format!("share-anew-gone-{seen}");
+        let (mut manager, mut other, root, old, id) = put_back_from_before_anew(&name);
+        if seen {
+            manager.sync();
+        }
+        for dir in space_dirs(&root.join("share")) {
+            if dir != old {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+        take_over_again(&mut manager);
+        assert!(!manager.desk().is_out() && manager.desk().lets_in());
+        if seen {
+            let sent = || {
+                let mut files = Vec::new();
+                files_in(&old, "new", &mut files);
+                files.len()
+            };
+            let before = sent();
+            manager.write("不送", "三\n");
+            manager.sync();
+            assert_eq!(sent(), before);
+        }
+        manager.desk().plan(false).unwrap();
+        let place = manager.place.clone();
+        manager.desk().rebuild(&place).unwrap();
+        manager.sync();
+        go_on(&mut other);
+        manager.sync();
+        other.sync();
+        assert_eq!(other.text(id), manager.text(id));
+        for computer in [&mut manager, &mut other] {
+            assert_eq!(computer.desk().troubles(), [""; 0]);
+        }
+    }
+}
+
+#[test]
+fn a_manager_put_back_from_before_goes_to_the_space_that_is_there() {
+    let (mut manager, mut other, root, old, id) = put_back_from_before_anew("share-anew-there");
+    let place = Place::new(&root.join("original"), 256 << 20);
+    let mut original = Computer { place, desk: None };
+    original.again();
+    original.sync();
+    let new = space_dirs(&root.join("share"))
+        .into_iter()
+        .find(|dir| *dir != old)
+        .unwrap();
+    let sent = || {
+        let mut files = Vec::new();
+        files_in(&new, "new", &mut files);
+        files.len()
+    };
+    let unsent = manager.write("新的", "還沒送出\n");
+    let bytes = Zeroizing::new("附件".as_bytes().to_vec());
+    manager.desk().attach(&[("a.txt".into(), bytes)]).unwrap();
+    manager.sync();
+    manager.sync();
+    assert!(manager.desk().is_out());
+    // A new seat in the space of before would have no place in the other one.
+    assert!(row_of(&mut manager, Of::Again).is_none());
+    assert!(row_of(&mut manager, Of::Rebuild).is_none());
+    let place = manager.place.clone();
+    assert_eq!(manager.desk().come_back(&place), Err(ShareError::GoOn));
+    let row = row_of(&mut manager, Of::Next).unwrap();
+    assert!(row.detail.contains("重新加入"), "{row:?}");
+
+    let before = sent();
+    manager.desk().go_on(&place).unwrap();
+    // Retired from the start on, also after the program ends before the first trip.
+    manager.again();
+    assert!(manager.desk().is_out());
+    manager.sync();
+    manager.again();
+    manager.sync();
+    assert!(manager.desk().is_out());
+    assert_eq!(sent(), before);
+    assert_eq!(manager.text(unsent).as_deref(), Some("還沒送出\n"));
+    let row = row_of(&mut manager, Of::Again).unwrap();
+    assert_eq!(row.agree, Some("重新加入"));
+
+    manager.desk().come_back(&place).unwrap();
+    manager.sync();
+    manager.sync();
+    assert!(!manager.desk().is_out());
+    let theirs = original.write("原本的", "三\n");
+    original.sync();
+    manager.sync();
+    original.sync();
+    go_on(&mut other);
+    other.sync();
+    manager.sync();
+    original.sync();
+    other.sync();
+    let here = |computer: &mut Computer| {
+        let seated = computer.desk().seated();
+        seated.iter().find(|seat| seat.here).unwrap().seat
+    };
+    assert_ne!(here(&mut manager), here(&mut original));
+    for computer in [&mut manager, &mut original, &mut other] {
+        assert_eq!(computer.text(id).as_deref(), Some("一\n"));
+        assert_eq!(computer.text(unsent).as_deref(), Some("還沒送出\n"));
+        assert_eq!(computer.text(theirs).as_deref(), Some("三\n"));
+        computer.desk().open(unsent).unwrap();
+        let file = computer.desk().vaults().note(unsent).unwrap().files[0].id;
+        assert_eq!(*computer.desk().read_file(file).unwrap(), "附件".as_bytes());
+    }
+    for computer in [&mut manager, &mut other] {
+        assert_eq!(computer.desk().troubles(), [""; 0]);
+    }
+}
+
+#[test]
+fn nobody_new_is_let_into_a_space_that_another_took_the_place_of() {
+    let (mut manager, _other, root, _, _) = put_back_from_before_anew("share-anew-admit");
+    manager.sync();
+    let handed = manager.desk().invite("陳大文", false).unwrap();
+    let mut third = Computer::new(&root.join("third"));
+    let place = third.place.clone();
+    third.desk().ask_in(&place, &handed).unwrap();
+    third.sync();
+    manager.sync();
+    let invite = manager.desk().invites()[0].invite;
+    assert_eq!(manager.desk().admit(invite), Err(ShareError::Replaced));
+}
+
+#[test]
+fn the_space_of_before_is_not_made_anew_while_the_other_one_is_there() {
+    let (mut manager, _other, root, old, _) = put_back_from_before_anew("share-anew-twice");
+    let away = root.join("kept-away");
+    let there = space_dirs(&root.join("share"))
+        .into_iter()
+        .find(|dir| *dir != old)
+        .unwrap();
+    std::fs::rename(&there, &away).unwrap();
+    take_over_again(&mut manager);
+    manager.desk().plan(false).unwrap();
+    std::fs::rename(&away, &there).unwrap();
+    manager.sync();
+    let place = manager.place.clone();
+    assert_eq!(manager.desk().rebuild(&place), Err(ShareError::GoOn));
+    assert_eq!(manager.desk().plan(false), Err(ShareError::GoOn));
+    assert!(row_of(&mut manager, Of::Rebuild).is_none());
+    // Another space, which says that everyone has to be invited, can still be made.
+    assert!(row_of(&mut manager, Of::Apart).is_some());
+    assert_eq!(space_dirs(&root.join("share")).len(), 2);
+    manager.desk().plan(true).unwrap();
+}

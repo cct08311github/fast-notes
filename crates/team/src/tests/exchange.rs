@@ -1,5 +1,6 @@
 //! Several computers with a vault each, and a folder in memory between them.
 
+mod folder_faults;
 mod next;
 
 use std::cell::RefCell;
@@ -39,6 +40,14 @@ struct Inner {
     files: BTreeMap<PathBuf, Vec<u8>>,
     steps: usize,
     fail_at: Option<(usize, bool)>,
+    /// Nothing can be written.
+    read_only: bool,
+    /// What is below this cannot be reached, with this error.
+    denied: Vec<(PathBuf, io::ErrorKind)>,
+    /// The next read of this gives only its start.
+    torn: Option<PathBuf>,
+    /// Every file that was read.
+    reads: Vec<PathBuf>,
 }
 
 impl Folder {
@@ -93,14 +102,25 @@ impl Share for Folder {
     }
 
     fn read(&mut self, file: &Path, most: usize) -> io::Result<Option<Vec<u8>>> {
+        let torn = {
+            let inner = &mut *self.0.borrow_mut();
+            inner.reads.push(file.into());
+            if let Some((_, kind)) = inner.denied.iter().find(|(at, _)| file.starts_with(at)) {
+                return Err((*kind).into());
+            }
+            inner.torn.take_if(|at| at == file).is_some()
+        };
         self.step(|files| {
             let mut bytes = files.get(file)?.clone();
-            bytes.truncate(most + 1);
+            bytes.truncate(if torn { bytes.len() / 2 } else { most + 1 });
             Some(bytes)
         })
     }
 
     fn write(&mut self, file: &Path, bytes: &[u8]) -> io::Result<()> {
+        if self.0.borrow().read_only {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         if self.in_the_way(file)?.is_some() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
@@ -114,6 +134,9 @@ impl Share for Folder {
     }
 
     fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        if self.0.borrow().read_only {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         self.step(|files| {
             if files.contains_key(to) {
                 return Err(io::ErrorKind::AlreadyExists.into());

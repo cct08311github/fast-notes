@@ -286,11 +286,15 @@ impl Received {
         if head.roster < last.map_or(member.number, |last| last.roster) {
             return Err(Stop::Roster.into());
         }
+        // It has seen less than it had, however long the list turns out to be.
+        if !has_seen_as_much(last, &head) {
+            return Err(Stop::Seen.into());
+        }
         let there = self.roster.hash(head.roster);
         if *there.ok_or(Wait::Roster(head.roster))? != head.roster_hash {
             return Err(Stop::Roster.into());
         }
-        self.check_seen(last, &head)?;
+        self.check_seen(&head)?;
         if self.roster.origin.is_some() && self.roster.done.is_none() {
             return Err(Wait::Copy.into());
         }
@@ -314,17 +318,12 @@ impl Received {
         Ok((kept, change))
     }
 
-    fn check_seen(&self, last: Option<&Kept>, head: &Head) -> Result<(), Refusal> {
+    fn check_seen(&self, head: &Head) -> Result<(), Refusal> {
         let known = |seen: &Seen| {
             let seat = self.roster.seat(seen.seat);
             seat.is_some_and(|seat| seat.number <= head.roster)
         };
-        let more = |before: &Seen| {
-            let now = head.seen.iter().find(|seen| seen.seat == before.seat);
-            now.is_some_and(|now| now.number >= before.number)
-        };
-        let before = last.map_or(&[][..], |last| &last.seen);
-        if !head.seen.iter().all(known) || !before.iter().all(more) {
+        if !head.seen.iter().all(known) {
             return Err(Stop::Seen.into());
         }
         for seen in &head.seen {
@@ -410,4 +409,13 @@ impl Received {
         let ours = self.file(seat, number).map(|ours| ours.hash);
         ours.zip(other).is_some_and(|(ours, other)| ours != other)
     }
+}
+
+/// Whether this names every seat that the file before it named, with no smaller number.
+fn has_seen_as_much(last: Option<&Kept>, head: &Head) -> bool {
+    let more = |before: &Seen| {
+        let now = head.seen.iter().find(|seen| seen.seat == before.seat);
+        now.is_some_and(|now| now.number >= before.number)
+    };
+    last.map_or(&[][..], |last| &last.seen).iter().all(more)
 }

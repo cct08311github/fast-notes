@@ -13,6 +13,7 @@ use fastnotes_vault::env::Rng;
 
 use crate::change::{self, Attached, MAX_NUMBER};
 use crate::invite::{self, Invite};
+use crate::repair::Filled;
 use crate::roster::{self, Roster};
 use crate::seat::{SeatKeys, SpaceKey};
 use crate::Hash;
@@ -24,6 +25,8 @@ const FILES: usize = 2_000;
 const FORKS: usize = 16;
 /// Files in one folder below `new/`.
 const BUCKET: u64 = 1000;
+/// The most names in one folder. With more it is not listed at all.
+const MOST_NAMES: usize = 100_000;
 
 /// What a shared folder can do. Paths start at its root and have only the names that
 /// this module gives.
@@ -131,6 +134,37 @@ fn number(name: &str, digits: usize) -> Option<u64> {
     (number <= MAX_NUMBER).then_some(number)
 }
 
+/// Whether the name is that of a file below `fork/`, and the number in it.
+fn fork_number(name: &str) -> Option<u64> {
+    let (start, hash) = name.split_once('-')?;
+    number(start, 20).filter(|_| is_hex(hash, 32))
+}
+
+/// Whether it is so many small hexadecimal digits, as the program writes them.
+fn is_hex(text: &str, digits: usize) -> bool {
+    text.len() == digits && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether this is a file that the program writes into before it gets its name, which is
+/// one for which `of` holds.
+fn is_left(name: &str, of: impl FnOnce(&str) -> bool) -> bool {
+    let parts = name
+        .strip_suffix(".tmp")
+        .and_then(|name| name.rsplit_once('.'));
+    parts.is_some_and(|(whole, random)| is_hex(random, 16) && of(whole))
+}
+
+/// Whether the error is about what was asked for, and not about reaching the folder.
+fn only_there(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::InvalidInput
+            | io::ErrorKind::InvalidData
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::IsADirectory
+    )
+}
+
 /// What to do in the folder.
 #[derive(Debug)]
 pub struct Errand {
@@ -140,14 +174,16 @@ pub struct Errand {
     pub(crate) entries: Vec<Vec<u8>>,
     /// The seat of this computer, and its last file. Only if it may write.
     pub(crate) own: Option<(Id, u64)>,
+    /// The last file of this seat that was known to be there.
+    pub(crate) uploaded: u64,
     /// What has to be there, in this order.
     pub(crate) put: Vec<(Spot, Vec<u8>)>,
     /// The next file of every seat.
     pub(crate) next: HashMap<Id, u64>,
     /// The seats from which nothing is wanted.
     pub(crate) skip: HashSet<Id>,
-    /// The names below `fork/` that were looked at.
-    pub(crate) forks: HashSet<String>,
+    /// The files below `fork/` that were looked at, by their seat and name.
+    pub(crate) forks: HashSet<(Id, String)>,
     /// The invitations that may have been answered.
     pub(crate) invites: Vec<Id>,
     /// The attachments that are wanted.
@@ -161,6 +197,8 @@ pub struct Errand {
     pub(crate) broken: bool,
     /// The attachments that should go there and are damaged or gone here.
     pub(crate) damaged: Vec<Id>,
+    /// Whether something of `fill` could not be read just now, and was left out.
+    pub(crate) stalled: bool,
     /// Whether to look for nothing but a space that takes the place of this one.
     pub(crate) only_next: bool,
 }
@@ -207,9 +245,10 @@ pub struct Found {
     pub(crate) gone: bool,
     /// What there is of [`Errand::look`], as far as it came.
     pub(crate) looked: Vec<Is>,
-    /// Whether the files of [`Errand::fill`] are there now, as far as it came. Those that
-    /// are not are damaged here.
-    pub(crate) filled: Vec<bool>,
+    /// What became of the files of [`Errand::fill`], as far as it came.
+    pub(crate) filled: Vec<Filled>,
+    /// That of [`Errand::stalled`].
+    pub(crate) stalled: bool,
     /// How many files were in the way and have another name now.
     pub(crate) aside: usize,
     /// Whether there may be more.
@@ -246,6 +285,7 @@ impl Errand {
             key,
             entries: Vec::new(),
             own: None,
+            uploaded: 0,
             put: Vec::new(),
             next: HashMap::new(),
             skip: HashSet::new(),
@@ -256,6 +296,7 @@ impl Errand {
             look: Vec::new(),
             broken: false,
             damaged: Vec::new(),
+            stalled: false,
             only_next: true,
         }
     }
@@ -271,9 +312,14 @@ impl Errand {
             broken: self.broken,
             damaged: std::mem::take(&mut self.damaged),
             owner: !self.entries.is_empty(),
+            stalled: self.stalled,
             ..Found::default()
         };
-        found.failed = self.go(share, rng, &mut found).err().map(|e| e.kind());
+        // After something could not be written nothing more is, but all that the others
+        // wrote still comes.
+        let mut unwritten = None;
+        let read = self.go(share, rng, &mut found, &mut unwritten);
+        found.failed = unwritten.or(read.err().map(|e| e.kind()));
         found
     }
 
@@ -282,21 +328,26 @@ impl Errand {
         share: &mut impl Share,
         rng: &mut impl Rng,
         found: &mut Found,
+        unwritten: &mut Option<io::ErrorKind>,
     ) -> io::Result<()> {
         found.next = Some(self.spaces(share)?);
         if self.only_next {
             return Ok(());
         }
-        self.members(share, rng, found)?;
+        self.members(share, rng, found, unwritten)?;
         if found.split {
             return Ok(());
         }
         if let Some((seat, last)) = self.own {
             found.copied = self.went_on(share, seat, last)?;
-            let there = last == 0 || !self.put.is_empty() || self.broken;
-            found.gone |= !there && self.is_gone(share, seat, last)?;
+            // Also while something waits to go there.
+            let uploaded = self.uploaded;
+            found.gone |= uploaded > 0 && self.is_gone(share, seat, uploaded)?;
         }
         for (spot, bytes) in std::mem::take(&mut self.put) {
+            if unwritten.is_some() {
+                break;
+            }
             if found.copied {
                 return Ok(());
             }
@@ -309,9 +360,19 @@ impl Errand {
                     found.damaged.push(attached.id());
                     continue;
                 }
-                self.tidy(share, &spot)?;
             }
-            let there = self.put(share, rng, &spot, &bytes, found)?;
+            let done = match &spot {
+                Spot::File(_) => self.tidy(share, &spot),
+                _ => Ok(()),
+            };
+            let done = done.and_then(|()| self.put(share, rng, &spot, &bytes, found));
+            let there = match done {
+                Ok(there) => there,
+                Err(error) => {
+                    *unwritten = Some(error.kind());
+                    break;
+                }
+            };
             match (spot, there) {
                 (Spot::Change(_, number), There::It) => found.uploaded = number,
                 (Spot::Change(..), There::Other) => found.copied = true,
@@ -322,7 +383,12 @@ impl Errand {
         found.clear = self.own.is_some() && !found.copied;
         self.changes(share, found)?;
         self.forks(share, found)?;
-        self.fill(share, rng, found)?;
+        if let Err(error) = match unwritten {
+            None => self.fill(share, rng, found),
+            Some(_) => Ok(()),
+        } {
+            *unwritten = Some(error.kind());
+        }
         self.look(share, found)?;
         for invite in &self.invites {
             let spot = Spot::Request(*invite);
@@ -341,14 +407,25 @@ impl Errand {
             let Some(space) = space.filter(|space| *space != self.roster.space) else {
                 continue;
             };
-            let spot = Spot::Member(1);
-            let first = share.read(&spot.path(space), spot.most())?;
-            let first = first.and_then(|file| Roster::begin(space, &file).ok());
-            if first.is_some_and(|first| first.goes_on_from(&self.roster)) {
-                found.push((space, list(share, space)?));
+            match self.beside(share, space) {
+                Ok(list) => found.extend(list.map(|list| (space, list))),
+                // Only that one is at fault, and it must not keep this one away.
+                Err(error) if only_there(error.kind()) => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(found)
+    }
+
+    /// The list of another space, if it goes on from this one.
+    fn beside(&self, share: &mut impl Share, space: Id) -> io::Result<Option<Vec<Vec<u8>>>> {
+        let spot = Spot::Member(1);
+        let first = share.read(&spot.path(space), spot.most())?;
+        let first = first.and_then(|file| Roster::begin(space, &file).ok());
+        match first.is_some_and(|first| first.goes_on_from(&self.roster)) {
+            true => list(share, space).map(Some),
+            false => Ok(None),
+        }
     }
 
     /// The list: that it is what is known here, and what came after that.
@@ -357,6 +434,7 @@ impl Errand {
         share: &mut impl Share,
         rng: &mut impl Rng,
         found: &mut Found,
+        unwritten: &mut Option<io::ErrorKind>,
     ) -> io::Result<()> {
         let last = Spot::Member(self.roster.len());
         let there = share.read(&last.path(self.roster.space), last.most())?;
@@ -366,8 +444,12 @@ impl Errand {
             found.gone |= self.entries.is_empty();
             for (number, entry) in (1..).zip(std::mem::take(&mut self.entries)) {
                 let spot = Spot::Member(number);
-                if self.put(share, rng, &spot, &entry, found)? == There::Other {
-                    found.split = true;
+                match self.put(share, rng, &spot, &entry, found) {
+                    Ok(there) => found.split |= there == There::Other,
+                    Err(error) => {
+                        *unwritten = Some(error.kind());
+                        break;
+                    }
                 }
             }
         }
@@ -395,7 +477,7 @@ impl Errand {
             }
             let bucket = folder.join(bucket);
             for name in share.names(&bucket)? {
-                if name.ends_with(".tmp") {
+                if is_left(&name, |of| number(of, 20).is_some()) {
                     // This is not writing now. Whoever puts back what is missing here
                     // tries again.
                     let _ = share.remove(&bucket.join(&name));
@@ -419,7 +501,7 @@ impl Errand {
         let whole = path.file_name().unwrap_or_default().to_string_lossy();
         let folder = path.parent().unwrap_or(&path);
         for name in share.names(folder)? {
-            if name.starts_with(&*whole) && name.ends_with(".tmp") {
+            if is_left(&name, |of| of == whole) {
                 let _ = share.remove(&folder.join(&name));
             }
         }
@@ -447,7 +529,17 @@ impl Errand {
                 if hash.is_some() {
                     return Ok(There::Other);
                 }
-                share.rename(&path, &beside(&path, "bad", rng)?)?;
+                let aside = beside(&path, "bad", rng)?;
+                share.rename(&path, &aside)?;
+                // It may have been put there whole since it was read.
+                let moved = share.read(&aside, spot.most())?;
+                if moved.is_some_and(|moved| self.genuine(spot, &moved).is_some()) {
+                    // If something else has the name by now, this goes there anew.
+                    match share.rename(&aside, &path) {
+                        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                        _ => continue,
+                    }
+                }
                 found.aside += 1;
             }
             match place(share, &path, bytes, rng)? {
@@ -479,10 +571,19 @@ impl Errand {
             let path = spot.path(self.roster.space);
             // Anyone may see to it that an attachment is the right one.
             let instead = instead || matches!(spot, Spot::File(_));
-            if good && (instead || share.read(&path, 0)?.is_none()) {
-                self.put(share, rng, &spot, &bytes, found)?;
-            }
-            found.filled.push(good);
+            let filled = match good {
+                false => Filled::Lost,
+                true => match share.read(&path, spot.most())? {
+                    Some(there) if self.genuine(&spot, &there) == Some(hash) => Filled::There,
+                    Some(_) if !instead => Filled::Other,
+                    _ => match self.put(share, rng, &spot, &bytes, found)? {
+                        There::It => Filled::Back,
+                        // Another one that its writer signed cannot be replaced.
+                        There::Other => Filled::There,
+                    },
+                },
+            };
+            found.filled.push(filled);
         }
         Ok(())
     }
@@ -540,10 +641,16 @@ impl Errand {
                     found.gone |= known && self.is_gone(share, seat, last)?;
                     continue;
                 };
-                load += file.len();
-                if self.genuine(&spot, &file).is_some() {
-                    there.push((seat, number.saturating_add(1)));
-                }
+                // What is no file of that seat must not take the room of those that are;
+                // that there is something in its place is all that counts.
+                let file = match self.genuine(&spot, &file) {
+                    Some(_) => {
+                        load += file.len();
+                        there.push((seat, number.saturating_add(1)));
+                        file
+                    }
+                    None => Vec::new(),
+                };
                 found.files.push((seat, number, file));
             }
             seats = there;
@@ -583,10 +690,8 @@ impl Errand {
                 continue;
             };
             for name in share.names(&folder.join(&name))? {
-                let number = name
-                    .split_once('-')
-                    .and_then(|(start, _)| number(start, 20));
-                let Some(number) = number.filter(|_| !self.forks.contains(&name)) else {
+                let new = |_: &u64| !self.forks.contains(&(seat, name.clone()));
+                let Some(number) = fork_number(&name).filter(new) else {
                     continue;
                 };
                 if found.forks.len() == FORKS {
@@ -733,7 +838,18 @@ pub fn enter(
                 }
                 Ok(_) => return Ok(Answer::Taken),
                 // Not from anyone who has the code.
-                Err(_) => share.rename(&path, &beside(&path, "bad", rng)?)?,
+                Err(_) => {
+                    let aside = beside(&path, "bad", rng)?;
+                    share.rename(&path, &aside)?;
+                    // It may have been put there whole since it was read.
+                    let moved = share.read(&aside, invite::MAX_FILE)?;
+                    if moved.is_some_and(|moved| invite.read(&roster.owner, &moved).is_ok()) {
+                        match share.rename(&aside, &path) {
+                            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                            _ => continue,
+                        }
+                    }
+                }
             }
         }
         let file = invite
@@ -796,8 +912,9 @@ fn is_absent(error: &io::Error) -> bool {
     matches!(kind, io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
 }
 
-impl Share for RealShare {
-    fn names(&mut self, folder: &Path) -> io::Result<Vec<String>> {
+impl RealShare {
+    /// The names in a folder, if there are not more than `most`.
+    pub(crate) fn names_up_to(&mut self, folder: &Path, most: usize) -> io::Result<Vec<String>> {
         // A folder that is not there and one that cannot be reached must not look alike.
         std::fs::symlink_metadata(&self.root)?;
         let folder = self.at(folder)?;
@@ -810,12 +927,22 @@ impl Share for RealShare {
             return Ok(Vec::new());
         };
         let mut names = Vec::new();
-        for entry in entries {
+        for (at, entry) in entries.enumerate() {
+            // Some of them alone would pass for all.
+            if at >= most {
+                return Err(io::ErrorKind::ArgumentListTooLong.into());
+            }
             // Every name that means something can be read as text.
             names.extend(entry?.file_name().into_string());
         }
         names.sort_unstable();
         Ok(names)
+    }
+}
+
+impl Share for RealShare {
+    fn names(&mut self, folder: &Path) -> io::Result<Vec<String>> {
+        self.names_up_to(folder, MOST_NAMES)
     }
 
     fn read(&mut self, file: &Path, most: usize) -> io::Result<Option<Vec<u8>>> {

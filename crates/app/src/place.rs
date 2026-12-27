@@ -26,7 +26,7 @@ use zeroize::Zeroizing;
 
 use crate::backup::{lost, Found};
 use crate::desk::{explain_store, note, Desk};
-use crate::vaults::Vaults;
+use crate::vaults::{is_archived, Vaults};
 
 /// Held while a backup is restored.
 const RESTORES: &str = "restore.lock";
@@ -639,7 +639,8 @@ impl Place {
         }
         // One that does not open today still is the space of this user.
         let instead = shared.as_ref().and_then(|shared| shared.instead);
-        if mine.spaces().any(|space| Some(space.vault) != instead) {
+        let used = |space: &Space| !is_archived(space) && Some(space.vault) != instead;
+        if mine.spaces().any(used) {
             return Err(Error::new(ErrorKind::Exists).into());
         }
         let unlocked = new_team(&mut SystemRng)?;

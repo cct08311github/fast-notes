@@ -33,6 +33,9 @@ pub(crate) struct State {
     pub moved: Option<Moved>,
     /// Another computer with the key of the list has written in it since.
     pub passed: bool,
+    /// The highest count of a finished space that took the place of this one, as far as
+    /// one was ever seen. 0 for none.
+    pub replaced: u64,
 }
 
 /// What is still to be done before others may go on in the copy of another space.
@@ -100,8 +103,10 @@ impl Entry {
         }
     }
 
-    pub fn write(&self) -> Vec<u8> {
-        let mut bytes = Vec::new();
+    pub fn write(&self) -> Zeroizing<Vec<u8>> {
+        // All at once for an attachment, whose key is in it, so that growing leaves
+        // nothing behind.
+        let mut bytes = Zeroizing::new(Vec::with_capacity(160));
         let mut out = Out(&mut bytes);
         match self {
             Entry::State(state) => {
@@ -113,6 +118,7 @@ impl Entry {
                     state.stage.is_some(),
                     state.moved.is_some(),
                     state.passed,
+                    state.replaced > 0,
                 ];
                 out.map(1 + there.into_iter().filter(|there| *there).count());
                 out.uint(0);
@@ -147,6 +153,10 @@ impl Entry {
                 if state.passed {
                     out.uint(7);
                     out.uint(1);
+                }
+                if state.replaced > 0 {
+                    out.uint(8);
+                    out.uint(state.replaced);
                 }
             }
             Entry::Change(kept, original) => {
@@ -243,7 +253,7 @@ impl Entry {
             }
             _ => return Ok(None),
         };
-        let same = entry.record() == record && entry.write() == bytes;
+        let same = entry.record() == record && *entry.write() == bytes;
         same.then_some(Some(entry)).ok_or(Damaged)
     }
 }
@@ -285,6 +295,7 @@ fn state(input: &mut In, pairs: usize) -> Result<State, Damaged> {
                 }
             }
             7 => state.passed = input.uint()? == 1,
+            8 => state.replaced = input.uint()?,
             _ => return Err(Damaged),
         }
     }

@@ -233,7 +233,9 @@ pub(crate) fn expand(
     of: &[&[u8]],
 ) -> Result<Zeroizing<[u8; 32]>, Damaged> {
     let mut out = Zeroizing::new([0; 32]);
-    let info = [label, &of.concat()].concat();
+    // Among what a key is for there can be another key.
+    let of = Zeroizing::new(of.concat());
+    let info = Zeroizing::new([label, &of].concat());
     let hkdf = Hkdf::<Sha256>::new(salt.map(|salt| &salt.0[..]), key);
     hkdf.expand(&info, &mut *out).map_err(|_| Damaged)?;
     Ok(out)

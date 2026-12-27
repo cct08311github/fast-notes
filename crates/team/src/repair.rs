@@ -20,6 +20,21 @@ pub struct Repair {
     lost: usize,
     /// Nobody asked for it, and nobody is told.
     pub(crate) quiet: bool,
+    /// The one after which the others may go on in a copy of a space.
+    pub(crate) last: bool,
+}
+
+/// What became of a file that was to be put there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Filled {
+    /// It was put there.
+    Back,
+    /// It was there already.
+    There,
+    /// Something else is in its place, which stays.
+    Other,
+    /// It is damaged here.
+    Lost,
 }
 
 impl Repair {
@@ -87,12 +102,18 @@ impl Repair {
         }
     }
 
-    /// Notes which files are there again, and which could not be, in the order that they
-    /// were given to an errand.
-    pub(crate) fn filled(&mut self, done: Vec<bool>) {
-        for good in done {
-            if self.fill.pop_front().is_some() {
-                *if good { &mut self.back } else { &mut self.lost } += 1;
+    /// Notes what became of the files to put there, in the order that they were given
+    /// to an errand.
+    pub(crate) fn filled(&mut self, done: Vec<Filled>) {
+        for filled in done {
+            let Some((spot, _)) = self.fill.pop_front() else {
+                return;
+            };
+            match filled {
+                Filled::Back => self.back += 1,
+                Filled::There => {}
+                Filled::Other => self.wrong.push(spot),
+                Filled::Lost => self.lost += 1,
             }
         }
     }
