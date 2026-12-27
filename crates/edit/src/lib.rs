@@ -106,8 +106,10 @@ impl Change {
     }
 }
 
-/// Why something was refused. The text, selection and history are then
-/// unchanged, except after [`EditorError::CommitRefused`].
+/// Why something was refused. The text and the steps to undo are then unchanged,
+/// except after [`EditorError::CommitRefused`]. The selection stays too, but a caret
+/// that was behind a field just typed is back at the end of the content, and the run
+/// of typing has ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditorError {
     /// The result would break a limit of a note.

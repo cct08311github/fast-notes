@@ -25,6 +25,7 @@ use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, TeamSnapshot};
 use zeroize::Zeroizing;
 
 use crate::merge::Joined;
+use crate::shelf::Shown;
 use crate::vouch::{Cause, Vouch};
 use crate::{
     Arrived, File, Made, Member, Note, Object, Pending, Personal, Settings, Shelf, Space,
@@ -473,9 +474,13 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         match self.shelf.take(stored, record.time_ms) {
             Taken::Object(id, object) => {
                 match object.as_ref().map(parsed).transpose() {
-                    Ok(document) => {
-                        self.show(id, record.time_ms, object, document.flatten(), false)
-                    }
+                    Ok(document) => self.show(
+                        id,
+                        record.time_ms,
+                        object,
+                        document.flatten(),
+                        Shown::Others,
+                    ),
                     Err(_) => self.unreadable.push(at),
                 }
                 None
@@ -491,30 +496,39 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             Some((object, time_ms)) => {
                 // Each part was read before, and what is put together is made to fit.
                 let document = object.as_ref().and_then(|object| parsed(object).ok());
-                self.show(id, time_ms, object, document.flatten(), false);
+                let held = self.held.get(&id).and_then(|held| held.object.as_ref());
+                let shown = match (held, &object) {
+                    (Some(Object::Note(a)), Some(Object::Note(b)))
+                        if (&a.title, &a.text) == (&b.title, &b.text) =>
+                    {
+                        Shown::Again
+                    }
+                    _ => Shown::Others,
+                };
+                self.show(id, time_ms, object, document.flatten(), shown);
             }
             None => {
-                self.show(id, 0, None, None, false);
+                self.show(id, 0, None, None, Shown::Others);
                 self.held.remove(&id);
             }
         }
     }
 
-    /// Puts a state into everything that is searched; `own` if the user has just made it.
+    /// Puts a state into everything that is searched.
     fn show(
         &mut self,
         id: Id,
         time_ms: u64,
         object: Option<Object>,
         document: Option<Document>,
-        own: bool,
+        shown: Shown,
     ) {
         match (&object, document) {
             (Some(Object::Note(note)), Some(document)) => {
                 let text = document.visible_text().text;
                 self.index.put(entry(id, note, &document, &text, time_ms));
                 let note = NoteWork::read(id, note.kind.clone(), &note.title, &document);
-                self.shelf.show(note, &document, own);
+                self.shelf.show(note, &document, shown);
             }
             _ => {
                 self.index.remove(id);
@@ -604,6 +618,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         let mut writes = Vec::with_capacity(changes.len());
         let mut shown = BTreeMap::new();
         for change in changes {
+            let chosen = matches!(change, Change::Choose(..));
             let id = change.id();
             let vouched;
             let (object, cause) = match change {
@@ -628,12 +643,13 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             };
             let written = self.shelf.write(&made).map_err(|_| SaveError::TooLong)?;
             writes.extend(written);
-            shown.insert(id, (object, document));
+            let how = if chosen { Shown::Chosen } else { Shown::Made };
+            shown.insert(id, (object, document, how));
         }
         let time_ms = clock.now_ms();
         self.store(writes, time_ms, clock, rng)?;
-        for (id, (object, document)) in shown {
-            self.show(id, time_ms, object, document, true);
+        for (id, (object, document, how)) in shown {
+            self.show(id, time_ms, object, document, how);
         }
         Ok(())
     }

@@ -29,7 +29,7 @@ use zeroize::Zeroizing;
 
 use crate::desk::{explain, Desk};
 use crate::files::size;
-use crate::paragraph::hostile;
+use crate::paragraph::{clean, hostile};
 use crate::place::Place;
 use crate::vaults::{Home, Vaults};
 
@@ -86,12 +86,30 @@ impl Answered {
         match (before, next) {
             (Some(Answered::Changed), _) => Answered::Changed,
             (Some(Answered::Someone(first)), Some(next)) if first.keys == next.keys => {
-                Answered::Someone(next)
+                // The name that was shown first stays.
+                Answered::Someone(first.clone())
             }
             (Some(Answered::Someone(_)), _) => Answered::Changed,
-            (_, Some(next)) => Answered::Someone(next),
+            (_, Some(next)) => Answered::Someone(Request {
+                name: applicant(&next.name),
+                ..next
+            }),
             (_, None) => Answered::Unreadable,
         }
+    }
+}
+
+/// The most characters of the name that someone who asks to be let in gives.
+const APPLICANT: usize = 40;
+
+/// What someone calls themselves, as it may stand in a line of text. Whoever asks writes
+/// it, so it must not look like a part of what stands around it.
+fn applicant(name: &str) -> String {
+    let name = clean(&name.replace(['\n', '\r', '\t'], " ")).replace(['「', '」'], "");
+    let name: String = name.trim().chars().take(APPLICANT).collect();
+    match name.trim_end() {
+        "" => "沒有名字".into(),
+        name => name.into(),
     }
 }
 
@@ -1325,4 +1343,43 @@ fn person_in(space: Id, list: &[Vec<u8>], keys: &SeatKeys) -> Result<Id, Error> 
     }
     let seat = roster.seat(keys.public().id());
     Ok(seat.ok_or(ErrorKind::Damaged)?.person)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use fastnotes_team::seat::SeatPublic;
+
+    use super::{applicant, Answered, Request};
+
+    fn asked(key: u8, name: &str) -> Request {
+        let keys = SeatPublic {
+            signing: [key; 32],
+            sealing: [key; 32],
+        };
+        Request {
+            keys,
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn the_name_of_who_asks_stays_in_its_place() {
+        assert_eq!(applicant(" 王\r\n小\t明 "), "王  小 明");
+        assert_eq!(applicant("王」核對字「"), "王核對字");
+        assert_eq!(applicant(&"長".repeat(50)), "長".repeat(40));
+        assert_eq!(applicant(" 「」\n"), "沒有名字");
+        assert!(!applicant("王\u{202e}明").contains('\u{202e}'));
+    }
+
+    #[test]
+    fn the_name_that_came_first_stays() {
+        let first = Answered::then(None, Some(asked(1, "王「一」")));
+        let again = Answered::then(Some(&first), Some(asked(1, "李二")));
+        let Answered::Someone(request) = again else {
+            panic!("{again:?}");
+        };
+        assert_eq!(request.name, "王一");
+    }
 }

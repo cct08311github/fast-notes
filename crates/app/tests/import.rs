@@ -336,9 +336,9 @@ fn text_in_any_encoding() {
 fn packed_files_have_a_limit() {
     let packed = pack(&[("一.md", b"a"), ("二.md", b"b")]);
     let room = |files, bytes| Room { files, bytes };
-    assert_eq!(unpack_any(&packed, &room(2, 2)).unwrap()[0].0, "一.md");
-    assert!(unpack_any(&packed, &room(1, 2)).is_none());
-    assert!(unpack_any(&packed, &room(2, 1)).is_none());
+    assert_eq!(unpack_any(&packed, &mut room(2, 2)).unwrap()[0].0, "一.md");
+    assert!(unpack_any(&packed, &mut room(1, 2)).is_none());
+    assert!(unpack_any(&packed, &mut room(2, 1)).is_none());
 }
 
 /// Whatever a file holds, no person comes from it, and links, tags and files are only
@@ -601,11 +601,11 @@ fn files_go_out_and_come_back_with_the_notes() {
     assert_eq!(was.files.len(), 3);
     let archive = desk.archive(ArchiveFormat::Markdown).unwrap();
     assert_eq!((archive.sensitive, archive.lost), (0, 0));
-    let room = Room {
+    let mut room = Room {
         files: 9,
         bytes: 1 << 20,
     };
-    let inner = unpack_any(&archive.content, &room).unwrap();
+    let inner = unpack_any(&archive.content, &mut room).unwrap();
     let names: Vec<&str> = inner.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
         names,
@@ -686,16 +686,16 @@ fn packed_files_do_not_share_their_bytes() {
         .map(|n| (n.wrapping_mul(0x9E37_79B9) >> 13) as u8)
         .collect();
     let mut packed = pack(&[("a", &long), ("b", b"")]);
-    let room = Room {
+    let room = || Room {
         files: 2,
         bytes: 1 << 20,
     };
-    assert_eq!(unpack_any(&packed, &room).unwrap()[0].1, long);
+    assert_eq!(unpack_any(&packed, &mut room()).unwrap()[0].1, long);
     let lists = (0..packed.len() - 4).filter(|at| packed[*at..].starts_with(b"PK\x01\x02"));
     let lists: Vec<usize> = lists.collect();
     // All but the name.
     packed.copy_within(lists[0]..lists[0] + 46, lists[1]);
-    assert!(unpack_any(&packed, &room).is_none());
+    assert!(unpack_any(&packed, &mut room()).is_none());
 }
 
 /// A page with far more lines than a note may have is not read at all.

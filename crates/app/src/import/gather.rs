@@ -64,16 +64,13 @@ fn unpacked_within(files: Vec<Source>, mut room: Room) -> Vec<Source> {
                 continue;
             }
         };
-        let Some(packed) = unpack_any(bytes, &room) else {
+        let Some(packed) = unpack_any(bytes, &mut room) else {
             out.push(Source {
                 bytes: Err("這個 ZIP 讀不出來，或內容太多"),
                 ..file
             });
             continue;
         };
-        room.files = room.files.saturating_sub(packed.len());
-        let bytes: usize = packed.iter().map(|(_, bytes)| bytes.len()).sum();
-        room.bytes = room.bytes.saturating_sub(bytes);
         let packed = packed.into_iter().filter(|(name, _)| !name.ends_with('/'));
         out.extend(packed.map(|(name, bytes)| Source {
             name: format!("{}/{name}", file.name),
@@ -191,6 +188,26 @@ mod tests {
                 ("二.zip", false),
             ];
             assert_eq!(read, expected);
+        }
+    }
+
+    #[test]
+    fn what_a_broken_packed_file_took_is_not_to_be_had_again() {
+        let good = pack(&[("a.md", b"123"), ("b.md", b"456")]);
+        let mut broken = good.clone();
+        // The sum of the last one, in the list at the end.
+        let last = broken.windows(4).rposition(|bytes| bytes == b"PK\x01\x02");
+        broken[last.unwrap() + 16] ^= 1;
+        let packed = |name: &str, bytes: &[u8]| Source {
+            name: format!("{name}.zip"),
+            changed_ms: None,
+            bytes: Ok(bytes.to_vec()),
+        };
+        for (files, bytes) in [(3, 100), (100, 11)] {
+            let both = vec![packed("一", &broken), packed("二", &good)];
+            let read = unpacked_within(both, Room { files, bytes });
+            let read: Vec<_> = read.iter().map(|f| (&*f.name, f.bytes.is_ok())).collect();
+            assert_eq!(read, [("一.zip", false), ("二.zip", false)]);
         }
     }
 }

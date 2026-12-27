@@ -159,6 +159,8 @@ pub struct Errand {
     pub(crate) look: Vec<(Spot, Hash)>,
     /// Whether a file of this seat that should go there cannot be read here.
     pub(crate) broken: bool,
+    /// The attachments that should go there and are damaged or gone here.
+    pub(crate) damaged: Vec<Id>,
     /// Whether to look for nothing but a space that takes the place of this one.
     pub(crate) only_next: bool,
 }
@@ -199,6 +201,8 @@ pub struct Found {
     pub(crate) absent: Vec<Id>,
     /// That of [`Errand::broken`].
     pub(crate) broken: bool,
+    /// Those of [`Errand::damaged`], and what else of its attachments is not right.
+    pub(crate) damaged: Vec<Id>,
     /// Whether something is missing that was there.
     pub(crate) gone: bool,
     /// What there is of [`Errand::look`], as far as it came.
@@ -251,6 +255,7 @@ impl Errand {
             fill: Vec::new(),
             look: Vec::new(),
             broken: false,
+            damaged: Vec::new(),
             only_next: true,
         }
     }
@@ -264,6 +269,7 @@ impl Errand {
     pub fn run(mut self, share: &mut impl Share, rng: &mut impl Rng) -> Found {
         let mut found = Found {
             broken: self.broken,
+            damaged: std::mem::take(&mut self.damaged),
             owner: !self.entries.is_empty(),
             ..Found::default()
         };
@@ -300,6 +306,7 @@ impl Errand {
                 // what comes after it for good.
                 if self.genuine(&spot, &bytes).is_none() {
                     found.carried.push(attached.id());
+                    found.damaged.push(attached.id());
                     continue;
                 }
                 self.tidy(share, &spot)?;

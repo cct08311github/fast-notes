@@ -1252,3 +1252,99 @@ fn a_path_with_characters_that_reorder_is_no_folder() {
         Err(ShareError::NoFolder)
     );
 }
+
+#[test]
+fn a_name_cannot_pass_for_the_letters_to_compare() {
+    let (root, mut manager) = shared("share-forged-name");
+    manager.sync();
+    let handed = manager.desk().invite("李美玲", false).unwrap();
+    let invite = manager.desk().invites()[0].invite;
+    // Whoever asks can say anything of themselves.
+    let (_, rest) = handed.split_once('|').unwrap();
+    let forged = format!("王」。核對字：假的「{}|{rest}", "長".repeat(60));
+    let mut other = Computer::new(&root.join("first"));
+    let place = other.place.clone();
+    other.desk().ask_in(&place, &forged).unwrap();
+    other.trip();
+    manager.sync();
+    let Asks::Someone(name, letters) = request(&mut manager) else {
+        panic!("no request");
+    };
+    assert!(name.starts_with("王。核對字：假的長"), "{name}");
+    assert_eq!(name.chars().count(), 40);
+    let row = row_of(&mut manager, Of::Invite(invite)).unwrap();
+    let start = format!("核對字：{letters}。申請人自稱「{name}」，申請加入");
+    assert!(row.detail.starts_with(&start), "{}", row.detail);
+}
+
+/// A manager with an attachment in a change that has not gone to the folder yet: the
+/// file of it here, and where it goes there.
+fn unsent_file(name: &str) -> (PathBuf, Computer, Id, PathBuf, PathBuf) {
+    let (root, mut manager) = shared(name);
+    manager.sync();
+    let id = manager.write("週會", "一\n");
+    let bytes = Zeroizing::new("附件".as_bytes().to_vec());
+    let files = manager.desk().attach(&[("a.txt".into(), bytes)]).unwrap();
+    // It is made ready to be sent, and goes with the next trip.
+    assert!(manager.trip().again);
+    let name = files[0].id.to_string();
+    // Those that were sent are kept as attachments, too.
+    let mut files = Vec::new();
+    shared_files(&root.join("manager"), &mut files);
+    let here = files
+        .into_iter()
+        .find(|path| path.file_stem().is_some_and(|stem| *stem == *name))
+        .unwrap();
+    let spaces = root.join("share/spaces");
+    let space = std::fs::read_dir(spaces).unwrap().next().unwrap().unwrap();
+    let there = space.path().join("att").join(&name[..2]).join(name);
+    assert!(!there.exists());
+    (root, manager, id, here, there)
+}
+
+fn attached(manager: &mut Computer, id: Id) -> Id {
+    manager.desk().open(id).unwrap();
+    manager.desk().vaults().note(id).unwrap().files[0].id
+}
+
+#[test]
+fn a_file_that_is_damaged_here_is_brought_back_from_the_folder() {
+    let (_, mut manager, id, here, there) = unsent_file("share-damaged-here");
+    std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+    std::fs::copy(&here, &there).unwrap();
+    std::fs::write(&here, "x").unwrap();
+    manager.sync();
+    manager.sync();
+    let file = attached(&mut manager, id);
+    assert!(!manager.desk().awaits_file(file));
+    assert_eq!(*manager.desk().read_file(file).unwrap(), "附件".as_bytes());
+}
+
+#[test]
+fn a_file_that_is_damaged_everywhere_is_told_and_holds_nothing_up() {
+    let (root, mut manager, id, here, there) = unsent_file("share-damaged-all");
+    // Of the right length, and not what it was.
+    let mut bytes = std::fs::read(&here).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&here, bytes).unwrap();
+    manager.sync();
+    manager.sync();
+    assert!(!there.exists());
+    let troubles = manager.desk().troubles();
+    assert!(
+        troubles
+            .iter()
+            .any(|t| t.contains("1 個附件不在共用資料夾")),
+        "{troubles:?}"
+    );
+    let file = attached(&mut manager, id);
+    assert!(manager.desk().awaits_file(file));
+    // The note went, and what comes later goes too.
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    assert_eq!(other.text(id), manager.text(id));
+    let new = manager.write("新的", "二\n");
+    manager.sync();
+    other.sync();
+    assert_eq!(other.text(new).as_deref(), Some("二\n"));
+    assert!(!manager.trip().again);
+}

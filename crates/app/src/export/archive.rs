@@ -108,22 +108,31 @@ fn markdown(notes: &[Kept], names: &Names, attached: &Attached) -> Option<Vec<u8
             None => plain(&name(id)),
         }
     };
+    let all = notes.iter().flat_map(|kept| &kept.note.files);
+    let held = all.filter(|file| attached.contains_key(&file.id));
+    let held: HashSet<Id> = held.map(|file| file.id).collect();
+    if notes.len() + held.len() > ENTRIES {
+        return None;
+    }
     // Names of files are apart in the same way.
     let mut places: HashMap<Id, String> = HashMap::new();
     let mut taken = HashSet::new();
+    let mut next: HashMap<(String, String), usize> = HashMap::new();
     for file in notes.iter().flat_map(|kept| &kept.note.files) {
         if !attached.contains_key(&file.id) || places.contains_key(&file.id) {
             continue;
         }
-        let name = disk_name(file);
-        let (stem, end) = name.rsplit_once('.').unwrap_or((&name, ""));
-        let mut names = (2..).map(|count| match end {
-            "" => format!("{stem} {count}"),
-            end => format!("{stem} {count}.{end}"),
-        });
-        let mut name = name.clone();
+        let first = disk_name(file);
+        let (stem, end) = first.rsplit_once('.').unwrap_or((&first, ""));
+        let key = (stem.to_lowercase(), end.to_lowercase());
+        let count = next.entry(key).or_insert(1);
+        let mut name = first.clone();
         while !taken.insert(name.to_lowercase()) {
-            name = names.next()?;
+            *count += 1;
+            name = match end {
+                "" => format!("{stem} {count}"),
+                end => format!("{stem} {count}.{end}"),
+            };
         }
         places.insert(file.id, format!("{FILES}/{name}"));
     }

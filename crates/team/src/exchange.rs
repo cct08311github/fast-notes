@@ -578,6 +578,7 @@ impl Exchange {
         let mut load = 0;
         let mut number = self.state.uploaded + 1;
         let mut broken = false;
+        let mut damaged = Vec::new();
         while writes && number <= self.last() && load < LOAD {
             let Some(file) = readable(self.original(library, (seat, number)))? else {
                 // The others can still be read.
@@ -591,9 +592,15 @@ impl Exchange {
                     continue;
                 }
                 // One that is damaged here must not hold up the rest.
-                if let Ok(sealed) = library.sealed(id, attached.len) {
-                    load += sealed.len() as u64;
-                    put.push((Spot::File(attached), sealed));
+                match library.sealed(id, attached.len) {
+                    Ok(sealed) => {
+                        load += sealed.len() as u64;
+                        put.push((Spot::File(attached), sealed));
+                    }
+                    Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::NotFound) => {
+                        damaged.push(id);
+                    }
+                    Err(_) => {}
                 }
             }
             if load >= LOAD {
@@ -641,6 +648,7 @@ impl Exchange {
             fill,
             look,
             broken,
+            damaged,
             only_next: false,
         }))
     }
@@ -709,6 +717,14 @@ impl Exchange {
         }
         let carried = !found.carried.is_empty();
         self.carried.extend(found.carried);
+        // As with one that cannot be read: it is brought again. It is not tried again
+        // before that, and the record says so only when another one is there.
+        for id in found.damaged {
+            self.carried.insert(id);
+            if let Some(file) = self.files.get_mut(&id) {
+                file.here = false;
+            }
+        }
         if self.is_uploaded() {
             self.carried.clear();
         }

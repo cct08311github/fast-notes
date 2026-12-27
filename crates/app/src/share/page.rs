@@ -228,7 +228,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 None,
             ),
             Asks::Someone(name, letters) => (
-                format!("「{name}」申請加入{kind}。核對字：{letters}"),
+                format!("核對字：{letters}。申請人自稱「{name}」，申請加入{kind}"),
                 Some("核對相同，核准"),
             ),
         };

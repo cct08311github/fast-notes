@@ -160,6 +160,8 @@ pub(crate) struct Mine {
     /// Everything vouched for since the vault was opened, so that a line taken out and
     /// put back again by the user is still theirs, about the words it was written for.
     known: BTreeMap<Print, Print>,
+    /// The names of their logs that were in a note.
+    names: BTreeMap<Print, Anchor>,
     /// Names that others have in lines of it other than logs that count. A log of such a
     /// name may be hidden, such as in code, and come out by whatever the user does next.
     foreign: BTreeSet<String>,
@@ -178,6 +180,8 @@ impl Mine {
     pub fn show(&mut self, logs: &[Written], text: &str, me: Id, vouched: &[Vouch], own: bool) {
         let mine: Vec<&Written> = logs.iter().filter(|log| log.by == me).collect();
         self.seen = mine.iter().map(|log| log.vouch.log).collect();
+        let names = mine.iter().map(|log| (log.vouch.log, log.anchor));
+        self.names.extend(names);
         let prints: BTreeSet<Print> = vouched.iter().map(|vouch| vouch.log).collect();
         let mut lines = named(text);
         // Logs that count are where they belong.
@@ -196,6 +200,19 @@ impl Mine {
         let vouches = vouched.iter().map(|vouch| (vouch.log, vouch.words));
         self.known.extend(vouches);
         self.vouched = vouched.to_vec();
+    }
+
+    /// Forgets what was vouched for before and is not now, where others have its name in
+    /// what was shown last, so that taking it out and putting it back does not bring it
+    /// back. What has a name that is not known goes too.
+    pub fn forget_brought(&mut self) {
+        let mut known = std::mem::take(&mut self.known);
+        known.retain(|log, _| {
+            let vouched = self.vouched.iter().any(|vouch| vouch.log == *log);
+            let name = self.names.get(log);
+            vouched || name.is_some_and(|name| !self.brought(*name))
+        });
+        self.known = known;
     }
 
     /// What is vouched for when the user makes the note into one with these logs.
@@ -222,7 +239,11 @@ impl Mine {
                 }
                 _ => None,
             };
-            let known = || self.known.get(&print).filter(|_| !self.brought(log.anchor));
+            let known = || match cause {
+                // To choose what others made is not to say it again.
+                Cause::Chosen => None,
+                _ => self.known.get(&print).filter(|_| !self.brought(log.anchor)),
+            };
             if let Some(words) = words.or_else(|| known().copied()) {
                 next.entry(print).or_insert(words);
             }

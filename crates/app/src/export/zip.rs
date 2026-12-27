@@ -18,11 +18,11 @@ const DEFLATE: u16 = 8;
 
 /// Unpacks a Word or Excel file, of which no part has a name in other letters.
 pub fn unpack(content: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
-    let room = Room {
+    let mut room = Room {
         files: 1_000,
         bytes: 64 << 20,
     };
-    let files = unpack_any(content, &room)?;
+    let files = unpack_any(content, &mut room)?;
     files
         .iter()
         .all(|(name, _)| name.is_ascii())
@@ -30,7 +30,9 @@ pub fn unpack(content: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
 }
 
 /// Unpacks the files in the order of the list; `None` if anything is not as it should be.
-pub fn unpack_any(content: &[u8], room: &Room) -> Option<Vec<(String, Vec<u8>)>> {
+/// Each file takes its room before it is unpacked, and keeps it also if that fails: the
+/// work has been done.
+pub fn unpack_any(content: &[u8], room: &mut Room) -> Option<Vec<(String, Vec<u8>)>> {
     // The end of the list has a comment after it, which may be empty.
     let first = content.len().saturating_sub(22 + usize::from(u16::MAX));
     let mut ends = content.get(first..)?.windows(4);
@@ -43,7 +45,6 @@ pub fn unpack_any(content: &[u8], room: &Room) -> Option<Vec<(String, Vec<u8>)>>
     }
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut names = HashSet::new();
-    let mut left = room.bytes;
     // No byte belongs to two files, so all together are no longer than the whole. Else a
     // short one could take hours.
     let mut unread = content.len();
@@ -59,7 +60,7 @@ pub fn unpack_any(content: &[u8], room: &Room) -> Option<Vec<(String, Vec<u8>)>>
         let name = content.get(at + 46..at + 46 + long_name)?;
         at += 46 + long_name + more;
         // The first flag is encryption.
-        if !entry.starts_with(b"PK\x01\x02") || flags & 1 != 0 || size > left {
+        if !entry.starts_with(b"PK\x01\x02") || flags & 1 != 0 || size > room.bytes {
             return None;
         }
         let name = std::str::from_utf8(name).ok()?.to_string();
@@ -73,6 +74,8 @@ pub fn unpack_any(content: &[u8], room: &Room) -> Option<Vec<(String, Vec<u8>)>>
         let from = place + 30 + skip;
         let bytes = content.get(from..from.checked_add(packed)?)?;
         unread = unread.checked_sub(packed)?;
+        room.files = room.files.checked_sub(1)?;
+        room.bytes -= size;
         let file = match method {
             0 => bytes.to_vec(),
             DEFLATE => decompress_to_vec_with_limit(bytes, size).ok()?,
@@ -81,7 +84,6 @@ pub fn unpack_any(content: &[u8], room: &Room) -> Option<Vec<(String, Vec<u8>)>>
         if !head.starts_with(b"PK\x03\x04") || file.len() != size || crc32(&file) as usize != sum {
             return None;
         }
-        left -= size;
         files.push((name, file));
     }
     Some(files)

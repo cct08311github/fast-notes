@@ -338,3 +338,44 @@ fn more_entries_than_a_packed_file_can_count_are_too_much() {
     });
     assert!(written(&full, &attached).is_none());
 }
+
+#[test]
+fn many_files_of_one_name_are_told_apart_in_little_time() {
+    const COUNT: u32 = 20_000;
+    let mut full = Note::new(1);
+    let mut attached = Attached::new();
+    for n in 0..COUNT {
+        let mut id = [3; 16];
+        id[..4].copy_from_slice(&n.to_le_bytes());
+        attached.insert(Id(id), Vec::new().into());
+        full.files.push(File {
+            id: Id(id),
+            len: 0,
+            name: "a.png".into(),
+        });
+    }
+    let kept = [Kept {
+        id: Id([1; 16]),
+        home: Home::Mine,
+        note: &full,
+        title: "t".into(),
+        kind: String::new(),
+        changed_ms: 1,
+    }];
+    let start = std::time::Instant::now();
+    let out = write_archive(&kept, &Names::new(), &attached, ArchiveFormat::Markdown).unwrap();
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    // The end of the list says how many there are; `pack` would hold two of a name.
+    let count = out.len().checked_sub(12).and_then(|at| out.get(at..at + 2));
+    assert_eq!(count, Some(&(COUNT as u16 + 1).to_le_bytes()[..]));
+    let names: std::collections::HashSet<&[u8]> = out
+        .windows(4)
+        .enumerate()
+        .filter(|(_, sign)| *sign == b"PK\x01\x02")
+        .filter_map(|(at, _)| {
+            let long = u16::from_le_bytes([*out.get(at + 28)?, *out.get(at + 29)?]);
+            out.get(at + 46..at + 46 + usize::from(long))
+        })
+        .collect();
+    assert_eq!(names.len(), COUNT as usize + 1);
+}

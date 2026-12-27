@@ -348,3 +348,93 @@ fn records_about_the_exchange_are_kept() {
     assert_eq!(space.exchange().get(&Id([5; 16])), Some(&bytes));
     assert_eq!(space.objects().count(), 0);
 }
+
+fn work(text: &str) -> Object {
+    let mut note = Note::new(1);
+    note.kind = NoteKind::Work;
+    note.text = text.into();
+    Object::Note(Box::new(note))
+}
+
+fn log_states(space: &Space) -> Vec<LogState> {
+    let today = Date::parse("2026-12-25").unwrap();
+    space
+        .work()
+        .state(NOTE, 0, today)
+        .map(|s| s.logs)
+        .unwrap_or_default()
+}
+
+fn with_log() -> String {
+    format!("- [ ] 甲 ^t\n  - [!log] 請主管決定 k:help by:[n:{ME}] ^a\n")
+}
+
+/// I said something, sent it, and it is what is shown.
+fn sent_log() -> (Kept, Space, String) {
+    let kept = kept();
+    let mut space = open(&kept);
+    let with = with_log();
+    let name = Anchor::parse("a").unwrap();
+    save(&mut space, Change::Say(NOTE, work(&with), name));
+    send(&mut space, 1);
+    assert_eq!(log_states(&space), [LogState::Used]);
+    (kept, space, with)
+}
+
+fn put(space: &mut Space, text: &str) {
+    save(space, Change::Put(NOTE, work(text)));
+}
+
+#[test]
+fn choosing_what_others_made_says_nothing_again() {
+    let (_kept, mut space, with) = sent_log();
+    let without = "- [ ] 甲 ^t\n";
+    put(&mut space, without);
+    send(&mut space, 2);
+    assert_eq!(log_states(&space), []);
+    // She makes another version from the first, which still has it.
+    let hers = format!("{with}- 丙\n");
+    let her = version(id(HERS, 1), &[id(MINE, 1)], Some(work(&hers)));
+    receive(&mut space, vec![her]);
+    save(&mut space, Change::Choose(NOTE, work(&hers)));
+    assert_eq!(log_states(&space), [LogState::Unverified]);
+    // Nor does it by taking the line out and putting it back.
+    put(&mut space, &format!("{without}- 丙\n"));
+    put(&mut space, &hers);
+    assert_eq!(log_states(&space), [LogState::Unverified]);
+}
+
+#[test]
+fn choosing_my_own_version_keeps_what_is_vouched_for() {
+    let (_kept, mut space, with) = sent_log();
+    let mine = format!("{with}- 甲\n");
+    put(&mut space, &mine);
+    let hers = format!("{with}- 乙\n");
+    let her = version(id(HERS, 1), &[id(MINE, 1)], Some(work(&hers)));
+    receive(&mut space, vec![her]);
+    save(&mut space, Change::Choose(NOTE, work(&mine)));
+    assert_eq!(log_states(&space), [LogState::Used]);
+}
+
+#[test]
+fn what_i_did_to_my_own_log_can_be_undone_after_it_was_sent() {
+    let (_kept, mut space, with) = sent_log();
+    // By mistake the task loses its name, so the log is below nothing with one.
+    put(&mut space, &with.replace("- [ ] 甲 ^t", "- [ ] 甲"));
+    send(&mut space, 2);
+    put(&mut space, &with);
+    assert_eq!(log_states(&space), [LogState::Used]);
+}
+
+#[test]
+fn what_others_changed_in_between_is_not_taken_for_my_own() {
+    let (_kept, mut space, with) = sent_log();
+    let odd = with.replace("- [ ] 甲 ^t", "- [ ] 甲");
+    put(&mut space, &odd);
+    send(&mut space, 2);
+    let hers = format!("{odd}- 丙\n");
+    let her = version(id(HERS, 1), &[id(MINE, 2)], Some(work(&hers)));
+    receive(&mut space, vec![her]);
+    put(&mut space, &format!("{with}- 丙\n"));
+    assert_eq!(log_states(&space), [LogState::Unverified]);
+}

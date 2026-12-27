@@ -123,11 +123,11 @@ fn a_name_that_reorders_letters_is_shown_and_saved_without_that() {
     assert!(!told.contains('\u{202E}') && told.contains("fdp.exe"));
     save(&mut desk, "附件", &format!("見 {}\n", mark(&files[0])));
     let packed = desk.archive(ArchiveFormat::Markdown).unwrap().content;
-    let room = Room {
+    let mut room = Room {
         files: 10,
         bytes: 1 << 20,
     };
-    for (path, content) in unpack_any(&packed, &room).unwrap() {
+    for (path, content) in unpack_any(&packed, &mut room).unwrap() {
         assert!(!path.contains('\u{202E}'), "{path}");
         if path.ends_with(".md") {
             let text = String::from_utf8(content).unwrap();

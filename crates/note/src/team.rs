@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use crate::cbor::{In, Out};
 use crate::merge::{join, Joined};
-use crate::shelf::{sealed, Made, Shelf, Taken, Write};
+use crate::shelf::{sealed, Made, Shelf, Shown, Taken, Write};
 use crate::vouch::{read_vouched, vouched_bytes, written, Cause, Mine, Vouch, Written};
 use crate::{derived, id, Damaged, Object, TooLong, MAX_OBJECT, MAX_VOUCHED};
 
@@ -210,6 +210,11 @@ impl Team {
         if let Some(mine) = self.mine.get(&id) {
             return mine.vouched.clone();
         }
+        self.recorded(id)
+    }
+
+    /// What the records say the user vouches for in an object.
+    fn recorded(&self, id: Id) -> Vec<Vouch> {
         let versions = self.versions.get(&id);
         let pending = versions.and_then(|versions| versions.pending.as_ref());
         let sent = || self.signed.get(&id)?.get(&self.seat?);
@@ -528,22 +533,30 @@ impl Shelf for Team {
         Ok(vec![Stored::Pending(id, pending).write()?])
     }
 
-    fn show(&mut self, note: NoteWork, document: &Document, own: bool) {
+    fn show(&mut self, note: NoteWork, document: &Document, shown: Shown) {
         let id = note.id;
         let logs = written(id, &note.title, document);
-        if own {
+        if matches!(shown, Shown::Made | Shown::Chosen) {
             // What was just written is what is vouched for now.
             let versions = self.versions.get(&id);
             let pending = versions.and_then(|versions| versions.pending.as_ref());
             let vouched = pending.map(|(pending, _)| pending.vouched.clone());
             let vouched = vouched.unwrap_or_default();
             let mine = self.mine.entry(id).or_default();
-            mine.show(&logs, document.text(), self.me, &vouched, true);
+            // What was chosen is as others made it.
+            let own = shown == Shown::Made;
+            mine.show(&logs, document.text(), self.me, &vouched, own);
+            if !own {
+                mine.forget_brought();
+            }
             self.settled(id);
         } else {
+            // What the user made stays theirs if it comes back just as it was.
+            let same = |mine: &Mine| mine.vouched == self.recorded(id);
+            let own = shown == Shown::Again && self.mine.get(&id).is_some_and(same);
             let vouched = self.vouched(id);
             let mine = self.mine.entry(id).or_default();
-            mine.show(&logs, document.text(), self.me, &vouched, false);
+            mine.show(&logs, document.text(), self.me, &vouched, own);
         }
         let authors = self.authors(id, &logs, &self.vouched(id));
         self.work.replace(note, authors);

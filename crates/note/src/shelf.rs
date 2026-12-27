@@ -47,6 +47,19 @@ pub struct Made<'a> {
     pub cause: Cause<'a>,
 }
 
+/// Where a state that is shown comes from, as far as it matters for the logs in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// From the vault, and it may hold what others made.
+    Others,
+    /// Put together anew, with the title and the text that were shown before.
+    Again,
+    /// The user has just made it.
+    Made,
+    /// The user has just chosen it from what others made.
+    Chosen,
+}
+
 /// What a vault holds and is read for. Only the two kinds of vault have it.
 pub trait Shelf: sealed::Sealed {
     /// What is in a record.
@@ -70,9 +83,8 @@ pub trait Shelf: sealed::Sealed {
     /// The records that an act of the user changes.
     fn write(&self, made: &Made) -> Result<Vec<Write<Self::Stored>>, TooLong>;
 
-    /// Puts in a note in place of what was read from it before; `own` if the user has
-    /// just made it so.
-    fn show(&mut self, note: NoteWork, document: &Document, own: bool);
+    /// Puts in a note in place of what was read from it before.
+    fn show(&mut self, note: NoteWork, document: &Document, shown: Shown);
 
     /// Takes out a note.
     fn remove(&mut self, id: Id);
@@ -134,7 +146,7 @@ impl Shelf for Personal {
         }])
     }
 
-    fn show(&mut self, note: NoteWork, _: &Document, _: bool) {
+    fn show(&mut self, note: NoteWork, _: &Document, _: Shown) {
         self.0.replace(note);
     }
 
