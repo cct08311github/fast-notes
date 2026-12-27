@@ -3,6 +3,8 @@
 //! logged.rs would hide this one.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -48,12 +50,14 @@ fn a_file_of_the_team_space_that_is_gone_is_noted() {
     desk.back_up_to(&place, &kept).unwrap();
     let report = desk.back_up(true).unwrap().run();
     assert!(desk.backed_up(report).is_none());
+    common::assert_made(&desk, &place);
 
     // The files that are new after nothing but the team space was changed are its own.
     let before = pool(&kept);
     desk.add_person("王主任").unwrap();
     let report = desk.back_up(true).unwrap().run();
     assert!(desk.backed_up(report).is_none());
+    common::assert_made(&desk, &place);
     let new: Vec<PathBuf> = pool(&kept).difference(&before).cloned().collect();
     assert!(!new.is_empty());
     let found = backup::Found::look(&kept).unwrap();

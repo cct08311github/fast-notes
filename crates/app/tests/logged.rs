@@ -2,6 +2,8 @@
 //! and without a name. One test, as a program has one log.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod common;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -219,6 +221,7 @@ fn each_error_is_noted_once_and_without_a_name() {
     desk.back_up_to(&place, &kept).unwrap();
     let report = desk.back_up(true).unwrap().run();
     assert!(desk.backed_up(report).is_none());
+    common::assert_made(&desk, &place);
     let found = backup::Found::look(&kept).unwrap();
     drop(desk);
     remove_pool(&kept);
@@ -236,6 +239,7 @@ fn each_error_is_noted_once_and_without_a_name() {
     desk.back_up_to(&place, &kept).unwrap();
     let report = desk.back_up(true).unwrap().run();
     assert!(desk.backed_up(report).is_none());
+    common::assert_made(&desk, &place);
     let rows = desk.backup_page(&place).rows;
     let time = rows.iter().find_map(|row| match row.of {
         Of::Day(time) => Some(time),

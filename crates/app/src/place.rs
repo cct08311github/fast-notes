@@ -12,8 +12,8 @@ use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng, SystemClock, SystemRng};
 use fastnotes_vault::header::{
     change_password, check_password, check_quick, check_recovery, new_personal, new_team,
-    open_team, open_with_password, open_with_quick, open_with_recovery, Header, HeaderPaths,
-    Unlocked,
+    open_team, open_with_password_again, open_with_quick_again, open_with_recovery, Derived,
+    Header, HeaderPaths, Unlocked,
 };
 use fastnotes_vault::inbox::{Inbox, MAX_FILE, MOST};
 use fastnotes_vault::keys::{Argon2Params, MasterKey};
@@ -21,7 +21,7 @@ use fastnotes_vault::open::{self, create, Layout};
 use fastnotes_vault::quick::Quick;
 use fastnotes_vault::real_disk::{Lock, RealDisk};
 use fastnotes_vault::recovery::RecoveryKey;
-use fastnotes_vault::{Error, ErrorKind};
+use fastnotes_vault::{backup::Backup, Error, ErrorKind};
 use zeroize::Zeroizing;
 
 use crate::backup::{lost, Found};
@@ -186,10 +186,7 @@ impl Place {
     /// What to go on with after [`Place::restore`] said that the secret is wrong for what
     /// was found: see [`Found::opened_by`]. If the secret does open it, it is damaged.
     pub fn another(&self, found: &Found, secret: &Secret) -> Result<Found, Error> {
-        if found.unlock(secret, self.memory).is_ok() {
-            return Err(ErrorKind::Damaged.into());
-        }
-        found.opened_by(secret, self.memory)
+        found.another(secret, self.memory)
     }
 
     /// Puts what is in a backup in the place of what is here. Until all of it is copied and
@@ -205,8 +202,17 @@ impl Place {
         self.settle()?;
         let (backup, from) = found.backup();
         let own = found.unlock(secret, self.memory)?;
-        std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
+        std::fs::create_dir_all(&self.root).map_err(|e| failed(e))?;
         let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
+        self.put_locked(backup, from, own)
+    }
+
+    /// What is done of [`Place::restore`] while [`RESTORES`] is held.
+    fn put_locked(&self, backup: &Backup, from: &Path, own: Unlocked) -> Result<Restored, Error> {
+        // Another may have stopped half way since, and what it copied is about to be
+        // removed. Goes before the vault is made, as it may have to be moved here.
+        self.go_on()?;
+        std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
         let had = !self.is_empty()?;
         let there = self.next();
@@ -305,6 +311,15 @@ impl Place {
             return Ok(false);
         }
         let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
+        self.go_on()
+    }
+
+    /// Goes on with a restore if one is still marked. [`RESTORES`] must be held: only then
+    /// does the mark stay as it is seen.
+    fn go_on(&self) -> Result<bool, Error> {
+        if !self.marked().map_err(|e| failed(e))? {
+            return Ok(false);
+        }
         self.swap()
     }
 
@@ -338,12 +353,16 @@ impl Place {
     /// already is not done again, as nothing of it is there any more. False if the mark
     /// is not one of this program.
     fn swap(&self) -> Result<bool, Error> {
-        self.swap_by(|from, to| std::fs::rename(from, to))
+        self.swap_by(
+            |from, to| std::fs::rename(from, to),
+            |folder| RealDisk.sync_dir(folder),
+        )
     }
 
     fn swap_by(
         &self,
         mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+        sync: impl FnOnce(&Path) -> Result<(), Error>,
     ) -> Result<bool, Error> {
         let there = self.next();
         let whole = there.root.join(WHOLE);
@@ -384,6 +403,8 @@ impl Place {
                 return Err(failed(error));
             }
         }
+        // The moves must last before the mark goes; if not, the next start goes on.
+        sync(&self.root)?;
         // It is empty by now, and does no harm.
         let _ = remove_all(&there.root);
         Ok(true)
@@ -448,10 +469,16 @@ impl Place {
     /// Opens the vault, of which nothing is read yet.
     pub fn open(&self, secret: &Secret) -> Result<Opened, Error> {
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
+        // Dropped, and so cleared, when this returns.
+        let mut derived = Derived::default();
         let open = |disk: &mut RealDisk, paths: &HeaderPaths| match secret {
-            Secret::Password(password) => open_with_password(disk, paths, password, self.memory),
+            Secret::Password(password) => {
+                open_with_password_again(disk, paths, password, self.memory, &mut derived)
+            }
             Secret::Recovery(key) => open_with_recovery(disk, paths, &RecoveryKey::parse(key)?),
-            Secret::Quick(quick, short) => open_with_quick(disk, paths, quick, short, self.memory),
+            Secret::Quick(quick, short) => {
+                open_with_quick_again(disk, paths, quick, short, self.memory, &mut derived)
+            }
         };
         let (layout, unlocked) = open::unlock(&mut RealDisk, &self.vault, &self.anchors, open)?;
         Ok(Opened {
@@ -678,13 +705,14 @@ mod tests {
     /// Fails the renames with these numbers, counting from 0.
     fn failing(place: &Place, at: &[usize]) {
         let mut number = 0;
-        let done = place.swap_by(|from, to| {
+        let rename = |from: &Path, to: &Path| {
             number += 1;
             match at.contains(&(number - 1)) {
                 true => Err(std::io::ErrorKind::PermissionDenied.into()),
                 false => std::fs::rename(from, to),
             }
-        });
+        };
+        let done = place.swap_by(rename, |_| Ok(()));
         assert!(done.is_err());
     }
 
@@ -697,6 +725,58 @@ mod tests {
         // The first step back fails too.
         let place = stopped("swap-stuck");
         failing(&place, &[4, 5]);
+        assert!(place.next().root.join(WHOLE).exists());
+        assert!(place.settle().unwrap());
+        for part in place.parts() {
+            assert_eq!(std::fs::read(part.join("x")).unwrap(), b"restored");
+        }
+        assert!(!place.next().root.exists());
+    }
+
+    #[test]
+    fn a_mark_that_is_gone_once_the_lock_is_held_is_nothing_to_go_on_with() {
+        let place = stopped("swap-gone");
+        std::fs::remove_file(place.next().root.join(WHOLE)).unwrap();
+        assert!(!place.go_on().unwrap());
+        for part in place.parts() {
+            assert_eq!(std::fs::read(part.join("x")).unwrap(), b"here");
+        }
+    }
+
+    #[test]
+    fn a_restore_that_stopped_since_is_ended_before_its_copy_is_removed() {
+        const PASSWORD: &str = "夠長的主密碼 一二三四五六";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/put-late");
+        let _ = std::fs::remove_dir_all(&root);
+        let backups = root.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let source = Place::new(&root.join("source"), 256 << 20);
+        let (made, _) = source.create(PASSWORD).unwrap();
+        let mut desk = Desk::new(made, SystemClock, SystemRng, 0);
+        desk.start_writing(false).unwrap();
+        desk.back_up_to(&source, &backups).unwrap();
+        let report = desk.back_up(true).unwrap().run();
+        desk.backed_up(report);
+        let found = Found::look(&backups).unwrap();
+        let secret = Secret::Password(Zeroizing::new(PASSWORD.into()));
+        let (backup, from) = found.backup();
+        let own = found.unlock(&secret, 256 << 20).unwrap();
+
+        // Marked after it was looked for, and before the lock was held.
+        let place = stopped("put-late/notes");
+        let restored = place.put_locked(backup, from, own).unwrap();
+        let ended = place.root.join("before-restore-1/vault/x");
+        assert_eq!(std::fs::read(ended).unwrap(), b"here");
+        let old = restored.old.unwrap();
+        assert_eq!(std::fs::read(old.join("vault/x")).unwrap(), b"restored");
+    }
+
+    #[test]
+    fn the_mark_stays_until_the_moves_are_on_the_disk() {
+        let place = stopped("swap-unsynced");
+        let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
+        let failed = place.swap_by(rename, |_| Err(ErrorKind::Io.into()));
+        assert_eq!(failed.unwrap_err().kind, ErrorKind::Io);
         assert!(place.next().root.join(WHOLE).exists());
         assert!(place.settle().unwrap());
         for part in place.parts() {

@@ -98,7 +98,7 @@ impl Disk for RealDisk {
     }
 
     fn open_to_read(&mut self, path: &Path) -> Result<File> {
-        File::open(path).map_err(failed)
+        File::open(path).map_err(|e| failed(e))
     }
 
     fn read_at(&mut self, file: &File, offset: u64, out: &mut [u8]) -> Result<usize> {

@@ -602,7 +602,7 @@ impl Copy {
 }
 
 /// The lists in a folder and in those below it, the newest first, and the last error of
-/// going through the folder; what could be listed is kept.
+/// going through the folder or listing that of a vault; what could be listed is kept.
 fn lists_of(
     place: &Path,
     below: impl Iterator<Item = std::io::Result<PathBuf>>,
@@ -623,9 +623,12 @@ fn lists_of(
         match entry {
             Ok(folder) if folder.is_dir() => {
                 // One that cannot be listed, such as one of the system's own on a drive,
-                // does not make a folder without backups one that cannot be read.
-                if let Ok(lists) = list(&folder) {
-                    add(lists);
+                // does not make a folder without backups one that cannot be read. That of
+                // a vault does.
+                match list(&folder) {
+                    Ok(lists) => add(lists),
+                    Err(error) if of_a_vault(&folder) => failure = Some(error),
+                    Err(_) => {}
                 }
             }
             Ok(_) => {}
@@ -634,6 +637,14 @@ fn lists_of(
     }
     found.sort_by(|a, b| b.cmp(a));
     Ok((found.into_iter().map(|(_, list)| list).collect(), failure))
+}
+
+/// Whether the folder is named as that of the backups of one vault: its id in hex.
+fn of_a_vault(folder: &Path) -> bool {
+    let name = folder.file_name().and_then(|name| name.to_str());
+    name.is_some_and(|name| {
+        name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// The backups in a folder that the user picked, the newest first.
@@ -678,16 +689,25 @@ impl Found {
     /// of another, for a folder that holds those of several people. Only those of that
     /// vault are in what is given.
     pub fn opened_by(&self, secret: &Secret, memory: u64) -> Result<Found, Error> {
-        let key;
-        let with = match secret {
-            Secret::Password(password) => Opener::Password(password, memory),
-            Secret::Recovery(typed) => {
-                key = RecoveryKey::parse(typed)?;
-                Opener::Recovery(&key)
-            }
-            Secret::Quick(..) => return Err(ErrorKind::WrongSecretOrDamaged.into()),
-        };
-        let mut tries = Tries::new(with);
+        with_tries(secret, memory, |tries| self.search(tries))
+    }
+
+    /// See [`Place::another`].
+    pub(crate) fn another(&self, secret: &Secret, memory: u64) -> Result<Found, Error> {
+        with_tries(secret, memory, |tries| self.another_with(tries))
+    }
+
+    /// The one shown is tried first, with the same tries as the others, so that its header
+    /// is derived once and counts in the limits.
+    fn another_with(&self, tries: &mut Tries) -> Result<Found, Error> {
+        if tries.unlock(&self.chosen, DERIVED_HERE).is_ok() {
+            return Err(ErrorKind::Damaged.into());
+        }
+        self.search(tries)
+    }
+
+    /// What [`Found::opened_by`] does.
+    fn search(&self, tries: &mut Tries) -> Result<Found, Error> {
         let here = self.backup().1;
         let mut folders: Vec<&Path> = vec![here];
         for folder in self.lists.iter().filter_map(|list| list.parent()) {
@@ -696,14 +716,16 @@ impl Found {
             }
         }
         let shown = self.lists.get(self.at);
-        for folder in folders.into_iter().take(MOST_FOLDERS) {
+        for (number, folder) in folders.into_iter().take(MOST_FOLDERS).enumerate() {
             let lists = self.lists.iter();
             let lists = lists.filter(|list| list.parent() == Some(folder));
             let lists: Vec<PathBuf> = lists.cloned().collect();
             // Where the one shown is, only what is earlier than it.
             let from = lists.iter().position(|list| Some(list) == shown);
             let from = from.map_or(0, |at| at + 1);
-            let most = (tries.derived() + DERIVED_HERE).min(MOST_DERIVED);
+            // In the first folder, what was derived before is of the one shown.
+            let before = if number == 0 { 0 } else { tries.derived() };
+            let most = (before + DERIVED_HERE).min(MOST_DERIVED);
             for (at, list) in lists.iter().enumerate().skip(from).take(MOST_LISTS) {
                 let Ok(chosen) = Backup::read(&mut RealDisk, list) else {
                     continue;
@@ -762,6 +784,25 @@ impl Found {
         let list = self.lists.get(self.at).and_then(|list| list.parent());
         (&self.chosen, list.unwrap_or(Path::new("")))
     }
+}
+
+/// Gives `then` the tries of this secret on lists.
+fn with_tries<T>(
+    secret: &Secret,
+    memory: u64,
+    then: impl FnOnce(&mut Tries) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let key;
+    let with = match secret {
+        Secret::Password(password) => Opener::Password(password, memory),
+        Secret::Recovery(typed) => {
+            key = RecoveryKey::parse(typed)?;
+            Opener::Recovery(&key)
+        }
+        // That is for the vault it was made with, while the program runs.
+        Secret::Quick(..) => return Err(ErrorKind::WrongSecretOrDamaged.into()),
+    };
+    then(&mut Tries::new(with))
 }
 
 #[cfg(test)]
@@ -868,14 +909,89 @@ mod tests {
 }
 
 #[cfg(test)]
+mod trying {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use fastnotes_vault::env::{SystemClock, SystemRng};
+
+    const MEMORY: u64 = 256 << 20;
+
+    /// The one list of a backup of new notes with this password.
+    fn list_of(root: &Path, password: &str) -> PathBuf {
+        let backups = root.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let place = Place::new(&root.join("notes"), MEMORY);
+        let (made, _) = place.create(password).unwrap();
+        let mut desk = Desk::new(made, SystemClock, SystemRng, 0);
+        desk.start_writing(false).unwrap();
+        desk.back_up_to(&place, &backups).unwrap();
+        let report = desk.back_up(true).unwrap().run();
+        desk.backed_up(report);
+        Found::look(&backups).unwrap().lists.remove(0)
+    }
+
+    #[test]
+    fn the_one_shown_is_derived_once_with_all_of_the_same_header() {
+        const OWN: &str = "自己的主密碼 一二三四五六";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/another-once");
+        let _ = std::fs::remove_dir_all(&root);
+        let theirs = list_of(&root.join("theirs"), "別人的主密碼 一二三四五六");
+        let own = list_of(&root.join("own"), OWN);
+        // Five of theirs with one header, all newer by name than the own one.
+        let mixed = root.join("mixed");
+        std::fs::create_dir_all(mixed.join("theirs")).unwrap();
+        std::fs::create_dir_all(mixed.join("own")).unwrap();
+        for number in 1..=5 {
+            let name = format!("29991231-0fffffffffffff0{number}.fnl");
+            std::fs::copy(&theirs, mixed.join("theirs").join(name)).unwrap();
+        }
+        std::fs::copy(&own, mixed.join("own").join(own.file_name().unwrap())).unwrap();
+        let found = Found::look(&mixed).unwrap();
+        let mut tries = Tries::new(Opener::Password(OWN, MEMORY));
+        let ours = found.another_with(&mut tries).unwrap();
+        assert_eq!(ours.backup().1, mixed.join("own"));
+        assert_eq!(tries.derived(), 2);
+    }
+
+    #[test]
+    fn the_one_shown_counts_in_the_derivations_of_its_folder() {
+        const OWN: &str = "自己的主密碼 一二三四五六";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/another-limit");
+        let _ = std::fs::remove_dir_all(&root);
+        let mixed = root.join("mixed");
+        std::fs::create_dir_all(&mixed).unwrap();
+        // The one shown, two more of others, and then one's own.
+        let passwords = [
+            "第一個人的主密碼 一二三四",
+            "第二個人的主密碼 一二三四",
+            "第三個人的主密碼 一二三四",
+            OWN,
+        ];
+        for (number, password) in passwords.into_iter().enumerate() {
+            let list = list_of(&root.join(number.to_string()), password);
+            let name = format!("29991231-0fffffffffffff0{}.fnl", 9 - number);
+            std::fs::copy(list, mixed.join(name)).unwrap();
+        }
+        let found = Found::look(&mixed).unwrap();
+        let secret = Secret::Password(zeroize::Zeroizing::new(OWN.into()));
+        let place = Place::new(&root.join("new"), MEMORY);
+        let refused = place.another(&found, &secret).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::WrongSecretOrDamaged);
+    }
+}
+
+#[cfg(test)]
 mod listing {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
 
-    /// Fails for `src`, and has one list in what else is below `place`.
+    const VAULT: &str = "0123456789abcdef0123456789abcdef";
+
+    /// Fails for `src` and for the name of a vault, and has one list in what else is below `place`.
     fn list(place: &Path, folder: &Path) -> Result<Vec<PathBuf>, Error> {
-        if folder.ends_with("src") {
+        if folder.ends_with("src") || folder.ends_with(VAULT) {
             return Err(ErrorKind::Io.into());
         }
         let day = folder.join("20261227-0000000000000001.fnl");
@@ -911,5 +1027,17 @@ mod listing {
             lists_of(place, below.into_iter(), |folder| list(place, folder)).unwrap();
         assert_eq!(lists.len(), 1);
         assert!(failure.is_none());
+    }
+
+    #[test]
+    fn a_folder_of_a_vault_that_cannot_be_listed_is_told_of() {
+        let place = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = place.join("../../target/tmp/listing-vault");
+        std::fs::create_dir_all(root.join(VAULT)).unwrap();
+        let below = [Ok(root.join(VAULT)), Ok(place.join("tests"))];
+        let (lists, failure) =
+            lists_of(place, below.into_iter(), |folder| list(place, folder)).unwrap();
+        assert_eq!(lists.len(), 1);
+        assert_eq!(failure.map(|error| error.kind), Some(ErrorKind::Io));
     }
 }

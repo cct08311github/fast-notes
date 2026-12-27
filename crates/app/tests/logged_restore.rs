@@ -2,12 +2,15 @@
 //! the log, without a name. A program of its own, as the log counts what comes from one place.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use fastnotes_app::backup;
 use fastnotes_app::desk::Desk;
+use fastnotes_app::page::Of;
 use fastnotes_app::place::{Place, Secret};
 use fastnotes_app::vaults::Home;
 use fastnotes_vault::env::{SystemClock, SystemRng};
@@ -41,9 +44,14 @@ fn ending(folder: &Path, end: &str) -> Vec<PathBuf> {
     found
 }
 
-fn back_up(desk: &mut Notes) {
+fn back_up(desk: &mut Notes, place: &Place) {
     let report = desk.back_up(true).unwrap().run();
     assert!(desk.backed_up(report).is_none());
+    // Some of these are over damage on purpose, so only a failure is ruled out.
+    let page = desk.backup_page(place);
+    let failed = |(words, _): &(String, bool)| words.starts_with("上次沒有備份成功");
+    assert!(!page.said.iter().any(failed), "{:?}", page.said);
+    assert!(page.rows.iter().any(|row| matches!(row.of, Of::Day(_))));
 }
 
 fn move_new(from: &Path, to: &Path) -> io::Result<()> {
@@ -97,15 +105,15 @@ fn what_is_left_behind_or_put_aside_is_noted() {
     std::fs::create_dir_all(&kept).unwrap();
     let (place, mut desk) = computer(&root.join("backed"));
     desk.back_up_to(&place, &kept).unwrap();
-    back_up(&mut desk);
+    back_up(&mut desk, &place);
     assert_eq!(noted(), [""; 0]);
     let found = backup::Found::look(&kept).unwrap();
     std::fs::write(&ending(&kept, "fnb")[0], "damaged").unwrap();
-    back_up(&mut desk);
+    back_up(&mut desk, &place);
     assert_eq!(noted(), ["Backup app/backup.rs"]);
     let list = ending(&kept, "fnl").remove(0);
     std::fs::write(list.with_file_name("20000101-0000000000000001.fnl"), "x").unwrap();
-    back_up(&mut desk);
+    back_up(&mut desk, &place);
     assert!(noted().contains(&"Backup app/backup.rs".to_string()));
     drop(desk);
 

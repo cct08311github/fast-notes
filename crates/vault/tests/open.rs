@@ -10,10 +10,12 @@ use fastnotes_vault::compact::{self, due, read_history, read_older, thin, Task};
 use fastnotes_vault::disk::{Disk, Fault, MemDisk};
 use fastnotes_vault::env::{Clock, CountingRng, Rng, SystemRng};
 use fastnotes_vault::header::{
-    new_personal, new_team, open_team, open_with_password, open_with_recovery, Unlocked,
+    new_personal, new_team, open_team, open_with_password, open_with_password_again,
+    open_with_quick_again, open_with_recovery, Derived, Unlocked,
 };
 use fastnotes_vault::keys::Argon2Params;
 use fastnotes_vault::open::*;
+use fastnotes_vault::quick::Quick;
 use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::segment::*;
 use fastnotes_vault::writer::Position;
@@ -1057,6 +1059,40 @@ fn both_header_copies_naming_another_vault_do_not_keep_it_shut() {
         });
         assert_eq!(wrong.unwrap_err().kind, ErrorKind::WrongSecretOrDamaged);
     }
+}
+
+#[test]
+fn one_derivation_serves_every_claimed_vault() {
+    let (root, anchors) = (Path::new("vault"), Path::new("anchors"));
+    for password in [PASSWORD, "some other password"] {
+        let (mut disk, ..) = renamed_and_old([0xaa, 0xbb]);
+        let mut derived = Derived::default();
+        let mut tried = 0;
+        let done = unlock(&mut disk, root, anchors, |disk, paths| {
+            tried += 1;
+            open_with_password_again(disk, paths, password, 8 << 30, &mut derived)
+        });
+        assert_eq!(done.is_ok(), password == PASSWORD);
+        assert!(tried > 1);
+        assert_eq!(derived.made(), 1);
+    }
+}
+
+#[test]
+fn one_derivation_of_a_short_password_serves_every_claimed_vault() {
+    let (root, anchors) = (Path::new("vault"), Path::new("anchors"));
+    let (mut disk, l, recovery) = renamed_and_old([0xaa, 0xbb]);
+    let unlocked = open_with_recovery(&mut disk, &l.header, &recovery).unwrap();
+    let quick = Quick::new(&unlocked, "123456", 8 << 30, &mut Seeded(5)).unwrap();
+    let mut derived = Derived::default();
+    let mut tried = 0;
+    unlock(&mut disk, root, anchors, |disk, paths| {
+        tried += 1;
+        open_with_quick_again(disk, paths, &quick, "123456", 8 << 30, &mut derived)
+    })
+    .unwrap();
+    assert!(tried > 1);
+    assert_eq!(derived.made(), 1);
 }
 
 #[test]

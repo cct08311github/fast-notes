@@ -70,15 +70,21 @@ impl Quick {
         Ok(rest.ok_or(ErrorKind::Damaged)?)
     }
 
-    /// What the short password makes of it; this takes a while.
-    pub(crate) fn kek(&self, short: &str, physical_memory: u64) -> Result<Secret> {
+    /// The salt and the settings of the derivation.
+    pub(crate) fn setting(&self) -> Result<([u8; 16], Argon2Params)> {
         let params = Argon2Params {
             memory_kib: u32::from_le_bytes(*self.part(0)?),
             passes: u32::from_le_bytes(*self.part(4)?),
             lanes: 1,
         };
+        Ok((*self.part(8)?, params))
+    }
+
+    /// What the short password makes of it; this takes a while.
+    pub(crate) fn kek(&self, short: &str, physical_memory: u64) -> Result<Secret> {
+        let (salt, params) = self.setting()?;
         let password = Password::new(short);
-        keys::password_kek(&password, self.part(8)?, params, physical_memory)
+        keys::password_kek(&password, &salt, params, physical_memory)
     }
 
     /// The master key of this vault.

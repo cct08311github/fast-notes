@@ -782,6 +782,13 @@ pub fn changed_but_shut(kind: ErrorKind) -> String {
     format!("主密碼已更改，但筆記沒有打開：{why}")
 }
 
+/// What to say when changing the master password failed part way.
+#[track_caller]
+pub fn maybe_changed(kind: ErrorKind) -> String {
+    let why = explain_unopened(kind);
+    format!("主密碼可能沒有改成：{why}請用新的試試，不行再用原來的，然後重新更改。")
+}
+
 /// What to say when a backup was restored and the notes then did not open.
 #[track_caller]
 pub fn restored_but_shut(kind: ErrorKind) -> String {
@@ -919,6 +926,31 @@ mod tests {
                 words.starts_with("主密碼已更改，但筆記沒有打開："),
                 "{words}"
             );
+            assert!(!words.contains("沒有更動"), "{kind:?}: {words}");
+        }
+    }
+
+    #[test]
+    fn a_password_that_may_not_be_changed_is_not_told_with_nothing_changed() {
+        for kind in [
+            ErrorKind::WrongSecretOrDamaged,
+            ErrorKind::BadRecoveryKey,
+            ErrorKind::PasswordTooShort,
+            ErrorKind::Locked,
+            ErrorKind::ReadOnly,
+            ErrorKind::NewerVersion,
+            ErrorKind::OutOfMemory,
+            ErrorKind::Unusable,
+            ErrorKind::Damaged,
+            ErrorKind::Exists,
+            ErrorKind::NotFound,
+            ErrorKind::Io,
+            ErrorKind::Random,
+            ErrorKind::Cancelled,
+            ErrorKind::TooLarge,
+        ] {
+            let words = maybe_changed(kind);
+            assert!(words.starts_with("主密碼可能沒有改成："), "{words}");
             assert!(!words.contains("沒有更動"), "{kind:?}: {words}");
         }
     }

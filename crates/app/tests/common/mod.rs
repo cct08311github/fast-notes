@@ -7,12 +7,14 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use fastnotes_app::desk::Desk;
+use fastnotes_app::page::Of;
+use fastnotes_app::place::Place;
 use fastnotes_app::vaults::{Home, Vaults};
 use fastnotes_core::id::Id;
 use fastnotes_note::library::Library;
 use fastnotes_note::{Personal, Shelf, Team};
-use fastnotes_vault::disk::MemDisk;
-use fastnotes_vault::env::{Clock, CountingRng, SystemRng};
+use fastnotes_vault::disk::{Disk, MemDisk};
+use fastnotes_vault::env::{Clock, CountingRng, Rng, SystemRng};
 use fastnotes_vault::header::new_team;
 use fastnotes_vault::open::{create, Layout};
 
@@ -33,6 +35,13 @@ pub type TeamDesk = Desk<MemDisk, Hands, SystemRng>;
 
 /// Who made the team space of [`team_desk`].
 pub const BOSS: Id = Id([7; 16]);
+
+/// A backup that was asked for was in fact made, with nothing amiss.
+pub fn assert_made<D: Disk, C: Clock, R: Rng>(desk: &Desk<D, C, R>, place: &Place) {
+    let page = desk.backup_page(place);
+    assert!(!page.said.iter().any(|(_, bad)| *bad), "{:?}", page.said);
+    assert!(page.rows.iter().any(|row| matches!(row.of, Of::Day(_))));
+}
 
 pub fn desk() -> (Desk<MemDisk, Hands, SystemRng>, Hands) {
     desk_over(Vaults::alone(vault(0, Personal::new(Id([9; 16])))))

@@ -580,6 +580,45 @@ fn refused(e: &Error) -> bool {
     )
 }
 
+/// The keys derived from one secret while a vault is unlocked, so that each salt and
+/// setting is derived once. They are cleared when this is dropped: keep it no longer than
+/// that one unlocking, and do not use it for another secret.
+#[derive(Default)]
+pub struct Derived {
+    keys: Vec<([u8; 16], Argon2Params, Secret)>,
+    made: usize,
+}
+
+/// More than the headers that one unlocking reads.
+const MOST_KEYS: usize = 32;
+
+impl Derived {
+    /// How many derivations were made.
+    pub fn made(&self) -> usize {
+        self.made
+    }
+
+    pub(crate) fn of(
+        &mut self,
+        salt: &[u8; 16],
+        params: Argon2Params,
+        derive: impl FnOnce() -> Result<Secret>,
+    ) -> Result<Secret> {
+        let known = self.keys.iter().find(|k| k.0 == *salt && k.1 == params);
+        if let Some((.., key)) = known {
+            return Ok(key.clone());
+        }
+        let key = derive()?;
+        self.made += 1;
+        // All at once, so that growing leaves no copy behind.
+        if self.keys.capacity() == 0 {
+            self.keys.reserve_exact(MOST_KEYS);
+        }
+        self.keys.push((*salt, params, key.clone()));
+        Ok(key)
+    }
+}
+
 /// Opens with the master password.
 pub fn open_with_password<D: Disk>(
     disk: &mut D,
@@ -587,18 +626,24 @@ pub fn open_with_password<D: Disk>(
     password: &str,
     physical_memory: u64,
 ) -> Result<Unlocked> {
+    let derived = &mut Derived::default();
+    open_with_password_again(disk, paths, password, physical_memory, derived)
+}
+
+/// As [`open_with_password`], when more places are tried with the same password.
+pub fn open_with_password_again<D: Disk>(
+    disk: &mut D,
+    paths: &HeaderPaths,
+    password: &str,
+    physical_memory: u64,
+    derived: &mut Derived,
+) -> Result<Unlocked> {
     let password = Password::new(password);
-    // The copies usually share the slot, so derive once for each distinct one.
-    let mut derived: Option<([u8; 16], Argon2Params, Secret)> = None;
     choose(disk, paths, |header| {
         let slot = header.password.ok_or(ErrorKind::WrongSecretOrDamaged)?;
-        let kek = match &derived {
-            Some((salt, params, kek)) if *salt == slot.salt && *params == slot.params => {
-                kek.clone()
-            }
-            _ => keys::password_kek(&password, &slot.salt, slot.params, physical_memory)?,
-        };
-        derived = Some((slot.salt, slot.params, kek.clone()));
+        let kek = derived.of(&slot.salt, slot.params, || {
+            keys::password_kek(&password, &slot.salt, slot.params, physical_memory)
+        })?;
         slot.open(&kek, &header.vault)
     })
 }
@@ -624,7 +669,21 @@ pub fn open_with_quick<D: Disk>(
     short: &str,
     physical_memory: u64,
 ) -> Result<Unlocked> {
-    let kek = quick.kek(short, physical_memory)?;
+    let derived = &mut Derived::default();
+    open_with_quick_again(disk, paths, quick, short, physical_memory, derived)
+}
+
+/// As [`open_with_quick`], when more places are tried with the same short password.
+pub fn open_with_quick_again<D: Disk>(
+    disk: &mut D,
+    paths: &HeaderPaths,
+    quick: &Quick,
+    short: &str,
+    physical_memory: u64,
+    derived: &mut Derived,
+) -> Result<Unlocked> {
+    let (salt, params) = quick.setting()?;
+    let kek = derived.of(&salt, params, || quick.kek(short, physical_memory))?;
     choose(disk, paths, |header| quick.open(&kek, &header.vault))
 }
 

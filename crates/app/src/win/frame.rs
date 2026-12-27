@@ -62,7 +62,7 @@ pub use self::save::Choice;
 use self::work::{Panes, Side, Work};
 use super::{current_theme, folder, window};
 use crate::backup::{explain_restore, Found, Report};
-use crate::desk::{changed_but_shut, explain_store, note, restored_but_shut};
+use crate::desk::{changed_but_shut, explain_store, maybe_changed, note, restored_but_shut};
 use crate::export::{ArchiveFormat, TableFormat};
 use crate::files::{self, Picked};
 use crate::import;
@@ -795,10 +795,7 @@ impl App {
                 self.ask(Ask::Password, Some(&words));
             }
             Ok(Done::Unsure(error)) => {
-                let why = explain_store(error.kind);
-                let words = format!(
-                    "主密碼可能沒有改成：{why}請用新的試試，不行再用原來的，然後重新更改。"
-                );
+                let words = maybe_changed(error.kind);
                 self.ask(Ask::Password, Some(&words));
             }
             Ok(Done::Same) => {
