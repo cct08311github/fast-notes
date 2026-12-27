@@ -144,6 +144,10 @@ enum Done {
     Found(Found),
     /// Restored one. What was here before was moved to this folder.
     Restored(Notes, Option<PathBuf>),
+    /// Changed the master password, and then opened the notes or not.
+    Changed(std::result::Result<Notes, Error>),
+    /// Tried to change it, and it may be the old one or the new one.
+    Unsure(Error),
     /// Found that the secret is the one of the notes that are kept.
     Same,
 }
@@ -161,7 +165,7 @@ struct App {
     theme: Theme,
     scale: f32,
     place: Place,
-    secrets: [Edit; 2],
+    secrets: [Edit; 3],
     panes: Panes,
     screen: Screen,
     /// Notes that were locked with something that could not be stored. They stay in
@@ -376,6 +380,14 @@ impl App {
                 return self.ask(other, None);
             }
             Answer::Restore => return self.ask_restore(),
+            Answer::Change => {
+                gate.clear();
+                let ask = match gate.ask {
+                    Ask::Recovery => Ask::ChangeByKey,
+                    _ => Ask::Change,
+                };
+                return self.ask(ask, None);
+            }
             Answer::Earlier => {
                 gate.clear();
                 self.asked = gate.ask;
@@ -390,7 +402,7 @@ impl App {
                 return self.first();
             }
         }
-        let Some(secret) = gate.secret() else {
+        let Some((secret, new)) = gate.secrets() else {
             return;
         };
         gate.clear();
@@ -399,6 +411,7 @@ impl App {
             Ask::New => "正在建立筆記庫…",
             Ask::Password | Ask::Recovery => "正在解鎖…",
             Ask::Restore | Ask::RestoreKey => "正在還原，請不要關機…",
+            Ask::Change | Ask::ChangeByKey => "正在更改主密碼，請不要關機…",
         });
         self.keyboard_here();
         let (place, asked, found) = (self.place.clone(), self.asked, self.found.clone());
@@ -413,7 +426,17 @@ impl App {
                 let old = place.restore(&found, &secret)?;
                 Ok(Done::Restored(place.unlock(&secret)?, old))
             };
+            let change = |secret| {
+                let mut vault = place.open(&secret)?;
+                let new = new.ok_or(Error::new(ErrorKind::PasswordTooShort))?;
+                Ok(match place.change_password(&mut vault, &new) {
+                    Ok(()) => Done::Changed(place.read(vault)),
+                    Err(error) => Done::Unsure(error),
+                })
+            };
             match asked {
+                Ask::Change => change(Secret::Password(secret)),
+                Ask::ChangeByKey => change(Secret::Recovery(secret)),
                 Ask::New => place.create(&secret).map(|(u, key)| Done::Made(u, key)),
                 Ask::Password => open(Secret::Password(secret)),
                 Ask::Recovery => open(Secret::Recovery(secret)),
@@ -591,13 +614,24 @@ impl App {
                     work.say(&words, Instant::now());
                 }
             }
-            Ok(Done::Unlocked(library)) => {
-                let work = new(library);
-                if let Some(which) = work.doubted() {
-                    self.screen = Screen::Notice(Notice::older(which, work));
-                } else {
-                    self.work(work, true, false);
+            Ok(Done::Unlocked(library)) => self.opened(new(library)),
+            Ok(Done::Changed(Ok(library))) => {
+                self.opened(new(library));
+                if let Screen::Work(work) = &mut self.screen {
+                    work.say("主密碼已更改", Instant::now());
                 }
+            }
+            Ok(Done::Changed(Err(error))) => {
+                let why = explain_store(error.kind);
+                let words = format!("主密碼已更改，但筆記沒有打開：{why}");
+                self.ask(Ask::Password, Some(&words));
+            }
+            Ok(Done::Unsure(error)) => {
+                let why = explain_store(error.kind);
+                let words = format!(
+                    "主密碼可能沒有改成：{why}請用新的試試，不行再用原來的，然後重新更改。"
+                );
+                self.ask(Ask::Password, Some(&words));
             }
             Ok(Done::Same) => {
                 if let Some(work) = self.kept.take() {
@@ -607,6 +641,14 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// Shows notes that were unlocked, unless there is something to read first.
+    fn opened(&mut self, work: Box<Work>) {
+        match work.doubted() {
+            Some(which) => self.screen = Screen::Notice(Notice::older(which, work)),
+            None => self.work(work, true, false),
         }
     }
 
@@ -969,8 +1011,11 @@ fn close(hwnd: HWND) {
     const LOSES: Then = Then::Ask(w!("這則筆記還沒存檔，關閉後最近的修改會消失。仍要關閉嗎？"));
     let then = update(|app| match &mut app.screen {
         // The vault that is being made has a recovery key that nobody has seen.
-        // One that is being restored is moved to its place at the end.
-        Screen::Busy(_) if app.asked == Ask::New || app.asked.restores() => Then::Stay,
+        // One that is being restored is moved to its place at the end. A new password
+        // is written to several files.
+        Screen::Busy(_) if app.asked == Ask::New || app.asked.restores() || app.asked.changes() => {
+            Then::Stay
+        }
         _ if app.kept.is_some() => LOSES,
         Screen::Work(work) => {
             let now = Instant::now();
@@ -1383,7 +1428,7 @@ pub fn create(root: &Path) -> Result<HWND> {
         (hwnd, instance)
     };
     let edit = |secret| Edit::new(hwnd, instance, secret);
-    let secrets = [edit(true)?, edit(true)?];
+    let secrets = [edit(true)?, edit(true)?, edit(true)?];
     let panes = Panes {
         main: hwnd,
         search: edit(false)?,
@@ -1483,6 +1528,7 @@ pub fn showing() -> &'static str {
             Ask::Password => "password",
             Ask::Recovery => "recovery",
             Ask::Restore | Ask::RestoreKey => "restore",
+            Ask::Change | Ask::ChangeByKey => "change",
         },
         Screen::Busy(_) => "busy",
         Screen::Notice(notice) => match notice.then {
@@ -1496,11 +1542,11 @@ pub fn showing() -> &'static str {
 }
 
 /// The controls of the window for tests: two for secrets, search, title, note, a new
-/// task, words for one, what the note is, what it belongs with, and sharing.
+/// task, words for one, what the note is, what it belongs with, sharing, and a third for secrets.
 #[cfg(feature = "test-hooks")]
-pub fn controls() -> Option<[HWND; 10]> {
+pub fn controls() -> Option<[HWND; 11]> {
     with(|app| {
-        let [first, again] = app.secrets;
+        let [first, again, third] = app.secrets;
         let Panes {
             search,
             title,
@@ -1513,6 +1559,7 @@ pub fn controls() -> Option<[HWND; 10]> {
         } = app.panes;
         [
             first.0, again.0, search.0, title.0, note, add.0, say.0, kind.0, relate.0, share.0,
+            third.0,
         ]
     })
 }

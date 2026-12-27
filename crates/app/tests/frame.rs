@@ -484,6 +484,45 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     frame.key(VK_RETURN, false);
     frame.until("refused", || showing() == "password");
     frame.picture("5-wrong");
+
+    // Another password, which needs the old one.
+    let press = |tabs| {
+        frame.focus(frame.control(0));
+        for _ in 0..tabs {
+            frame.key(VK_TAB, false);
+        }
+        frame.key(VK_RETURN, false);
+    };
+    press(3);
+    assert_eq!(showing(), "change");
+    frame.picture("5-change");
+    let other = "another long password";
+    for (control, typed) in [(0, "not the password"), (1, other), (10, "something else")] {
+        frame.write(control, typed);
+    }
+    frame.focus(frame.control(10));
+    frame.key(VK_RETURN, false);
+    frame.picture("5-differs");
+    frame.write(10, other);
+    frame.key(VK_RETURN, false);
+    frame.until("the old one is wrong", || showing() == "change");
+    frame.picture("5-change-wrong");
+    for (control, typed) in [(0, PASSWORD), (1, other), (10, other)] {
+        frame.write(control, typed);
+    }
+    frame.focus(frame.control(10));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    frame.picture("5-changed");
+    frame.key(VK_L, true);
+    press(3);
+    for (control, typed) in [(0, other), (1, PASSWORD), (10, PASSWORD)] {
+        frame.write(control, typed);
+    }
+    frame.focus(frame.control(10));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    frame.key(VK_L, true);
     frame.write(0, PASSWORD);
     frame.focus(frame.control(0));
     frame.key(VK_RETURN, false);

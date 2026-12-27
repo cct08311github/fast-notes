@@ -27,6 +27,10 @@ pub enum Ask {
     Restore,
     /// The recovery key of a backup.
     RestoreKey,
+    /// The master password and a new one, twice.
+    Change,
+    /// The recovery key and a new master password, twice.
+    ChangeByKey,
 }
 
 impl Ask {
@@ -35,8 +39,13 @@ impl Ask {
         matches!(self, Ask::Restore | Ask::RestoreKey)
     }
 
+    /// Whether it is for a new master password.
+    pub fn changes(self) -> bool {
+        matches!(self, Ask::Change | Ask::ChangeByKey)
+    }
+
     fn by_key(self) -> bool {
-        matches!(self, Ask::Recovery | Ask::RestoreKey)
+        matches!(self, Ask::Recovery | Ask::RestoreKey | Ask::ChangeByKey)
     }
 
     /// The other way to unlock the same.
@@ -47,6 +56,8 @@ impl Ask {
             Ask::Recovery => Ask::Password,
             Ask::Restore => Ask::RestoreKey,
             Ask::RestoreKey => Ask::Restore,
+            Ask::Change => Ask::ChangeByKey,
+            Ask::ChangeByKey => Ask::Change,
         }
     }
 }
@@ -60,13 +71,15 @@ pub enum Answer {
     Other,
     /// The notes are to come from a backup.
     Restore,
+    /// Another master password is wanted.
+    Change,
     /// An older backup is wanted.
     Earlier,
-    /// Nothing is to be restored.
+    /// Nothing is to be restored or changed.
     Leave,
 }
 
-/// A form with one or two fields for secrets.
+/// A form with up to three fields for secrets.
 pub struct Gate {
     /// What it asks for.
     pub ask: Ask,
@@ -81,28 +94,32 @@ pub struct Gate {
 
 impl Gate {
     /// The form, with what went wrong the last time. `about` tells which backup it is
-    /// for, and `restores` says whether one can be chosen.
-    pub fn new(
-        ask: Ask,
-        edits: [Edit; 2],
-        about: &str,
-        restores: bool,
-        error: Option<&str>,
-    ) -> Gate {
+    /// for, and `closed` says that no notes are kept in memory, so that others can be
+    /// restored in their place or the password changed.
+    pub fn new(ask: Ask, edits: [Edit; 3], about: &str, closed: bool, error: Option<&str>) -> Gate {
+        const KEY: &str = "復原金鑰（九組，每組四個字）";
+        const NEW: &str = "新的主密碼（至少 12 個字）";
         let labels: &[&str] = match ask {
             Ask::New => &["主密碼（至少 12 個字）", "再輸入一次"],
             Ask::Password => &["主密碼"],
             Ask::Restore => &["備份當時的主密碼"],
-            Ask::Recovery | Ask::RestoreKey => &["復原金鑰（九組，每組四個字）"],
+            Ask::Recovery | Ask::RestoreKey => &[KEY],
+            Ask::Change => &["目前的主密碼", NEW, "再輸入一次新的"],
+            Ask::ChangeByKey => &[KEY, NEW, "再輸入一次新的"],
         };
-        let fields = labels.iter().zip(edits).map(|(label, edit)| {
-            let mut field = Field::new("");
-            field.label = (*label).into();
-            field.masked = !ask.by_key();
-            edit.set("");
-            edit.hide_text(!ask.by_key());
-            (field, edit)
-        });
+        let fields = labels
+            .iter()
+            .zip(edits)
+            .enumerate()
+            .map(|(i, (label, edit))| {
+                let masked = i > 0 || !ask.by_key();
+                let mut field = Field::new("");
+                field.label = (*label).into();
+                field.masked = masked;
+                edit.set("");
+                edit.hide_text(masked);
+                (field, edit)
+            });
         let mut fields: Vec<_> = fields.collect();
         if let Some((field, _)) = fields.first_mut() {
             field.error = error.map(str::to_string);
@@ -111,16 +128,27 @@ impl Gate {
             Ask::New => "建立筆記庫",
             Ask::Password | Ask::Recovery => "解鎖",
             Ask::Restore | Ask::RestoreKey => "還原",
+            Ask::Change | Ask::ChangeByKey => "更改主密碼",
         };
         let other = match ask.by_key() {
             true => "改用主密碼",
             false => "改用復原金鑰",
         };
+        let change = match ask {
+            Ask::Recovery => "設定新的主密碼",
+            _ => "更改主密碼",
+        };
+        let unlocks = matches!(ask, Ask::Password | Ask::Recovery);
         let more = [
             (ask != Ask::New, Answer::Other, other),
-            (!ask.restores() && restores, Answer::Restore, "從備份還原"),
+            (unlocks && closed, Answer::Change, change),
+            (
+                (unlocks || ask == Ask::New) && closed,
+                Answer::Restore,
+                "從備份還原",
+            ),
             (ask.restores(), Answer::Earlier, "更早的一份"),
-            (ask.restores(), Answer::Leave, "取消"),
+            (ask.restores() || ask.changes(), Answer::Leave, "取消"),
         ];
         let mut buttons = vec![Button::new(first, ButtonKind::Primary)];
         let mut answers = vec![Answer::Done];
@@ -165,6 +193,9 @@ impl Gate {
         let mut at = x;
         for button in &mut self.buttons {
             let wide = button.width(m);
+            if at > x && at + wide > x + w {
+                (at, y) = (x, y + fast_ui::theme::CONTROL + 2.0 * GAP);
+            }
             button.rect = Rect::new(at, y + GAP, wide, fast_ui::theme::CONTROL);
             at += wide + 2.0 * GAP;
         }
@@ -256,16 +287,20 @@ impl Gate {
             .then(|| self.answers.get(at).copied())?
     }
 
-    /// The secret typed, if it can be right; otherwise the form says why not.
-    pub fn secret(&mut self) -> Option<Zeroizing<String>> {
+    /// The secret typed and the new master password, if they can be right; otherwise the
+    /// form says why not.
+    pub fn secrets(&mut self) -> Option<(Zeroizing<String>, Option<Zeroizing<String>>)> {
         let typed: Vec<_> = self.fields.iter().map(|(_, edit)| edit.text()).collect();
-        let first = typed.first()?;
-        let wrong = if first.is_empty() {
-            Some((0, "請先輸入。"))
-        } else if self.ask == Ask::New && first.chars().count() < 12 {
-            Some((0, "主密碼至少要 12 個字。"))
-        } else if typed.get(1).is_some_and(|again| again != first) {
-            Some((1, "兩次輸入的主密碼不一樣。"))
+        // Where the new password is; it is typed once more in the next field.
+        let new = typed.len().checked_sub(2);
+        let wrong = if let Some(at) = typed.iter().position(|typed| typed.is_empty()) {
+            Some((at, "請先輸入。"))
+        } else if new.is_some_and(|at| typed[at].chars().count() < 12) {
+            Some((new?, "主密碼至少要 12 個字。"))
+        } else if new.is_some_and(|at| typed[at] != typed[at + 1]) {
+            Some((new? + 1, "兩次輸入的主密碼不一樣。"))
+        } else if self.ask == Ask::Change && typed[0] == typed[1] {
+            Some((1, "新的主密碼和目前的一樣。"))
         } else {
             None
         };
@@ -277,10 +312,12 @@ impl Gate {
             self.fields[at].1.focus();
             return None;
         }
-        let secret = typed.into_iter().next()?;
+        let mut typed = typed.into_iter();
+        let secret = typed.next()?;
+        let new = typed.next().filter(|_| self.ask.changes());
         Some(match self.ask {
-            ask if ask.by_key() => tidy(&secret),
-            _ => secret,
+            ask if ask.by_key() => (tidy(&secret), new),
+            _ => (secret, new),
         })
     }
 
@@ -317,7 +354,11 @@ fn says(ask: Ask, about: &str) -> (&'static str, String) {
         Ask::Password => ("解鎖筆記", "輸入主密碼以開啟筆記庫。".into()),
         Ask::Recovery => (
             "用復原金鑰解鎖",
-            "輸入建立筆記庫時抄下的復原金鑰，包含中間的橫線。".into(),
+            "輸入建立筆記庫時抄下的復原金鑰，包含中間的橫線。忘記主密碼時，請按「設定新的主密碼」。".into(),
+        ),
+        Ask::Change | Ask::ChangeByKey => (
+            if ask == Ask::Change { "更改主密碼" } else { "設定新的主密碼" },
+            "復原金鑰不變，原來抄下的仍然有效。更改前做的備份，還是要用當時的主密碼或復原金鑰開啟。".into(),
         ),
         Ask::Restore | Ask::RestoreKey => (
             "從備份還原",

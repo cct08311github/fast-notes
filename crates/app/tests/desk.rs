@@ -167,11 +167,26 @@ fn a_vault_on_disk_is_made_locked_and_unlocked() {
     );
     let wrong = place.unlock(&typed("不對的主密碼 一二三四五六"));
     assert_eq!(wrong.err().unwrap().kind, ErrorKind::WrongSecretOrDamaged);
-    for secret in [typed(password), Secret::Recovery(recovery)] {
-        let opened = place.unlock(&secret).unwrap();
+    let recovery = Secret::Recovery(recovery);
+    for secret in [&typed(password), &recovery] {
+        let opened = place.unlock(secret).unwrap();
         assert_eq!(opened.note(id).unwrap().text, "內容");
-        place.check(opened.mine.header(), &secret).unwrap();
+        place.check(opened.mine.header(), secret).unwrap();
     }
+
+    // Another password, first with the old one and then with the recovery key.
+    let first = "另一個夠長的主密碼 甲乙丙";
+    let mut vault = place.open(&typed(password)).unwrap();
+    let short = place.change_password(&mut vault, "短密碼").unwrap_err();
+    assert_eq!(short.kind, ErrorKind::PasswordTooShort);
+    place.change_password(&mut vault, first).unwrap();
+    assert_eq!(place.read(vault).unwrap().note(id).unwrap().text, "內容");
+    let old = place.open(&typed(password)).err().unwrap();
+    assert_eq!(old.kind, ErrorKind::WrongSecretOrDamaged);
+    let mut vault = place.open(&recovery).unwrap();
+    place.change_password(&mut vault, password).unwrap();
+    drop(vault);
+    assert!(place.open(&typed(first)).is_err());
 
     // What is told when the record outside is gone and a copy of the header is damaged.
     std::fs::remove_dir_all(root.join("anchors")).unwrap();
