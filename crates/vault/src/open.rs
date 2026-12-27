@@ -108,7 +108,7 @@ pub fn unlock<D: Disk>(
     };
     // Changed header copies can name a vault that is not there; other files may still
     // name the right one.
-    for id in claims(disk, root) {
+    for id in claims(disk, root, anchors) {
         let other = Layout::new(root, anchors, &id);
         if other.mark == claimed.mark {
             continue;
@@ -121,20 +121,23 @@ pub fn unlock<D: Disk>(
     Err(first)
 }
 
-/// Whether looking in the places of another vault id could end this failure.
+/// Whether looking in the places of another vault id could end this failure. A changed
+/// copy can claim a newer version too.
 fn may_be_misled(kind: ErrorKind) -> bool {
     matches!(
         kind,
-        ErrorKind::WrongSecretOrDamaged
+        ErrorKind::NewerVersion
+            | ErrorKind::WrongSecretOrDamaged
             | ErrorKind::Damaged
             | ErrorKind::NotFound
             | ErrorKind::ParamsOutOfRange
     )
 }
 
-/// The different vault ids that the files claim, at most [`CLAIMS`], in the order in
-/// which [`Layout::find`] looks. What cannot be read claims nothing.
-fn claims<D: Disk>(disk: &mut D, root: &Path) -> Vec<Id> {
+/// The different vault ids that the files claim and that have a header outside the
+/// vault, at most [`CLAIMS`], in the order in which [`Layout::find`] looks. What cannot
+/// be read claims nothing.
+fn claims<D: Disk>(disk: &mut D, root: &Path, anchors: &Path) -> Vec<Id> {
     let mut found = Vec::new();
     let copies = ["vault.hdr", "vault.hdr2"].map(|name| (root.join(name), b"FNVH", 8));
     let live = disk.list(&root.join("live")).unwrap_or_default();
@@ -144,7 +147,10 @@ fn claims<D: Disk>(disk: &mut D, root: &Path) -> Vec<Id> {
             break;
         }
         if let Ok(id) = claimed(disk, &path, magic, at) {
-            if !found.contains(&id) {
+            // Without that header there is nothing to find under the id, and made-up
+            // ones must not take the places of real ones.
+            let outside = Layout::new(root, anchors, &id).header.outside;
+            if !found.contains(&id) && disk.open_to_read(&outside).is_ok() {
                 found.push(id);
             }
         }

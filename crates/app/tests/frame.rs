@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use fastnotes_app::desk::Desk;
 use fastnotes_app::export::{ArchiveFormat, Format, TableFormat};
-use fastnotes_app::page::Row;
+use fastnotes_app::page::{Of, Row};
 use fastnotes_app::place::Place;
 use fastnotes_app::share::Standing;
 use fastnotes_app::vaults::Home;
@@ -1094,6 +1094,11 @@ fn backed_up_by(root: &Path, password: &str, backups: &Path, title: &str) {
     desk.back_up_to(&place, backups).unwrap();
     let report = desk.back_up(true).unwrap().run();
     assert!(desk.backed_up(report).is_none());
+    // It was in fact made. Only its own folder is listed.
+    let page = desk.backup_page(&place);
+    assert!(!page.said.iter().any(|(_, bad)| *bad), "{:?}", page.said);
+    let day = |row: &&Row| matches!(row.of, Of::Day(_));
+    assert_eq!(page.rows.iter().filter(day).count(), 1);
 }
 
 /// Puts the password into the form and sends it.

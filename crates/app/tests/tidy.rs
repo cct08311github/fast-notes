@@ -11,6 +11,7 @@ use std::time::Instant;
 use common::{Hands, HOUR};
 
 use fastnotes_app::desk::Desk;
+use fastnotes_app::page::Of;
 use fastnotes_app::place::{Place, Secret};
 use fastnotes_app::vaults::Home;
 use fastnotes_vault::env::{Clock, SystemClock, SystemRng};
@@ -92,6 +93,10 @@ fn stay(name: &str, backed: Option<u64>, ages: &[u64]) -> Vec<u64> {
         hands.0.set(now - days * DAY);
         let report = desk.back_up(true).unwrap().run();
         assert!(desk.backed_up(report).is_none());
+        // It was in fact made.
+        let page = desk.backup_page(&place);
+        assert!(!page.said.iter().any(|(_, bad)| *bad), "{:?}", page.said);
+        assert!(page.rows.iter().any(|row| matches!(row.of, Of::Day(_))));
         hands.0.set(now);
     }
     let trash = root.join("notes/vault/att/trash");

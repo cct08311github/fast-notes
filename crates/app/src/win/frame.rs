@@ -754,9 +754,9 @@ impl App {
                 self.ask_telling(Ask::Password, &done, Some(&why));
             }
             Ok(Done::Another(found)) => {
+                let words = self.found.as_ref().map(|shown| shown.tell_switched(&found));
                 self.found = Some(Arc::new(found));
-                let words = "這裡有不只一個人的備份，已換成這個密碼打得開的那一份。確認時間後請再還原一次。";
-                self.ask(self.asked, Some(words));
+                self.ask(self.asked, words);
             }
             Ok(Done::Unlocked(library, quick)) => {
                 // Not if the computer slept meanwhile: its memory may be on the disk.
@@ -818,12 +818,20 @@ impl App {
     fn refused(&mut self, error: Error) {
         if self.asked.restores() {
             let why = explain_restore(error.kind);
+            let told = |place: &Place| match place.unfinished() {
+                true => format!("{why}還原還沒搬完，下次開啟程式會接著完成。"),
+                false => why.to_string(),
+            };
             return match self.found {
-                Some(_) => self.ask(self.asked, Some(why)),
+                Some(_) => {
+                    let why = told(&self.place);
+                    self.ask(self.asked, Some(&why));
+                }
                 None => {
                     self.first();
+                    let why = told(&self.place);
                     if let Screen::Ask(gate) = &mut self.screen {
-                        gate.refuse(why);
+                        gate.refuse(&why);
                     }
                 }
             };

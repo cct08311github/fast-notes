@@ -586,3 +586,180 @@ fn a_note_of_each_side_with_one_id_is_compared_with_its_own() {
     let differ = look(&mut desk, now).rows;
     assert!(differ.is_empty(), "{}", differ.len());
 }
+
+/// The one list in a folder of backups.
+fn only_list(folder: &Path) -> PathBuf {
+    let is_list = |path: &PathBuf| path.extension().is_some_and(|ext| ext == "fnl");
+    let mut lists = files(folder).into_iter().filter(is_list);
+    let list = lists.next().unwrap();
+    assert!(lists.next().is_none());
+    list
+}
+
+/// Puts a copy of a list that does not verify under the newest of names.
+fn spoil_newest(list: &Path) {
+    let mut bytes = std::fs::read(list).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    let newest = list.with_file_name("29991231-00ffffffffffffff.fnl");
+    std::fs::write(newest, bytes).unwrap();
+}
+
+#[test]
+fn an_earlier_list_of_ones_own_is_found_behind_a_bad_one_and_anothers() {
+    const OTHER: &str = "另一個人的主密碼 一二三四";
+    let root = folder("backup-planted");
+    let backups = root.join("backups");
+    let (place, mut mine, _) = begun(&root.join("mine"));
+    write(&mut mine, Home::Mine, "我的", "一\n");
+    mine.back_up_to(&place, &backups).unwrap();
+    make(&mut mine);
+    let own = other_folder(&backups, &[]);
+    let good = only_list(&own);
+    spoil_newest(&good);
+    let theirs = Place::new(&root.join("theirs"), 256 << 20);
+    let (made, _) = theirs.create(OTHER).unwrap();
+    let mut desk = Desk::new(made, SystemClock, SystemRng, 0);
+    desk.start_writing(false).unwrap();
+    desk.back_up_to(&theirs, &backups).unwrap();
+    make(&mut desk);
+    let newest = only_list(&other_folder(&backups, std::slice::from_ref(&own)));
+    let renamed = newest.with_file_name("29991231-0fffffffffffffff.fnl");
+    std::fs::rename(&newest, renamed).unwrap();
+
+    let found = Found::look(&backups).unwrap();
+    let new = Place::new(&root.join("new"), 256 << 20);
+    let refused = new.restore(&found, &secret()).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::WrongSecretOrDamaged);
+    let ours = new.another(&found, &secret()).unwrap();
+    assert!(found.tell_switched(&ours).starts_with("這裡有不只一個人"));
+    new.restore(&ours, &secret()).unwrap();
+    // It holds the folder of that vault only.
+    assert_eq!(ours.earlier().unwrap_err().kind, ErrorKind::NotFound);
+}
+
+#[test]
+fn an_earlier_list_is_found_when_the_only_persons_newest_is_bad() {
+    let root = folder("backup-own-bad");
+    let backups = root.join("backups");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    spoil_newest(&only_list(&backups));
+    let found = Found::look(&backups).unwrap();
+    let ours = found.opened_by(&secret(), 256 << 20).unwrap();
+    assert!(found.tell_switched(&ours).starts_with("最新的一份不能用"));
+    drop(desk);
+    place.restore(&ours, &secret()).unwrap();
+}
+
+#[test]
+fn a_backup_that_the_secret_opens_is_damaged_and_no_other_is_looked_for() {
+    let root = folder("backup-opens");
+    let backups = root.join("backups");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    std::thread::sleep(Duration::from_millis(5));
+    // The list of an earlier day, which would be found otherwise.
+    let list = only_list(&backups);
+    std::fs::copy(&list, list.with_file_name("20000101-0000000000000001.fnl")).unwrap();
+    let found = Found::look(&backups).unwrap();
+    let refused = place.another(&found, &secret()).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::Damaged);
+}
+
+#[test]
+fn a_folder_in_the_place_of_the_mark_is_no_mark() {
+    let root = folder("backup-mark-folder");
+    let backups = root.join("backups");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    let id = write(&mut desk, Home::Mine, "我的", "一\n");
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    drop(desk);
+    let whole = root.join("notes/restoring/whole");
+    std::fs::create_dir_all(&whole).unwrap();
+    assert!(!place.settle().unwrap() && !place.unfinished());
+    assert!(whole.is_dir());
+    place
+        .restore(&Found::look(&backups).unwrap(), &secret())
+        .unwrap();
+    assert_eq!(text(&unlock(&place), id), Some("一\n"));
+}
+
+#[test]
+fn a_restore_first_ends_the_one_that_stopped_half_way() {
+    let root = folder("backup-twice");
+    let backups = root.join("backups");
+    let here = root.join("notes");
+    let (place, mut desk, _) = begun(&here);
+    write(&mut desk, Home::Mine, "原來的", "一\n");
+    drop(desk);
+    let (_, mut desk, _) = begun(&here.join("restoring"));
+    let first = write(&mut desk, Home::Mine, "第一次還原的", "二\n");
+    drop(desk);
+    let (other, mut desk, _) = begun(&root.join("other"));
+    let second = write(&mut desk, Home::Mine, "第二次還原的", "三\n");
+    desk.back_up_to(&other, &backups).unwrap();
+    make(&mut desk);
+    drop(desk);
+    // Stopped after what was here had been moved aside.
+    std::fs::write(here.join("restoring/whole"), "before-restore-1").unwrap();
+    std::fs::create_dir_all(here.join("before-restore-1")).unwrap();
+    for part in ["vault", "anchors"] {
+        std::fs::rename(here.join(part), here.join("before-restore-1").join(part)).unwrap();
+    }
+    assert!(place.unfinished());
+
+    let found = Found::look(&backups).unwrap();
+    let restored = place.restore(&found, &secret()).unwrap();
+    assert!(!place.unfinished());
+    let aside = Place::new(&restored.old.unwrap(), 256 << 20);
+    assert_eq!(text(&unlock(&aside), first), Some("二\n"));
+    assert_eq!(text(&unlock(&place), second), Some("三\n"));
+}
+
+#[test]
+fn a_place_that_cannot_lock_is_told_of() {
+    let root = folder("backup-no-lock");
+    let backups = root.join("backups");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    let told = |desk: &Notes| {
+        let said = desk.backup_page(&place).said;
+        said.contains(&("這個位置不能鎖定檔案，所以舊備份沒有清理。".into(), false))
+    };
+    assert!(!told(&desk));
+    // A folder in the place of the lock file cannot be locked.
+    let lock = other_folder(&backups, &[]).join("backup.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    make(&mut desk);
+    assert!(told(&desk));
+    assert_eq!(desk.tell_backup(), None);
+}
+
+#[test]
+fn the_folder_of_the_one_shown_is_looked_in_first() {
+    let root = folder("backup-here-first");
+    let backups = root.join("backups");
+    // Two vaults with one password.
+    let (place, mut desk, _) = begun(&root.join("one"));
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    let one = other_folder(&backups, &[]);
+    let good = only_list(&one);
+    spoil_newest(&good);
+    let (place, mut desk, _) = begun(&root.join("two"));
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    let two = only_list(&other_folder(&backups, std::slice::from_ref(&one)));
+    let newest = two.with_file_name("29991231-0fffffffffffffff.fnl");
+    std::fs::rename(&two, newest).unwrap();
+
+    // The user went back to the bad one of the first vault.
+    let shown = Found::look(&backups).unwrap().earlier().unwrap();
+    let ours = shown.opened_by(&secret(), 256 << 20).unwrap();
+    assert!(shown.tell_switched(&ours).starts_with("最新的一份不能用"));
+}

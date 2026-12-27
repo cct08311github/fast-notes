@@ -242,18 +242,29 @@ fn put_aside<D: Disk>(disk: &mut D, folder: &Path, path: &Path) -> Result<()> {
     let bad = folder.join("bad");
     disk.create_dir(&bad)?;
     let name = path.file_name().unwrap_or_default();
-    let Err(first) = disk.rename(path, &bad.join(name)) else {
-        return Ok(());
-    };
-    // Something that cannot be replaced may have the name already.
-    for number in 1..=9 {
+    let mut first = None;
+    // What was put aside before stays as long as there is another name.
+    for number in 0..=9 {
         let mut other = name.to_os_string();
-        other.push(format!(".{number}"));
-        if disk.rename(path, &bad.join(other)).is_ok() {
-            return Ok(());
+        if number > 0 {
+            other.push(format!(".{number}"));
+        }
+        let to = bad.join(other);
+        if !matches!(disk.open_to_read(&to), Err(error) if error.kind == ErrorKind::NotFound) {
+            continue;
+        }
+        match disk.rename(path, &to) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                first.get_or_insert(error);
+            }
         }
     }
-    Err(first)
+    match first {
+        Some(error) => Err(error),
+        // Every name is taken.
+        None => disk.rename(path, &bad.join(name)),
+    }
 }
 
 /// Removes what was taken into the vault, if it is there.

@@ -10,6 +10,7 @@ use fastnotes_vault::env::{Clock, SystemRng};
 use fastnotes_vault::header::{new_personal, new_team, Unlocked};
 use fastnotes_vault::keys::{Argon2Params, MasterKey};
 use fastnotes_vault::open::*;
+use fastnotes_vault::recovery::RecoveryKey;
 use fastnotes_vault::segment::{Record, RecordKind};
 use fastnotes_vault::{ErrorKind, Id, Result};
 use zeroize::Zeroizing;
@@ -539,13 +540,78 @@ fn only_the_one_with_the_lock_writes_and_clears() {
     let unfinished = folder.join("20250101-0000000000000001.new");
     disk.disk.put(&unfinished, b"half".to_vec());
     for now in [NOW, NOW + 1] {
-        assert!(!back_up(&mut disk, now).unwrap().cleared);
+        let done = back_up(&mut disk, now).unwrap();
+        assert!(!done.cleared && done.no_lock);
     }
     assert_eq!(lists(&mut disk, &folder).unwrap().len(), 2);
     assert!(disk.disk.bytes(&unfinished).is_some());
 
     disk.lock = None;
-    assert!(back_up(&mut disk, NOW + 2).unwrap().cleared);
+    let done = back_up(&mut disk, NOW + 2).unwrap();
+    assert!(done.cleared && !done.no_lock);
     assert_eq!(lists(&mut disk, &folder).unwrap().len(), 1);
     assert!(disk.disk.bytes(&unfinished).is_none());
+}
+
+const PASSWORD: &str = "a long enough password";
+
+/// Thirty lists of one personal vault, all with the same header.
+fn thirty() -> (MemDisk, Vec<Backup>, RecoveryKey) {
+    let mut disk = MemDisk::default();
+    let (u, recovery) =
+        new_personal(PASSWORD, Argon2Params::MINIMUM, 8 << 30, &mut SystemRng).unwrap();
+    let l = Layout::new(Path::new("v"), Path::new("anchors"), &u.header.vault());
+    create(&mut disk, &l, &u, NOW, &mut SystemRng).unwrap();
+    let v = Vault { u, l };
+    for day in 0..30 {
+        v.back_up(&mut disk, 20260101 + day, NOW + u64::from(day) * DAY);
+    }
+    let lists = lists(&mut disk, &v.folder()).unwrap();
+    let read = lists.iter().map(|list| Backup::read(&mut disk, list));
+    let read: Vec<Backup> = read.map(Result::unwrap).collect();
+    assert_eq!(read.len(), 30);
+    (disk, read, recovery)
+}
+
+#[test]
+fn a_secret_is_derived_once_for_lists_with_the_same_header() {
+    let (_, lists, recovery) = thirty();
+    let mut wrong = Tries::new(Opener::Password("some other password", 8 << 30));
+    for backup in &lists {
+        let refused = wrong.unlock(backup, 20).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::WrongSecretOrDamaged);
+    }
+    assert_eq!(wrong.derived(), 1);
+    for with in [
+        Opener::Password(PASSWORD, 8 << 30),
+        Opener::Recovery(&recovery),
+    ] {
+        let mut right = Tries::new(with);
+        for backup in &lists {
+            backup.verify(&right.unlock(backup, 20).unwrap()).unwrap();
+        }
+        assert_eq!(right.derived(), 1);
+    }
+    let mut none = Tries::new(Opener::Password(PASSWORD, 8 << 30));
+    assert!(none.unlock(&lists[0], 0).is_err());
+    assert_eq!(none.derived(), 0);
+}
+
+#[test]
+fn a_list_that_does_not_verify_is_not_opened_and_the_next_one_needs_no_derivation() {
+    let (mut disk, lists_read, _) = thirty();
+    let vault = lists_read[0].vaults().unwrap()[0].0;
+    let folder = folder(Path::new(PLACE), &vault);
+    let path = lists(&mut disk, &folder).unwrap().pop().unwrap();
+    let mut bytes = disk.bytes(&path).unwrap().to_vec();
+    *bytes.last_mut().unwrap() ^= 1;
+    disk.put(&path, bytes);
+    let bad = Backup::read(&mut disk, &path).unwrap();
+    let mut tries = Tries::new(Opener::Password(PASSWORD, 8 << 30));
+    // Both the first time and from what is remembered.
+    for _ in 0..2 {
+        assert_eq!(tries.unlock(&bad, 20).unwrap_err().kind, ErrorKind::Damaged);
+    }
+    tries.unlock(&lists_read[0], 20).unwrap();
+    assert_eq!(tries.derived(), 1);
 }

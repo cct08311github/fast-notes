@@ -11,7 +11,7 @@ use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
 use fastnotes_note::library::{Library, SaveError};
 use fastnotes_note::{Note, Object, Personal, Settings, Shelf, Team};
-use fastnotes_vault::backup::{back_up, folder, lists, Backup, Done, Source, DAYS};
+use fastnotes_vault::backup::{back_up, folder, lists, Backup, Done, Opener, Source, Tries, DAYS};
 use fastnotes_vault::disk::{Disk, MemDisk, Until};
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::header::Unlocked;
@@ -31,8 +31,12 @@ use crate::vaults::Home;
 const FIRST: Duration = Duration::from_secs(10);
 /// When to try again after it failed.
 const AGAIN: Duration = Duration::from_secs(10 * 60);
-/// In how many folders of other vaults a secret is tried.
+/// How far a secret is tried on other backups than the one shown: folders, lists looked
+/// at in each, and derivations in each and in all.
 const MOST_FOLDERS: usize = 20;
+const MOST_LISTS: usize = 40;
+const DERIVED_HERE: usize = 3;
+const MOST_DERIVED: usize = 20;
 
 /// How the backups are doing.
 #[derive(Debug, Default)]
@@ -205,7 +209,7 @@ impl Task {
 
 /// Opens a vault as it was, in memory alone.
 fn opened<S: Shelf>(
-    disk: &mut impl Disk,
+    disk: &mut Until<impl Disk>,
     (backup, index): (&Backup, usize),
     folder: &Path,
     own: Unlocked,
@@ -215,6 +219,11 @@ fn opened<S: Shelf>(
     let vault = own.header.vault();
     let layout = Layout::new(Path::new("vault"), Path::new("anchors"), &vault);
     backup.restore(disk, folder, index, &own, &mut memory, &layout, false)?;
+    // Opening reads only the copy in memory, and the key must not be in use once the
+    // notes are locked.
+    if disk.stop.load(Ordering::Relaxed) {
+        return Err(ErrorKind::Cancelled.into());
+    }
     Library::open(memory, (), layout, own, shelf)
 }
 
@@ -463,6 +472,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                     true,
                 );
             }
+            if done.no_lock {
+                let words = "這個位置不能鎖定檔案，所以舊備份沒有清理。";
+                say(words.into(), false);
+            }
             if done.repaired > 0 {
                 let words = "有備份檔損壞，已重新備份。備份用的磁碟可能有問題，請檢查。";
                 say(words.into(), true);
@@ -609,34 +622,64 @@ impl Found {
         Err(ErrorKind::NotFound.into())
     }
 
-    /// The newest backup of another vault that this secret opens, for a folder that
-    /// holds those of several people. Only those of that vault are in what is given.
+    /// Another backup that this secret opens: an earlier one of the same vault, else one
+    /// of another, for a folder that holds those of several people. Only those of that
+    /// vault are in what is given.
     pub fn opened_by(&self, secret: &Secret, memory: u64) -> Result<Found, Error> {
+        let key;
+        let with = match secret {
+            Secret::Password(password) => Opener::Password(password, memory),
+            Secret::Recovery(typed) => {
+                key = RecoveryKey::parse(typed)?;
+                Opener::Recovery(&key)
+            }
+            Secret::Quick(..) => return Err(ErrorKind::WrongSecretOrDamaged.into()),
+        };
+        let mut tries = Tries::new(with);
         let here = self.backup().1;
-        let mut folders: Vec<&Path> = Vec::new();
+        let mut folders: Vec<&Path> = vec![here];
         for folder in self.lists.iter().filter_map(|list| list.parent()) {
-            if folder != here && !folders.contains(&folder) {
+            if !folders.contains(&folder) {
                 folders.push(folder);
             }
         }
+        let shown = self.lists.get(self.at);
         for folder in folders.into_iter().take(MOST_FOLDERS) {
             let lists = self.lists.iter();
             let lists = lists.filter(|list| list.parent() == Some(folder));
-            let Ok(found) = Found::from(lists.cloned().collect(), 0) else {
-                continue;
-            };
-            match found.unlock(secret, memory) {
-                Ok(_) => return Ok(found),
-                Err(error) => match error.kind {
-                    ErrorKind::WrongSecretOrDamaged
-                    | ErrorKind::ParamsOutOfRange
-                    | ErrorKind::Damaged
-                    | ErrorKind::NotFound => {}
-                    _ => return Err(error),
-                },
+            let lists: Vec<PathBuf> = lists.cloned().collect();
+            // Where the one shown is, only what is earlier than it.
+            let from = lists.iter().position(|list| Some(list) == shown);
+            let from = from.map_or(0, |at| at + 1);
+            let most = (tries.derived() + DERIVED_HERE).min(MOST_DERIVED);
+            for (at, list) in lists.iter().enumerate().skip(from).take(MOST_LISTS) {
+                let Ok(chosen) = Backup::read(&mut RealDisk, list) else {
+                    continue;
+                };
+                match tries.unlock(&chosen, most) {
+                    Ok(_) => return Ok(Found { at, chosen, lists }),
+                    Err(error) => match error.kind {
+                        ErrorKind::WrongSecretOrDamaged
+                        | ErrorKind::ParamsOutOfRange
+                        | ErrorKind::Damaged
+                        | ErrorKind::NotFound
+                        | ErrorKind::NewerVersion => {}
+                        _ => return Err(error),
+                    },
+                }
             }
         }
         Err(ErrorKind::WrongSecretOrDamaged.into())
+    }
+
+    /// What to say when `other` takes the place of this one.
+    pub fn tell_switched(&self, other: &Found) -> &'static str {
+        match self.backup().1 == other.backup().1 {
+            true => "最新的一份不能用，已換成這個密碼打得開的較早一份。確認時間後請再還原一次。",
+            false => {
+                "這裡有不只一個人的備份，已換成這個密碼打得開的那一份。確認時間後請再還原一次。"
+            }
+        }
     }
 
     /// Opens the personal vault that is in it.
@@ -666,5 +709,108 @@ impl Found {
     pub(crate) fn backup(&self) -> (&Backup, &Path) {
         let list = self.lists.get(self.at).and_then(|list| list.parent());
         (&self.chosen, list.unwrap_or(Path::new("")))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use fastnotes_vault::env::{SystemClock, SystemRng};
+
+    const PASSWORD: &str = "夠長的主密碼 一二三四五六";
+
+    /// Says to stop once a number of reads have been made.
+    struct Trip {
+        reads: usize,
+        after: usize,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Disk for Trip {
+        type File = <RealDisk as Disk>::File;
+        type Lock = <RealDisk as Disk>::Lock;
+
+        fn lock(&mut self, path: &Path) -> Result<Self::Lock, Error> {
+            RealDisk.lock(path)
+        }
+        fn create_new(&mut self, path: &Path) -> Result<Self::File, Error> {
+            RealDisk.create_new(path)
+        }
+        fn open(&mut self, path: &Path) -> Result<Self::File, Error> {
+            RealDisk.open(path)
+        }
+        fn open_to_read(&mut self, path: &Path) -> Result<Self::File, Error> {
+            RealDisk.open_to_read(path)
+        }
+        fn read_at(&mut self, file: &Self::File, at: u64, out: &mut [u8]) -> Result<usize, Error> {
+            let read = RealDisk.read_at(file, at, out);
+            self.reads += 1;
+            if self.reads == self.after {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+            read
+        }
+        fn write_at(&mut self, file: &Self::File, at: u64, data: &[u8]) -> Result<(), Error> {
+            RealDisk.write_at(file, at, data)
+        }
+        fn len(&mut self, file: &Self::File) -> Result<u64, Error> {
+            RealDisk.len(file)
+        }
+        fn sync_file(&mut self, file: &Self::File) -> Result<(), Error> {
+            RealDisk.sync_file(file)
+        }
+        fn sync_dir(&mut self, dir: &Path) -> Result<(), Error> {
+            RealDisk.sync_dir(dir)
+        }
+        fn rename(&mut self, from: &Path, to: &Path) -> Result<(), Error> {
+            RealDisk.rename(from, to)
+        }
+        fn remove(&mut self, path: &Path) -> Result<(), Error> {
+            RealDisk.remove(path)
+        }
+        fn create_dir(&mut self, dir: &Path) -> Result<(), Error> {
+            RealDisk.create_dir(dir)
+        }
+        fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>, Error> {
+            RealDisk.list(dir)
+        }
+    }
+
+    #[test]
+    fn a_stop_after_the_last_file_was_copied_keeps_the_vault_shut() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/backup-trip");
+        let _ = std::fs::remove_dir_all(&root);
+        let backups = root.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let place = Place::new(&root.join("notes"), 256 << 20);
+        let (made, _) = place.create(PASSWORD).unwrap();
+        let mut desk = Desk::new(made, SystemClock, SystemRng, 0);
+        desk.start_writing(false).unwrap();
+        desk.back_up_to(&place, &backups).unwrap();
+        let report = desk.back_up(true).unwrap().run();
+        desk.backed_up(report);
+        let found = Found::look(&backups).unwrap();
+        let (backup, folder) = found.backup();
+        let open = |after: usize| {
+            let own = backup.unlock(PASSWORD, 256 << 20).unwrap();
+            let vault = own.header.vault();
+            let stop = Arc::new(AtomicBool::new(false));
+            let trip = Trip {
+                reads: 0,
+                after,
+                stop: stop.clone(),
+            };
+            let mut disk = Until { disk: trip, stop };
+            let shelf = Personal::new(Id(vault));
+            let opened = opened(&mut disk, (backup, 0), folder, own, shelf);
+            (
+                opened.map(|_| ()).map_err(|error| error.kind),
+                disk.disk.reads,
+            )
+        };
+        let (whole, reads) = open(usize::MAX);
+        assert_eq!(whole, Ok(()));
+        assert_eq!(open(reads), (Err(ErrorKind::Cancelled), reads));
     }
 }

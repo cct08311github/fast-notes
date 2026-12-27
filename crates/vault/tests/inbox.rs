@@ -432,3 +432,28 @@ fn what_has_its_name_taken_in_bad_is_put_aside_under_another() {
     assert_eq!((found.aside, found.stuck), (0, 1));
     assert_eq!(std::fs::read(folder.join("00.fni")).unwrap(), [1]);
 }
+
+#[test]
+fn what_was_put_aside_before_under_the_same_name_stays() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("inbox-again");
+    let _ = std::fs::remove_dir_all(&root);
+    let (_, _, unlocked) = vault(1);
+    let layout = Layout::new(&root, &root.join(ANCHORS), &unlocked.header.vault());
+    let folder = root.join("inbox");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut disk = RealDisk;
+    let mut put = |content: u8| {
+        std::fs::write(folder.join("00.fni"), [content]).unwrap();
+        let found = read(&mut disk, &layout, &unlocked, |_| false).unwrap();
+        assert_eq!((found.aside, found.stuck), (1, 0));
+    };
+    let bad = |name: &str| std::fs::read(folder.join("bad").join(name)).unwrap();
+    for content in 0..10 {
+        put(content);
+    }
+    assert_eq!((bad("00.fni"), bad("00.fni.1")), (vec![0], vec![1]));
+    assert_eq!(bad("00.fni.9"), [9]);
+    // With every name taken, the plain one is replaced.
+    put(10);
+    assert_eq!((bad("00.fni"), bad("00.fni.1")), (vec![10], vec![1]));
+}

@@ -101,6 +101,86 @@ pub struct Done {
     pub raw: bool,
     /// Old backups were cleared as due. If not, all were left.
     pub cleared: bool,
+    /// The place cannot lock files, so nothing was cleared.
+    pub no_lock: bool,
+}
+
+/// What [`Tries`] opens lists with.
+#[derive(Clone, Copy)]
+pub enum Opener<'a> {
+    /// A master password, and the bytes of memory of this computer.
+    Password(&'a str, u64),
+    /// A recovery key.
+    Recovery(&'a RecoveryKey),
+}
+
+/// Tries one secret on many lists. Lists with the same header of the personal vault
+/// need only one derivation.
+pub struct Tries<'a> {
+    with: Opener<'a>,
+    /// Each header that was tried, with what it opened to.
+    seen: Vec<([u8; HEADER_LEN], Option<Unlocked>)>,
+    derived: usize,
+}
+
+impl<'a> Tries<'a> {
+    /// Nothing tried yet.
+    pub fn new(with: Opener<'a>) -> Self {
+        Tries {
+            with,
+            seen: Vec::new(),
+            derived: 0,
+        }
+    }
+
+    /// How many headers the secret was derived for.
+    pub fn derived(&self) -> usize {
+        self.derived
+    }
+
+    /// As [`Backup::unlock`]. No derivation is made once there have been `most`.
+    pub fn unlock(&mut self, backup: &Backup, most: usize) -> Result<Unlocked> {
+        let header = backup
+            .parts
+            .first()
+            .ok_or(Error::new(ErrorKind::NotFound))?
+            .header;
+        if let Some((_, known)) = self.seen.iter().find(|(tried, _)| *tried == header) {
+            let known = known.as_ref().ok_or(ErrorKind::WrongSecretOrDamaged)?;
+            return backup.unlock_as(known);
+        }
+        if self.derived >= most {
+            return Err(ErrorKind::WrongSecretOrDamaged.into());
+        }
+        self.derived += 1;
+        let (mut disk, paths) = backup.header(0)?;
+        let opened = match self.with {
+            Opener::Password(password, memory) => {
+                header::open_with_password(&mut disk, &paths, password, memory)
+            }
+            Opener::Recovery(key) => header::open_with_recovery(&mut disk, &paths, key),
+        };
+        match opened {
+            Ok(unlocked) => {
+                let checked = backup.verify(&unlocked).map(|()| unlocked.again());
+                self.seen.push((header, Some(unlocked)));
+                checked
+            }
+            Err(error) => {
+                // Others, such as a lack of memory, may pass.
+                if matches!(
+                    error.kind,
+                    ErrorKind::WrongSecretOrDamaged
+                        | ErrorKind::ParamsOutOfRange
+                        | ErrorKind::Damaged
+                        | ErrorKind::NewerVersion
+                ) {
+                    self.seen.push((header, None));
+                }
+                Err(error)
+            }
+        }
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -336,7 +416,10 @@ pub fn back_up<D: Disk>(
         // Some file servers cannot lock; then nothing is cleared.
         Err(_) => None,
     };
-    let mut done = Done::default();
+    let mut done = Done {
+        no_lock: lock.is_none(),
+        ..Done::default()
+    };
     let mut calm = true;
     // The personal vault holds the keys of the others, so it is read last and
     // written first.

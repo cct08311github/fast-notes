@@ -1084,12 +1084,15 @@ fn only_a_few_claimed_vaults_are_tried_and_other_failures_end_it() {
         let mut bytes = b"FNSG\x01\x00\x01".to_vec();
         bytes.extend_from_slice(&[number; 16]);
         disk.put(&root.join("live").join(format!("{number}.fns")), bytes);
+        // Only ids with a header outside the vault are tried.
+        let outside = Layout::new(root, anchors, &[number; 16]).header.outside;
+        disk.put(&outside, Vec::new());
     }
     for (kind, times) in [
         (ErrorKind::Damaged, 4),
         (ErrorKind::NotFound, 4),
         (ErrorKind::ParamsOutOfRange, 4),
-        (ErrorKind::NewerVersion, 1),
+        (ErrorKind::NewerVersion, 4),
         (ErrorKind::Io, 1),
         (ErrorKind::Cancelled, 1),
     ] {
@@ -1100,4 +1103,65 @@ fn only_a_few_claimed_vaults_are_tried_and_other_failures_end_it() {
         });
         assert_eq!((failed.unwrap_err().kind, tried), (kind, times));
     }
+}
+
+/// Puts `count` segments ahead of the real ones, each claiming its own vault.
+fn claiming_segments(disk: &mut MemDisk, count: u8) {
+    for number in 0..count {
+        let mut bytes = b"FNSG\x01\x00\x01".to_vec();
+        bytes.extend_from_slice(&[number + 1; 16]);
+        disk.put(
+            &Path::new("vault/live").join(format!("!{number}.fns")),
+            bytes,
+        );
+    }
+}
+
+#[test]
+fn a_false_id_with_a_newer_version_opens_to_read_from_outside() {
+    let (mut disk, l, _) = renamed_and_old([0xaa, 0xaa]);
+    for path in [&l.header.first, &l.header.second] {
+        let mut bytes = disk.bytes(path).unwrap().to_vec();
+        bytes[4..6].copy_from_slice(&[0xff, 0x7f]);
+        disk.put(path, bytes);
+    }
+    let (root, anchors) = (Path::new("vault"), Path::new("anchors"));
+    let (found, unlocked) = unlock(&mut disk, root, anchors, |disk, paths| {
+        open_with_password(disk, paths, PASSWORD, 8 << 30)
+    })
+    .unwrap();
+    assert_eq!(found.mark, l.mark);
+    assert!(unlocked.copies.only_outside && unlocked.copies.newer_version);
+    let opened = open(&mut disk, &found, &unlocked).unwrap();
+    assert!(opened.findings.read_only.contains(&Reason::NewerHeader));
+    let wrong = unlock(&mut disk, root, anchors, |disk, paths| {
+        open_with_password(disk, paths, "some other password", 8 << 30)
+    });
+    assert_eq!(wrong.unwrap_err().kind, ErrorKind::NewerVersion);
+}
+
+#[test]
+fn claims_without_a_header_outside_take_no_place_of_others() {
+    let (mut disk, l, _) = renamed_and_old([0xaa, 0xbb]);
+    claiming_segments(&mut disk, 10);
+    let (root, anchors) = (Path::new("vault"), Path::new("anchors"));
+    let (found, _) = unlock(&mut disk, root, anchors, |disk, paths| {
+        open_with_password(disk, paths, PASSWORD, 8 << 30)
+    })
+    .unwrap();
+    assert_eq!(found.mark, l.mark);
+}
+
+#[test]
+fn a_wrong_secret_is_tried_once_without_another_header_outside() {
+    let (mut disk, ..) = sample();
+    claiming_segments(&mut disk, 10);
+    let mut tried = 0;
+    let (root, anchors) = (Path::new("vault"), Path::new("anchors"));
+    let wrong = unlock(&mut disk, root, anchors, |_, _| {
+        tried += 1;
+        Err(ErrorKind::WrongSecretOrDamaged.into())
+    });
+    assert_eq!(wrong.unwrap_err().kind, ErrorKind::WrongSecretOrDamaged);
+    assert_eq!(tried, 1);
 }

@@ -180,14 +180,20 @@ impl Place {
         cfg!(windows) && start(&self.root) == start(folder)
     }
 
-    /// See [`Found::opened_by`].
+    /// What to go on with after [`Place::restore`] said that the secret is wrong for what
+    /// was found: see [`Found::opened_by`]. If the secret does open it, it is damaged.
     pub fn another(&self, found: &Found, secret: &Secret) -> Result<Found, Error> {
+        if found.unlock(secret, self.memory).is_ok() {
+            return Err(ErrorKind::Damaged.into());
+        }
         found.opened_by(secret, self.memory)
     }
 
     /// Puts what is in a backup in the place of what is here. Until all of it is copied and
     /// checked, nothing changes.
     pub fn restore(&self, found: &Found, secret: &Secret) -> Result<Restored, Error> {
+        // One that stopped half way is ended first, as its copy is about to be removed.
+        self.settle()?;
         let (backup, from) = found.backup();
         let own = found.unlock(secret, self.memory)?;
         std::fs::create_dir_all(&self.vault).map_err(io)?;
@@ -272,13 +278,25 @@ impl Place {
     /// backup are whole, but not all in their place. Goes before all else. Gives whether
     /// there was something to go on with.
     pub fn settle(&self) -> Result<bool, Error> {
-        match self.next().root.join(WHOLE).try_exists() {
-            Ok(false) => return Ok(false),
-            Ok(true) => {}
-            Err(error) => return Err(io(error)),
+        if !self.marked().map_err(io)? {
+            return Ok(false);
         }
         let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
         self.swap()
+    }
+
+    /// Whether a restore is still to be gone on with.
+    pub fn unfinished(&self) -> bool {
+        self.marked().unwrap_or(false)
+    }
+
+    /// Whether [`WHOLE`] is there. Only an ordinary file is that.
+    fn marked(&self) -> std::io::Result<bool> {
+        match std::fs::symlink_metadata(self.next().root.join(WHOLE)) {
+            Ok(found) => Ok(found.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Where a backup is copied to before it takes the place of what is here.
@@ -305,7 +323,10 @@ impl Place {
     ) -> Result<bool, Error> {
         let there = self.next();
         let whole = there.root.join(WHOLE);
-        let mark = std::fs::read(&whole).map_err(io)?;
+        // Longer than any mark of this program, and no more than that.
+        let mut mark = Vec::new();
+        let file = File::open(&whole).map_err(io)?;
+        file.take(64).read_to_end(&mut mark).map_err(io)?;
         let Some(old) = aside(&mark) else {
             // It must not keep the program from starting.
             let _ = std::fs::remove_file(&whole);
