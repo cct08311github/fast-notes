@@ -122,18 +122,25 @@ impl Inbox {
         plain.push(VERSION);
         plain.extend_from_slice(&now_ms.to_le_bytes());
         plain.extend_from_slice(text.as_bytes());
-        let sealed = seal(&self.key, &plain, rng)?;
-        let id = id_of(&sealed);
         disk.create_dir(&self.folder)?;
-        let path = place(&self.folder, &id);
-        let unfinished = path.with_extension(UNFINISHED);
-        let written = self.write(disk, &unfinished, &path, &sealed);
-        if written.is_err() {
+        let mut again = true;
+        loop {
+            // Sealed anew each time, so the second try has other names.
+            let sealed = seal(&self.key, &plain, rng)?;
+            let id = id_of(&sealed);
+            let path = place(&self.folder, &id);
+            let unfinished = path.with_extension(UNFINISHED);
+            let Err(error) = self.write(disk, &unfinished, &path, &sealed) else {
+                return Ok(id);
+            };
             // The user is told that it was not kept, so it must not turn up later.
             let _ = disk.remove(&unfinished);
             let _ = disk.remove(&path);
+            // Another program that reads the folder clears away what is not finished.
+            if error.kind != ErrorKind::NotFound || !std::mem::take(&mut again) {
+                return Err(error);
+            }
         }
-        written.map(|()| id)
     }
 
     /// Writes under another name first, so that there is never half a file to be read.

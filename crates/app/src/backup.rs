@@ -744,7 +744,8 @@ impl Copy {
             match self.backup.attachment_held(from, folder, 0, &file.id.0)? {
                 // It was missing then, too.
                 None if error.kind == ErrorKind::NotFound => {}
-                Some(false) => {
+                // What it has may have been damaged when it was made.
+                Some(held) if !held || error.kind == ErrorKind::Damaged => {
                     crate::desk::note("Restore", error.kind);
                     lost += 1;
                 }

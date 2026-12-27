@@ -457,3 +457,69 @@ fn what_was_put_aside_before_under_the_same_name_stays() {
     put(10);
     assert_eq!((bad("00.fni"), bad("00.fni.1")), (vec![10], vec![1]));
 }
+
+/// Another program reading the folder takes away what is not finished, once or always.
+struct Sweeps {
+    disk: MemDisk,
+    left: usize,
+}
+
+impl Disk for Sweeps {
+    type File = usize;
+    type Lock = ();
+    fn lock(&mut self, path: &Path) -> Result<()> {
+        self.disk.lock(path)
+    }
+    fn create_new(&mut self, path: &Path) -> Result<usize> {
+        self.disk.create_new(path)
+    }
+    fn open(&mut self, path: &Path) -> Result<usize> {
+        self.disk.open(path)
+    }
+    fn read_at(&mut self, file: &usize, at: u64, out: &mut [u8]) -> Result<usize> {
+        self.disk.read_at(file, at, out)
+    }
+    fn write_at(&mut self, file: &usize, at: u64, data: &[u8]) -> Result<()> {
+        self.disk.write_at(file, at, data)
+    }
+    fn len(&mut self, file: &usize) -> Result<u64> {
+        self.disk.len(file)
+    }
+    fn sync_file(&mut self, file: &usize) -> Result<()> {
+        self.disk.sync_file(file)
+    }
+    fn sync_dir(&mut self, dir: &Path) -> Result<()> {
+        self.disk.sync_dir(dir)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        if self.left > 0 {
+            self.left -= 1;
+            self.disk.remove(from)?;
+        }
+        self.disk.rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> Result<()> {
+        self.disk.remove(path)
+    }
+    fn create_dir(&mut self, dir: &Path) -> Result<()> {
+        self.disk.create_dir(dir)
+    }
+    fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>> {
+        self.disk.list(dir)
+    }
+}
+
+#[test]
+fn an_unfinished_file_that_was_taken_away_is_written_again_once() {
+    let (disk, layout, unlocked) = vault(1);
+    let inbox = Inbox::of(&layout.root, &unlocked.header).unwrap();
+    let mut disk = Sweeps { disk, left: 1 };
+    let id = inbox.put(&mut disk, "甲", 1, &mut SystemRng).unwrap();
+    let jots = read(&mut disk, &layout, &unlocked, |_| false).unwrap().jots;
+    assert_eq!(jots.iter().map(|jot| jot.id).collect::<Vec<_>>(), [id]);
+
+    disk.left = 2;
+    let failed = inbox.put(&mut disk, "乙", 1, &mut SystemRng);
+    assert_eq!(failed.unwrap_err().kind, ErrorKind::NotFound);
+    assert_eq!(files(&mut disk.disk, "inbox").len(), 1);
+}

@@ -101,7 +101,7 @@ pub trait Shelf: sealed::Sealed {
     fn read(&self, record: Id, bytes: &[u8]) -> Result<Self::Stored, Damaged>;
 
     /// The object as it was in a record, and what the user vouched for in it.
-    fn past(stored: Self::Stored) -> Option<(Id, Object, Vec<Vouch>)>;
+    fn past(stored: Self::Stored) -> Option<(Id, Option<Object>, Vec<Vouch>)>;
 
     /// The records that hold what this one's version was made from, as far as it says.
     fn follows(_: &Self::Stored) -> Vec<Id> {
@@ -187,8 +187,8 @@ impl Shelf for Personal {
         }
     }
 
-    fn past((id, object): Self::Stored) -> Option<(Id, Object, Vec<Vouch>)> {
-        Some((id, object?, Vec::new()))
+    fn past((id, object): Self::Stored) -> Option<(Id, Option<Object>, Vec<Vouch>)> {
+        Some((id, object, Vec::new()))
     }
 
     fn take(&mut self, (id, object): Self::Stored, _: u64) -> Taken {

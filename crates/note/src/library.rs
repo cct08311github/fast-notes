@@ -166,7 +166,10 @@ struct State {
     at: Id,
     /// The records that hold what it was made from.
     after: Vec<Id>,
-    older: Older,
+    /// When it was stored.
+    time_ms: u64,
+    /// Nothing for a deletion, which is not listed but links what was before and after it.
+    older: Option<Older>,
 }
 
 /// The states of objects that are in parts, the newest first: those of one record by
@@ -193,7 +196,7 @@ fn newest_first(states: Vec<State>) -> Vec<State> {
         }
     }
     let ready = |number: usize| {
-        let time = states.get(number).map_or(0, |state| state.older.time_ms);
+        let time = states.get(number).map_or(0, |state| state.time_ms);
         (time, Reverse(number))
     };
     let free = before.iter().enumerate().filter(|(_, count)| **count == 0);
@@ -877,7 +880,8 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             return Err(ErrorKind::ReadOnly.into());
         }
         let (disk, layout) = (&mut self.disk, &self.layout);
-        backup.restore_attachment(from, folder, part, &id.0, disk, layout)?;
+        let unlocked = &self.unlocked;
+        backup.restore_attachment(from, folder, part, &id.0, disk, layout, unlocked)?;
         self.named.insert(id);
         Ok(())
     }
@@ -1071,20 +1075,30 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             };
             let after = S::follows(&stored);
             let (id, object, vouched) = S::past(stored)?;
-            let older = Older {
+            let time_ms = record.time_ms;
+            if object.as_ref().is_some_and(|object| !shown(&object)) {
+                return None;
+            }
+            let older = object.map(|object| Older {
                 id,
-                time_ms: record.time_ms,
+                time_ms,
                 object,
                 vouched,
-            };
-            shown(&&older.object).then_some(State { at, after, older })
+            });
+            Some(State {
+                at,
+                after,
+                time_ms,
+                older,
+            })
         });
         let states: Vec<State> = read.collect();
         let states = match S::PARTS {
             true => newest_first(states),
             false => states,
         };
-        let mut read: Vec<(Id, Older)> = states.into_iter().map(|s| (s.at, s.older)).collect();
+        let listed = states.into_iter().filter_map(|s| Some((s.at, s.older?)));
+        let mut read: Vec<(Id, Older)> = listed.collect();
         if S::PARTS {
             // The parts of an object change by turns.
             read.sort_by_key(|(_, older)| older.id);

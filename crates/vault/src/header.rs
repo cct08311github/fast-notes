@@ -304,11 +304,13 @@ pub struct Copies {
     pub behind: bool,
     /// The vault was opened with that older password.
     pub old_password: bool,
-    /// Both copies in the vault folder are older than the outside one that was opened:
+    /// Only the outside copy opened, and a copy in the vault folder is older than it:
     /// the folder may have been put back to an earlier state.
     pub folder_behind: bool,
     /// A copy is missing or cannot be used, and can be written again.
     pub lacking: bool,
+    /// A copy could not be read for now. It might be the newest, so none is written.
+    pub unreadable: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -516,6 +518,7 @@ fn choose<D: Disk>(
     let missing = found
         .iter()
         .any(|c| matches!(c, Err(e) if matches!(e.kind, ErrorKind::NotFound | ErrorKind::Damaged)));
+    copies.unreadable = unreadable;
     let parsed: Vec<Header> = found.iter().flatten().cloned().collect();
     let lacking =
         |key: &MasterKey| !unreadable && (missing || parsed.iter().any(|h| h.verify(key).is_err()));
@@ -596,7 +599,8 @@ fn choose<D: Disk>(
     copies.only_outside = true;
     let older = |h: &Header| h.generation < header.generation && h.verify(&key).is_ok();
     copies.behind = inside.iter().any(older);
-    copies.folder_behind = inside.len() == 2 && inside.iter().all(older);
+    // The other one being gone or damaged does not make this one any newer.
+    copies.folder_behind = copies.behind;
     Ok(Unlocked {
         header,
         key,
@@ -836,12 +840,14 @@ fn rewrite<D: Disk>(disk: &mut D, paths: &HeaderPaths, unlocked: &Unlocked) -> R
 
 /// Ends a change of the password that was cut short: the older copies become like the one
 /// that was chosen, so that the password from before opens nothing here. Missing and
-/// damaged copies are written again the same way. Not when it was the older password that
+/// damaged copies are written again the same way. Nothing is written while a copy cannot be
+/// read. Not when it was the older password that
 /// was typed, as the user may not know that there is a new one.
 pub fn catch_up<D: Disk>(disk: &mut D, paths: &HeaderPaths, unlocked: &mut Unlocked) -> Result<()> {
     let copies = unlocked.copies;
     let due = copies.behind || copies.lacking;
-    if !due || copies.old_password || copies.newer_version || copies.outside_ahead {
+    let kept = copies.old_password || copies.newer_version || copies.outside_ahead;
+    if !due || kept || copies.unreadable {
         return Ok(());
     }
     // The caller goes on without it. What the disk did not do was noted there.

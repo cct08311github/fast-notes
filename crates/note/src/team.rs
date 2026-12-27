@@ -519,10 +519,10 @@ impl Shelf for Team {
         pending.parents.iter().map(head).collect()
     }
 
-    fn past(stored: Stored) -> Option<(Id, Object, Vec<Vouch>)> {
+    fn past(stored: Stored) -> Option<(Id, Option<Object>, Vec<Vouch>)> {
         match stored {
-            Stored::Pending(id, pending) => Some((id, pending.object?, pending.vouched)),
-            Stored::Head(id, _, object) => Some((id, object?, Vec::new())),
+            Stored::Pending(id, pending) => Some((id, pending.object, pending.vouched)),
+            Stored::Head(id, _, object) => Some((id, object, Vec::new())),
             _ => None,
         }
     }

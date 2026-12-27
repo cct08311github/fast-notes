@@ -895,3 +895,34 @@ fn what_cannot_be_read_now_is_not_said_to_be_deleted() {
     assert!(gone.is_empty() && !whole, "{}", gone.len());
     assert!(!space.older(NOTE).unwrap().1);
 }
+
+#[test]
+fn a_deletion_in_between_keeps_what_came_after_it_first() {
+    let kept = kept();
+    let mut space = open(&kept);
+    receive(
+        &mut space,
+        vec![version(id(HERS, 1), &[], Some(note("一")))],
+    );
+    let act = |space: &mut Space, change| {
+        space.save(vec![change], &SetBack, &mut SystemRng).unwrap();
+    };
+    act(&mut space, Change::Delete(NOTE));
+    let deleted = parents(&space);
+    receive(&mut space, vec![version(id(MINE, 1), &deleted, None)]);
+    for text in ["二", "三"] {
+        act(&mut space, Change::Put(NOTE, note(text)));
+    }
+    assert_eq!(parents(&space), [id(MINE, 1)]);
+    let (older, whole) = space.older(NOTE).unwrap();
+    let texts: Vec<_> = older
+        .iter()
+        .map(|older| match &older.object {
+            Object::Note(note) => note.text.as_str(),
+            _ => "",
+        })
+        .collect();
+    assert!(whole);
+    let at = |text| texts.iter().position(|t| *t == text).unwrap();
+    assert!(at("二") < at("一"), "{texts:?}");
+}

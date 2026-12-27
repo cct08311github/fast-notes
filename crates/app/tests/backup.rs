@@ -1180,3 +1180,28 @@ fn a_backup_tells_of_attachments_that_cannot_be_checked() {
     let told = |(words, bad): &(String, bool)| !*bad && words.starts_with("有 1 個附件沒有金鑰");
     assert!(said.iter().any(told), "{said:?}");
 }
+
+#[test]
+fn an_attachment_that_was_damaged_when_backed_up_is_counted() {
+    let root = folder("backup-damaged-file");
+    let backups = root.join("backups");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    let id = write(&mut desk, Home::Mine, "有附件", "原來的內容\n");
+    let bytes = Zeroizing::new("附件".as_bytes().to_vec());
+    desk.attach(&[("a.txt".into(), bytes)]).unwrap();
+    let held = files(&root.join("notes/vault/att")).pop().unwrap();
+    let mut spoiled = std::fs::read(&held).unwrap();
+    *spoiled.last_mut().unwrap() ^= 1;
+    std::fs::write(&held, spoiled).unwrap();
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    let then = days(&desk, &place)[0];
+    desk.open(id).unwrap();
+    type_in(&mut desk, "有附件", "弄壞了\n");
+    std::fs::remove_file(&held).unwrap();
+
+    let past = look(&mut desk, then).rows.pop().unwrap();
+    assert_eq!(desk.bring_back(&past).unwrap(), 1);
+    assert!(text(&desk, id).unwrap().starts_with("原來的內容"));
+    assert!(!held.exists());
+}

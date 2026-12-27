@@ -967,8 +967,11 @@ impl Backup {
     }
 
     /// Copies one attachment to where the vault in use expects it, for a note
-    /// taken back from this backup. A file
-    /// there that is not what the list says is kept under another name.
+    /// taken back from this backup. `unlocked` is that vault, which must be the personal
+    /// one, and checks the files: a list also has what was damaged when it was made. A
+    /// file there that opens is left as it is, and one that does not is kept under
+    /// another name. It is [`ErrorKind::Damaged`] if the backed up one does not open.
+    #[allow(clippy::too_many_arguments)]
     pub fn restore_attachment<S: Disk, T: Disk>(
         &self,
         from: &mut S,
@@ -977,28 +980,47 @@ impl Backup {
         id: &Id,
         to: &mut T,
         layout: &Layout,
+        unlocked: &Unlocked,
     ) -> Result<()> {
         let file = self
             .attachment(index, id)
             .ok_or(Error::new(ErrorKind::NotFound))?;
         let path = file.place(layout);
-        match holds(to, &path, file.len, &file.hash)? {
-            Some(true) => Ok(()),
-            None => bring_back(from, folder, file, to, &path),
-            Some(false) => {
-                let aside = unused(to, &path)?;
-                to.rename(&path, &aside)?;
-                let brought =
-                    sync_parent(to, &path).and_then(|()| bring_back(from, folder, file, to, &path));
-                if brought.is_err() {
-                    // The first failure is the one to tell of.
-                    let _ = to.rename(&aside, &path);
-                    let _ = sync_parent(to, &path);
-                }
-                brought
-            }
+        let there = match holds(to, &path, file.len, &file.hash)? {
+            Some(true) => return Ok(()),
+            Some(false) if opens(to, &path, unlocked, file.id)?.is_some() => return Ok(()),
+            held => held.is_some(),
+        };
+        // The same bytes are checked again as they are copied.
+        if opens(from, &pool_file(folder, &file.hash), unlocked, file.id)? != Some(file.hash) {
+            return Err(ErrorKind::Damaged.into());
         }
+        if !there {
+            return bring_back(from, folder, file, to, &path);
+        }
+        let aside = unused(to, &path)?;
+        to.rename(&path, &aside)?;
+        let brought =
+            sync_parent(to, &path).and_then(|()| bring_back(from, folder, file, to, &path));
+        if brought.is_err() {
+            // The first failure is the one to tell of.
+            let _ = to.rename(&aside, &path);
+            let _ = sync_parent(to, &path);
+        }
+        brought
     }
+}
+
+/// The hash of an attachment file, if all of it opens with the key of the vault.
+fn opens<D: Disk>(disk: &mut D, path: &Path, unlocked: &Unlocked, id: Id) -> Result<Option<Hash>> {
+    let file = disk.open_to_read(path)?;
+    let len = disk.len(&file)?;
+    let mut check = Check::new(unlocked, None, id, len);
+    let hash = pass(disk, &file, len, |_, _, piece| {
+        check.feed(piece);
+        Ok(())
+    })?;
+    Ok((check.found() == Found::Well).then_some(hash))
 }
 
 /// [`copy`] into a vault in use, whose folders for attachments may be new.

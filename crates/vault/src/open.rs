@@ -106,6 +106,8 @@ pub fn unlock<D: Disk>(
         Err(error) if may_be_misled(error.kind) => error,
         done => return done,
     };
+    let is_short = |error: &Error| error.kind == ErrorKind::OutOfMemory;
+    let mut short = Some(first).filter(is_short);
     // Changed header copies can name a vault that is not there; other files may still
     // name the right one.
     for id in claims(disk, root, anchors) {
@@ -114,15 +116,18 @@ pub fn unlock<D: Disk>(
             continue;
         }
         match unlock_at(disk, root, anchors, &other, &mut with) {
-            Err(error) if may_be_misled(error.kind) => {}
+            Err(error) if may_be_misled(error.kind) => {
+                short = short.or(Some(error).filter(is_short));
+            }
             done => return done,
         }
     }
-    Err(first)
+    // With more memory one of them might have opened.
+    Err(short.unwrap_or(first))
 }
 
 /// Whether looking in the places of another vault id could end this failure. A changed
-/// copy can claim a newer version too.
+/// copy can claim a newer version too, or ask for more memory than there is.
 fn may_be_misled(kind: ErrorKind) -> bool {
     matches!(
         kind,
@@ -131,6 +136,7 @@ fn may_be_misled(kind: ErrorKind) -> bool {
             | ErrorKind::Damaged
             | ErrorKind::NotFound
             | ErrorKind::ParamsOutOfRange
+            | ErrorKind::OutOfMemory
     )
 }
 

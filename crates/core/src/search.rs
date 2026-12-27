@@ -465,15 +465,19 @@ mod tests {
     fn a_search_goes_on_when_no_thread_can_be_started() {
         const CHILD: &str = "FASTNOTES_NO_THREADS";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::env::current_exe().and_then(|test| {
+            let output = std::env::current_exe().and_then(|test| {
                 let name = "search::tests::a_search_goes_on_when_no_thread_can_be_started";
                 std::process::Command::new(test)
                     .args([name, "--exact", "--test-threads=1"])
                     .env(CHILD, "1")
                     .env("RUST_MIN_STACK", (1u64 << 50).to_string())
-                    .status()
+                    .output()
             });
-            assert!(status.is_ok_and(|status| status.success()));
+            // With a name that matches nothing it succeeds as well.
+            assert!(output.is_ok_and(|output| {
+                let told = String::from_utf8_lossy(&output.stdout);
+                output.status.success() && told.contains("1 passed")
+            }));
             return;
         }
         assert!(std::thread::Builder::new().spawn(|| {}).is_err());

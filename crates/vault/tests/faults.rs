@@ -646,7 +646,7 @@ fn an_attachment_in_place_that_is_not_the_backed_up_one_is_replaced() {
     let whole = disk.bytes(&place).unwrap().to_vec();
     let fetch = |disk: &mut MemDisk| {
         let mut from = disk.clone();
-        backup.restore_attachment(&mut from, &p.folder(), 0, &file, disk, &p.l)
+        backup.restore_attachment(&mut from, &p.folder(), 0, &file, disk, &p.l, &p.u)
     };
     for bad in [vec![1; 3], vec![2; 4]] {
         disk.put(&place, bad);
@@ -809,7 +809,7 @@ fn a_file_put_aside_comes_back_if_that_cannot_be_put_on_the_disk() {
         failed |= now;
         now.then_some(ErrorKind::Io)
     });
-    let done = backup.restore_attachment(&mut disk, &p.folder(), 0, &file, &mut faulty, &p.l);
+    let done = backup.restore_attachment(&mut disk, &p.folder(), 0, &file, &mut faulty, &p.l, &p.u);
     assert_eq!(done.unwrap_err().kind, ErrorKind::Io);
     assert_eq!(faulty.disk.bytes(&place), Some(&[3u8; 5][..]));
 }
@@ -824,4 +824,74 @@ fn a_first_header_that_cannot_be_read_leaves_the_second() {
         .rule(move |_, op, at| (matches!(op, Op::Read(_)) && at == first).then_some(ErrorKind::Io));
     let unlocked = open_with_password(&mut faulty, &v.l.header, PASSWORD, RAM).unwrap();
     assert!(unlocked.header == v.u.header);
+}
+
+/// A personal vault and its header as it was with each password, the oldest first.
+fn three_generations() -> (MemDisk, Vault, [Vec<u8>; 3]) {
+    let mut disk = MemDisk::default();
+    let mut v = Vault::personal(&mut disk, "v");
+    let first = v.l.header.first.clone();
+    let mut kept = vec![disk.bytes(&first).unwrap().to_vec()];
+    for password in [OTHER, "a third password, long enough"] {
+        let params = Argon2Params::MINIMUM;
+        change_password(
+            &mut disk,
+            &v.l.header,
+            &mut v.u,
+            password,
+            params,
+            RAM,
+            &mut SystemRng,
+        )
+        .unwrap();
+        kept.push(disk.bytes(&first).unwrap().to_vec());
+    }
+    (disk, v, kept.try_into().unwrap())
+}
+
+#[test]
+fn no_header_copy_is_written_while_one_cannot_be_read() {
+    let (mut disk, v, [one, two, three]) = three_generations();
+    let paths = v.l.header.clone();
+    let copies = [
+        (&paths.first, one),
+        (&paths.second, two),
+        (&paths.outside, three),
+    ];
+    for (path, bytes) in &copies {
+        disk.put(path, bytes.clone());
+    }
+    let outside = paths.outside.clone();
+    let mut faulty = Faulty::new(disk);
+    faulty.rule(move |_, op, at| {
+        (matches!(op, Op::Read(_)) && at == outside).then_some(ErrorKind::Io)
+    });
+    let mut unlocked = open_with_password(&mut faulty, &paths, OTHER, RAM).unwrap();
+    catch_up(&mut faulty, &paths, &mut unlocked).unwrap();
+    for (path, bytes) in &copies {
+        assert_eq!(faulty.disk.bytes(path), Some(&bytes[..]), "{path:?}");
+    }
+}
+
+#[test]
+fn one_older_folder_header_is_asked_about_when_the_other_is_gone_or_damaged() {
+    for other in [None, Some(vec![7u8; 10])] {
+        let (mut disk, v, [one, _, three]) = three_generations();
+        let paths = v.l.header.clone();
+        disk.put(&paths.first, one);
+        match &other {
+            Some(bytes) => disk.put(&paths.second, bytes.clone()),
+            None => disk.remove(&paths.second).unwrap(),
+        }
+        disk.put(&paths.outside, three.clone());
+        let password = "a third password, long enough";
+        let mut unlocked = password_opens(&mut disk, &v, password).unwrap();
+        assert!(unlocked.copies.folder_behind, "{other:?}");
+        let opened = open(&mut disk, &v.l, &unlocked).unwrap();
+        assert!(opened.needs_confirmation(&unlocked));
+        catch_up(&mut disk, &paths, &mut unlocked).unwrap();
+        for path in [&paths.first, &paths.second, &paths.outside] {
+            assert_eq!(disk.bytes(path), Some(&three[..]));
+        }
+    }
 }

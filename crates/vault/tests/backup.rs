@@ -150,7 +150,7 @@ fn a_day_comes_back_with_its_attachments() {
     let backup = Backup::read(&mut disk, &found[0]).unwrap();
     let mut from = disk.clone();
     backup
-        .restore_attachment(&mut from, &v.folder(), 0, &file.id, &mut disk, &v.l)
+        .restore_attachment(&mut from, &v.folder(), 0, &file.id, &mut disk, &v.l, &v.u)
         .unwrap();
     let a = attachment::Attachment::open(&mut disk, &v.l, &v.u, &file).unwrap();
     assert_eq!(*a.chunk(&mut disk, 0).unwrap(), b"a file");
@@ -705,7 +705,7 @@ fn the_good_attachment_stays_in_the_old_backups() {
     disk.remove(&path).unwrap();
     let mut from = disk.clone();
     backup
-        .restore_attachment(&mut from, &v.folder(), 0, &file.id, &mut disk, &v.l)
+        .restore_attachment(&mut from, &v.folder(), 0, &file.id, &mut disk, &v.l, &v.u)
         .unwrap();
     let back = attachment::Attachment::open(&mut disk, &v.l, &v.u, &file).unwrap();
     assert_eq!(*back.chunk(&mut disk, 0).unwrap(), b"good");
@@ -788,4 +788,55 @@ fn nothing_is_restored_over_a_file_outside_that_is_too_long_to_put_back() {
         assert!(other.list(&l.live).unwrap().is_empty());
         assert!(other.bytes(&l.header.first).is_none());
     }
+}
+
+#[test]
+fn only_a_file_that_opens_takes_the_place_of_an_attachment() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let file = attachment::add(&mut disk, &v.l, &v.u, &mut &b"a file"[..], &mut SystemRng).unwrap();
+    v.put(&mut disk, 1, b"note", vec![file.id], NOW);
+    let path = attachment::path(&v.l, &file.id);
+    let whole = disk.bytes(&path).unwrap().to_vec();
+    let mut spoiled = whole.clone();
+    *spoiled.last_mut().unwrap() ^= 1;
+    let mut other = whole.clone();
+    other.truncate(whole.len() - 1);
+    // One backup of the good file, and one made while it was damaged.
+    v.back_up(&mut disk, 20260101, NOW);
+    disk.put(&path, spoiled.clone());
+    v.back_up(&mut disk, 20260102, NOW + DAY);
+    let found = lists(&mut disk, &v.folder()).unwrap();
+    let good = Backup::read(&mut disk, &found[0]).unwrap();
+    let bad = Backup::read(&mut disk, &found[1]).unwrap();
+    let fetch = |disk: &mut MemDisk, backup: &Backup| {
+        let mut from = disk.clone();
+        backup.restore_attachment(&mut from, &v.folder(), 0, &file.id, disk, &v.l, &v.u)
+    };
+    let beside = |disk: &mut MemDisk| disk.list(path.parent().unwrap()).unwrap().len();
+
+    disk.put(&path, whole.clone());
+    fetch(&mut disk, &bad).unwrap();
+    assert_eq!(
+        (beside(&mut disk), disk.bytes(&path)),
+        (1, Some(&whole[..]))
+    );
+
+    disk.put(&path, other.clone());
+    assert_eq!(fetch(&mut disk, &bad).unwrap_err().kind, ErrorKind::Damaged);
+    assert_eq!(
+        (beside(&mut disk), disk.bytes(&path)),
+        (1, Some(&other[..]))
+    );
+
+    disk.remove(&path).unwrap();
+    assert_eq!(fetch(&mut disk, &bad).unwrap_err().kind, ErrorKind::Damaged);
+    assert_eq!((beside(&mut disk), disk.bytes(&path)), (0, None));
+
+    disk.put(&path, other);
+    fetch(&mut disk, &good).unwrap();
+    assert_eq!(
+        (beside(&mut disk), disk.bytes(&path)),
+        (2, Some(&whole[..]))
+    );
 }

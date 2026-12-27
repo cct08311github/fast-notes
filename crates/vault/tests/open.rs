@@ -1256,3 +1256,29 @@ fn a_history_file_that_looks_newer_leaves_the_others() {
     let (some, whole) = read_older(&mut disk, &l, &u).unwrap();
     assert!(!whole && !some.is_empty() && some.len() < all.len());
 }
+
+#[test]
+fn a_claim_that_asks_for_too_much_memory_does_not_hide_the_vault() {
+    let (root, anchors) = (Path::new("vault"), Path::new("anchors"));
+    let (mut disk, l, recovery) = renamed_and_old([0xaa, 0xaa]);
+    let claimed = Layout::find(&mut disk, root, anchors).unwrap();
+    assert_ne!(claimed.mark, l.mark);
+    let found = unlock(&mut disk, root, anchors, |disk, paths| {
+        if paths.outside == claimed.header.outside {
+            return Err(ErrorKind::OutOfMemory.into());
+        }
+        open_with_recovery(disk, paths, &recovery)
+    });
+    assert_eq!(found.unwrap().0.mark, l.mark);
+    // When nothing opens, more memory might have, whichever place asked for it.
+    for short in [true, false] {
+        let failed = unlock(&mut disk, root, anchors, |_, paths| {
+            Err(match (paths.outside == claimed.header.outside) == short {
+                true => ErrorKind::OutOfMemory,
+                false => ErrorKind::Damaged,
+            }
+            .into())
+        });
+        assert_eq!(failed.unwrap_err().kind, ErrorKind::OutOfMemory, "{short}");
+    }
+}
