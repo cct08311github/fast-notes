@@ -771,6 +771,12 @@ fn nobody_is_let_in_while_part_of_the_list_is_missing() {
     let (library, env) = (&mut old.library, (&SystemClock, &mut SystemRng));
     let done = old.exchange.admit(library, &owner, &who, env.0, env.1);
     assert!(done.is_err());
+    // But the owner can still come with another computer, whatever anyone says.
+    let mut twin = old.copied();
+    let who = admission(&new, Role::Owner, OWNER, "Ann");
+    let library = &mut twin.library;
+    let done = twin.exchange.admit(library, &owner, &who, env.0, env.1);
+    done.unwrap();
     old.owner = Some(owner);
     // Someone who has it puts it back, and it was not written here.
     let mut one = one;

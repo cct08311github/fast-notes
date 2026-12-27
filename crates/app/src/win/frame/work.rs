@@ -56,13 +56,14 @@ use crate::kind::explain_kind;
 use crate::page::Page;
 use crate::page::{Line, Of};
 use crate::paragraph::Names;
-use crate::past::Pasts;
+use crate::past::{explain_wipe, Pasts};
 use crate::place::{self, Place};
 use crate::relate::{explain_merge, Related};
 use crate::share::page::Did;
 use crate::share::{explain_share, invited_to, Asks, Brought, ShareError, Standing, Trip};
 use crate::summary::Archive;
 use crate::team::{person_line, Board};
+use crate::tidy::explain_tidy;
 use crate::vaults::Home;
 use crate::win::{clipboard, folder, window};
 
@@ -149,6 +150,7 @@ enum Stop {
     ShareBack,
     Past,
     Take,
+    Wipe,
     Back,
     Title,
     Relate,
@@ -165,7 +167,7 @@ enum Stop {
     Note,
 }
 
-const STOPS: [Stop; 48] = [
+const STOPS: [Stop; 49] = [
     Stop::Tab(0),
     Stop::Tab(1),
     Stop::Tab(2),
@@ -201,6 +203,7 @@ const STOPS: [Stop; 48] = [
     Stop::ShareBack,
     Stop::Past,
     Stop::Take,
+    Stop::Wipe,
     Stop::Back,
     Stop::Title,
     Stop::Relate,
@@ -304,6 +307,8 @@ pub struct Work {
     warning: Option<String>,
     /// What went wrong when saving last.
     trouble: Option<&'static str>,
+    /// See [`Work::is_closed`].
+    closed: bool,
     side: Side,
     tabs: [Button; 3],
     /// Which page of the team is shown.
@@ -371,6 +376,7 @@ impl Work {
             fixed: Some("目前只能看，不能修改。"),
             warning: None,
             trouble: None,
+            closed: false,
             side: Side::Notes,
             tabs: SIDES.map(|(_, name)| Button::new(name, ButtonKind::Normal)),
             board: Board::Overview,
@@ -700,6 +706,21 @@ impl Work {
             Some(_) => Some(now),
             None => self.desk.backup_at(now),
         }
+    }
+
+    /// Tidies the vaults until `cancel` says that the user is back.
+    /// False if something was in the way that will be over.
+    pub fn tidy(&mut self, cancel: &dyn Fn() -> bool) -> bool {
+        self.desk.tidy_up(cancel).unwrap_or_else(|error| {
+            self.trouble = Some(explain_tidy(error.kind));
+            self.closed = error.kind == ErrorKind::Unusable;
+            true
+        })
+    }
+
+    /// Whether the notes have to be opened again before anything can be saved.
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     /// What it is to do now.
@@ -1283,6 +1304,7 @@ impl Work {
                 self.look_at_past(now);
             }
             Some(past::Ask::Leave) => self.come_back(now),
+            Some(past::Ask::Wipe) => self.wipe_past(now),
             Some(past::Ask::Take) => {
                 let Some(past) = self.past.chosen().filter(|_| self.fixed.is_none()) else {
                     return;
@@ -1317,6 +1339,27 @@ impl Work {
             }
             None => {}
         }
+    }
+
+    /// Removes the chosen note for good and shows those that are left.
+    fn wipe_past(&mut self, now: Instant) {
+        let Some(past) = self.past.chosen().filter(|_| self.fixed.is_none()) else {
+            return;
+        };
+        let done = self.desk.wipe(past);
+        self.closed |= matches!(&done, Err(error) if error.kind == ErrorKind::Unusable);
+        let words = match done {
+            Err(error) => return self.toast.show(explain_wipe(error.kind), None, now),
+            Ok(0) => "已永久刪除",
+            Ok(_) => "已刪除，但有檔案正被其他程式使用；解鎖期間會自動再清",
+        };
+        match self.desk.deleted() {
+            Ok(pasts) if !pasts.rows.is_empty() => {
+                self.show_past(Ok(pasts), "已刪除的筆記".into(), "", now);
+            }
+            _ => self.come_back(now),
+        }
+        self.toast.show(words, None, now);
     }
 
     /// Goes from older versions back to the note.
@@ -2091,6 +2134,7 @@ impl Work {
             (on(self.sheet.back.focus), Stop::ShareBack),
             (on(self.past.list.focus), Stop::Past),
             (on(self.past.take.focus), Stop::Take),
+            (on(self.past.wipe.focus), Stop::Wipe),
             (on(self.past.back.focus), Stop::Back),
             (on(self.choose.focus), Stop::Choose),
             (on(self.relate.past.focus), Stop::Older),
@@ -2137,6 +2181,7 @@ impl Work {
         self.sheet.back.focus = of(Stop::ShareBack);
         self.past.list.focus = of(Stop::Past);
         self.past.take.focus = of(Stop::Take);
+        self.past.wipe.focus = of(Stop::Wipe);
         self.past.back.focus = of(Stop::Back);
         self.choose.focus = of(Stop::Choose);
         self.relate.past.focus = of(Stop::Older);
@@ -2224,6 +2269,7 @@ impl Work {
             Stop::Past | Stop::Back => self.past.is_open(),
             Stop::Choose => self.desk.is_undecided() && !self.locked(),
             Stop::Take => self.past.is_open() && self.fixed.is_none(),
+            Stop::Wipe => self.past.may_wipe() && self.fixed.is_none(),
             Stop::Note => self.past.is_open() || self.desk.open_note().is_some(),
             Stop::Title | Stop::Relate => self.desk.open_note().is_some(),
             Stop::Search | Stop::List | Stop::Gone => notes,
@@ -2307,6 +2353,7 @@ impl Work {
             + self.relate.place(left, STRIP + 1.0, w, scale, m);
         if self.past.is_open() {
             self.past.take.disabled = self.fixed.is_some();
+            self.past.wipe.disabled = self.fixed.is_some();
             self.kind_high = self.past.place(self.strip, left, m);
         }
         if self.usable(Stop::Choose) {
@@ -2776,7 +2823,7 @@ impl Work {
                 }
                 (true, false)
             }
-            (Key::Escape, Some(Stop::Past | Stop::Take | Stop::Back)) => {
+            (Key::Escape, Some(Stop::Past | Stop::Take | Stop::Wipe | Stop::Back)) => {
                 self.come_back(now);
                 (true, false)
             }
@@ -2792,6 +2839,13 @@ impl Work {
             (_, Some(Stop::Take)) => {
                 let ask = self.past.take.event(&Event::Key(key));
                 self.ask_past(ask.then_some(past::Ask::Take), now);
+                (true, false)
+            }
+            (_, Some(Stop::Wipe)) => {
+                if self.past.wipe.event(&Event::Key(key)) {
+                    let ask = self.past.press_wipe(now);
+                    self.ask_past(ask, now);
+                }
                 (true, false)
             }
             (_, Some(Stop::Back)) => {

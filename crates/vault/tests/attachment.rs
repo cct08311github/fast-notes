@@ -160,7 +160,7 @@ fn waste_is_put_in_the_trash_and_purged() {
     let without: BTreeSet<Id> = [shared, current].into();
     discard(&mut disk, &l, &without, 6000).unwrap();
     let done = run(&mut disk, &done.opened.position, &[[1; 16]]);
-    assert_eq!(done.left_behind, 0);
+    assert!(done.left_behind.is_empty());
     assert!(disk.bytes(&path(&l, &shared)).is_some());
     assert!(disk.bytes(&path(&l, &current)).is_none());
     assert!(disk.list(&trash).unwrap().is_empty());

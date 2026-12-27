@@ -28,6 +28,7 @@ pub mod share;
 pub mod summary;
 pub mod team;
 pub mod text;
+pub mod tidy;
 pub mod vaults;
 #[cfg(windows)]
 pub mod win;

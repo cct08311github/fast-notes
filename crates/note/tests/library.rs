@@ -29,6 +29,14 @@ impl Clock for Fixed {
     }
 }
 
+/// A computer whose time is more than a year behind.
+struct Early;
+impl Clock for Early {
+    fn now_ms(&self) -> u64 {
+        NOW - 400 * 24 * 3600 * 1000
+    }
+}
+
 struct Seeded(u64);
 impl Rng for Seeded {
     fn fill(&mut self, out: &mut [u8]) -> fastnotes_vault::Result<()> {
@@ -260,4 +268,184 @@ fn nothing_is_saved_unasked_or_beyond_limits() {
         ..Query::default()
     };
     assert_eq!(library.search(&query, 10).total, 1);
+}
+
+fn never() -> bool {
+    false
+}
+
+/// A vault whose one note was written again and again, with this many bytes each time.
+fn worn(shared: &Shared, bytes: usize) -> Library<Shared> {
+    let unlocked = new_team(&mut CountingRng(0)).unwrap();
+    let shelf = Personal::new(ME);
+    let mut library = Library::open(shared.clone(), (), layout(), unlocked, shelf).unwrap();
+    library.start_writing(false, &Fixed).unwrap();
+    for turn in 0..8 {
+        let text = format!("{turn}{}", "x".repeat(bytes));
+        let change = vec![Change::Put(A, note("甲", &text))];
+        library
+            .save(change, &Fixed, &mut Seeded(50 + turn))
+            .unwrap();
+    }
+    library
+}
+
+#[test]
+fn a_vault_that_is_compacted_goes_on() {
+    let shared = Shared::new(new_vault());
+    let mut library = worn(&shared, 600 << 10);
+    let mut rng = Seeded(70);
+    let cancelled = library.compact(&Fixed, &mut rng, &|| true);
+    assert_eq!(cancelled.unwrap_err().kind, ErrorKind::Cancelled);
+    let change = vec![Change::Put(B, note("乙", "中間"))];
+    library.save(change, &Fixed, &mut rng).unwrap();
+    assert!(library.compact(&Fixed, &mut rng, &never).unwrap());
+    assert!(!library.compact(&Fixed, &mut rng, &never).unwrap());
+    let change = vec![Change::Put(B, note("乙", "之後"))];
+    library.save(change, &Fixed, &mut rng).unwrap();
+    library.save_mark().unwrap();
+    // One of the versions of those five minutes is left.
+    assert_eq!(library.older(A).unwrap().0.len(), 1);
+    drop(library);
+
+    let mut again = read(&shared.0.borrow());
+    assert!(!again.needs_confirmation());
+    assert!(again.note(A).unwrap().text.starts_with('7'));
+    assert_eq!(again.note(B).unwrap().text, "之後");
+    again.start_writing(false, &Fixed).unwrap();
+}
+
+#[test]
+fn compacting_that_fails_loses_nothing() {
+    let shared = Shared::new(new_vault());
+    drop(worn(&shared, 600 << 10));
+    let disk = shared.0.borrow().clone();
+    // The vault below is tested with every one; this is about what the notes make of it.
+    let attempt = |at: Option<u64>| {
+        let shared = Shared::new(disk.clone());
+        let unlocked = new_team(&mut CountingRng(0)).unwrap();
+        let shelf = Personal::new(ME);
+        let mut library = Library::open(shared.clone(), (), layout(), unlocked, shelf).unwrap();
+        library.start_writing(false, &Fixed).unwrap();
+        let none = at.is_none();
+        let at = at.unwrap_or(u64::MAX);
+        shared.0.borrow_mut().fail_at(at, Fault::Once);
+        let result = library.compact(&Fixed, &mut Seeded(70), &never);
+        let count = shared.0.borrow().operations();
+        shared.0.borrow_mut().heal();
+        assert_eq!(result.is_ok(), none);
+        let unknown = result.is_err_and(|error| error.kind == ErrorKind::Unusable);
+        let change = vec![Change::Put(B, note("乙", "之後"))];
+        let saved = library.save(change, &Fixed, &mut Seeded(80));
+        assert_eq!(saved.is_err(), unknown);
+        drop(library);
+        let again = read(&shared.0.borrow());
+        assert!(again.note(A).unwrap().text.starts_with('7'));
+        assert_eq!(again.note(B).is_some(), !unknown);
+        (count, unknown)
+    };
+    let (count, _) = attempt(None);
+    assert!(!attempt(Some(count / 3)).1);
+    assert!(attempt(Some(count - 4)).1);
+}
+
+#[test]
+fn files_go_only_when_no_version_names_them() {
+    let shared = Shared::new(new_vault());
+    let mut library = worn(&shared, 1);
+    let mut rng = Seeded(70);
+    let mut keep = |library: &mut Library<Shared>, bytes: &[u8]| {
+        let mut bytes = bytes;
+        library.keep_file("a", &mut bytes, &mut rng).unwrap()
+    };
+    let files = [&b"one"[..], b"two", b"three"].map(|bytes| keep(&mut library, bytes));
+    let named = |file: &File| format!("[a](a:{})", file.id);
+    let mut rng = Seeded(90);
+    for text in [named(&files[0]), named(&files[1])] {
+        let change = vec![Change::Put(B, note("乙", &text))];
+        library.save(change, &Fixed, &mut rng).unwrap();
+    }
+    // The user may still save something with the last one.
+    assert_eq!(library.put_files_aside(&Fixed).unwrap(), 0);
+    drop(library);
+
+    let unlocked = new_team(&mut CountingRng(0)).unwrap();
+    let shelf = Personal::new(ME);
+    let mut again = Library::open(shared.clone(), (), layout(), unlocked, shelf).unwrap();
+    assert_eq!(again.put_files_aside(&Fixed).unwrap(), 0);
+    again.start_writing(false, &Fixed).unwrap();
+    assert_eq!(again.put_files_aside(&Early).unwrap(), 0);
+    assert_eq!(again.put_files_aside(&Fixed).unwrap(), 1);
+    assert_eq!(&*again.read_file(&files[0]).unwrap(), b"one");
+    assert_eq!(&*again.read_file(&files[1]).unwrap(), b"two");
+    assert!(again.read_file(&files[2]).is_err());
+    let trash = layout().attachments.join("trash");
+    let left = || shared.0.borrow_mut().list(&trash).unwrap().len();
+    again.drop_files(NOW, &Fixed).unwrap();
+    assert_eq!(left(), 1);
+    again.drop_files(NOW + 1, &Fixed).unwrap();
+    assert_eq!(left(), 0);
+}
+
+#[test]
+fn what_is_purged_leaves_nothing() {
+    let shared = Shared::new(new_vault());
+    let mut library = worn(&shared, 1);
+    let mut rng = Seeded(70);
+    let secret = library.keep_file("a", &mut &b"one"[..], &mut rng).unwrap();
+    let both = library.keep_file("b", &mut &b"two"[..], &mut rng).unwrap();
+    let text = format!("[a](a:{}) [b](a:{})", secret.id, both.id);
+    let other = format!("[b](a:{})", both.id);
+    let put = |id, text: &str| vec![Change::Put(id, note("乙", text))];
+    library.save(put(B, &text), &Fixed, &mut rng).unwrap();
+    library.save(put(A, "舊的"), &Fixed, &mut rng).unwrap();
+    library.save(put(A, &other), &Fixed, &mut rng).unwrap();
+    let there = library.purge(&[B], &Fixed, &mut rng);
+    assert_eq!(there.unwrap_err().kind, ErrorKind::NotFound);
+    let delete = vec![Change::Delete(B)];
+    library.save(delete, &Fixed, &mut rng).unwrap();
+    assert_eq!(library.deleted().unwrap().0.len(), 1);
+
+    // Another program holds one of the files, but not for long.
+    let count = {
+        let shared = Shared::new(shared.0.borrow().clone());
+        let unlocked = new_team(&mut CountingRng(0)).unwrap();
+        let shelf = Personal::new(ME);
+        let mut library = Library::open(shared.clone(), (), layout(), unlocked, shelf).unwrap();
+        library.start_writing(false, &Fixed).unwrap();
+        shared.0.borrow_mut().fail_at(u64::MAX, Fault::Once);
+        library.purge(&[B], &Fixed, &mut Seeded(80)).unwrap();
+        let count = shared.0.borrow().operations();
+        count
+    };
+    let mut held = 0;
+    for back in 1..12 {
+        let shared = Shared::new(shared.0.borrow().clone());
+        let unlocked = new_team(&mut CountingRng(0)).unwrap();
+        let shelf = Personal::new(ME);
+        let mut library = Library::open(shared.clone(), (), layout(), unlocked, shelf).unwrap();
+        library.start_writing(false, &Fixed).unwrap();
+        shared.0.borrow_mut().fail_at(count - back, Fault::Once);
+        let left = library.purge(&[B], &Fixed, &mut Seeded(80));
+        shared.0.borrow_mut().heal();
+        if left == Ok(1) {
+            held += 1;
+            library.compact(&Fixed, &mut rng, &never).unwrap();
+            assert!(library.read_file(&secret).is_err());
+            assert_eq!(shared.0.borrow_mut().list(&layout().live).unwrap().len(), 2);
+        }
+    }
+    assert!(held > 0);
+
+    assert_eq!(library.purge(&[B], &Fixed, &mut rng).unwrap(), 0);
+    assert!(library.deleted().unwrap().0.is_empty());
+    assert!(library.older(B).unwrap().0.is_empty());
+    assert!(library.read_file(&secret).is_err());
+    assert_eq!(&*library.read_file(&both).unwrap(), b"two");
+    assert_eq!(library.note(A).unwrap().text, other);
+    library.save(put(A, "之後"), &Fixed, &mut rng).unwrap();
+    drop(library);
+    let mut again = read(&shared.0.borrow());
+    assert!(again.deleted().unwrap().0.is_empty());
+    assert_eq!(again.note(A).unwrap().text, "之後");
 }

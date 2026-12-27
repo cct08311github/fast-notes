@@ -370,6 +370,18 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         *self.backing_mut() = Backing::begin();
     }
 
+    /// Whether a thread is reading the vaults, which must stay as they are meanwhile.
+    pub(crate) fn is_backing_up(&self) -> bool {
+        self.backing().busy
+    }
+
+    /// When the last backup was made, if there is a folder for them; none in it if none is
+    /// known.
+    pub(crate) fn last_backup(&self) -> Option<Option<u64>> {
+        let last = self.backing().days.first();
+        (!self.backup_folder().is_empty()).then(|| last.map(|day| day.time_ms))
+    }
+
     fn backup_folder(&self) -> String {
         self.vaults().mine.settings().backups
     }

@@ -476,7 +476,7 @@ fn what_only_another_computer_of_the_owner_had_seen_is_not_lost() {
 }
 
 #[test]
-fn what_someone_who_left_had_changed_comes_as_it_was_before() {
+fn what_someone_changed_who_comes_without_it_is_as_it_was_before() {
     let (folder, mut all) = team(2);
     let mut gone = all.pop().unwrap();
     let mut member = all.pop().unwrap();
@@ -492,6 +492,8 @@ fn what_someone_who_left_had_changed_comes_as_it_was_before() {
     second.sync();
     let mut third = build(&mut second, &[]);
     third.sync();
+    // The one who changed it is there again, but has lost everything.
+    anew(&folder, &mut third, gone.me).sync();
     let mut new = anew(&folder, &mut third, member.me);
     settle(&mut new, &mut member);
     third.sync();

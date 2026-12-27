@@ -10,12 +10,14 @@ use fastnotes_note::{Personal, Shared, Space, Team};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng, SystemClock, SystemRng};
 use fastnotes_vault::header::{
-    check_password, check_recovery, new_personal, new_team, open_team, open_with_password,
-    open_with_recovery, Header, HeaderPaths,
+    change_password, check_password, check_quick, check_recovery, new_personal, new_team,
+    open_team, open_with_password, open_with_quick, open_with_recovery, Header, HeaderPaths,
+    Unlocked,
 };
 use fastnotes_vault::keys::{Argon2Params, MasterKey};
 use fastnotes_vault::open::{self, create, Layout};
-use fastnotes_vault::real_disk::RealDisk;
+use fastnotes_vault::quick::Quick;
+use fastnotes_vault::real_disk::{Lock, RealDisk};
 use fastnotes_vault::recovery::RecoveryKey;
 use fastnotes_vault::{Error, ErrorKind};
 use zeroize::Zeroizing;
@@ -47,6 +49,13 @@ const TEMPLATES: [(&str, &[u8]); 3] = [
     ),
 ];
 
+/// A vault that was unlocked, of which nothing is read yet.
+pub struct Opened {
+    lock: Lock,
+    layout: Layout,
+    unlocked: Unlocked,
+}
+
 /// The folders of the program.
 #[derive(Clone, Debug)]
 pub struct Place {
@@ -70,6 +79,8 @@ pub enum Secret {
     Password(Zeroizing<String>),
     /// The recovery key as typed.
     Recovery(Zeroizing<String>),
+    /// A short password, and what [`Place::quick`] made with it.
+    Quick(Quick, Zeroizing<String>),
 }
 
 #[track_caller]
@@ -147,6 +158,8 @@ impl Place {
         let own = match secret {
             Secret::Password(password) => backup.unlock(password, self.memory)?,
             Secret::Recovery(key) => backup.unlock_with_recovery(&RecoveryKey::parse(key)?)?,
+            // That is for the vault it was made with, while the program runs.
+            Secret::Quick(..) => return Err(ErrorKind::WrongSecretOrDamaged.into()),
         };
         std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
         let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
@@ -279,17 +292,57 @@ impl Place {
         match secret {
             Secret::Password(password) => check_password(header, password, self.memory),
             Secret::Recovery(key) => check_recovery(header, &RecoveryKey::parse(key)?),
+            Secret::Quick(quick, short) => check_quick(header, quick, short, self.memory),
         }
     }
 
     /// Unlocks the vault and reads every note.
     pub fn unlock(&self, secret: &Secret) -> Result<Notes, Error> {
+        self.read(self.open(secret)?)
+    }
+
+    /// Opens the vault, of which nothing is read yet.
+    pub fn open(&self, secret: &Secret) -> Result<Opened, Error> {
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
         let open = |disk: &mut RealDisk, paths: &HeaderPaths| match secret {
             Secret::Password(password) => open_with_password(disk, paths, password, self.memory),
             Secret::Recovery(key) => open_with_recovery(disk, paths, &RecoveryKey::parse(key)?),
+            Secret::Quick(quick, short) => open_with_quick(disk, paths, quick, short, self.memory),
         };
         let (layout, unlocked) = open::unlock(&mut RealDisk, &self.vault, &self.anchors, open)?;
+        Ok(Opened {
+            lock,
+            layout,
+            unlocked,
+        })
+    }
+
+    /// Gives an open vault another master password. If that fails the old one, the new
+    /// one or both open it.
+    pub fn change_password(&self, vault: &mut Opened, password: &str) -> Result<(), Error> {
+        change_password(
+            &mut RealDisk,
+            &vault.layout.header,
+            &mut vault.unlocked,
+            password,
+            Argon2Params::calibrated(self.memory)?,
+            self.memory,
+            &mut SystemRng,
+        )
+    }
+
+    /// What opens the vault with a short password until the program ends.
+    pub fn quick(&self, vault: &Opened, short: &str) -> Result<Quick, Error> {
+        Quick::new(&vault.unlocked, short, self.memory, &mut SystemRng)
+    }
+
+    /// Reads every note of an open vault.
+    pub fn read(&self, vault: Opened) -> Result<Notes, Error> {
+        let Opened {
+            lock,
+            layout,
+            unlocked,
+        } = vault;
         let me = Id(unlocked.header.vault());
         let mine = Library::open(RealDisk, lock, layout, unlocked, Personal::new(me))?;
         let mut vaults = Vaults::alone(mine);

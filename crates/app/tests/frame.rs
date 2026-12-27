@@ -484,6 +484,92 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     frame.key(VK_RETURN, false);
     frame.until("refused", || showing() == "password");
     frame.picture("5-wrong");
+
+    // Another password, which needs the old one.
+    let press = |tabs| {
+        frame.focus(frame.control(0));
+        for _ in 0..tabs {
+            frame.key(VK_TAB, false);
+        }
+        frame.key(VK_RETURN, false);
+    };
+    press(4);
+    assert_eq!(showing(), "change");
+    frame.picture("5-change");
+    let other = "another long password";
+    for (control, typed) in [(0, "not the password"), (1, other), (10, "something else")] {
+        frame.write(control, typed);
+    }
+    frame.focus(frame.control(10));
+    frame.key(VK_RETURN, false);
+    frame.picture("5-differs");
+    frame.write(10, other);
+    frame.key(VK_RETURN, false);
+    frame.until("the old one is wrong", || showing() == "change");
+    frame.picture("5-change-wrong");
+    for (control, typed) in [(0, PASSWORD), (1, other), (10, other)] {
+        frame.write(control, typed);
+    }
+    frame.focus(frame.control(10));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    frame.picture("5-changed");
+    frame.key(VK_L, true);
+    press(4);
+    for (control, typed) in [(0, other), (1, PASSWORD), (10, PASSWORD)] {
+        frame.write(control, typed);
+    }
+    frame.focus(frame.control(10));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    frame.key(VK_L, true);
+
+    // A short password, until it was wrong five times or the computer sleeps.
+    let answer = |control, typed: &str| {
+        frame.write(control, typed);
+        frame.focus(frame.control(control));
+        frame.key(VK_RETURN, false);
+    };
+    let choose = || {
+        assert_eq!(showing(), "password");
+        frame.write(0, PASSWORD);
+        answer(1, "123456");
+        frame.until_shown("notes");
+        frame.key(VK_L, true);
+        assert_eq!(showing(), "quick");
+    };
+    answer(1, "12345");
+    assert_eq!(showing(), "password");
+    frame.write(0, PASSWORD);
+    answer(1, "12345");
+    assert_eq!(showing(), "password");
+    frame.picture("5-short");
+    choose();
+    frame.picture("5-quick");
+    answer(0, "123456");
+    frame.until_shown("notes");
+    frame.key(VK_L, true);
+    for left in (0..5).rev() {
+        answer(0, "654321");
+        let next = if left > 0 { "quick" } else { "password" };
+        frame.until("refused", || showing() == next);
+        frame.picture(if left > 0 {
+            "5-quick-wrong"
+        } else {
+            "5-quick-gone"
+        });
+    }
+    choose();
+    // SAFETY: a message without pointers to a window of this thread.
+    unsafe {
+        SendMessageW(
+            frame.0,
+            WM_POWERBROADCAST,
+            Some(WPARAM(PBT_APMSUSPEND as usize)),
+            None,
+        )
+    };
+    assert_eq!(showing(), "password");
     frame.write(0, PASSWORD);
     frame.focus(frame.control(0));
     frame.key(VK_RETURN, false);
@@ -619,6 +705,23 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     frame.key(VK_ESCAPE, false);
     frame.key(VK_Z, true);
     assert_eq!(frame.read(3), "週會紀錄");
+
+    // Or it is removed for good, which takes a second press that is not made at once.
+    frame.key(VK_DELETE, false);
+    frame.key(VK_TAB, false);
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(text(), whole);
+    frame.key(VK_RETURN, false);
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(text(), whole);
+    frame.picture("77-sure");
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    frame.key(VK_RETURN, false);
+    assert_ne!(text(), whole);
+    frame.picture("78-wiped");
 }
 
 #[test]

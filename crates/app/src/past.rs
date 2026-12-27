@@ -18,6 +18,16 @@ use crate::choice::Names;
 use crate::desk::{title_of, Desk};
 use crate::vaults::Home;
 
+/// What to say when a note could not be removed for good.
+pub fn explain_wipe(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::Cancelled => "正在備份，請稍後再刪除",
+        ErrorKind::Damaged => "有存放舊版本的檔案損壞，為了不丟掉其他筆記的舊版本，沒有刪除",
+        ErrorKind::Unusable => "刪除時中斷了，請重新解鎖後再看一次",
+        _ => "沒有刪除成功，請確認磁碟還有空間",
+    }
+}
+
 /// A note as it was.
 pub struct Past {
     /// Which note.
@@ -51,6 +61,12 @@ pub(crate) enum How {
 }
 
 impl Past {
+    /// Whether it can be removed for good: a personal note that was deleted. What the team
+    /// has stays until the space is made anew.
+    pub fn may_go(&self) -> bool {
+        matches!(self.how, How::Deleted(_)) && self.home == Home::Mine
+    }
+
     /// Whether it is one of several versions to choose from.
     pub fn is_choice(&self) -> bool {
         matches!(self.how, How::Version { .. })
@@ -179,6 +195,21 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             });
         }
         format!("和現在比：{}", words.join("、"))
+    }
+
+    /// Removes a deleted note for good, with all its versions. Gives how many files could
+    /// not be deleted yet. After [`ErrorKind::Unusable`] the notes have to be opened again.
+    pub fn wipe(&mut self, past: &Past) -> Result<usize, Error> {
+        if !past.may_go() {
+            return Err(ErrorKind::ReadOnly.into());
+        }
+        if self.is_backing_up() || self.unsaved() {
+            return Err(ErrorKind::Cancelled.into());
+        }
+        // It would come back with that.
+        self.forget_step();
+        let (vaults, clock, rng) = self.parts();
+        vaults.mine.purge(&[past.id], clock, rng)
     }
 
     /// Makes a note what it was, or what was chosen. That fails with

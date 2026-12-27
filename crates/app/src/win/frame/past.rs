@@ -1,6 +1,8 @@
 //! Older versions of a note or the deleted ones, in the place of the open note: a list
 //! under the title, and below it the text of the chosen one, not to be changed.
 
+use std::time::{Duration, Instant};
+
 use fast_ui::d2d::{wheel_step, Renderer};
 use fast_ui::input::Event;
 use fast_ui::paint::{Font, Painter, Rect, Text};
@@ -9,8 +11,13 @@ use fast_ui::widgets::{Button, ButtonKind, Items, List, ListAction, Row};
 
 use crate::past::{Past, Pasts};
 
+/// What the button to remove a note says at first.
+const WIPE: &str = "永久刪除";
 /// Most rows shown without scrolling.
 const ROWS: f32 = 5.0;
+
+/// Two presses within this time are one, made by accident.
+const TWICE: Duration = Duration::from_millis(700);
 
 /// What the user wants done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +26,8 @@ pub enum Ask {
     Look,
     /// Bring it back.
     Take,
+    /// Remove it for good. The user was asked.
+    Wipe,
     /// Go back to the notes as they are.
     Leave,
 }
@@ -46,8 +55,12 @@ pub struct PastPane {
     pub list: List,
     /// Brings the chosen one back.
     pub take: Button,
+    /// Removes the chosen one for good, when it is pressed again.
+    pub wipe: Button,
     /// Goes back.
     pub back: Button,
+    /// When it was pressed first.
+    asked: Option<Instant>,
     pasts: Option<Pasts>,
     told: Vec<(String, String)>,
     title: String,
@@ -65,7 +78,9 @@ impl PastPane {
         PastPane {
             list,
             take: Button::new("還原", ButtonKind::Primary),
+            wipe: Button::new(WIPE, ButtonKind::Normal),
             back: Button::new("返回", ButtonKind::Normal),
+            asked: None,
             pasts: None,
             told: Vec::new(),
             title: String::new(),
@@ -114,10 +129,28 @@ impl PastPane {
     /// Tells what to know of the chosen one, unless a part of the history is damaged:
     /// that comes first.
     pub fn tell(&mut self, words: String) {
+        self.asked = None;
+        self.wipe.label = WIPE.into();
         self.note = match self.pasts.as_ref().is_some_and(|pasts| !pasts.whole) {
             true => format!("歷史檔有缺損，更早的版本讀不出來。{words}"),
             false => words,
         };
+    }
+
+    /// Whether the chosen one can be removed for good.
+    pub fn may_wipe(&self) -> bool {
+        self.chosen().is_some_and(Past::may_go)
+    }
+
+    /// The button to do that was pressed. The first time it only says what that means.
+    pub fn press_wipe(&mut self, now: Instant) -> Option<Ask> {
+        let Some(asked) = self.asked else {
+            self.asked = Some(now);
+            self.wipe.label = "確定永久刪除".into();
+            self.note = "會連同所有舊版本清掉，之後無法復原。先前的備份裡還會有，直到那些備份過期。要刪除請再按一次。".into();
+            return None;
+        };
+        (now.saturating_duration_since(asked) >= TWICE).then_some(Ask::Wipe)
     }
 
     /// Places the buttons and the title in the strip, the rest below it, and gives the
@@ -125,7 +158,10 @@ impl PastPane {
     pub fn place(&mut self, strip: Rect, left: f32, m: &Renderer) -> f32 {
         let y = strip.y + (strip.h - CONTROL) / 2.0;
         let mut right = strip.right() - 2.0 * GAP;
-        for button in [&mut self.back, &mut self.take] {
+        let wipes = self.may_wipe();
+        self.wipe.rect = Rect::default();
+        let wipe = wipes.then_some(&mut self.wipe);
+        for button in [&mut self.back, &mut self.take].into_iter().chain(wipe) {
             let w = button.width(m);
             button.rect = Rect::new(right - w, y, w, CONTROL);
             right -= w + 2.0 * GAP;
@@ -147,6 +183,9 @@ impl PastPane {
         p.text(Text::new(self.title_at, &self.title, Font::Title, t.text));
         self.take.paint(p);
         self.back.paint(p);
+        if self.may_wipe() {
+            self.wipe.paint(p);
+        }
         self.list.paint(p, &Told(&self.told));
         p.text(Text::new(self.note_at, &self.note, Font::Body, t.text_dim));
     }
@@ -158,6 +197,9 @@ impl PastPane {
         }
         if self.back.event(event) {
             return Some(Ask::Leave);
+        }
+        if self.may_wipe() && self.wipe.event(event) {
+            return self.press_wipe(Instant::now());
         }
         self.rows(event)
     }

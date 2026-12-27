@@ -10,6 +10,7 @@ mod gate;
 mod kind;
 mod open;
 mod past;
+mod quick;
 mod relate;
 mod save;
 mod sheet;
@@ -26,6 +27,7 @@ use fast_ui::input::{Event, Key};
 use fast_ui::paint::{Font, Painter, Rect, Text};
 use fast_ui::theme::Theme;
 use fastnotes_core::id::Id;
+use fastnotes_vault::quick::Quick;
 use fastnotes_vault::{Error, ErrorKind};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::*;
@@ -33,6 +35,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect, HDC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::RegisterSuspendResumeNotification;
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
@@ -49,6 +52,7 @@ use zeroize::Zeroizing;
 
 use self::edits::Edit;
 use self::gate::{Answer, Ask, Gate, Notice, Then};
+use self::quick::Held;
 pub use self::save::Choice;
 use self::work::{Panes, Side, Work};
 use super::{current_theme, folder, window};
@@ -82,6 +86,8 @@ const BACKED: u32 = WM_APP + 6;
 const ACTIVE: Duration = Duration::from_secs(60);
 /// Locks after so long without keyboard and mouse.
 const IDLE: Duration = Duration::from_secs(10 * 60);
+/// The vaults are tidied when nobody has done anything for so long.
+const REST: Duration = Duration::from_secs(60);
 /// Looks at least so often whether that time has come.
 const LOOK: Duration = Duration::from_secs(20);
 
@@ -137,11 +143,16 @@ enum Screen {
 enum Done {
     /// Made a vault, with this recovery key.
     Made(Notes, Zeroizing<String>),
-    Unlocked(Notes),
+    /// Unlocked it, and made what opens it with the short password if one was chosen.
+    Unlocked(Notes, Option<std::result::Result<Quick, Error>>),
     /// Found backups.
     Found(Found),
     /// Restored one. What was here before was moved to this folder.
     Restored(Notes, Option<PathBuf>),
+    /// Changed the master password, and then opened the notes or not.
+    Changed(std::result::Result<Notes, Error>),
+    /// Tried to change it, and it may be the old one or the new one.
+    Unsure(Error),
     /// Found that the secret is the one of the notes that are kept.
     Same,
 }
@@ -159,12 +170,16 @@ struct App {
     theme: Theme,
     scale: f32,
     place: Place,
-    secrets: [Edit; 2],
+    secrets: [Edit; 3],
     panes: Panes,
     screen: Screen,
     /// Notes that were locked with something that could not be stored. They stay in
     /// memory behind the password.
     kept: Option<Box<Work>>,
+    /// What opens the notes with a short password, until the computer sleeps.
+    quick: Option<Held>,
+    /// The notes were to be locked while a thread was unlocking them.
+    late: bool,
     /// What the running thread was asked for, to ask again if it fails.
     asked: Ask,
     sender: Sender<Arrived>,
@@ -186,6 +201,8 @@ struct App {
     /// When the notes were unlocked, which counts as doing something: programs that
     /// type for the user may leave the system's own count alone.
     unlocked: Instant,
+    /// Whether the vaults were tidied since something was done.
+    tidied: bool,
 }
 
 /// The looks of the edit controls, apart from the state because they ask for them
@@ -251,7 +268,11 @@ impl App {
                 let times = [work.wake(now), trip, work.task_at(now)]
                     .into_iter()
                     .flatten();
-                wake = Some(times.fold(look, Instant::min));
+                // The timer locks them.
+                wake = Some(match work.is_closed() {
+                    true => now,
+                    false => times.fold(look, Instant::min),
+                });
             }
         }
         // SAFETY: a window of this thread.
@@ -375,6 +396,14 @@ impl App {
                 return self.ask(other, None);
             }
             Answer::Restore => return self.ask_restore(),
+            Answer::Change => {
+                gate.clear();
+                let ask = match gate.ask {
+                    Ask::Recovery => Ask::ChangeByKey,
+                    _ => Ask::Change,
+                };
+                return self.ask(ask, None);
+            }
             Answer::Earlier => {
                 gate.clear();
                 self.asked = gate.ask;
@@ -389,33 +418,54 @@ impl App {
                 return self.first();
             }
         }
-        let Some(secret) = gate.secret() else {
+        let Some((secret, new)) = gate.secrets() else {
             return;
         };
         gate.clear();
         self.asked = gate.ask;
+        self.late = false;
         self.screen = Screen::Busy(match self.asked {
             Ask::New => "正在建立筆記庫…",
-            Ask::Password | Ask::Recovery => "正在解鎖…",
+            Ask::Password | Ask::Recovery | Ask::Quick => "正在解鎖…",
             Ask::Restore | Ask::RestoreKey => "正在還原，請不要關機…",
+            Ask::Change | Ask::ChangeByKey => "正在更改主密碼，請不要關機…",
         });
         self.keyboard_here();
         let (place, asked, found) = (self.place.clone(), self.asked, self.found.clone());
         let kept = self.kept.as_ref().map(|work| work.header().clone());
+        let quick = self.quick.as_ref().and_then(Held::key);
         self.send(move || {
-            let open = |secret| match &kept {
-                Some(header) => place.check(header, &secret).map(|()| Done::Same),
-                None => place.unlock(&secret).map(Done::Unlocked),
+            let open = |secret, short: Option<Zeroizing<String>>| {
+                if let Some(header) = &kept {
+                    return place.check(header, &secret).map(|()| Done::Same);
+                }
+                let vault = place.open(&secret)?;
+                let quick = short.map(|short| place.quick(&vault, &short));
+                Ok(Done::Unlocked(place.read(vault)?, quick))
             };
             let restore = |secret| {
                 let found = found.ok_or(Error::new(ErrorKind::NotFound))?;
                 let old = place.restore(&found, &secret)?;
                 Ok(Done::Restored(place.unlock(&secret)?, old))
             };
+            let change = |secret, new: Option<Zeroizing<String>>| {
+                let mut vault = place.open(&secret)?;
+                let new = new.ok_or(Error::new(ErrorKind::PasswordTooShort))?;
+                Ok(match place.change_password(&mut vault, &new) {
+                    Ok(()) => Done::Changed(place.read(vault)),
+                    Err(error) => Done::Unsure(error),
+                })
+            };
             match asked {
+                Ask::Change => change(Secret::Password(secret), new),
+                Ask::ChangeByKey => change(Secret::Recovery(secret), new),
                 Ask::New => place.create(&secret).map(|(u, key)| Done::Made(u, key)),
-                Ask::Password => open(Secret::Password(secret)),
-                Ask::Recovery => open(Secret::Recovery(secret)),
+                Ask::Password => open(Secret::Password(secret), new),
+                Ask::Recovery => open(Secret::Recovery(secret), new),
+                Ask::Quick => {
+                    let quick = quick.ok_or(Error::new(ErrorKind::WrongSecretOrDamaged))?;
+                    open(Secret::Quick(quick, secret), None)
+                }
                 Ask::Restore => restore(Secret::Password(secret)),
                 Ask::RestoreKey => restore(Secret::Recovery(secret)),
             }
@@ -582,6 +632,7 @@ impl App {
                 self.ask(self.asked, None);
             }
             Ok(Done::Restored(library, old)) => {
+                self.quick = None;
                 self.found = None;
                 self.work(new(library), true, false);
                 if let (Screen::Work(work), Some(old)) = (&mut self.screen, old) {
@@ -590,15 +641,43 @@ impl App {
                     work.say(&words, Instant::now());
                 }
             }
-            Ok(Done::Unlocked(library)) => {
-                let work = new(library);
-                if let Some(which) = work.doubted() {
-                    self.screen = Screen::Notice(Notice::older(which, work));
-                } else {
-                    self.work(work, true, false);
+            Ok(Done::Unlocked(library, quick)) => {
+                let chosen = quick.is_some();
+                let quick = quick.and_then(|quick| Held::new(quick.ok()?));
+                let lost = chosen && quick.is_none();
+                match &mut self.quick {
+                    Some(held) if self.asked == Ask::Quick => held.right(),
+                    held => *held = quick,
+                }
+                self.opened(new(library));
+                if let (Screen::Work(work), true) = (&mut self.screen, lost) {
+                    let words = "短密碼這次沒有設定成功，鎖定後請用主密碼解鎖";
+                    work.say(words, Instant::now());
                 }
             }
+            Ok(Done::Changed(Ok(library))) => {
+                self.quick = None;
+                self.opened(new(library));
+                if let Screen::Work(work) = &mut self.screen {
+                    work.say("主密碼已更改", Instant::now());
+                }
+            }
+            Ok(Done::Changed(Err(error))) => {
+                let why = explain_store(error.kind);
+                let words = format!("主密碼已更改，但筆記沒有打開：{why}");
+                self.ask(Ask::Password, Some(&words));
+            }
+            Ok(Done::Unsure(error)) => {
+                let why = explain_store(error.kind);
+                let words = format!(
+                    "主密碼可能沒有改成：{why}請用新的試試，不行再用原來的，然後重新更改。"
+                );
+                self.ask(Ask::Password, Some(&words));
+            }
             Ok(Done::Same) => {
+                if let Some(held) = self.quick.as_mut().filter(|_| self.asked == Ask::Quick) {
+                    held.right();
+                }
                 if let Some(work) = self.kept.take() {
                     self.show(work);
                     if let Screen::Work(work) = &mut self.screen {
@@ -606,6 +685,14 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// Shows notes that were unlocked, unless there is something to read first.
+    fn opened(&mut self, work: Box<Work>) {
+        match work.doubted() {
+            Some(which) => self.screen = Screen::Notice(Notice::older(which, work)),
+            None => self.work(work, true, false),
         }
     }
 
@@ -621,6 +708,16 @@ impl App {
                     }
                 }
             };
+        }
+        if self.asked == Ask::Quick && error.kind == ErrorKind::WrongSecretOrDamaged {
+            let left = self.quick.as_mut().map_or(0, Held::missed);
+            if left == 0 {
+                self.quick = None;
+                let words = "短密碼已經不能用，請輸入主密碼。";
+                return self.ask(Ask::Password, Some(words));
+            }
+            let words = format!("短密碼不對，還可以試 {left} 次。");
+            return self.ask(Ask::Quick, Some(&words));
         }
         let why = explain_store(error.kind);
         match error.kind {
@@ -645,6 +742,9 @@ impl App {
         self.count += 1;
         self.screen = Screen::Work(work);
         self.restyle();
+        if std::mem::take(&mut self.late) {
+            self.sleep();
+        }
     }
 
     /// Goes on after a notice. True if the window is to be closed.
@@ -673,8 +773,11 @@ impl App {
             Screen::Notice(Notice {
                 then: Then::Older(_),
                 ..
-            }) => self.ask(Ask::Password, None),
-            other => self.screen = other,
+            }) => self.ask_again(None),
+            other => {
+                self.late = matches!(other, Screen::Busy(_));
+                self.screen = other;
+            }
         }
     }
 
@@ -686,14 +789,35 @@ impl App {
             work.wipe();
             // Closed before the password can be asked for, as that opens it again.
             drop(work);
-            self.ask(Ask::Password, None);
+            self.ask_again(None);
         } else {
             work.veil();
             self.kept = Some(work);
             let words = "有一則筆記還沒存檔，內容仍留著。解鎖後會再存一次。";
-            self.ask(Ask::Password, Some(words));
+            self.ask_again(Some(words));
         }
         self.renderer.clear_cache();
+    }
+
+    /// Asks for what the locked notes are unlocked with.
+    fn ask_again(&mut self, words: Option<&str>) {
+        let ask = match self.quick {
+            Some(_) => Ask::Quick,
+            None => Ask::Password,
+        };
+        self.ask(ask, words);
+    }
+
+    /// Locks, and only the master password unlocks: the memory may go to the disk.
+    fn sleep(&mut self) {
+        self.quick = None;
+        self.lock();
+        if let Screen::Ask(gate) = &self.screen {
+            if gate.ask == Ask::Quick {
+                gate.clear();
+                self.ask(Ask::Password, None);
+            }
+        }
     }
 
     fn mouse(&mut self, event: Event) -> bool {
@@ -832,7 +956,17 @@ impl App {
         if let Screen::Busy(_) = self.screen {
             self.arrived();
         }
-        if idle().min(self.unlocked.elapsed()) >= IDLE {
+        let quiet = idle().min(self.unlocked.elapsed());
+        if quiet >= IDLE {
+            return self.lock();
+        }
+        let begins = quiet >= REST && !self.tidied;
+        self.tidied = quiet >= REST;
+        if let (true, Screen::Work(work)) = (begins, &mut self.screen) {
+            // Nobody waits for the window meanwhile, and whoever comes back ends it.
+            self.tidied = work.tidy(&|| idle() < REST);
+        }
+        if matches!(&self.screen, Screen::Work(work) if work.is_closed()) {
             self.lock();
         }
     }
@@ -958,8 +1092,11 @@ fn close(hwnd: HWND) {
     const LOSES: Then = Then::Ask(w!("這則筆記還沒存檔，關閉後最近的修改會消失。仍要關閉嗎？"));
     let then = update(|app| match &mut app.screen {
         // The vault that is being made has a recovery key that nobody has seen.
-        // One that is being restored is moved to its place at the end.
-        Screen::Busy(_) if app.asked == Ask::New || app.asked.restores() => Then::Stay,
+        // One that is being restored is moved to its place at the end. A new password
+        // is written to several files.
+        Screen::Busy(_) if app.asked == Ask::New || app.asked.restores() || app.asked.changes() => {
+            Then::Stay
+        }
         _ if app.kept.is_some() => LOSES,
         Screen::Work(work) => {
             let now = Instant::now();
@@ -1317,11 +1454,11 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
         }
         WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_LOCK => drop(update(App::lock)),
-        WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => drop(update(App::lock)),
+        WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => drop(update(App::sleep)),
         // The session ends in a moment: there is no time to ask.
         WM_ENDSESSION if wparam.0 != 0 => {
             let stored = update(|app| {
-                app.lock();
+                app.sleep();
                 app.kept.is_none()
             });
             // With a note that could not be stored this is no plain end.
@@ -1379,11 +1516,14 @@ pub fn create(root: &Path) -> Result<HWND> {
         )?;
         // Without this the notes lock by the time that passes alone.
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        // Computers that sleep while they stay connected tell only who asked. The window
+        // is there until the program ends, and so is this.
+        let _ = RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE);
         DragAcceptFiles(hwnd, true);
         (hwnd, instance)
     };
     let edit = |secret| Edit::new(hwnd, instance, secret);
-    let secrets = [edit(true)?, edit(true)?];
+    let secrets = [edit(true)?, edit(true)?, edit(true)?];
     let panes = Panes {
         main: hwnd,
         search: edit(false)?,
@@ -1411,6 +1551,8 @@ pub fn create(root: &Path) -> Result<HWND> {
         panes,
         screen: Screen::Busy(""),
         kept: None,
+        quick: None,
+        late: false,
         asked: Ask::Password,
         sender,
         arrived,
@@ -1421,6 +1563,7 @@ pub fn create(root: &Path) -> Result<HWND> {
         found: None,
         count: 0,
         unlocked: Instant::now(),
+        tidied: false,
     };
     app.restyle();
     app.first();
@@ -1491,7 +1634,9 @@ pub fn showing() -> &'static str {
             Ask::New => "new",
             Ask::Password => "password",
             Ask::Recovery => "recovery",
+            Ask::Quick => "quick",
             Ask::Restore | Ask::RestoreKey => "restore",
+            Ask::Change | Ask::ChangeByKey => "change",
         },
         Screen::Busy(_) => "busy",
         Screen::Notice(notice) => match notice.then {
@@ -1505,11 +1650,11 @@ pub fn showing() -> &'static str {
 }
 
 /// The controls of the window for tests: two for secrets, search, title, note, a new
-/// task, words for one, what the note is, what it belongs with, and sharing.
+/// task, words for one, what the note is, what it belongs with, sharing, and a third for secrets.
 #[cfg(feature = "test-hooks")]
-pub fn controls() -> Option<[HWND; 10]> {
+pub fn controls() -> Option<[HWND; 11]> {
     with(|app| {
-        let [first, again] = app.secrets;
+        let [first, again, third] = app.secrets;
         let Panes {
             search,
             title,
@@ -1522,6 +1667,7 @@ pub fn controls() -> Option<[HWND; 10]> {
         } = app.panes;
         [
             first.0, again.0, search.0, title.0, note, add.0, say.0, kind.0, relate.0, share.0,
+            third.0,
         ]
     })
 }

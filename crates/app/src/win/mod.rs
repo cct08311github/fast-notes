@@ -1,6 +1,7 @@
 //! The thin layer over Windows: the only place with `unsafe`.
 
 pub mod clipboard;
+pub mod crash;
 mod folder;
 pub mod frame;
 pub mod layout;
@@ -48,6 +49,7 @@ pub fn current_theme() -> Theme {
 /// Also `--theme light|dark|contrast`, `--scale S` `--caret LINE` (from 1) and
 /// `--select FIRST-LAST` (lines) and `--compose LINE` (a composition, for a picture).
 pub fn run(args: Vec<String>) -> Result<(), String> {
+    crash::leave_no_copy();
     if args.is_empty() {
         return frame::open();
     }
