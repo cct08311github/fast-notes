@@ -71,5 +71,11 @@ fn a_folder_or_a_file_in_the_way_does_not_stop_the_reading() {
     assert_eq!(share.read(place, 9).unwrap(), None);
     share.write(place, b"1").unwrap();
     assert_eq!(share.names(place).unwrap(), [""; 0]);
-    assert_eq!(share.read(Path::new("x/a/c"), 9).unwrap(), None);
+    let below = Path::new("x/a/c");
+    assert_eq!(share.read(below, 9).unwrap(), None);
+    assert!(share.write(below, b"1").is_err());
+    assert_eq!(share.in_the_way(place).unwrap(), None);
+    assert_eq!(share.in_the_way(below).unwrap().unwrap(), place);
+    share.rename(place, Path::new("x/a.2.bad")).unwrap();
+    share.write(below, b"1").unwrap();
 }

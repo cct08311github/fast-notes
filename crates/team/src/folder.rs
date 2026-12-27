@@ -35,6 +35,8 @@ pub trait Share {
     fn read(&mut self, file: &Path, most: usize) -> io::Result<Option<Vec<u8>>>;
     /// Writes a new file so that it stays, and the folders it is in where they are missing.
     fn write(&mut self, file: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// What is no folder, but is where one that this file is in should be.
+    fn in_the_way(&mut self, file: &Path) -> io::Result<Option<PathBuf>>;
     /// Gives a file another name, or fails with [`io::ErrorKind::AlreadyExists`] if there
     /// is one of that name.
     fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()>;
@@ -434,16 +436,10 @@ impl Errand {
                 share.rename(&path, &beside(&path, "bad", rng)?)?;
                 found.aside += 1;
             }
-            let new = beside(&path, "tmp", rng)?;
-            let done = share.write(&new, bytes);
-            match done.and_then(|()| share.rename(&new, &path)) {
-                Ok(()) => return Ok(There::It),
-                Err(e) => {
-                    let _ = share.remove(&new);
-                    if e.kind() != io::ErrorKind::AlreadyExists {
-                        return Err(e);
-                    }
-                }
+            match place(share, &path, bytes, rng)? {
+                Placed::Done => return Ok(There::It),
+                Placed::Moved => found.aside += 1,
+                Placed::Taken => {}
             }
         }
         Err(io::ErrorKind::AlreadyExists.into())
@@ -467,6 +463,8 @@ impl Errand {
             // What is damaged here must not become that of all.
             let good = self.genuine(&spot, &bytes) == Some(hash);
             let path = spot.path(self.roster.space);
+            // Anyone may see to it that an attachment is the right one.
+            let instead = instead || matches!(spot, Spot::File(_));
             if good && (instead || share.read(&path, 0)?.is_none()) {
                 self.put(share, rng, &spot, &bytes, found)?;
             }
@@ -596,6 +594,39 @@ impl Errand {
     }
 }
 
+/// What became of placing a file.
+enum Placed {
+    /// It is there.
+    Done,
+    /// Something was where a folder should be. That has another name now.
+    Moved,
+    /// Someone else was faster.
+    Taken,
+}
+
+/// Writes a file under another name and then gives it the right one.
+fn place(
+    share: &mut impl Share,
+    path: &Path,
+    bytes: &[u8],
+    rng: &mut impl Rng,
+) -> io::Result<Placed> {
+    let new = beside(path, "tmp", rng)?;
+    let done = share.write(&new, bytes);
+    let Err(error) = done.and_then(|()| share.rename(&new, path)) else {
+        return Ok(Placed::Done);
+    };
+    let _ = share.remove(&new);
+    if let Some(wrong) = share.in_the_way(path)? {
+        share.rename(&wrong, &beside(&wrong, "bad", rng)?)?;
+        return Ok(Placed::Moved);
+    }
+    match error.kind() {
+        io::ErrorKind::AlreadyExists => Ok(Placed::Taken),
+        _ => Err(error),
+    }
+}
+
 /// The same name with something after it that no other has.
 fn beside(path: &Path, end: &str, rng: &mut impl Rng) -> io::Result<PathBuf> {
     let mut random = [0; 8];
@@ -694,15 +725,8 @@ pub fn enter(
         let file = invite
             .request(&roster.owner, keys, name, rng)
             .map_err(other)?;
-        let new = beside(&path, "tmp", rng)?;
-        let done = share.write(&new, &file);
-        let done = done.and_then(|()| share.rename(&new, &path));
-        if let Err(e) = done {
-            let _ = share.remove(&new);
-            if e.kind() != io::ErrorKind::AlreadyExists {
-                return Err(e);
-            }
-        }
+        // Once it is there, it is read as the others will.
+        place(share, &path, &file, rng)?;
     }
     Err(io::ErrorKind::AlreadyExists.into())
 }
@@ -806,6 +830,18 @@ impl Share for RealShare {
         let mut file = File::create_new(path)?;
         file.write_all(bytes)?;
         file.sync_all()
+    }
+
+    fn in_the_way(&mut self, file: &Path) -> io::Result<Option<PathBuf>> {
+        let mut folder = PathBuf::new();
+        for part in file.parent().into_iter().flatten() {
+            folder.push(part);
+            let there = there(std::fs::symlink_metadata(self.at(&folder)?))?;
+            if there.is_some_and(|it| !it.is_dir()) {
+                return Ok(Some(folder));
+            }
+        }
+        Ok(None)
     }
 
     fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
