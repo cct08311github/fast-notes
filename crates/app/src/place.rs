@@ -374,7 +374,8 @@ impl Place {
 
     /// Moves what is here aside and what was restored to here, or nothing. What was done
     /// already is not done again, as nothing of it is there any more. False if the mark
-    /// is not one of this program.
+    /// is not one of this program, or if all was moved before and still cannot be put on
+    /// the disk.
     fn swap_by(
         &self,
         mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
@@ -429,7 +430,8 @@ impl Place {
             }
             // That must not keep the user out of the notes for good.
             fast_log::error("Restore", "Unsynced");
-            return Ok(true);
+            // Nothing was gone on with, so there is nothing to tell.
+            return Ok(false);
         }
         // It is empty by now, and does no harm.
         let _ = remove_all(&there.root);
@@ -819,11 +821,11 @@ mod tests {
     #[test]
     fn folders_that_never_sync_do_not_keep_the_notes_shut() {
         let place = moved_but_unsynced("swap-never");
-        assert!(place.go_on_by(no_sync).unwrap());
+        assert!(!place.go_on_by(no_sync).unwrap());
         assert!(place.unfinished());
         // The notes are used, and the next start must leave them alone.
         std::fs::write(place.vault.join("x"), "written since").unwrap();
-        assert!(place.go_on_by(no_sync).unwrap());
+        assert!(!place.go_on_by(no_sync).unwrap());
         assert_eq!(
             std::fs::read(place.vault.join("x")).unwrap(),
             b"written since"

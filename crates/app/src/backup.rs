@@ -549,6 +549,19 @@ pub(crate) fn lost(error: &Error) {
     }
 }
 
+/// [`explain_restore`] for a backup that was not restored. `unlisted` is
+/// [`Found::unlisted`].
+#[track_caller]
+pub fn explain_refused(kind: ErrorKind, unlisted: bool) -> String {
+    let why = explain_restore(kind);
+    // Folders of others that may not be read are usual where several keep backups, so
+    // this is no failure of the disk.
+    match unlisted && kind == ErrorKind::WrongSecretOrDamaged {
+        true => format!("{why}另有資料夾讀不到，裡面可能有打得開的備份。"),
+        false => why.to_string(),
+    }
+}
+
 /// Why nothing came back from a backup.
 #[track_caller]
 pub fn explain_restore(kind: ErrorKind) -> &'static str {
@@ -653,7 +666,7 @@ pub struct Found {
     lists: Vec<PathBuf>,
     at: usize,
     chosen: Backup,
-    /// What could not be listed while looking: there may be more than these.
+    /// What could not be listed while looking.
     failure: Option<Error>,
 }
 
@@ -763,9 +776,12 @@ impl Found {
                 }
             }
         }
-        // The one that it opens may be among what could not be listed.
-        let none = ErrorKind::WrongSecretOrDamaged.into();
-        Err(self.failure.unwrap_or(none))
+        Err(ErrorKind::WrongSecretOrDamaged.into())
+    }
+
+    /// Whether a folder could not be read while looking: there may be more than these.
+    pub fn unlisted(&self) -> bool {
+        self.failure.is_some()
     }
 
     /// What to say when `other` takes the place of this one.
@@ -981,17 +997,26 @@ mod trying {
     }
 
     #[test]
-    fn what_could_not_be_listed_is_told_rather_than_a_wrong_secret() {
+    fn what_could_not_be_listed_is_said_along_with_a_wrong_secret() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/another-unlisted");
         let _ = std::fs::remove_dir_all(&root);
         let theirs = list_of(&root.join("theirs"), "別人的主密碼 一二三四五六");
-        let found = Found::newest(vec![theirs], Some(ErrorKind::Io.into())).unwrap();
         let secret = Secret::Password(zeroize::Zeroizing::new("自己的主密碼 一二三四五六".into()));
         let place = Place::new(&root.join("new"), MEMORY);
-        let told = place.another(&found, &secret).unwrap_err();
-        assert_eq!(told.kind, ErrorKind::Io);
-        let told = found.opened_by(&secret, MEMORY).unwrap_err();
-        assert_eq!(told.kind, ErrorKind::Io);
+        for failure in [Some(ErrorKind::Io.into()), None] {
+            let found = Found::newest(vec![theirs.clone()], failure).unwrap();
+            let refused = [
+                place.another(&found, &secret).unwrap_err(),
+                found.opened_by(&secret, MEMORY).unwrap_err(),
+            ];
+            for error in refused {
+                assert_eq!(error.kind, ErrorKind::WrongSecretOrDamaged);
+                let words = explain_refused(error.kind, found.unlisted());
+                assert!(words.starts_with("這份備份不是用這個密碼建立的。"));
+                let more = words.ends_with("另有資料夾讀不到，裡面可能有打得開的備份。");
+                assert_eq!(more, failure.is_some(), "{words}");
+            }
+        }
     }
 
     #[test]

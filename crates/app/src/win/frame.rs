@@ -61,7 +61,7 @@ use self::quick::Held;
 pub use self::save::Choice;
 use self::work::{Panes, Side, Work};
 use super::{current_theme, folder, window};
-use crate::backup::{explain_restore, Found, Report};
+use crate::backup::{explain_refused, Found, Report};
 use crate::desk::{changed_but_shut, explain_store, maybe_changed, note, restored_but_shut};
 use crate::export::{ArchiveFormat, TableFormat};
 use crate::files::{self, Picked};
@@ -822,10 +822,11 @@ impl App {
 
     fn refused(&mut self, error: Error) {
         if self.asked.restores() {
-            let why = explain_restore(error.kind);
+            let unlisted = self.found.as_deref().is_some_and(Found::unlisted);
+            let why = explain_refused(error.kind, unlisted);
             let told = |place: &Place| match place.unfinished() {
                 true => format!("{why}還原還沒搬完，下次開啟程式會接著完成。"),
-                false => why.to_string(),
+                false => why.clone(),
             };
             return match self.found {
                 Some(_) => {
