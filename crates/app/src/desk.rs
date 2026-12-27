@@ -644,7 +644,9 @@ fn name_of(object: &Object) -> Option<String> {
     }
 }
 
-/// What went wrong and what to do, for the user.
+/// What went wrong and what to do, for the user. Whoever explains an error of the store
+/// notes it in the log as well.
+#[track_caller]
 pub fn explain(error: &SaveError) -> &'static str {
     match error {
         SaveError::TooLong => "標題或內容太長，這則筆記還沒存檔。請縮短標題或拆成兩則。",
@@ -654,7 +656,11 @@ pub fn explain(error: &SaveError) -> &'static str {
 }
 
 /// The same for the store.
+#[track_caller]
 pub fn explain_store(kind: ErrorKind) -> &'static str {
+    if let Some(name) = unexpected(kind) {
+        fast_log::error("Store", name);
+    }
     match kind {
         ErrorKind::WrongSecretOrDamaged => "密碼不對，或筆記庫的開頭已損壞。",
         ErrorKind::BadRecoveryKey => "復原金鑰不完整或打錯字。",
@@ -673,6 +679,31 @@ pub fn explain_store(kind: ErrorKind) -> &'static str {
         ErrorKind::Io => "讀寫磁碟失敗，請確認磁碟空間與權限。",
         _ => "發生問題，沒有更動任何筆記。",
     }
+}
+
+/// The name of an error that is more than a mistyped password or a second window.
+fn unexpected(kind: ErrorKind) -> Option<&'static str> {
+    Some(match kind {
+        ErrorKind::WrongSecretOrDamaged
+        | ErrorKind::BadRecoveryKey
+        | ErrorKind::PasswordTooShort
+        | ErrorKind::Locked
+        | ErrorKind::Cancelled => return None,
+        ErrorKind::Io => "Io",
+        ErrorKind::Exists => "Exists",
+        ErrorKind::NotFound => "NotFound",
+        ErrorKind::Random => "Random",
+        ErrorKind::ParamsOutOfRange => "ParamsOutOfRange",
+        ErrorKind::OutOfMemory => "OutOfMemory",
+        ErrorKind::NewerVersion => "NewerVersion",
+        ErrorKind::Damaged => "Damaged",
+        ErrorKind::TooLarge => "TooLarge",
+        ErrorKind::Unusable => "Unusable",
+        ErrorKind::ReadOnly => "ReadOnly",
+        ErrorKind::Unconfirmed => "Unconfirmed",
+        ErrorKind::Overflow => "Overflow",
+        _ => "Other",
+    })
 }
 
 /// What was found out about one vault, in words.

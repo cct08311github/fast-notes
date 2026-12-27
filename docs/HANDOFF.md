@@ -6,6 +6,7 @@
 
 ## 現況
 
+- **錯誤日誌**（2026-12-27，分支 `claude/project-thread-pj7jzu`，PR 目標是工作分支）：錯誤、崩潰與不正常結束記在 `%LOCALAPPDATA%\FastNotes\Logs\`，不含筆記內容、檔名與密碼。用 fast-common 的 `fast-log`（固定用 `aeecc28`，在它的 PR 13），格式與「不記什麼」見它的 `log/SPEC.md`。新增會失敗的動作時，在轉成使用者訊息的地方呼叫 `fast_log::error("階段", …)`；密碼錯誤、取消不記。團隊資料夾（`crates/team/src/folder.rs`）還沒接到畫面，錯誤也還沒記。`frames` 要用同一次 `check-release` 留下的 `symbols` 才看得懂。Linux 測試通過；Fable 與 Gemini 都還沒審。
 - 全部進度都在工作分支並已推送。`main` 只有說明與規格，請從工作分支開始。
 - 完成：規格、文字語法、編輯模型、工作管理核心（含重複工作、權限、週報、月報與年終）、記憶體內搜尋。
 - **「格式混排編輯」的 Windows 試作通過，畫面決定繼續用 Rust**（`crates/app`）。量測與已知限制見 `docs/screen-trial.md`。真實的注音選字與公司電腦還沒測。

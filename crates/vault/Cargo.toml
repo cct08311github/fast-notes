@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+fast-log = { workspace = true }
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "zeroize"] }
 blake3 = { version = "=1.8.9", default-features = false, features = ["pure", "zeroize"] }
 chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc", "stream"] }

@@ -11,12 +11,17 @@ use crate::{Error, ErrorKind, Result};
 #[derive(Debug, Default)]
 pub struct RealDisk;
 
+#[track_caller]
 fn failed(error: io::Error) -> Error {
     match error.kind() {
         io::ErrorKind::NotFound => ErrorKind::NotFound,
         io::ErrorKind::AlreadyExists => ErrorKind::Exists,
         io::ErrorKind::WouldBlock => ErrorKind::Locked,
-        _ => ErrorKind::Io,
+        _ => {
+            // The number of the system goes no further than here.
+            fast_log::error("Disk", &error);
+            ErrorKind::Io
+        }
     }
     .into()
 }

@@ -64,6 +64,12 @@ pub enum Secret {
     Recovery(Zeroizing<String>),
 }
 
+#[track_caller]
+fn failed(error: std::io::Error) -> Error {
+    fast_log::error("Place", &error);
+    ErrorKind::Io.into()
+}
+
 impl Place {
     /// The vault below this folder, such as `%LOCALAPPDATA%\FastNotes`.
     pub fn new(root: &Path, memory: u64) -> Self {
@@ -111,13 +117,13 @@ impl Place {
                 })
             })),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Err(_) => Err(ErrorKind::Io.into()),
+            Err(error) => Err(failed(error)),
         }
     }
 
     /// Makes a new vault. The recovery key is given out this once.
     pub fn create(&self, password: &str) -> Result<(Notes, Zeroizing<String>), Error> {
-        std::fs::create_dir_all(&self.vault).map_err(|_| Error::new(ErrorKind::Io))?;
+        std::fs::create_dir_all(&self.vault).map_err(failed)?;
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
         if !self.is_empty()? {
             return Err(ErrorKind::Exists.into());
@@ -224,7 +230,7 @@ impl Place {
             shared: None,
         };
         let root = self.spaces.join(folder(&space.vault));
-        std::fs::create_dir_all(&root).map_err(|_| Error::new(ErrorKind::Io))?;
+        std::fs::create_dir_all(&root).map_err(failed)?;
         let layout = Layout::new(&root, &self.anchors, &space.vault);
         let lock = RealDisk.lock(&layout.lock)?;
         let now = SystemClock.now_ms();

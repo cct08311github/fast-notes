@@ -299,7 +299,8 @@ impl App {
             target.BeginDraw();
             let drawn = self.renderer.draw(&target, &shapes);
             // A lost device: the next frame makes a new target.
-            if target.EndDraw(None, None).is_err() {
+            if let Err(error) = target.EndDraw(None, None) {
+                fast_log::error("Draw", error.code().0);
                 self.target = None;
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
@@ -908,7 +909,9 @@ fn gather(paths: Vec<PathBuf>, what: For) {
     });
 }
 
+#[track_caller]
 fn no_dialog(error: &windows::core::Error) {
+    fast_log::error("Dialog", error.code().0);
     let words = format!("無法開啟選檔視窗（{:08X}）", error.code().0);
     #[cfg(feature = "test-hooks")]
     eprintln!("{words} {error}");
@@ -1044,7 +1047,10 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_LOCK => drop(update(App::lock)),
         WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => drop(update(App::lock)),
         // The session ends in a moment: there is no time to ask.
-        WM_ENDSESSION if wparam.0 != 0 => drop(update(App::lock)),
+        WM_ENDSESSION if wparam.0 != 0 => {
+            update(App::lock);
+            fast_log::end();
+        }
         WM_CLOSE => {
             close(hwnd);
             return LRESULT(0);
@@ -1172,8 +1178,13 @@ pub fn open() -> std::result::Result<(), String> {
     let root = root
         .filter(|path| path.is_absolute())
         .ok_or("LOCALAPPDATA is not set")?;
+    let root = root.join("FastNotes");
+    // Without it the notes work as well.
+    if fast_log::start(&root, env!("CARGO_PKG_VERSION")) {
+        fast_log::catch_crashes();
+    }
     let run = || -> Result<()> {
-        let hwnd = create(&root.join("FastNotes"))?;
+        let hwnd = create(&root)?;
         // SAFETY: a window of this thread, and `message` outlives the calls.
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
@@ -1185,7 +1196,12 @@ pub fn open() -> std::result::Result<(), String> {
         end();
         Ok(())
     };
-    run().map_err(|e| e.to_string())
+    let result = run();
+    if let Err(error) = &result {
+        fast_log::error("Window", error.code().0);
+    }
+    fast_log::end();
+    result.map_err(|e| e.to_string())
 }
 
 /// What the window shows, for tests.

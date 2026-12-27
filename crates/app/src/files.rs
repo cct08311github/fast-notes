@@ -56,10 +56,15 @@ pub fn read(chosen: &[PathBuf]) -> Vec<Picked> {
     files.collect()
 }
 
+#[track_caller]
+fn failed(error: std::io::Error) -> &'static str {
+    fast_log::error("Attach", &error);
+    "無法讀取檔案"
+}
+
 fn read_one(path: &Path, room: &mut usize) -> Result<Zeroizing<Vec<u8>>, &'static str> {
-    const FAILED: &str = "無法讀取檔案";
     const TOO_LONG: &str = "一次最多加入 200 MB";
-    let found = std::fs::metadata(path).map_err(|_| FAILED)?;
+    let found = std::fs::metadata(path).map_err(failed)?;
     if !found.is_file() {
         return Err("資料夾不能當附件");
     }
@@ -69,9 +74,9 @@ fn read_one(path: &Path, room: &mut usize) -> Result<Zeroizing<Vec<u8>>, &'stati
     }
     // With room for one more, so that nothing is left behind by growing.
     let mut bytes = Zeroizing::new(Vec::with_capacity(len + 1));
-    let file = Disked::open(path).map_err(|_| FAILED)?;
+    let file = Disked::open(path).map_err(failed)?;
     let read = file.take(len as u64 + 1).read_to_end(&mut bytes);
-    if read.map_err(|_| FAILED)? != len {
+    if read.map_err(failed)? != len {
         return Err("檔案正在被修改，請稍後再試");
     }
     *room -= len;

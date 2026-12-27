@@ -69,6 +69,16 @@ jobs:
       - name: Build the screen trial
         if: runner.os == 'Windows' && env.FULL == 'true'
         run: cargo build --locked --release -p fastnotes-app
+      # Names the calls that a log from this very build has in it (see log/SPEC.md of fast-common).
+      - if: runner.os == 'Windows' && env.FULL == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: symbols
+          path: |
+            target/release/fastnotes-trial.exe
+            target/release/fastnotes_trial.pdb
+          if-no-files-found: error
+          retention-days: 90
       # The program has no console, so each run is waited for and its code checked.
       - name: Draw the sample
         if: runner.os == 'Windows' && env.FULL == 'true'
