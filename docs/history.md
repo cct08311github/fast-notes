@@ -94,7 +94,7 @@
 | `export/table.rs`、`export/archive.rs`、`summary.rs`（工作總表、多則匯出） | Fable 第七輪審過，2 中低級問題已修，見第五張表 |
 | `crates/team`（f7a7b6e） | Fable 第十一輪審過：1 高、3 中、7 低，修正與測試已寫，待複查 |
 | 共用、重建、備份與還原的程式（`share.rs`、`share/`、`backup.rs`、`place.rs`） | 未審 |
-| 全部程式與文件 | 待 Gemini 審查 |
+| 全部程式與文件 | 出版前至少一方完整審查；目前狀態見 HANDOFF.md |
 
 Fable 2026-12-25 的 9 項：
 

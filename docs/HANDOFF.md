@@ -25,20 +25,21 @@
 | 73f8927 以前的全部程式 | Fable 審過（含 6691d4c 到 d227ed2），意見已修 |
 | 73f8927 到 9299f0d 的修正 | Fable 複查過，意見已修 |
 | 9299f0d 到 f740ac8 的修正與日誌合併 | Fable 複查過，意見已修 |
-| f740ac8 之後的小修正 | 待 Fable 確認 |
-| core 的 syntax、edit、work（73f8927） | 外部審查由 Claude 審完，意見已修；不算 Gemini |
-| core 其餘、note、vault、team、app | 待外部審查 |
+| f740ac8 到 8ce5b08 | Fable 複查過 |
+| 8ce5b08 之後（還原說明、合併與搜尋） | 待複查 |
+| core 的 syntax、edit、work（73f8927） | 外部審查由 Claude 審完，意見已修 |
+| core 其餘（73f8927） | 外部審查由 Claude 審完，意見修正中 |
+| note、vault、team、app | 待外部審查 |
 | 其他範圍 | 見 history.md「審查狀態」 |
-| 全部程式與文件 | 待 Gemini |
 
 ## 下一步（併回之後）
 
-1. 等上表的複查與 Gemini 的結果，屬實的修正後再複查。
+1. 等上表的審查結果，屬實的修正後再複查。
 2. 接 `fast-protocol`（fast-common 的 `protocol/SPEC.md`）；接好前不要列進 `--capabilities`，細節在 history.md「其他」。
 3. 從損壞檔案救援；假磁碟測試（`storage-tests.md` 第 2 節）；偵測網路磁碟與同步資料夾。
 4. 真機測試：強制關機、共用資料夾、鎖定與睡眠、拖放、Word 與 Excel 開啟匯出檔；注音組字到一半就用滑鼠按「記下」、或在「新增工作」按 Ctrl+1／2。
 5. 內文圖片、PDF 與圖片文字：等隔離讀取程式在目標電腦的結果。
-6. 正式版前處理 `--measure`、`--png`、`--trial`，重跑 `cargo deny`。完整 1.0 並經雙方審完，才請使用者測試。
+6. 正式版前處理 `--measure`、`--png`、`--trial`，重跑 `cargo deny`。完整 1.0 並經至少一方完整審查，才請使用者測試。
 
 ## 還沒做
 
