@@ -6,14 +6,14 @@ use std::time::{Duration, Instant};
 use fast_ui::input::Event;
 use fast_ui::paint::Rect;
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{InlineKind, MAX_BYTES};
+use fastnotes_core::syntax::{InlineKind, SyntaxError, MAX_BYTES};
 use fastnotes_edit::{Change, Direction, EditorError, Motion};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use super::super::layout::{Area, LineLayout, MARGIN};
 use super::{View, PAD};
-use crate::paragraph::{ChipKind, Kind, Sign};
-use crate::text::word_at;
+use crate::paragraph::{ChipKind, Kind, Names, Sign};
+use crate::text::{follows, word_at};
 
 /// The keys held down.
 #[derive(Clone, Copy, Default)]
@@ -638,6 +638,20 @@ impl View {
         if self.editor.select(anchor, head).is_ok() {
             self.follow();
         }
+    }
+
+    /// Shows the text after someone else changed it, with the caret and what is seen of it
+    /// where they were. There is nothing to undo then.
+    pub fn refresh(&mut self, text: String, names: Names) -> Result<(), SyntaxError> {
+        let (old, before) = (self.editor.text(), self.editor.selection());
+        let [anchor, head] = [before.anchor, before.head].map(|at| follows(old, &text, at));
+        let offset = self.bar.offset();
+        self.replace(text, names)?;
+        // Nothing is being composed in a new text.
+        let _ = self.editor.select(anchor, head);
+        self.show_marks(self.head().0);
+        self.bar.scroll_to(offset);
+        Ok(())
     }
 
     /// The line the caret is in.

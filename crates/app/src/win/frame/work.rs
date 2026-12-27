@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fast_ui::d2d::{wheel_step, Renderer};
 use fast_ui::icons::Icon;
@@ -38,6 +38,7 @@ use super::open::decode;
 use super::past::{self, PastPane};
 use super::relate::{self, Relate};
 use super::save::{simplified, Choice};
+use super::share::{self, SharePane};
 use super::Dialog;
 use crate::board::Part;
 use crate::day::{explain_day, DayError, Deed};
@@ -54,11 +55,17 @@ use crate::paragraph::Names;
 use crate::past::Pasts;
 use crate::place::{self, Place};
 use crate::relate::{explain_merge, Related};
+#[cfg(feature = "test-hooks")]
+use crate::share::page::Page;
+use crate::share::page::{Did, Line, Of};
+use crate::share::{explain_share, invited_to, Asks, Brought, ShareError, Standing, Trip};
 use crate::summary::Archive;
 use crate::team::{person_line, Board};
 use crate::vaults::Home;
-use crate::win::window;
+use crate::win::{clipboard, folder, window};
 
+/// Looks so often whether what came from the others can be shown.
+const HELD: Duration = Duration::from_millis(500);
 /// Before the buttons that write reports.
 const DRAFTS: &str = "產生草稿";
 
@@ -84,6 +91,8 @@ pub struct Panes {
     pub kind: Edit,
     /// A tag, or words of another note.
     pub relate: Edit,
+    /// An invitation, a shared folder, or someone to invite.
+    pub share: Edit,
 }
 
 /// What the left column shows.
@@ -127,7 +136,15 @@ enum Stop {
     List,
     /// What was deleted.
     Gone,
+    /// Sharing the team space, and the parts of its page.
+    Share,
     Lock,
+    ShareLine,
+    SharePick,
+    ShareRows,
+    ShareAgree,
+    ShareTakeBack,
+    ShareBack,
     Past,
     Take,
     Back,
@@ -144,7 +161,7 @@ enum Stop {
     Note,
 }
 
-const STOPS: [Stop; 40] = [
+const STOPS: [Stop; 47] = [
     Stop::Tab(0),
     Stop::Tab(1),
     Stop::Tab(2),
@@ -170,7 +187,14 @@ const STOPS: [Stop; 40] = [
     Stop::List,
     Stop::Import,
     Stop::Gone,
+    Stop::Share,
     Stop::Lock,
+    Stop::ShareLine,
+    Stop::SharePick,
+    Stop::ShareRows,
+    Stop::ShareAgree,
+    Stop::ShareTakeBack,
+    Stop::ShareBack,
     Stop::Past,
     Stop::Take,
     Stop::Back,
@@ -194,7 +218,7 @@ struct Rows<'a> {
 }
 
 /// The list knows its rows by a number; ids are random, so half of one is enough.
-fn number(id: Id) -> u64 {
+pub fn number(id: Id) -> u64 {
     let half = id.0.first_chunk::<8>().copied().unwrap_or_default();
     u64::from_le_bytes(half)
 }
@@ -300,6 +324,14 @@ pub struct Work {
     /// Shown in place of the open note; then none is open, so that nothing of it can
     /// be taken for a change.
     past: PastPane,
+    /// The same for sharing the team space.
+    share: SharePane,
+    /// When the last trip to the shared folder came back.
+    landed: Option<Instant>,
+    /// The next one is not to wait.
+    hurry: bool,
+    /// What a trip brought while the open note was not stored.
+    brought: Option<Brought>,
     /// The last of the title, the words and the text that was taken note of.
     title: String,
     words: String,
@@ -349,6 +381,10 @@ impl Work {
             relate: Relate::new(panes.relate),
             wanted: None,
             past: PastPane::new(),
+            share: SharePane::new(panes.share),
+            landed: None,
+            hurry: false,
+            brought: None,
             title: String::new(),
             words: String::new(),
             version: 0,
@@ -378,10 +414,7 @@ impl Work {
         self.warning = self.desk.warning();
         let fixed = self.fixed.is_some();
         self.panes.search.set("");
-        self.panes.title.lock(fixed);
-        (self.new.disabled, self.delete.disabled) = (fixed, fixed);
-        self.kind.button.disabled = fixed;
-        self.day.fix(fixed);
+        self.new.disabled = fixed;
         self.empties();
         self.close_page();
         self.listed();
@@ -464,12 +497,20 @@ impl Work {
 
     /// Whether the team space still has to be made, or its manager to be named.
     fn founds(&self) -> bool {
-        let vaults = self.desk.vaults();
-        self.side == Side::Team && !vaults.shut() && !self.desk.in_team()
+        let own = matches!(self.desk.standing(), Standing::None | Standing::Alone);
+        self.side == Side::Team && own && !self.desk.in_team()
+    }
+
+    /// Whether the open note cannot be changed.
+    fn locked(&self) -> bool {
+        self.fixed.is_some() || !self.desk.may_edit()
     }
 
     /// Shows the page of the day or of the team.
     fn show_tasks(&mut self) {
+        let team = self.desk.in_team() && self.desk.writes_team();
+        let may = self.side != Side::Team || team || self.founds();
+        self.day.fix(self.fixed.is_some() || !may);
         if self.side != Side::Team {
             let page = self.desk.page();
             let foot = match (page.late, page.later) {
@@ -493,7 +534,16 @@ impl Work {
         }
         if self.founds() {
             let words = "您的個人筆記不會放進團隊空間";
-            self.day.explain("輸入您的姓名，建立團隊空間", words);
+            self.day
+                .explain("輸入您的姓名建立，或貼上主管給的邀請", words);
+            return self.day.show(Vec::new(), String::new());
+        }
+        if !self.desk.in_team() {
+            let words = match self.desk.standing() {
+                Standing::Waits(_) => "等主管核准，請按下面的「共用」看進度",
+                _ => "正在接收團隊的內容…",
+            };
+            self.day.explain("", words);
             return self.day.show(Vec::new(), String::new());
         }
         let people = self.desk.vaults().members().len();
@@ -504,13 +554,22 @@ impl Work {
         };
         self.day.explain(example, self.board.empty());
         let parts = self.desk.board(self.board);
-        self.day.show(parts, format!("團隊 {people} 人"));
+        self.day.show(
+            parts,
+            match self.desk.tell_sync() {
+                Some(words) => format!("{people} 人・{words}"),
+                None => format!("團隊 {people} 人"),
+            },
+        );
     }
 
     /// What the typed line would do, in words.
     fn preview(&self, line: &str) -> Result<String, DayError> {
         if self.founds() {
-            return Ok(format!("Enter 建立團隊空間，主管：{line}"));
+            return Ok(match invited_to(line) {
+                Some(folder) => format!("Enter 申請加入，會連到：{folder}"),
+                None => format!("Enter 建立團隊空間，主管：{line}"),
+            });
         }
         match person_line(line).filter(|_| self.side == Side::Team) {
             Some(name) => Ok(format!("Enter 新增同事：{name}")),
@@ -542,7 +601,224 @@ impl Work {
             Err(SaveError::Store(error)) if error.kind == ErrorKind::Exists => {
                 self.day.hint("名單裡已經有這個名字".into(), true);
             }
+            Err(SaveError::Store(error))
+                if error.kind == ErrorKind::ReadOnly && self.fixed.is_none() =>
+            {
+                self.day.hint("只有主管可以新增同事".into(), true);
+            }
             Err(error) => self.day.hint(explain(&error).into(), true),
+        }
+    }
+
+    /// Shows the page about sharing, or goes back to the notes.
+    fn turn_share(&mut self, now: Instant) {
+        if self.share.is_open() {
+            self.share.close();
+            return self.focus(Stop::Tasks);
+        }
+        if !self.leave(now) {
+            return;
+        }
+        self.desk.abandon();
+        self.close_page();
+        self.share.open(self.desk.share_page());
+        self.listed();
+        let stops = [Stop::ShareLine, Stop::ShareRows, Stop::ShareBack];
+        let first = stops.into_iter().find(|stop| self.usable(*stop));
+        self.focus(first.unwrap_or(Stop::Share));
+    }
+
+    /// Goes to the page about sharing.
+    pub fn go_share(&mut self, now: Instant) {
+        if self.side != Side::Team {
+            self.turn_to(Side::Team);
+        }
+        if self.usable(Stop::Share) && !self.share.is_open() {
+            self.turn_share(now);
+        }
+    }
+
+    fn share(&mut self, ask: share::Ask, now: Instant) {
+        use share::Ask;
+        let done = match ask {
+            Ask::Turn => return self.turn_share(now),
+            Ask::Type => return self.focus(Stop::ShareLine),
+            Ask::Rows => return self.focus(Stop::ShareRows),
+            Ask::Pick => return self.ask_place(Dialog::Folder),
+            Ask::Agree(Of::Invite(id)) => {
+                self.desk.admit(id).map(|()| "已核准，正在通知對方的電腦")
+            }
+            Ask::Agree(Of::Seat(id)) => {
+                self.desk.allow(id);
+                Ok("好，開始接收")
+            }
+            Ask::TakeBack(Of::Invite(id)) => self.desk.withdraw(id).map(|()| "已取消邀請"),
+            Ask::TakeBack(Of::Seat(_)) => return,
+            Ask::Stop => {
+                let done = self.desk.stop_asking(&self.place);
+                done.map(|()| "已取消申請，沒有留下團隊的內容")
+            }
+        };
+        match done {
+            Ok(words) => self.shared(words, now),
+            Err(error) => self.toast.show(explain_share(&error), None, now),
+        }
+    }
+
+    /// Something about sharing was done: the others are to hear of it at once.
+    fn shared(&mut self, words: &str, now: Instant) {
+        self.hurry = true;
+        self.listed();
+        self.toast.show(words, None, now);
+        if self.stop().is_none_or(|stop| !self.usable(stop)) {
+            let line = self.usable(Stop::ShareLine);
+            self.focus(if line {
+                Stop::ShareLine
+            } else {
+                Stop::ShareBack
+            });
+        }
+    }
+
+    /// Does what the line about sharing says.
+    fn share_line(&mut self, line: Line, text: &str, now: Instant) -> Result<(), ShareError> {
+        let text = match line {
+            Line::Folder if invited_to(text).is_none() => folder::for_all(text),
+            _ => text.into(),
+        };
+        let words = match self.desk.share_line(&self.place, line, &text)? {
+            Did::Shared if folder::is_local(&text) => "這是本機資料夾，同事連不到",
+            Did::Shared => "已開始共用，接著輸入姓名邀請同事",
+            Did::Asked => "已送出申請，請和主管核對畫面上的字",
+            Did::Invited(handed) => match clipboard::write_secret(self.panes.main, &handed) {
+                Ok(()) => "邀請已複製，請只貼給本人",
+                Err(_) => "剪貼簿被占用，請再邀請一次",
+            },
+        };
+        self.share.clear();
+        self.shared(words, now);
+        Ok(())
+    }
+
+    fn enter_share(&mut self, now: Instant) {
+        let text = self.panes.share.text();
+        let Some(line) = self.share.line().filter(|_| !text.trim().is_empty()) else {
+            return;
+        };
+        if let Err(error) = self.share_line(line, &text, now) {
+            self.share.hint(explain_share(&error).into(), true);
+        }
+    }
+
+    /// The folder that was picked for the team space.
+    pub fn take_folder(&mut self, path: &Path, now: Instant) {
+        let Some(path) = path.to_str() else {
+            return self.toast.show("這個資料夾的名稱無法使用", None, now);
+        };
+        let done = match self.desk.standing() {
+            Standing::Shared => {
+                let done = self.desk.move_folder(&folder::for_all(path));
+                done.map(|()| self.shared("已換到這個資料夾", now))
+            }
+            _ => self.share_line(Line::Folder, path, now),
+        };
+        if let Err(error) = done {
+            self.toast.show(explain_share(&error), None, now);
+        }
+    }
+
+    /// When to go to the shared folder next, if there is one. `active` says whether the
+    /// user does something here.
+    pub fn trip_at(&self, active: bool, now: Instant) -> Option<Instant> {
+        if self.brought.is_some() {
+            return None;
+        }
+        let pause = self.desk.pause(active)?;
+        let landed = self.landed.filter(|_| !self.hurry);
+        Some(landed.map_or(now, |landed| landed + pause))
+    }
+
+    /// What to do there now.
+    pub fn trip(&mut self, now: Instant) -> Option<Trip> {
+        (self.landed, self.hurry) = (Some(now), false);
+        self.desk.trip().ok().flatten()
+    }
+
+    /// A trip came back.
+    pub fn land(&mut self, brought: Brought, now: Instant) {
+        self.landed = Some(now);
+        self.brought = Some(brought);
+        self.sync(now);
+        self.unpack(now);
+    }
+
+    /// Takes in what a trip brought, once the open note is stored: it may change.
+    fn unpack(&mut self, now: Instant) {
+        let composing = window::with_view(|view| view.composing()).unwrap_or(true);
+        if composing || self.desk.unsaved() {
+            return;
+        }
+        let Some(brought) = self.brought.take() else {
+            return;
+        };
+        let (troubles, asking) = (self.desk.troubles(), self.asking());
+        let arrival = match self.desk.arrive(&self.place, brought) {
+            Ok(arrival) => arrival,
+            Err(error) => return self.toast.show(explain(&error), None, now),
+        };
+        self.hurry |= arrival.again;
+        let mut news = None;
+        if let Some(id) = self.desk.open_note() {
+            let there = self.desk.vaults().note(id).is_some();
+            if arrival.changed.contains(&id) && !there {
+                self.desk.abandon();
+                self.close_page();
+                news = Some("這則筆記剛被同事刪除".to_string());
+            } else if there {
+                self.follow();
+            }
+        }
+        let new = self.desk.troubles();
+        let new = new.into_iter().find(|words| !troubles.contains(words));
+        let asks = self.asking().into_iter().find(|who| !asking.contains(who));
+        let asks = asks.map(|(_, name)| format!("「{name}」申請加入，請按「共用」"));
+        let joined = arrival.joined.then(|| "已加入團隊空間".to_string());
+        if let Some(words) = joined.or(asks).or(new).or(news) {
+            self.toast.show_sensitive(&words, None, now);
+        }
+        self.listed();
+    }
+
+    /// Who asks to be let in.
+    fn asking(&self) -> Vec<(Id, String)> {
+        let open = self.desk.invites().into_iter();
+        let asking = open.filter_map(|open| match open.request {
+            Asks::Someone(name, _) => Some((open.invite, name)),
+            _ => None,
+        });
+        asking.collect()
+    }
+
+    /// Shows the open note as it is stored now, with the caret where it was.
+    fn follow(&mut self) {
+        let open = self.desk.open_note();
+        let Some(note) = open.and_then(|id| self.desk.vaults().note(id)) else {
+            return;
+        };
+        let (title, text) = (note.title.clone(), note.text.clone());
+        let locked = self.locked();
+        let shown = window::with_view(|view| (view.editor.text() == text, view.locked));
+        if shown != Some((true, locked)) {
+            let names = self.desk.names().clone();
+            if !window::refresh(text, names, locked) {
+                self.desk.abandon();
+                return self.close_page();
+            }
+            self.version = window::with_view(|view| view.version).unwrap_or_default();
+        }
+        if self.title != title {
+            self.panes.title.set(&title);
+            self.title = self.panes.title.text().to_string();
         }
     }
 
@@ -874,6 +1150,18 @@ impl Work {
         if line.trim().is_empty() || !self.leave(now) {
             return;
         }
+        if self.founds() && invited_to(&line).is_some() {
+            match self.share_line(Line::Invitation, &line, now) {
+                Ok(()) => {
+                    self.panes.task[0].set("");
+                    if !self.share.is_open() {
+                        self.turn_share(now);
+                    }
+                }
+                Err(error) => self.day.hint(explain_share(&error).into(), true),
+            }
+            return;
+        }
         let person = person_line(&line).filter(|_| self.side == Side::Team);
         let person = person.or(self.founds().then_some(&line));
         if let Some(name) = person {
@@ -945,6 +1233,13 @@ impl Work {
         self.list = list;
         let shared = self.desk.home() == Some(Home::Team);
         self.kind.tell(self.desk.kind_line(), shared);
+        let locked = self.locked();
+        self.delete.disabled = locked;
+        self.kind.button.disabled = locked;
+        self.panes.title.lock(locked);
+        if self.share.is_open() {
+            self.share.show(self.desk.share_page());
+        }
         self.show_tasks();
         self.show_related();
         self.shown_on = self.desk.today();
@@ -1003,6 +1298,16 @@ impl Work {
         }
         if self.relate.typed().is_some() {
             self.show_related();
+        }
+        if let Some((line, text)) = self.share.typed() {
+            let hint = match text.trim() {
+                "" => Ok(String::new()),
+                text => self.desk.preview_share(line, text),
+            };
+            match hint {
+                Ok(words) => self.share.hint(words, false),
+                Err(error) => self.share.hint(explain_share(&error).into(), true),
+            }
         }
         if let Some(id) = asked.map(|id| self.desk.vaults().follow(id)) {
             if self.desk.file(id).is_some() {
@@ -1068,11 +1373,18 @@ impl Work {
         if self.desk.mark_due().is_some_and(|due| due <= now) {
             self.mark(now);
         }
+        self.unpack(now);
     }
 
     /// The next time [`Work::tick`] has something to do.
     pub fn wake(&self, now: Instant) -> Option<Instant> {
-        let times = [self.toast.wake(now), self.desk.due(), self.desk.mark_due()];
+        let held = self.brought.is_some().then(|| now + HELD);
+        let times = [
+            self.toast.wake(now),
+            self.desk.due(),
+            self.desk.mark_due(),
+            held,
+        ];
         times.into_iter().flatten().min()
     }
 
@@ -1107,12 +1419,13 @@ impl Work {
     /// stored in its place.
     fn show(&mut self, title: String, text: String) {
         let names = self.desk.names().clone();
-        if !window::replace(text, names, self.fixed.is_some()) {
+        if !window::replace(text, names, self.locked()) {
             self.desk.abandon();
             self.close_page();
             return self.listed();
         }
         self.panes.title.set(&title);
+        self.share.close();
         self.past.close();
         self.kind.close();
         self.relate.close();
@@ -1126,6 +1439,7 @@ impl Work {
     fn close_page(&mut self) {
         window::replace(String::new(), Names::default(), true);
         self.panes.title.set("");
+        self.share.close();
         self.past.close();
         self.kind.close();
         self.relate.close();
@@ -1494,6 +1808,12 @@ impl Work {
         self.desk.library().objects().count()
     }
 
+    /// See [`super::sharing`].
+    #[cfg(feature = "test-hooks")]
+    pub fn sharing(&self) -> (Standing, Page) {
+        (self.desk.standing(), self.desk.share_page())
+    }
+
     /// Which part has the keyboard.
     fn stop(&self) -> Option<Stop> {
         // SAFETY: no pointers.
@@ -1519,6 +1839,9 @@ impl Work {
         if self.panes.relate.focused() {
             return Some(Stop::RelateLine);
         }
+        if self.panes.share.focused() {
+            return Some(Stop::ShareLine);
+        }
         let on = |f: Focus| f != Focus::None;
         let tab = self.tabs.iter().position(|tab| on(tab.focus));
         let board = self.boards.iter().position(|tab| on(tab.focus));
@@ -1536,6 +1859,12 @@ impl Work {
             (on(self.list.focus), Stop::List),
             (on(self.gone.focus), Stop::Gone),
             (on(self.lock.focus), Stop::Lock),
+            (on(self.share.button.focus), Stop::Share),
+            (on(self.share.pick.focus), Stop::SharePick),
+            (on(self.share.list.focus), Stop::ShareRows),
+            (on(self.share.agree.focus), Stop::ShareAgree),
+            (on(self.share.take_back.focus), Stop::ShareTakeBack),
+            (on(self.share.back.focus), Stop::ShareBack),
             (on(self.past.list.focus), Stop::Past),
             (on(self.past.take.focus), Stop::Take),
             (on(self.past.back.focus), Stop::Back),
@@ -1575,6 +1904,12 @@ impl Work {
         self.list.focus = of(Stop::List);
         self.gone.focus = of(Stop::Gone);
         self.lock.focus = of(Stop::Lock);
+        self.share.button.focus = of(Stop::Share);
+        self.share.pick.focus = of(Stop::SharePick);
+        self.share.list.focus = of(Stop::ShareRows);
+        self.share.agree.focus = of(Stop::ShareAgree);
+        self.share.take_back.focus = of(Stop::ShareTakeBack);
+        self.share.back.focus = of(Stop::ShareBack);
         self.past.list.focus = of(Stop::Past);
         self.past.take.focus = of(Stop::Take);
         self.past.back.focus = of(Stop::Back);
@@ -1594,6 +1929,7 @@ impl Work {
             Stop::Say => self.panes.task[1].focus(),
             Stop::KindLine => self.panes.kind.focus(),
             Stop::RelateLine => self.panes.relate.focus(),
+            Stop::ShareLine => self.panes.share.focus(),
             _ => {
                 let to = match stop {
                     Stop::Note => self.panes.note,
@@ -1626,14 +1962,14 @@ impl Work {
 
     fn usable(&self, stop: Stop) -> bool {
         let (day, notes) = (self.side != Side::Notes, self.side == Side::Notes);
-        let team = self.side == Side::Team && !self.founds();
+        let team = self.side == Side::Team && self.desk.in_team();
         match stop {
             Stop::Tab(_) => true,
             Stop::Board(_) => team,
             Stop::Draft(at) => self.offered().contains(&at),
             Stop::Table => match self.side {
                 Side::Day => true,
-                Side::Team => team && self.board == Board::Overview && self.desk.in_team(),
+                Side::Team => team && self.board == Board::Overview,
                 Side::Notes => self.desk.total() > 0,
             },
             Stop::Import => notes && self.fixed.is_none(),
@@ -1643,11 +1979,18 @@ impl Work {
             Stop::Say | Stop::Finish | Stop::Wait | Stop::Postpone => {
                 day && self.day.task().is_some()
             }
-            Stop::New => (notes || team) && !self.new.disabled,
+            Stop::New => (notes || team && self.desk.writes_team()) && !self.new.disabled,
             Stop::Delete => !self.delete.disabled && self.desk.open_note().is_some(),
             Stop::Kind => !self.kind.button.disabled && self.desk.open_note().is_some(),
             Stop::KindLine => self.kind.is_open(),
             Stop::RelateLine | Stop::Older | Stop::Merge | Stop::Related => self.relate.is_open(),
+            Stop::Share => self.side == Side::Team && self.fixed.is_none(),
+            Stop::ShareLine => self.share.line().is_some(),
+            Stop::SharePick => self.share.picks(),
+            Stop::ShareRows => self.share.has_rows(),
+            Stop::ShareAgree => self.share.agrees(),
+            Stop::ShareTakeBack => self.share.takes_back(),
+            Stop::ShareBack => self.share.is_open(),
             Stop::Past | Stop::Back => self.past.is_open(),
             Stop::Take => self.past.is_open() && self.fixed.is_none(),
             Stop::Note => self.past.is_open() || self.desk.open_note().is_some(),
@@ -1679,6 +2022,8 @@ impl Work {
         self.lock.rect = Rect::new(wide - w - pad, foot, w, CONTROL);
         let w = self.gone.width(m);
         self.gone.rect = Rect::new(self.lock.rect.x - pad - w, foot, w, CONTROL);
+        let w = self.share.button.width(m);
+        self.share.button.rect = Rect::new(self.lock.rect.x - pad - w, foot, w, CONTROL);
         let page = Rect::new(0.0, under, wide, (foot - pad - under).max(0.0));
         let top = under + CONTROL + pad;
         let mut end = foot - pad;
@@ -1729,6 +2074,7 @@ impl Work {
             self.past.take.disabled = self.fixed.is_some();
             self.kind_high = self.past.place(self.strip, left, m);
         }
+        self.share.place(self.strip, bounds.h, left, scale, m);
         let under = STRIP + 1.0 + self.kind_high + told;
         self.page = Rect::new(wide, under, self.strip.w, (bounds.h - under).max(0.0));
 
@@ -1737,7 +2083,7 @@ impl Work {
         let search = search.then(|| self.search.edit_rect());
         self.panes.search.place(search, scale);
         match self.side {
-            Side::Team if self.founds() => self.day.layout(page, scale, m),
+            Side::Team if !self.usable(Stop::Board(0)) => self.day.layout(page, scale, m),
             Side::Day | Side::Team => {
                 // That of the team is under the row with its pages.
                 let top = if self.side == Side::Day { page.y } else { top };
@@ -1792,7 +2138,17 @@ impl Work {
             return Some((words.into(), true));
         }
         let parts = [self.fixed, self.warning.as_deref()];
-        let words: String = parts.into_iter().flatten().collect();
+        let mut words: String = parts.into_iter().flatten().collect();
+        if self.fixed.is_none() && self.desk.home() == Some(Home::Team) {
+            if self.locked() {
+                words.push_str("這則筆記您只能看。");
+            }
+            let troubles = self.desk.troubles();
+            if !troubles.is_empty() {
+                words.push_str(&troubles.concat());
+                return Some((words, true));
+            }
+        }
         (!words.is_empty()).then_some((words, false))
     }
 
@@ -1806,7 +2162,12 @@ impl Work {
             for tab in &self.boards {
                 tab.paint(p);
             }
-            self.new.paint(p);
+            if self.usable(Stop::New) {
+                self.new.paint(p);
+            }
+        }
+        if self.usable(Stop::Share) {
+            self.share.button.paint(p);
         }
         if self.usable(Stop::Table) {
             self.table.paint(p);
@@ -1838,6 +2199,7 @@ impl Work {
         };
         let foot = match self.side {
             Side::Notes => self.gone.rect,
+            Side::Team if self.usable(Stop::Share) => self.share.button.rect,
             _ => self.lock.rect,
         };
         let words = Rect::new(3.0 * GAP, foot.y, (foot.x - 4.0 * GAP).max(1.0), foot.h);
@@ -1869,6 +2231,10 @@ impl Work {
             p.fill(self.strip, 0.0, t.control);
             p.hairline(self.strip.x, self.strip.bottom(), self.strip.w);
             self.past.paint(p);
+        } else if self.share.is_open() {
+            p.fill(self.strip, 0.0, t.control);
+            p.hairline(self.strip.x, self.strip.bottom(), self.strip.w);
+            self.share.paint(p);
         } else {
             let w = (self.page.w - 8.0 * GAP).max(1.0);
             let y = (self.page.bottom() * 0.4).floor();
@@ -1927,8 +2293,18 @@ impl Work {
                 self.turn_board(at);
                 return false;
             }
-            if self.new.event(event) {
+            if self.usable(Stop::New) && self.new.event(event) {
                 self.begin(now);
+                return false;
+            }
+        }
+        if self.usable(Stop::Share) && self.share.button.event(event) {
+            self.turn_share(now);
+            return false;
+        }
+        if self.share.is_open() {
+            if let Some(ask) = self.share.event(event) {
+                self.share(ask, now);
                 return false;
             }
         }
@@ -1999,6 +2375,9 @@ impl Work {
             Side::Notes if self.list.rect().contains(x, y) => {
                 self.with_list(|list, rows| list.event(&event, rows));
             }
+            _ if self.share.is_open() && self.share.list.rect().contains(x, y) => {
+                self.share.rows(&event);
+            }
             _ if self.past.is_open() && self.past.list.rect().contains(x, y) => {
                 self.past.rows(&event);
             }
@@ -2015,6 +2394,7 @@ impl Work {
         self.day.list.wheel = wheel_step();
         self.relate.list.wheel = wheel_step();
         self.past.list.wheel = wheel_step();
+        self.share.list.wheel = wheel_step();
     }
 
     /// Goes to the search.
@@ -2068,7 +2448,7 @@ impl Work {
             // An empty line has nothing of its own to take back.
             Some(Stop::Add) => !self.panes.task[0].text().is_empty(),
             Some(Stop::Say) => !self.panes.task[1].text().is_empty(),
-            Some(Stop::KindLine | Stop::RelateLine) => true,
+            Some(Stop::KindLine | Stop::RelateLine | Stop::ShareLine) => true,
             _ => false,
         };
         let used = !text && self.toast.take_action();
@@ -2166,6 +2546,50 @@ impl Work {
                 self.ask_past(ask.then_some(past::Ask::Leave), now);
                 (true, false)
             }
+            (_, Some(Stop::Share)) => {
+                if self.share.button.event(&Event::Key(key)) {
+                    self.turn_share(now);
+                }
+                (true, false)
+            }
+            (Key::Enter, Some(Stop::ShareLine)) => {
+                self.enter_share(now);
+                (true, false)
+            }
+            (
+                Key::Escape,
+                Some(
+                    Stop::ShareLine
+                    | Stop::SharePick
+                    | Stop::ShareRows
+                    | Stop::ShareAgree
+                    | Stop::ShareTakeBack
+                    | Stop::ShareBack,
+                ),
+            ) => {
+                self.turn_share(now);
+                (true, false)
+            }
+            (Key::Enter, Some(Stop::ShareRows)) => {
+                let next = [Stop::ShareAgree, Stop::ShareTakeBack];
+                if let Some(next) = next.into_iter().find(|stop| self.usable(*stop)) {
+                    self.focus(next);
+                }
+                (true, false)
+            }
+            (_, Some(Stop::ShareRows)) => {
+                self.share.rows(&Event::Key(key));
+                (true, false)
+            }
+            (
+                _,
+                Some(Stop::SharePick | Stop::ShareAgree | Stop::ShareTakeBack | Stop::ShareBack),
+            ) => {
+                if let Some(ask) = self.share.event(&Event::Key(key)) {
+                    self.share(ask, now);
+                }
+                (true, false)
+            }
             (_, Some(Stop::Gone)) => {
                 if self.gone.event(&Event::Key(key)) {
                     self.show_gone(now);
@@ -2202,7 +2626,8 @@ impl Work {
                     | Stop::Add
                     | Stop::Say
                     | Stop::KindLine
-                    | Stop::RelateLine,
+                    | Stop::RelateLine
+                    | Stop::ShareLine,
                 ),
             )
             | (_, None) => (false, false),
@@ -2335,6 +2760,7 @@ impl Work {
         self.day.hide();
         self.kind.hide();
         self.relate.hide();
+        self.share.hide();
         self.panes.search.place(None, 1.0);
         self.panes.title.place(None, 1.0);
         self.toast.hide();

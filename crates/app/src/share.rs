@@ -48,6 +48,9 @@ pub struct Sharing {
     pub(crate) exchange: Option<Exchange>,
     /// When the last trip that went well came back, in UTC milliseconds.
     reached_ms: Option<u64>,
+    /// How many entries of the list of members are in the folder for certain. Only who has
+    /// the key of the list asks.
+    listed: u32,
     /// What stopped the last trip.
     failed: Option<io::ErrorKind>,
     /// What became of asking to be let in.
@@ -112,6 +115,8 @@ pub struct Trip {
     folder: PathBuf,
     /// Which exchange, or which invitation, it is for.
     of: Id,
+    /// How many entries the list of members has here.
+    entries: u32,
     what: What,
 }
 
@@ -126,6 +131,7 @@ enum What {
 pub struct Brought {
     /// That of [`Trip`].
     of: Id,
+    entries: u32,
     back: Back,
 }
 
@@ -161,7 +167,11 @@ impl Trip {
             Back::Enter(Err(error)) => fast_log::error("Join", error),
             Back::Enter(Ok(_)) => {}
         }
-        Brought { of: self.of, back }
+        Brought {
+            of: self.of,
+            entries: self.entries,
+            back,
+        }
     }
 }
 
@@ -617,7 +627,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let vaults = self.vaults();
         let both = vaults.team.as_ref().zip(vaults.sharing.exchange.as_ref());
         both.is_some_and(|(team, exchange)| {
-            exchange.writes() && (team.pending().next().is_some() || !exchange.is_uploaded())
+            let writes = team.pending().next().is_some() || !exchange.is_uploaded();
+            let lists = vaults.sharing.listed != exchange.received().roster().len();
+            exchange.writes() && writes || self.lets_in() && lists
         })
     }
 
@@ -646,7 +658,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let (folder, of) = (PathBuf::from(&shared.folder), purpose(&shared));
         if let Some(Asking { code: asked, name }) = &shared.asking {
             let what = What::Enter(code(shared.space, asked), keys(&shared), name.clone());
-            return Ok(Some(Trip { folder, of, what }));
+            return Ok(Some(Trip {
+                folder,
+                of,
+                entries: 0,
+                what,
+            }));
         }
         let (vaults, ..) = self.parts();
         let both = vaults.team.as_mut().zip(vaults.sharing.exchange.as_ref());
@@ -655,15 +672,17 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         };
         let invites = shared.invites.iter().filter(|open| open.until_ms > now);
         let invites = invites.map(|open| open.code.invite).collect();
+        let entries = exchange.received().roster().len();
         let errand = exchange.errand(team, shared.owner.is_some(), invites)?;
         Ok(errand.map(|errand| Trip {
             folder,
             of,
+            entries,
             what: What::Round(Box::new(errand)),
         }))
     }
 
-    fn come_round(&mut self, found: Found) -> Result<Arrival, SaveError> {
+    fn come_round(&mut self, found: Found, entries: u32) -> Result<Arrival, SaveError> {
         self.take_requests(&found);
         let failed = found.failed();
         let (vaults, clock, rng) = self.parts();
@@ -677,6 +696,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         vaults.sharing.failed = failed;
         if failed.is_none() {
             vaults.sharing.reached_ms = Some(now);
+            vaults.sharing.listed = entries;
         }
         self.renamed(changed.iter().copied());
         // If this fails, it is done after the next trip.
@@ -848,7 +868,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             return Ok(Arrival::default());
         }
         match brought.back {
-            Back::Round(found) => self.come_round(found),
+            Back::Round(found) => self.come_round(found, brought.entries),
             Back::Enter(Err(error)) => {
                 self.vaults_mut().sharing.failed = Some(error.kind());
                 Ok(Arrival::default())

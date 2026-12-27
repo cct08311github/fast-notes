@@ -13,6 +13,8 @@ const SECRET: usize = 512;
 /// Longest title or search, so that it is within the 1,024 bytes a title may have: a
 /// unit takes at most three.
 const LINE: usize = 1024 / 3;
+/// The same for a line that takes an invitation, which has a path and a code in it.
+const LONG: usize = 4096;
 /// Forgets what Ctrl+Z would bring back. The bindings leave it out.
 const EM_EMPTYUNDOBUFFER: u32 = 0x00CD;
 
@@ -45,6 +47,12 @@ impl Edit {
         let edit = Edit(hwnd);
         edit.send(EM_LIMITTEXT, if secret { SECRET } else { LINE }, 0);
         Ok(edit)
+    }
+
+    /// The same for a line that takes an invitation, too.
+    pub fn long(self) -> Edit {
+        self.send(EM_LIMITTEXT, LONG, 0);
+        self
     }
 
     fn send(&self, message: u32, w: usize, l: isize) {

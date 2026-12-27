@@ -12,6 +12,7 @@ mod open;
 mod past;
 mod relate;
 mod save;
+mod share;
 mod work;
 
 use std::cell::RefCell;
@@ -49,13 +50,16 @@ use self::edits::Edit;
 use self::gate::{Answer, Ask, Gate, Notice, Then};
 pub use self::save::Choice;
 use self::work::{Panes, Side, Work};
-use super::{current_theme, window};
+use super::{current_theme, folder, window};
 use crate::desk::explain_store;
 use crate::export::{ArchiveFormat, TableFormat};
 use crate::files::{self, Picked};
 use crate::import;
 use crate::paragraph::Names;
 use crate::place::{Notes, Place, Secret};
+use crate::share::Brought;
+#[cfg(feature = "test-hooks")]
+use crate::share::{page::Page, Standing};
 use crate::vaults::Home;
 
 const TIMER: usize = 1;
@@ -68,6 +72,10 @@ const ARRIVED: u32 = WM_APP + 2;
 const DIALOG: u32 = WM_APP + 3;
 /// Posted by the thread that read the files to be brought in.
 const GATHERED: u32 = WM_APP + 4;
+/// Posted by the thread that went to the shared folder.
+const LANDED: u32 = WM_APP + 5;
+/// The user does something here until nothing was done for so long.
+const ACTIVE: Duration = Duration::from_secs(60);
 /// Locks after so long without keyboard and mouse.
 const IDLE: Duration = Duration::from_secs(10 * 60);
 /// Looks at least so often whether that time has come.
@@ -88,6 +96,8 @@ enum Dialog {
     Attach,
     /// A file of the open note.
     File,
+    /// The folder the team space is shared through.
+    Folder,
 }
 
 /// What files are read for.
@@ -126,6 +136,7 @@ enum Done {
 
 type Arrived = std::result::Result<Done, Error>;
 type Gathered = (u64, Taken);
+type Landed = (u64, Brought);
 
 struct App {
     hwnd: HWND,
@@ -147,6 +158,11 @@ struct App {
     arrived: Receiver<Arrived>,
     /// Files read by a thread, with the number of the notes they are for.
     gathering: (Sender<Gathered>, Receiver<Gathered>),
+    /// What was brought from the shared folder, with the same number.
+    landing: (Sender<Landed>, Receiver<Landed>),
+    /// A thread is on its way there. Only one goes at a time, as both would write for the
+    /// same seat.
+    away: bool,
     /// Counts how often notes were unlocked, so that files that were read for notes that
     /// were locked meanwhile are not taken.
     count: u64,
@@ -211,7 +227,12 @@ impl App {
             Screen::Work(work) => {
                 work.layout(bounds, self.scale, &self.renderer);
                 let look = now + LOOK;
-                wake = Some(work.wake(now).map_or(look, |at| at.min(look)));
+                let trip = match self.away {
+                    true => None,
+                    false => work.trip_at(idle() < ACTIVE, now),
+                };
+                let times = [work.wake(now), trip].into_iter().flatten();
+                wake = Some(times.fold(look, Instant::min));
             }
         }
         // SAFETY: a window of this thread.
@@ -243,6 +264,7 @@ impl App {
         }
         styles.body.apply(self.panes.kind.0, "");
         styles.body.apply(self.panes.relate.0, "");
+        styles.body.apply(self.panes.share.0, "");
         styles.body.apply(self.panes.search.0, "搜尋筆記");
         styles.title.apply(self.panes.title.0, "標題");
         // The controls have the new fonts by now, so the old ones can go.
@@ -376,6 +398,44 @@ impl App {
                 _ if count != self.count => {}
                 Taken::Notes(files) => work.bring_in(files, Instant::now()),
                 Taken::Files(note, files) => work.take_in(note, files, Instant::now()),
+            }
+        }
+    }
+
+    /// Has a thread go to the shared folder, if it is time.
+    fn depart(&mut self) {
+        let now = Instant::now();
+        let Screen::Work(work) = &mut self.screen else {
+            return;
+        };
+        let due = work.trip_at(idle() < ACTIVE, now);
+        if self.away || due.is_none_or(|due| due > now) {
+            return;
+        }
+        let Some(trip) = work.trip(now) else {
+            return;
+        };
+        self.away = true;
+        let (count, sender) = (self.count, self.landing.0.clone());
+        // Handles are plain numbers to other threads; posting to one is allowed.
+        let window = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let _ = sender.send((count, trip.run(folder::move_new)));
+            let window = Some(HWND(window as *mut _));
+            // SAFETY: no pointers are passed; a window that has gone is an error.
+            let _ = unsafe { PostMessageW(window, LANDED, WPARAM(0), LPARAM(0)) };
+        });
+    }
+
+    /// The thread came back from the shared folder.
+    fn landed(&mut self) {
+        while let Ok((count, brought)) = self.landing.1.try_recv() {
+            self.away = false;
+            if let Screen::Work(work) = &mut self.screen {
+                // What was written there is found again by the next trip.
+                if count == self.count {
+                    work.land(brought, Instant::now());
+                }
             }
         }
     }
@@ -571,6 +631,10 @@ impl App {
                         work.turn_team();
                         true
                     }
+                    (true, VK_4) => {
+                        work.go_share(now);
+                        true
+                    }
                     (true, VK_L) => {
                         self.lock();
                         true
@@ -602,6 +666,9 @@ impl App {
         if let Screen::Work(work) = &mut self.screen {
             work.tick(Instant::now());
         }
+        // A message can be missed while the state is busy.
+        self.landed();
+        self.depart();
         if let Screen::Busy(_) = self.screen {
             self.arrived();
         }
@@ -829,6 +896,19 @@ fn bring_in(hwnd: HWND) {
     }
 }
 
+/// Asks for the folder the team space is to be shared through.
+fn share_in(hwnd: HWND) {
+    match open::ask_folder(hwnd) {
+        Ok(Some(path)) => drop(update(|app| {
+            if let Screen::Work(work) = &mut app.screen {
+                work.take_folder(&path, Instant::now());
+            }
+        })),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
+    }
+}
+
 /// Asks for files that are to belong to the open note.
 fn attach(hwnd: HWND) {
     match open::ask_any(hwnd) {
@@ -1001,6 +1081,8 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         DIALOG if wparam.0 == Dialog::Import as usize => bring_in(hwnd),
         DIALOG if wparam.0 == Dialog::Attach as usize => attach(hwnd),
         DIALOG if wparam.0 == Dialog::File as usize => give_out(hwnd),
+        DIALOG if wparam.0 == Dialog::Folder as usize => share_in(hwnd),
+        LANDED => drop(update(App::landed)),
         GATHERED => drop(update(App::gathered)),
         WM_DROPFILES => {
             let (paths, at) = open::dropped(HDROP(wparam.0 as *mut _));
@@ -1110,9 +1192,10 @@ pub fn create(root: &Path) -> Result<HWND> {
         main: hwnd,
         search: edit(false)?,
         title: edit(false)?,
-        task: [edit(false)?, edit(false)?],
+        task: [edit(false)?.long(), edit(false)?],
         kind: edit(false)?,
         relate: edit(false)?,
+        share: edit(false)?.long(),
         note: window::create_in(Some(hwnd), String::new(), Names::default(), None)?,
     };
     window::with_view(|view| (view.links, view.locked) = (true, true));
@@ -1136,6 +1219,8 @@ pub fn create(root: &Path) -> Result<HWND> {
         sender,
         arrived,
         gathering: channel(),
+        landing: channel(),
+        away: false,
         count: 0,
         unlocked: Instant::now(),
     };
@@ -1225,9 +1310,9 @@ pub fn showing() -> &'static str {
 }
 
 /// The controls of the window for tests: two for secrets, search, title, note, a new
-/// task, words for one, what the note is, and what it belongs with.
+/// task, words for one, what the note is, what it belongs with, and sharing.
 #[cfg(feature = "test-hooks")]
-pub fn controls() -> Option<[HWND; 9]> {
+pub fn controls() -> Option<[HWND; 10]> {
     with(|app| {
         let [first, again] = app.secrets;
         let Panes {
@@ -1237,10 +1322,11 @@ pub fn controls() -> Option<[HWND; 9]> {
             task: [add, say],
             kind,
             relate,
+            share,
             ..
         } = app.panes;
         [
-            first.0, again.0, search.0, title.0, note, add.0, say.0, kind.0, relate.0,
+            first.0, again.0, search.0, title.0, note, add.0, say.0, kind.0, relate.0, share.0,
         ]
     })
 }
@@ -1302,6 +1388,16 @@ pub fn export_file(id: Id, path: &Path) {
 pub fn stored() -> Option<usize> {
     with(|app| match &app.screen {
         Screen::Work(work) => Some(work.stored()),
+        _ => None,
+    })
+    .flatten()
+}
+
+/// How this computer stands towards the others and what the page about it shows, for tests.
+#[cfg(feature = "test-hooks")]
+pub fn sharing() -> Option<(Standing, Page)> {
+    with(|app| match &app.screen {
+        Screen::Work(work) => Some(work.sharing()),
         _ => None,
     })
     .flatten()

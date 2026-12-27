@@ -597,6 +597,19 @@ pub fn replace(text: String, names: Names, locked: bool) -> bool {
     .unwrap_or(false)
 }
 
+/// Shows the text after someone else changed it; see [`View::refresh`].
+pub fn refresh(text: String, names: Names, locked: bool) -> bool {
+    with(|app| {
+        let shown = app.view.refresh(text, names).is_ok();
+        app.view.locked = locked;
+        app.told = app.view.version;
+        app.high = None;
+        app.repaint();
+        shown
+    })
+    .unwrap_or(false)
+}
+
 /// Puts a link to a note at the caret; see [`View::link`].
 pub fn link(id: Id, name: String) -> bool {
     with(|app| {

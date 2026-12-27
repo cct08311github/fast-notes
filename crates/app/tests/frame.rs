@@ -8,9 +8,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use fastnotes_app::export::{ArchiveFormat, Format, TableFormat};
+use fastnotes_app::share::Standing;
+use fastnotes_app::win::clipboard;
 use fastnotes_app::win::frame::{
     controls, create, dispatch, drop_files, end, export_file, export_listed, export_open,
-    export_tasks, import_files, showing, stored, Choice,
+    export_tasks, import_files, sharing, showing, stored, Choice,
 };
 use fastnotes_app::win::window::with_view;
 use fastnotes_core::id::Id;
@@ -59,8 +61,9 @@ impl Frame {
         while !done() {
             assert!(
                 start.elapsed() < Duration::from_secs(120),
-                "{what}: still {}",
-                showing()
+                "{what}: still {} {:?}",
+                showing(),
+                sharing()
             );
             self.run();
             std::thread::sleep(Duration::from_millis(5));
@@ -250,6 +253,108 @@ fn begun(root: &Path) -> Frame {
     frame.key(VK_RETURN, false);
     frame.until_shown("notes");
     frame
+}
+
+/// Unlocks a vault that [`begun`] made.
+fn unlocked(root: &Path) -> Frame {
+    let frame = Frame::new(root);
+    assert_eq!(showing(), "password");
+    frame.write(0, PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    frame
+}
+
+#[test]
+fn a_team_space_is_shared_from_an_invitation_on() {
+    let root = folder("frame-share");
+    // With the letter of its drive, which Wine leaves out.
+    let share = std::path::absolute(root.join("share")).unwrap();
+    std::fs::create_dir_all(&share).unwrap();
+    let (ours, theirs) = (root.join("manager"), root.join("other"));
+    let said = |part: &str| {
+        let said = sharing().unwrap().1.said;
+        said.iter().any(|(words, _)| words.contains(part))
+    };
+    let page = || sharing().unwrap().1;
+    let standing = || sharing().unwrap().0;
+    let text = || with_view(|v| v.editor.text().to_string()).unwrap();
+    let locked = || with_view(|v| v.locked).unwrap();
+
+    let frame = begun(&ours);
+    frame.key(VK_3, true);
+    frame.key(VK_T, true);
+    frame.write(5, "王主任");
+    frame.key(VK_RETURN, false);
+    assert_eq!(standing(), Standing::Alone);
+    frame.key(VK_4, true);
+    frame.write(9, "共用");
+    frame.key(VK_RETURN, false);
+    assert_eq!(standing(), Standing::Alone);
+    frame.picture("50-share-refused");
+    frame.write(9, share.to_str().unwrap());
+    frame.picture("51-share-folder");
+    frame.key(VK_RETURN, false);
+    assert_eq!(standing(), Standing::Shared);
+    frame.write(9, "李美玲");
+    frame.key(VK_RETURN, false);
+    let handed = clipboard::read(frame.0, 4096).unwrap().unwrap();
+    assert!(handed.starts_with("李美玲|"));
+    frame.until("the first trip", || said("都已送出"));
+    frame.picture("52-invited");
+    frame.key(VK_N, true);
+    frame.write(3, "週會");
+    frame.type_note("討論時程");
+    frame.key(VK_S, true);
+    frame.until("the note is sent", || said("都已送出"));
+    drop(frame);
+
+    let frame = begun(&theirs);
+    frame.key(VK_3, true);
+    frame.key(VK_T, true);
+    frame.write(5, &handed);
+    frame.picture("53-invitation");
+    frame.key(VK_RETURN, false);
+    frame.until("asked", || page().letters.is_some());
+    frame.picture("54-waits");
+    let letters = page().letters.unwrap();
+    drop(frame);
+
+    let frame = unlocked(&ours);
+    frame.until("the request", || {
+        page().rows.iter().any(|row| row.agree.is_some())
+    });
+    assert!(page().rows[0].detail.contains(&letters));
+    frame.key(VK_3, true);
+    frame.picture("55-asked");
+    frame.key(VK_4, true);
+    // From the line past the folder to the rows, and to what they ask.
+    frame.key(VK_TAB, false);
+    frame.key(VK_TAB, false);
+    frame.key(VK_HOME, false);
+    frame.picture("56-letters");
+    frame.key(VK_RETURN, false);
+    frame.key(VK_RETURN, false);
+    frame.until("let in", || page().rows.len() == 2);
+    frame.until("the list is sent", || said("都已送出"));
+    frame.picture("57-let-in");
+    drop(frame);
+
+    let frame = unlocked(&theirs);
+    frame.until("joined", || said("都已送出") && !said("正在接收"));
+    frame.key(VK_3, true);
+    frame.picture("58-joined");
+    frame.key(VK_F, true);
+    frame.write(2, "週會");
+    frame.key(VK_RETURN, false);
+    assert_eq!((text().as_str(), locked()), ("討論時程", false));
+    // Who is in the team is for the manager to say.
+    frame.key(VK_F, true);
+    frame.write(2, "王主任");
+    frame.key(VK_RETURN, false);
+    assert!(locked());
+    frame.picture("59-only-read");
 }
 
 #[test]
