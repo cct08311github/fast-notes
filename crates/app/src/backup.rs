@@ -44,6 +44,10 @@ const MOST_DERIVED: usize = 20;
 /// and folders that are not named as a vault's. Those of one program and place are few.
 const MOST_ENTRIES: usize = 10_000;
 const MOST_OTHERS: usize = 200;
+/// What is said when one of those limits kept something from being looked at.
+const NOT_ALL: &str = "這個資料夾裡的東西太多，沒有全部找完。請直接選你自己的備份資料夾。";
+/// What [`lists_of`] gives as its failure then.
+const CUT: ErrorKind = ErrorKind::TooLarge;
 
 /// How the backups are doing.
 #[derive(Debug, Default)]
@@ -542,6 +546,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 let words = format!("有 {damaged} 個檔案讀不到或已損壞，舊備份都保留著。");
                 say(words, true);
             }
+            if done.unchecked > 0 {
+                let unchecked = done.unchecked;
+                let words = format!(
+                    "有 {unchecked} 個附件沒有金鑰可以核對，照原樣備份了，不能確定它們是完好的。"
+                );
+                say(words, false);
+            }
             if done.no_lock {
                 let words = "這個位置不能鎖定檔案，所以舊備份沒有清理。";
                 say(words.into(), false);
@@ -617,6 +628,10 @@ pub(crate) fn lost(error: &Error) {
 /// [`Found::unlisted`].
 #[track_caller]
 pub fn explain_refused(kind: ErrorKind, unlisted: bool) -> String {
+    if kind == CUT {
+        note("Restore", kind);
+        return NOT_ALL.into();
+    }
     let why = explain_restore(kind);
     // Folders of others that may not be read are usual where several keep backups, so
     // this is no failure of the disk.
@@ -694,6 +709,7 @@ impl Copy {
 
 /// The lists in a folder and in those below it, the newest first, and the last error of
 /// going through the folder or listing that of a vault; what could be listed is kept.
+/// [`CUT`] comes before those errors: not all was looked at.
 fn lists_of(
     place: &Path,
     below: impl Iterator<Item = std::io::Result<PathBuf>>,
@@ -711,11 +727,17 @@ fn lists_of(
     };
     add(list(place)?);
     let mut others = 0;
-    for entry in below.take(MOST_ENTRIES) {
+    let mut cut = false;
+    for (number, entry) in below.enumerate() {
+        if number >= MOST_ENTRIES {
+            cut = true;
+            break;
+        }
         match entry {
             Ok(folder) if folder.is_dir() => {
                 others += usize::from(!of_a_vault(&folder));
                 if others > MOST_OTHERS && !of_a_vault(&folder) {
+                    cut = true;
                     continue;
                 }
                 // One that cannot be listed, such as one of the system's own on a drive,
@@ -732,6 +754,9 @@ fn lists_of(
         }
     }
     found.sort_by(|a, b| b.cmp(a));
+    if cut {
+        failure = Some(CUT.into());
+    }
     Ok((found.into_iter().map(|(_, list)| list).collect(), failure))
 }
 
@@ -753,6 +778,8 @@ pub struct Found {
     failure: Option<Error>,
     /// Whether one that is newer by its name could not be read, so this one stands in.
     passed_over: bool,
+    /// Whether the last search for another one left some untried.
+    skipped: AtomicBool,
 }
 
 impl Found {
@@ -792,6 +819,7 @@ impl Found {
                         lists,
                         failure: None,
                         passed_over: false,
+                        skipped: AtomicBool::new(false),
                     })
                 }
                 Err(error) => note("Restore", error.kind),
@@ -831,6 +859,8 @@ impl Found {
             }
         }
         let shown = self.lists.get(self.at);
+        let mut skipped = folders.len() > MOST_FOLDERS;
+        self.skipped.store(false, Ordering::Relaxed);
         for (number, folder) in folders.into_iter().take(MOST_FOLDERS).enumerate() {
             let lists = self.lists.iter();
             let lists = lists.filter(|list| list.parent() == Some(folder));
@@ -841,6 +871,7 @@ impl Found {
             // In the first folder, what was derived before is of the one shown.
             let before = if number == 0 { 0 } else { tries.derived() };
             let most = (before + DERIVED_HERE).min(MOST_DERIVED);
+            skipped |= lists.len().saturating_sub(from) > MOST_LISTS;
             for (at, list) in lists.iter().enumerate().skip(from).take(MOST_LISTS) {
                 let Ok(chosen) = Backup::read(&mut RealDisk, list) else {
                     continue;
@@ -854,6 +885,7 @@ impl Found {
                             lists,
                             failure,
                             passed_over: false,
+                            skipped: AtomicBool::new(false),
                         });
                     }
                     Err(error) => match error.kind {
@@ -867,12 +899,26 @@ impl Found {
                 }
             }
         }
+        self.skipped
+            .store(skipped || tries.limited(), Ordering::Relaxed);
         Err(ErrorKind::WrongSecretOrDamaged.into())
     }
 
     /// Whether a folder could not be read while looking: there may be more than these.
     pub fn unlisted(&self) -> bool {
-        self.failure.is_some()
+        self.failure.is_some_and(|failure| failure.kind != CUT)
+    }
+
+    /// [`explain_refused`] for this one. A secret is not said to be wrong while there are
+    /// backups that it was not tried on.
+    #[track_caller]
+    pub fn why(&self, kind: ErrorKind) -> String {
+        let cut = self.failure.is_some_and(|failure| failure.kind == CUT);
+        let part = cut || self.skipped.load(Ordering::Relaxed);
+        match part && kind == ErrorKind::WrongSecretOrDamaged {
+            true => explain_refused(CUT, false),
+            false => explain_refused(kind, self.unlisted()),
+        }
     }
 
     /// What to say when `other` takes the place of this one.
@@ -1138,6 +1184,25 @@ mod trying {
         let place = Place::new(&root.join("new"), MEMORY);
         let refused = place.another(&found, &secret).unwrap_err();
         assert_eq!(refused.kind, ErrorKind::WrongSecretOrDamaged);
+        // One's own was never tried, so the secret may well be right.
+        assert_eq!(found.why(refused.kind), NOT_ALL);
+    }
+
+    #[test]
+    fn a_secret_is_wrong_only_once_every_backup_was_tried() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/another-all");
+        let _ = std::fs::remove_dir_all(&root);
+        let list = list_of(&root, "第一個人的主密碼 一二三四");
+        let secret = Secret::Password(zeroize::Zeroizing::new("自己的主密碼 一二三四五六".into()));
+        let found = Found::newest(vec![list.clone()], None).unwrap();
+        let refused = found.opened_by(&secret, MEMORY).unwrap_err();
+        assert!(found
+            .why(refused.kind)
+            .starts_with("這份備份不是用這個密碼建立的。"));
+        // More of them than are looked at in one folder.
+        let found = Found::newest(vec![list; MOST_LISTS + 2], None).unwrap();
+        let refused = found.opened_by(&secret, MEMORY).unwrap_err();
+        assert_eq!(found.why(refused.kind), NOT_ALL);
     }
 }
 
@@ -1206,6 +1271,21 @@ mod listing {
         // With the picked one itself and the vault's.
         assert_eq!(listed.len(), MOST_OTHERS + 2);
         assert_eq!(listed.last(), Some(&root.join(VAULT)));
+    }
+
+    #[test]
+    fn a_folder_that_was_not_looked_through_to_the_end_is_said_to_be_so() {
+        let place = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let other = place.join("tests");
+        for many in [MOST_OTHERS + 1, MOST_ENTRIES + 1] {
+            let below = std::iter::repeat_n(&other, many).cloned().map(Ok);
+            let (_, failure) = lists_of(place, below, |_| Ok(Vec::new())).unwrap();
+            let none = Found::newest(Vec::new(), failure).unwrap_err();
+            assert_eq!(explain_refused(none.kind, false), NOT_ALL, "{many}");
+        }
+        let below = std::iter::repeat_n(&other, MOST_OTHERS).cloned().map(Ok);
+        let (_, failure) = lists_of(place, below, |_| Ok(Vec::new())).unwrap();
+        assert!(failure.is_none());
     }
 
     #[test]

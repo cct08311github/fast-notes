@@ -367,7 +367,7 @@ pub(crate) struct Check<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Found {
+pub(crate) enum Found {
     /// Nothing wrong so far.
     Well,
     Damaged,
@@ -458,12 +458,13 @@ impl<'a> Check<'a> {
         }
     }
 
-    /// Whether what was fed is not damaged, as far as that can be told.
-    pub(crate) fn sound(&self) -> bool {
+    /// What can be said of what was fed.
+    pub(crate) fn found(&self) -> Found {
         match self.found {
-            Found::Well => self.open.is_some() && self.left == 0 && self.position > 0,
-            Found::Damaged => false,
-            Found::Unknown => true,
+            Found::Well if self.open.is_none() || self.left > 0 || self.position == 0 => {
+                Found::Damaged
+            }
+            found => found,
         }
     }
 }

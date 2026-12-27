@@ -2,8 +2,6 @@
 //! the log, without a name. A program of its own, as the log counts what comes from one place.
 #![allow(clippy::unwrap_used)]
 
-mod common;
-
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;

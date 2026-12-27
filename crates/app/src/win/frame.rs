@@ -220,21 +220,6 @@ struct App {
     tidied: bool,
 }
 
-/// What to say of a backup that was restored: that it was and where what was here is,
-/// and what did not come along.
-fn restored_words(restored: &Restored) -> (String, Option<String>) {
-    let done = match &restored.old {
-        Some(old) => {
-            let name = old.file_name().unwrap_or_default().to_string_lossy();
-            format!("已還原。原來的檔案留在 FastNotes 資料夾的 {name}")
-        }
-        None => "已還原".into(),
-    };
-    let count = restored.jots_left;
-    let left = format!("有 {count} 則鎖定時記下的內容沒有帶過來，還在原來的資料夾裡");
-    (done, (count > 0).then_some(left))
-}
-
 /// The looks of the edit controls, apart from the state because they ask for them
 /// while it is busy.
 struct Styles {
@@ -771,7 +756,7 @@ impl App {
                 self.found = None;
                 self.work(new(library), true, false);
                 if let Screen::Work(work) = &mut self.screen {
-                    let (done, left) = restored_words(&restored);
+                    let (done, left) = restored.words();
                     if restored.old.is_some() {
                         work.say(&done, Instant::now());
                     }
@@ -785,7 +770,7 @@ impl App {
                 self.found = None;
                 // It is of the notes that were here before.
                 self.inbox = None;
-                let (done, left) = restored_words(&restored);
+                let (done, left) = restored.words();
                 let left = left.map(|left| format!("{left}。")).unwrap_or_default();
                 let why = restored_but_shut(error.kind);
                 let done = format!("{done}。{left}");
@@ -866,8 +851,10 @@ impl App {
 
     fn refused(&mut self, error: Error) {
         if self.asked.restores() {
-            let unlisted = self.found.as_deref().is_some_and(Found::unlisted);
-            let why = explain_refused(error.kind, unlisted);
+            let why = match self.found.as_deref() {
+                Some(found) => found.why(error.kind),
+                None => explain_refused(error.kind, false),
+            };
             let told = |place: &Place| match place.unfinished() {
                 true => format!("{why}還原還沒搬完，下次開啟程式會接著完成。"),
                 false => why.clone(),

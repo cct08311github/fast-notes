@@ -37,6 +37,9 @@ pub struct Vaults<D: Disk> {
     pub trouble: Option<String>,
     /// The exchange of the team space with the others.
     pub sharing: Sharing,
+    /// Vaults of spaces that a restore could not bring back. Their spaces are passed
+    /// over, so that the user can join or found one anew.
+    pub(crate) lost: Vec<[u8; 16]>,
 }
 
 impl<D: Disk> Vaults<D> {
@@ -47,6 +50,7 @@ impl<D: Disk> Vaults<D> {
             team: None,
             trouble: None,
             sharing: Sharing::default(),
+            lost: Vec::new(),
         }
     }
 
@@ -68,7 +72,8 @@ impl<D: Disk> Vaults<D> {
 
     /// The spaces that are in use.
     fn spaces(&self) -> impl Iterator<Item = &Space> {
-        self.mine.spaces().filter(|space| !is_archived(space))
+        let there = |space: &&Space| !is_archived(space) && !self.lost.contains(&space.vault);
+        self.mine.spaces().filter(there)
     }
 
     /// The space that the user has asked to be let into.

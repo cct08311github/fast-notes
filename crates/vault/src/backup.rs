@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::attachment::{self, Check, OtherKey};
+use crate::attachment::{self, Check, Found, OtherKey};
 use crate::disk::{Disk, MemDisk};
 use crate::error::disk_failed;
 use crate::header::{self, Header, HeaderPaths, Kind, Unlocked, HEADER_LEN};
@@ -121,6 +121,9 @@ pub struct Done {
     /// are though damaged, or are needed and not found, and attachments and files of
     /// older versions that could not be read and are left out. Nothing is cleared then.
     pub damaged: usize,
+    /// Attachments that were copied without being checked, as their key is not known
+    /// here.
+    pub unchecked: usize,
     /// Not all that should be in it was given, so nothing was cleared.
     pub incomplete: bool,
     /// A vault has a problem and was copied as it is.
@@ -147,6 +150,7 @@ pub struct Tries<'a> {
     /// Each header that was tried, with what it opened to.
     seen: Vec<([u8; HEADER_LEN], Option<Unlocked>)>,
     derived: usize,
+    limited: bool,
 }
 
 impl<'a> Tries<'a> {
@@ -156,12 +160,18 @@ impl<'a> Tries<'a> {
             with,
             seen: Vec::new(),
             derived: 0,
+            limited: false,
         }
     }
 
     /// How many headers the secret was derived for.
     pub fn derived(&self) -> usize {
         self.derived
+    }
+
+    /// Whether a header was left untried as there had been enough derivations.
+    pub fn limited(&self) -> bool {
+        self.limited
     }
 
     /// As [`Backup::unlock`]. No derivation is made once there have been `most`.
@@ -176,6 +186,7 @@ impl<'a> Tries<'a> {
             return backup.unlock_as(known);
         }
         if self.derived >= most {
+            self.limited = true;
             return Err(ErrorKind::WrongSecretOrDamaged.into());
         }
         self.derived += 1;
@@ -438,7 +449,20 @@ fn part<D: Disk>(
             FileKind::Attachment => "fna",
             _ => "fns",
         };
-        for path in disk.list(&dir).map_err(Fail::Source)? {
+        let listed = match disk.list(&dir) {
+            Ok(listed) => listed,
+            Err(e) => {
+                skip(kind, Fail::Source(e), done)?;
+                // What is needed from there is counted with it.
+                if kind == FileKind::Attachment {
+                    let needed = source.attachments.needed.iter();
+                    let there = needed.filter(|id| attachment::path(layout, id).starts_with(&dir));
+                    unlisted.extend(there.copied());
+                }
+                continue;
+            }
+        };
+        for path in listed {
             let Some(id) = named(&path, extension) else {
                 continue;
             };
@@ -471,7 +495,11 @@ fn part<D: Disk>(
                 continue;
             }
         };
-        done.damaged += usize::from(check.is_some_and(|check| !check.sound()));
+        match check.map(|check| check.found()) {
+            Some(Found::Damaged) => done.damaged += 1,
+            Some(Found::Unknown) => done.unchecked += 1,
+            Some(Found::Well) | None => {}
+        }
         entries.push(Entry {
             kind,
             id,
@@ -845,9 +873,17 @@ impl Backup {
         }
         // What is outside the vault may be there already, and is put back on failure.
         let (header, mark) = (&layout.header.outside, &layout.mark);
+        // One that is longer could not be put back whole, so nothing is begun.
+        let whole = |was: Option<Vec<u8>>, most| match was {
+            Some(was) if was.len() > most => Err(Error::new(ErrorKind::Damaged)),
+            was => Ok(was),
+        };
         let before = [
-            (header, content(to, header, HEADER_LEN + 1)?),
-            (mark, content(to, mark, MARK_LEN + 1)?),
+            (
+                header,
+                whole(content(to, header, HEADER_LEN + 1)?, HEADER_LEN)?,
+            ),
+            (mark, whole(content(to, mark, MARK_LEN + 1)?, MARK_LEN)?),
         ];
         let outside = layout.mark.parent().unwrap_or(Path::new("."));
         for dir in [&*layout.root, &*layout.live, &*layout.hist, outside] {
@@ -952,8 +988,8 @@ impl Backup {
             Some(false) => {
                 let aside = unused(to, &path)?;
                 to.rename(&path, &aside)?;
-                sync_parent(to, &path)?;
-                let brought = bring_back(from, folder, file, to, &path);
+                let brought =
+                    sync_parent(to, &path).and_then(|()| bring_back(from, folder, file, to, &path));
                 if brought.is_err() {
                     // The first failure is the one to tell of.
                     let _ = to.rename(&aside, &path);

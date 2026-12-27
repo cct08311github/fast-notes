@@ -745,7 +745,12 @@ fn attachments_with_their_own_keys_are_checked_where_the_key_is_known() {
     let done = back_up(&mut disk, &known, NOW + 1);
     assert_eq!((done.damaged, done.cleared), (1, false));
     // Without the key nothing can be said about it.
-    assert!(back_up(&mut disk, Attachments::NONE, NOW + 2).cleared);
+    let done = back_up(&mut disk, Attachments::NONE, NOW + 2);
+    assert!(done.cleared);
+    assert_eq!((done.damaged, done.unchecked), (0, 1));
+    flip(&mut disk, &path, file.len() - 1);
+    let done = back_up(&mut disk, &known, NOW + 3);
+    assert_eq!((done.damaged, done.unchecked), (0, 0));
 }
 
 #[test]
@@ -762,4 +767,25 @@ fn a_backup_that_lacks_a_vault_clears_nothing() {
         assert!(done.incomplete && !done.cleared);
     }
     assert_eq!(lists(&mut disk, &v.folder()).unwrap().len(), DAYS + 1);
+}
+
+#[test]
+fn nothing_is_restored_over_a_file_outside_that_is_too_long_to_put_back() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    v.put(&mut disk, 1, b"one", vec![], NOW);
+    v.back_up(&mut disk, 20260101, NOW);
+    let list = lists(&mut disk, &v.folder()).unwrap().pop().unwrap();
+    let backup = Backup::read(&mut disk, &list).unwrap();
+    let l = Layout::new(Path::new("new"), Path::new("anchors"), &v.u.header.vault());
+    for path in [&l.header.outside, &l.mark] {
+        let mut other = MemDisk::default();
+        other.put(path, vec![7; 4096]);
+        let folder = v.folder();
+        let done = backup.restore(&mut disk, &folder, 0, &v.u, &mut other, &l, true);
+        assert_eq!(done.unwrap_err().kind, ErrorKind::Damaged);
+        assert_eq!(other.bytes(path), Some(&[7u8; 4096][..]));
+        assert!(other.list(&l.live).unwrap().is_empty());
+        assert!(other.bytes(&l.header.first).is_none());
+    }
 }

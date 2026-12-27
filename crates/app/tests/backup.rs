@@ -16,10 +16,13 @@ use fastnotes_app::desk::Desk;
 use fastnotes_app::page::Of;
 use fastnotes_app::past::Pasts;
 use fastnotes_app::place::{Place, Secret};
+use fastnotes_app::share::Standing;
 use fastnotes_app::vaults::Home;
 use fastnotes_core::id::Id;
+use fastnotes_vault::attachment::{self, Shared as Sealed};
 use fastnotes_vault::env::{Clock, SystemClock, SystemRng};
 use fastnotes_vault::inbox::MAX_FILE;
+use fastnotes_vault::open::Layout;
 use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::ErrorKind;
 use zeroize::Zeroizing;
@@ -505,7 +508,11 @@ fn ones_own_backup_is_found_among_those_of_others() {
     {
         let shut = backups.join("shut");
         std::os::unix::fs::symlink("/proc/1/map_files", &shut).unwrap();
-        assert!(shut.is_dir() && fastnotes_vault::backup::lists(&mut RealDisk, &shut).is_err());
+        assert!(shut.is_dir());
+        // Root may read it, and then there is no such folder to try with.
+        if fastnotes_vault::backup::lists(&mut RealDisk, &shut).is_ok() {
+            eprintln!("skipped: every folder can be listed by this user");
+        }
     }
 
     let before = [contents_of(&own), contents_of(&their_folder)];
@@ -880,6 +887,8 @@ fn a_backup_that_ends_after_midnight_counts_for_the_day_it_began() {
     let report = desk.back_up(false).unwrap().run();
     time.set(now + 120_000);
     desk.backed_up(report);
+    assert_eq!(desk.tell_backup(), None);
+    common::assert_made(&desk, &place);
     assert!(desk.backup_at(Instant::now()).is_some());
 }
 
@@ -916,4 +925,138 @@ fn spaces_left_without_a_vault_are_told_of_when_moved_aside() {
     let restored = new.restore(&found, &secret()).unwrap();
     let old = restored.old.unwrap();
     assert!(old.join("spaces/left/file").is_file());
+}
+
+/// A computer whose team space has a note, and whose only backup is without the space.
+/// The space is back where it was. Gives the invitation of a colleague too.
+fn backed_up_without_its_space(root: &Path) -> (Place, Id, String) {
+    let share = root.join("share");
+    std::fs::create_dir_all(&share).unwrap();
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    desk.found(&place).unwrap();
+    desk.add_person("王主任").unwrap();
+    desk.share(share.to_str().unwrap()).unwrap();
+    let handed = desk.invite("李美玲", false).unwrap().to_string();
+    let note = write(&mut desk, Home::Team, "團隊的", "備份前\n");
+    drop(desk);
+
+    let (spaces, away) = (root.join("notes/spaces"), root.join("notes/away"));
+    std::fs::rename(&spaces, &away).unwrap();
+    let mut desk = Desk::new(place.unlock(&secret()).unwrap(), SystemClock, SystemRng, 0);
+    desk.start_writing(false).unwrap();
+    desk.back_up_to(&place, &root.join("backups")).unwrap();
+    make(&mut desk);
+    assert_eq!(desk.tell_backup(), Some("備份缺團隊空間"));
+    drop(desk);
+    std::fs::rename(&away, &spaces).unwrap();
+
+    let mut desk = unlock(&place);
+    desk.open(note).unwrap();
+    type_in(&mut desk, "團隊的", "備份後\n");
+    (place, note, handed)
+}
+
+#[test]
+fn a_space_that_the_backup_lacks_is_taken_from_what_was_here() {
+    let root = folder("backup-carried");
+    let (place, note, _) = backed_up_without_its_space(&root);
+    let found = Found::look(&root.join("backups")).unwrap();
+    let restored = place.restore(&found, &secret()).unwrap();
+    assert_eq!(restored.missing, []);
+    assert!(restored.words().1.is_none());
+    let desk = unlock(&place);
+    assert_eq!(desk.warning(), None);
+    assert_eq!(text(&desk, note), Some("備份後\n"));
+    drop(desk);
+    // What was moved aside is whole still.
+    let aside = Place::new(&restored.old.unwrap(), 256 << 20);
+    assert_eq!(text(&unlock(&aside), note), Some("備份後\n"));
+}
+
+#[test]
+fn a_space_that_cannot_be_brought_back_is_told_of_and_can_be_left() {
+    let root = folder("backup-gone-space");
+    let (_, _, handed) = backed_up_without_its_space(&root);
+    let found = Found::look(&root.join("backups")).unwrap();
+    for way in ["ask", "found"] {
+        let place = Place::new(&root.join(way), 256 << 20);
+        let restored = place.restore(&found, &secret()).unwrap();
+        assert_eq!(restored.missing.len(), 1);
+        assert_eq!(restored.missing[0].left, None);
+        let words = restored.words().1.unwrap();
+        assert!(words.contains("備份裡沒有團隊空間"), "{words}");
+        assert!(
+            words.contains(root.join("share").to_str().unwrap()),
+            "{words}"
+        );
+
+        let opened = place.unlock(&secret()).unwrap();
+        let trouble = opened.trouble.clone().unwrap();
+        assert!(trouble.contains("重新加入"), "{trouble}");
+        let mut desk = Desk::new(opened, SystemClock, SystemRng, 0);
+        desk.start_writing(false).unwrap();
+        assert_eq!(desk.standing(), Standing::None);
+        assert!(!desk.vaults().shut());
+        match way {
+            "ask" => {
+                desk.ask_in(&place, &handed).unwrap();
+                assert_eq!(desk.standing(), Standing::Waits(None));
+            }
+            _ => {
+                desk.found(&place).unwrap();
+                assert_eq!(desk.standing(), Standing::Alone);
+            }
+        }
+        drop(desk);
+        // The old one is not asked for again.
+        let opened = place.unlock(&secret()).unwrap();
+        assert_eq!(opened.trouble, None);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_space_that_cannot_be_copied_does_not_stop_the_restore() {
+    let root = folder("backup-uncopied");
+    let (place, _, _) = backed_up_without_its_space(&root);
+    let spaces = std::fs::read_dir(root.join("notes/spaces")).unwrap();
+    let space = spaces.map(|entry| entry.unwrap().path()).next().unwrap();
+    // Neither a file nor a folder.
+    std::os::unix::fs::symlink(root.join("none"), space.join("link")).unwrap();
+    let found = Found::look(&root.join("backups")).unwrap();
+    let restored = place.restore(&found, &secret()).unwrap();
+    let name = space.file_name().unwrap();
+    let old = restored.old.as_ref().unwrap();
+    assert!(old.join("spaces").join(name).join("vault.hdr").exists());
+    assert_eq!(restored.missing[0].left.as_deref(), name.to_str());
+    let words = restored.words().1.unwrap();
+    assert!(words.contains(&format!("spaces\\{}", name.to_str().unwrap())));
+    let left = std::fs::read_dir(root.join("notes/spaces").join(name)).unwrap();
+    assert_eq!(left.count(), 1);
+}
+
+#[test]
+fn a_backup_tells_of_attachments_that_cannot_be_checked() {
+    let root = folder("backup-unchecked");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    desk.found(&place).unwrap();
+    desk.back_up_to(&place, &root.join("backups")).unwrap();
+    // One with a key of its own, of which nothing is known.
+    let spaces = std::fs::read_dir(root.join("notes/spaces")).unwrap();
+    let space = spaces.map(|entry| entry.unwrap().path()).next().unwrap();
+    let (id, key) = ([4; 16], [5; 32]);
+    let shared = Sealed {
+        space: &[3; 16],
+        id: &id,
+        key: &key,
+    };
+    let file = shared.seal(b"theirs", &mut SystemRng).unwrap();
+    let layout = Layout::new(&space, &root.join("notes/anchors"), &[0; 16]);
+    attachment::put(&mut RealDisk, &layout, &id, &file).unwrap();
+    make(&mut desk);
+    // Such a file may stay for good, so it is no warning.
+    assert_eq!(desk.tell_backup(), None);
+    let said = desk.backup_page(&place).said;
+    let told = |(words, bad): &(String, bool)| !*bad && words.starts_with("有 1 個附件沒有金鑰");
+    assert!(said.iter().any(told), "{said:?}");
 }

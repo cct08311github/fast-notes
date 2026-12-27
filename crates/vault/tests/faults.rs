@@ -1,7 +1,9 @@
 //! Single files that fail, and what is kept or written again then.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use fastnotes_vault::attachment;
 use fastnotes_vault::backup::{back_up, folder, lists, Attachments, Backup, Done, Source};
@@ -388,16 +390,14 @@ fn half_a_saved_tail_does_not_count() {
         again
             .start_writing(&mut disk, &v.l, &v.u, false, NOW + 1)
             .unwrap();
-        if again.findings.torn {
-            let kept = files(&mut disk, &v.l.recovered);
-            assert!(
-                kept.iter()
-                    .any(|p| p.extension().unwrap() == "tail"
-                        && disk.bytes(p).unwrap().ends_with(&tail)),
-                "failing at {n}"
-            );
-            assert!(kept.iter().all(|p| p.extension().unwrap() == "tail"));
-        }
+        let kept = files(&mut disk, &v.l.recovered);
+        assert!(
+            kept.iter().any(
+                |p| p.extension().unwrap() == "tail" && disk.bytes(p).unwrap().ends_with(&tail)
+            ),
+            "failing at {n}"
+        );
+        assert!(kept.iter().all(|p| p.extension().unwrap() == "tail"));
     }
 }
 
@@ -614,13 +614,14 @@ fn saving_during_a_backup_of_a_vault_without_all_its_history() {
     let mut faulty = Faulty::new(disk);
     let (l, key) = (v.l.clone(), v.u.again());
     let mut lists_of_live = 0;
-    let mut saved = false;
+    let saved = Rc::new(Cell::new(false));
+    let flag = saved.clone();
     // Saved after the vault was looked at and before its files are copied.
     faulty.rule(move |disk, op, path| {
         lists_of_live += usize::from(op == Op::List && path == l.live);
         let now = op == Op::List && (path == l.hist || lists_of_live == 2);
-        if now && !saved {
-            saved = true;
+        if now && !flag.get() {
+            flag.set(true);
             let records = [record(5, b"later", Vec::new())];
             writer
                 .commit(disk, &key.key, &records, &At(NOW + DAY), &mut SystemRng)
@@ -630,6 +631,9 @@ fn saving_during_a_backup_of_a_vault_without_all_its_history() {
     });
     let done = v.back_up(&mut faulty, &[], 20260101).unwrap();
     assert!(done.raw && !done.cleared);
+    assert!(saved.get());
+    let source = open(&mut faulty.disk, &v.l, &v.u).unwrap();
+    assert!(contents(&source).contains(&b"later".to_vec()));
     let (.., opened) = v.restored(&mut faulty.disk);
     assert_eq!(contents(&opened), [b"three".to_vec()]);
 }
@@ -752,4 +756,72 @@ fn headers_and_attachments_are_read_without_the_right_to_write() {
     let held = attachment::Attachment::open(&mut disk, &v.l, &v.u, &file).unwrap();
     assert_eq!(*held.chunk(&mut disk, 0).unwrap(), b"a file");
     attachment::get(&mut disk, &v.l, &file).unwrap();
+}
+
+#[test]
+fn a_folder_that_cannot_be_listed_is_counted_and_nothing_is_cleared() {
+    let (disk, p, t, file) = two_vaults();
+    let folder = attachment::path(&p.l, &file)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    // The attachment that the records need is in there, and is not counted twice.
+    let needed = Attachments {
+        needed: [file].into(),
+        ..Attachments::default()
+    };
+    let mut faulty = Faulty::new(disk.clone());
+    let listed = folder.clone();
+    faulty.rule(move |_, op, at| (op == Op::List && at == listed).then_some(ErrorKind::Io));
+    let source = Source {
+        attachments: &needed,
+        ..p.source()
+    };
+    let place = Path::new(PLACE);
+    let done = back_up(
+        &mut faulty,
+        place,
+        &source,
+        &[t.source()],
+        20260102,
+        NOW,
+        false,
+    );
+    let done = done.unwrap();
+    assert!(done.damaged == 1 && !done.incomplete && !done.cleared);
+    let (.., done) = faulted(&disk, &p, &t, move |_, op, at| {
+        (op == Op::List && at == folder).then_some(ErrorKind::Cancelled)
+    });
+    assert_eq!(done.unwrap_err().kind, ErrorKind::Cancelled);
+}
+
+#[test]
+fn a_file_put_aside_comes_back_if_that_cannot_be_put_on_the_disk() {
+    let (mut disk, p, _, file) = two_vaults();
+    let backup = p.last(&mut disk);
+    let place = attachment::path(&p.l, &file);
+    disk.put(&place, vec![3; 5]);
+    let dir = place.parent().unwrap().to_path_buf();
+    let mut faulty = Faulty::new(disk.clone());
+    let mut failed = false;
+    faulty.rule(move |_, op, at| {
+        let now = op == Op::SyncDir && at == dir && !failed;
+        failed |= now;
+        now.then_some(ErrorKind::Io)
+    });
+    let done = backup.restore_attachment(&mut disk, &p.folder(), 0, &file, &mut faulty, &p.l);
+    assert_eq!(done.unwrap_err().kind, ErrorKind::Io);
+    assert_eq!(faulty.disk.bytes(&place), Some(&[3u8; 5][..]));
+}
+
+#[test]
+fn a_first_header_that_cannot_be_read_leaves_the_second() {
+    let mut disk = MemDisk::default();
+    let v = Vault::personal(&mut disk, "v");
+    let first = v.l.header.first.clone();
+    let mut faulty = Faulty::new(disk);
+    faulty
+        .rule(move |_, op, at| (matches!(op, Op::Read(_)) && at == first).then_some(ErrorKind::Io));
+    let unlocked = open_with_password(&mut faulty, &v.l.header, PASSWORD, RAM).unwrap();
+    assert!(unlocked.header == v.u.header);
 }

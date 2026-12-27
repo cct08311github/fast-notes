@@ -160,7 +160,15 @@ pub fn read_older<D: Disk>(
     for listed in &opened.checkpoint.history {
         match read_listed(disk, layout, unlocked, listed) {
             Ok(mut records) => all.append(&mut records),
-            Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::NotFound) => whole = false,
+            // A damaged file can also look like one of a newer version.
+            Err(e)
+                if matches!(
+                    e.kind,
+                    ErrorKind::Damaged | ErrorKind::NotFound | ErrorKind::NewerVersion
+                ) =>
+            {
+                whole = false
+            }
             Err(e) => return Err(e),
         }
     }

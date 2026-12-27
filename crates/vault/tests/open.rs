@@ -1238,3 +1238,21 @@ fn a_wrong_secret_is_tried_once_without_another_header_outside() {
     assert_eq!(wrong.unwrap_err().kind, ErrorKind::WrongSecretOrDamaged);
     assert_eq!(tried, 1);
 }
+
+#[test]
+fn a_history_file_that_looks_newer_leaves_the_others() {
+    let (mut disk, u, l, _) = sample();
+    tidy(&mut disk, &l, &u, Task::default(), &never).unwrap();
+    session(&mut disk, &l, &u, 130, &[(1, b"five"), (1, b"six")]);
+    tidy(&mut disk, &l, &u, Task::default(), &never).unwrap();
+    let file = disk.list(&l.hist).unwrap().remove(0);
+    let (all, _) = read_older(&mut disk, &l, &u).unwrap();
+    let mut bytes = disk.bytes(&file).unwrap().to_vec();
+    // The version, in both copies of the file header.
+    for at in [4, 4096 + 4] {
+        bytes[at..at + 2].copy_from_slice(&[0xff, 0x7f]);
+    }
+    disk.put(&file, bytes);
+    let (some, whole) = read_older(&mut disk, &l, &u).unwrap();
+    assert!(!whole && !some.is_empty() && some.len() < all.len());
+}

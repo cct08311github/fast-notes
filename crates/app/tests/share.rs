@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use fastnotes_app::backup::Found;
 use fastnotes_app::desk::{explain, Desk};
 use fastnotes_app::page::{Line, Of, Row};
 use fastnotes_app::place::{Place, Secret};
@@ -1935,4 +1936,121 @@ fn the_space_of_before_is_not_made_anew_while_the_other_one_is_there() {
     assert!(row_of(&mut manager, Of::Apart).is_some());
     assert_eq!(space_dirs(&root.join("share")).len(), 2);
     manager.desk().plan(true).unwrap();
+}
+
+fn password() -> Secret {
+    Secret::Password(Zeroizing::new(PASSWORD.into()))
+}
+
+/// Backs up a computer into a folder.
+fn back_up(computer: &mut Computer, folder: &Path) {
+    std::fs::create_dir_all(folder).unwrap();
+    let place = computer.place.clone();
+    computer.desk().back_up_to(&place, folder).unwrap();
+    let report = computer.desk().back_up(true).unwrap().run();
+    computer.desk().backed_up(report);
+    assert_eq!(computer.desk().tell_backup(), None);
+}
+
+/// Every file below a folder, with what is in it.
+fn contents(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => found.extend(contents(&path)),
+            false => found.push((path.clone(), std::fs::read(path).unwrap())),
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn a_space_that_was_shared_after_the_backup_is_left_aside() {
+    let root = folder("share-restored-unshared");
+    let share = root.join("share");
+    std::fs::create_dir_all(&share).unwrap();
+    let mut manager = Computer::new(&root.join("manager"));
+    let place = manager.place.clone();
+    manager.desk().found(&place).unwrap();
+    manager.desk().add_person("王主任").unwrap();
+
+    // Backed up while the space could not be opened.
+    let (spaces, away) = (root.join("manager/spaces"), root.join("manager/away"));
+    manager.desk = None;
+    std::fs::rename(&spaces, &away).unwrap();
+    let opened = place.unlock(&password()).unwrap();
+    let mut desk = Desk::new(opened, SystemClock, SystemRng, 0);
+    desk.start_writing(false).unwrap();
+    std::fs::create_dir_all(root.join("backups")).unwrap();
+    desk.back_up_to(&place, &root.join("backups")).unwrap();
+    let report = desk.back_up(true).unwrap().run();
+    desk.backed_up(report);
+    drop(desk);
+    std::fs::rename(&away, &spaces).unwrap();
+
+    manager.again();
+    manager.desk().share(share.to_str().unwrap()).unwrap();
+    let note = manager.write("週會", "共用之後寫的");
+    manager.sync();
+    manager.desk = None;
+
+    let found = Found::look(&root.join("backups")).unwrap();
+    let restored = place.restore(&found, &password()).unwrap();
+    assert_eq!(restored.missing.len(), 1);
+    assert!(restored.missing[0].left.is_some());
+    let words = restored.words().1.unwrap();
+    assert!(words.contains("備份裡沒有團隊空間，沒有還原它"), "{words}");
+    let shared = contents(&share);
+    let opened = place.unlock(&password()).unwrap();
+    assert!(opened.trouble.as_ref().unwrap().contains("重新加入"));
+    let mut desk = Desk::new(opened, SystemClock, SystemRng, 0);
+    desk.start_writing(false).unwrap();
+    assert_eq!(desk.standing(), Standing::None);
+    assert!(desk.trip().unwrap().is_none());
+    desk.found(&place).unwrap();
+    assert_eq!(desk.standing(), Standing::Alone);
+    drop(desk);
+    assert_eq!(contents(&share), shared);
+    // What was written is still there, with the notes that were put aside.
+    let aside = Place::new(&restored.old.unwrap(), 256 << 20);
+    let opened = aside.unlock(&password()).unwrap();
+    assert_eq!(opened.note(note).unwrap().text, "共用之後寫的");
+}
+
+#[test]
+fn a_request_that_was_answered_after_the_backup_goes_on() {
+    let (root, mut manager) = shared("share-restored-asking");
+    let mut other = Computer::new(&root.join("other"));
+    let place = other.place.clone();
+    let handed = manager.desk().invite("李美玲", false).unwrap();
+    other.desk().ask_in(&place, &handed).unwrap();
+    back_up(&mut other, &root.join("backups"));
+    manager.sync();
+    other.sync();
+    manager.sync();
+    let invite = manager.desk().invites().pop().unwrap().invite;
+    manager.desk().admit(invite).unwrap();
+    manager.sync();
+    other.sync();
+    assert_eq!(other.desk().standing(), Standing::Shared);
+    let sent = other.write("送出的", "一");
+    other.sync();
+    let unsent = other.write("還沒送出的", "二");
+    other.desk = None;
+
+    let found = Found::look(&root.join("backups")).unwrap();
+    let restored = place.restore(&found, &password()).unwrap();
+    assert_eq!(restored.missing, []);
+    other.again();
+    other.sync();
+    assert_eq!(other.desk().standing(), Standing::Shared);
+    assert!(other.desk().troubles().is_empty() && !other.desk().is_out());
+    assert_eq!(other.text(sent).as_deref(), Some("一"));
+    assert_eq!(other.text(unsent).as_deref(), Some("二"));
+    manager.sync();
+    assert!(manager.desk().troubles().is_empty());
+    assert_eq!(manager.text(sent).as_deref(), Some("一"));
+    assert_eq!(manager.text(unsent).as_deref(), Some("二"));
 }

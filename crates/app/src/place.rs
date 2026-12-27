@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use fastnotes_core::id::Id;
 use fastnotes_note::library::{new_id, Library, SaveError};
 use fastnotes_note::{Personal, Shared, Space, Team};
+use fastnotes_team::seat::SeatKeys;
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng, SystemClock, SystemRng};
 use fastnotes_vault::header::{
@@ -37,6 +38,8 @@ const WHOLE: &str = "whole";
 const ASIDE: &str = "before-restore-";
 /// In the folder of a space while its vault is made and its key is not yet kept.
 const MAKING: &str = "making";
+/// In the folder of a space whose vault a restore could not bring back.
+const LOST: &str = "lost";
 /// How many templates are offered.
 const MOST_TEMPLATES: usize = 20;
 /// The templates there are at first.
@@ -83,6 +86,54 @@ pub struct Restored {
     pub old: Option<PathBuf>,
     /// How many jottings that are in no note yet are only there.
     pub jots_left: usize,
+    /// Team spaces that are not there now: the backup did not have them, and they could
+    /// not be taken from what was here.
+    pub missing: Vec<Gone>,
+}
+
+/// A team space that a restore could not bring back.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Gone {
+    /// Its shared folder, empty if it was not shared.
+    pub shared: String,
+    /// The name of its folder among those that were moved aside, if it was here.
+    pub left: Option<String>,
+}
+
+impl Restored {
+    /// What to say: that it was restored and where what was here is, and what did not
+    /// come along.
+    pub fn words(&self) -> (String, Option<String>) {
+        let name = |old: &PathBuf| old.file_name().unwrap_or_default().to_string_lossy().into();
+        let old: Option<String> = self.old.as_ref().map(name);
+        let done = match &old {
+            Some(name) => format!("已還原。原來的檔案留在 FastNotes 資料夾的 {name}"),
+            None => "已還原".into(),
+        };
+        let mut left = Vec::new();
+        for gone in &self.missing {
+            let folder = match gone.shared.as_str() {
+                "" => String::new(),
+                shared => format!("（共用資料夾：{shared}）"),
+            };
+            let kept = match (&old, &gone.left) {
+                (Some(old), Some(space)) => {
+                    format!("原來的檔案在 {old} 的 spaces\\{space}")
+                }
+                _ => "這台電腦上沒有可以帶回的檔案".into(),
+            };
+            left.push(format!(
+                "備份裡沒有團隊空間{folder}，沒有還原它。{kept}。到「共用」頁可以貼邀請重新加入，或另建一個"
+            ));
+        }
+        let count = self.jots_left;
+        if count > 0 {
+            left.push(format!(
+                "有 {count} 則鎖定時記下的內容沒有帶過來，還在原來的資料夾裡"
+            ));
+        }
+        (done, (!left.is_empty()).then(|| left.join("。")))
+    }
 }
 
 /// The notes of this computer, held for this program alone.
@@ -245,6 +296,32 @@ impl Place {
             let (from, to) = ((&mut RealDisk, from), &mut RealDisk);
             backup.restore(from.0, from.1, index, &own, to, &layout, true)?;
         }
+        let mut missing = Vec::new();
+        let held: Vec<_> = backup
+            .vaults()?
+            .into_iter()
+            .map(|(vault, ..)| vault)
+            .collect();
+        let known: Vec<Space> = mine.spaces().cloned().collect();
+        let needed: Vec<_> = wanted(&known).map(|space| space.vault).collect();
+        for space in known.iter().filter(|space| !held.contains(&space.vault)) {
+            if self.carry(&there, space)? || !needed.contains(&space.vault) {
+                continue;
+            }
+            let name = folder(&space.vault);
+            let marked = there.spaces.join(&name);
+            std::fs::create_dir_all(&marked).map_err(|e| failed(e))?;
+            File::create(marked.join(LOST))
+                .and_then(|file| file.sync_all())
+                .map_err(|e| failed(e))?;
+            RealDisk.sync_dir(&marked)?;
+            RealDisk.sync_dir(&there.spaces)?;
+            let shared = space.shared.as_ref();
+            missing.push(Gone {
+                shared: shared.map_or_else(String::new, |shared| shared.folder.clone()),
+                left: has_vault(&self.spaces.join(&name)).then_some(name),
+            });
+        }
         let jots_left = self.keep_jots(&there);
         // Nothing can be moved while it is open.
         drop((mine, lock));
@@ -259,7 +336,71 @@ impl Place {
         RealDisk.sync_dir(&there.root)?;
         self.swap()?;
         let old = had.then(|| self.root.join(old));
-        Ok(Restored { old, jots_left })
+        Ok(Restored {
+            old,
+            jots_left,
+            missing,
+        })
+    }
+
+    /// Copies the vault of a space that the backup does not have from here into what is
+    /// restored, with what is kept about it outside. The key that the restored notes have
+    /// for it has to open it, unless it is only kept and never opened. What is here stays
+    /// as it is, and the copy takes its place with all the rest. False if it cannot be
+    /// taken along.
+    fn carry(&self, there: &Place, space: &Space) -> Result<bool, Error> {
+        let name = folder(&space.vault);
+        let from = Layout::new(&self.spaces.join(&name), &self.anchors, &space.vault);
+        let to = Layout::new(&there.spaces.join(&name), &there.anchors, &space.vault);
+        if !has_vault(&from.root) {
+            return Ok(false);
+        }
+        // Held while it is copied, so that nothing writes to it meanwhile.
+        let _open = match is_archived(space) {
+            true => None,
+            false => match self.open_space(space) {
+                // Shared since: the restored notes lack the keys to go on with that.
+                Ok(team) if space.shared.is_none() && !team.exchange().is_empty() => {
+                    return Ok(false);
+                }
+                Ok(team) => Some(team),
+                Err(error) => {
+                    note("Restore", error.kind);
+                    return Ok(false);
+                }
+            },
+        };
+        let outside = [
+            (&from.header.outside, &to.header.outside),
+            (&from.mark, &to.mark),
+        ];
+        let copied = copy_folder(&from.root, &to.root).and_then(|()| {
+            for (from, to) in outside {
+                if from.try_exists()? {
+                    copy_file(from, to)?;
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = copied {
+            fast_log::error("Restore", &error);
+            // Half of it must not take the place of anything.
+            remove_all(&to.root)?;
+            for (_, to) in outside {
+                let _ = std::fs::remove_file(to);
+            }
+            return Ok(false);
+        }
+        RealDisk.sync_dir(&there.spaces)?;
+        RealDisk.sync_dir(&there.anchors)?;
+        Ok(true)
+    }
+
+    /// Whether a restore left a space without its vault. It can be brought back by hand
+    /// from what was moved aside, and then it is not lost any more.
+    fn lost(&self, space: &Space) -> bool {
+        let root = self.spaces.join(folder(&space.vault));
+        root.join(LOST).is_file() && !has_vault(&root)
     }
 
     /// What was jotted down and is in no note yet goes along with what is restored. If it is
@@ -547,6 +688,8 @@ impl Place {
         let mine = Library::open(RealDisk, lock, layout, unlocked, Personal::new(me))?;
         let mut vaults = Vaults::alone(mine);
         let known: Vec<Space> = vaults.mine.spaces().cloned().collect();
+        let lost = wanted(&known).filter(|space| self.lost(space));
+        vaults.lost = lost.map(|space| space.vault).collect();
         // One that does not open keeps nobody from the personal notes.
         let mut said = Vec::new();
         for space in wanted(&known) {
@@ -562,7 +705,11 @@ impl Place {
                 Err(error) => {
                     let why = explain_store(error.kind);
                     let why = why.trim_end_matches('。');
-                    said.push(format!("團隊空間無法開啟：{why}"));
+                    let anew = match vaults.lost.contains(&space.vault) {
+                        true => "。還原的備份裡沒有它，可以到「共用」頁貼邀請重新加入，或另建一個",
+                        false => "",
+                    };
+                    said.push(format!("團隊空間無法開啟：{why}{anew}"));
                 }
             }
         }
@@ -637,6 +784,16 @@ impl Place {
         if !mine.writes() {
             return Err(Error::new(ErrorKind::ReadOnly).into());
         }
+        // A space that a restore could not bring back makes way for this one. Its key is
+        // kept, as its files may still be brought back by hand.
+        let lost: Vec<Space> = mine
+            .spaces()
+            .filter(|space| !is_archived(space) && self.lost(space))
+            .cloned()
+            .collect();
+        for space in lost {
+            archive(mine, space)?;
+        }
         // One that does not open today still is the space of this user.
         let instead = shared.as_ref().and_then(|shared| shared.instead);
         let used = |space: &Space| !is_archived(space) && Some(space.vault) != instead;
@@ -698,6 +855,62 @@ pub(crate) fn wanted(known: &[Space]) -> impl Iterator<Item = &Space> {
         let mut others = ready().filter_map(|other| other.shared.as_ref());
         !others.any(|other| other.instead == Some(space.vault))
     })
+}
+
+/// Whether there is a header of a vault in this folder.
+fn has_vault(root: &Path) -> bool {
+    root.join("vault.hdr").exists() || root.join("vault.hdr2").exists()
+}
+
+/// Keeps a space only for its key and files: it takes its own place, see [`is_archived`].
+fn archive(mine: &mut Library<RealDisk>, mut space: Space) -> Result<(), SaveError> {
+    let vault = space.vault;
+    if space.shared.is_none() {
+        // Only the last field means anything; the format has no shorter way.
+        let rng = &mut SystemRng;
+        let keys = SeatKeys::random(rng)?;
+        space.shared = Some(Shared {
+            space: new_id(rng)?,
+            seat: [keys.signing.stored(), keys.opening.stored()],
+            owner: None,
+            folder: String::new(),
+            invites: Vec::new(),
+            asking: None,
+            instead: None,
+        });
+    }
+    if let Some(shared) = &mut space.shared {
+        shared.instead = Some(vault);
+    }
+    mine.change_space(space, &SystemClock, &mut SystemRng)
+}
+
+/// Copies a folder of a vault, without its lock, and puts the copy on the disk. Anything
+/// but files and folders is not of this program.
+fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let (from, to) = (entry.path(), to.join(entry.file_name()));
+        if kind.is_dir() {
+            copy_folder(&from, &to)?;
+        } else if !kind.is_file() {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        } else if entry.file_name() != "vault.lock" {
+            copy_file(&from, &to)?;
+        }
+    }
+    RealDisk.sync_dir(to).map_err(std::io::Error::other)
+}
+
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Some(folder) = to.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut to = File::create_new(to)?;
+    std::io::copy(&mut File::open(from)?, &mut to)?;
+    to.sync_all()
 }
 
 /// The folder name in a mark of [`WHOLE`], if it is one that this program writes.
