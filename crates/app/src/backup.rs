@@ -601,8 +601,8 @@ impl Copy {
     }
 }
 
-/// The lists in a folder and in those below it, the newest first, and the last error on
-/// the way; what could be listed is kept.
+/// The lists in a folder and in those below it, the newest first, and the last error of
+/// going through the folder; what could be listed is kept.
 fn lists_of(
     place: &Path,
     below: impl Iterator<Item = std::io::Result<PathBuf>>,
@@ -621,11 +621,13 @@ fn lists_of(
     add(list(place)?);
     for entry in below {
         match entry {
-            Ok(folder) if folder.is_dir() => match list(&folder) {
-                Ok(lists) => add(lists),
-                // Such as one of the system's own on a drive. The disk has noted it.
-                Err(error) => failure = Some(error),
-            },
+            Ok(folder) if folder.is_dir() => {
+                // One that cannot be listed, such as one of the system's own on a drive,
+                // does not make a folder without backups one that cannot be read.
+                if let Ok(lists) = list(&folder) {
+                    add(lists);
+                }
+            }
             Ok(_) => {}
             Err(error) => failure = Some(crate::place::failed(error)),
         }
@@ -871,31 +873,43 @@ mod listing {
 
     use super::*;
 
+    /// Fails for `src`, and has one list in what else is below `place`.
+    fn list(place: &Path, folder: &Path) -> Result<Vec<PathBuf>, Error> {
+        if folder.ends_with("src") {
+            return Err(ErrorKind::Io.into());
+        }
+        let day = folder.join("20261227-0000000000000001.fnl");
+        Ok(if folder == place {
+            Vec::new()
+        } else {
+            vec![day]
+        })
+    }
+
     #[test]
     fn an_error_while_listing_keeps_the_rest_and_is_not_no_backups() {
         let place = Path::new(env!("CARGO_MANIFEST_DIR"));
         let below = [
             Err(std::io::ErrorKind::PermissionDenied.into()),
-            Ok(place.join("src")),
             Ok(place.join("tests")),
         ];
-        let (lists, failure) = lists_of(place, below.into_iter(), |folder| {
-            if folder.ends_with("src") {
-                return Err(ErrorKind::Io.into());
-            }
-            let day = folder.join("20261227-0000000000000001.fnl");
-            Ok(if folder == place {
-                Vec::new()
-            } else {
-                vec![day]
-            })
-        })
-        .unwrap();
+        let (lists, failure) =
+            lists_of(place, below.into_iter(), |folder| list(place, folder)).unwrap();
         assert_eq!(lists.len(), 1);
         assert_eq!(failure.map(|error| error.kind), Some(ErrorKind::Io));
 
         let told = |failure| Found::newest(Vec::new(), failure).unwrap_err().kind;
         assert_eq!(told(Some(ErrorKind::Io.into())), ErrorKind::Io);
         assert_eq!(told(None), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_folder_below_that_cannot_be_listed_is_passed_over() {
+        let place = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let below = [Ok(place.join("src")), Ok(place.join("tests"))];
+        let (lists, failure) =
+            lists_of(place, below.into_iter(), |folder| list(place, folder)).unwrap();
+        assert_eq!(lists.len(), 1);
+        assert!(failure.is_none());
     }
 }

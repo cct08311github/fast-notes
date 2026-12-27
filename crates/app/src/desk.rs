@@ -782,6 +782,26 @@ pub fn changed_but_shut(kind: ErrorKind) -> String {
     format!("主密碼已更改，但筆記沒有打開：{why}")
 }
 
+/// What to say when a backup was restored and the notes then did not open.
+#[track_caller]
+pub fn restored_but_shut(kind: ErrorKind) -> String {
+    let damaged = matches!(kind, ErrorKind::Damaged | ErrorKind::Unusable);
+    let why = if damaged {
+        // Without the advice of [`explain_store`], which the one below takes the place of.
+        note("Store", kind);
+        "筆記庫損壞，無法開啟。檔案都保留著。"
+    } else {
+        explain_unopened(kind)
+    };
+    let earlier = damaged || matches!(kind, ErrorKind::NotFound | ErrorKind::Exists);
+    let advice = if earlier {
+        "請改用更早的備份。"
+    } else {
+        ""
+    };
+    format!("筆記沒有打開：{why}{advice}")
+}
+
 fn store_words(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::WrongSecretOrDamaged => "密碼不對，或筆記庫的開頭已損壞。",
@@ -900,6 +920,37 @@ mod tests {
                 "{words}"
             );
             assert!(!words.contains("沒有更動"), "{kind:?}: {words}");
+        }
+    }
+
+    #[test]
+    fn a_restore_is_not_told_with_nothing_changed() {
+        for kind in [
+            ErrorKind::WrongSecretOrDamaged,
+            ErrorKind::BadRecoveryKey,
+            ErrorKind::PasswordTooShort,
+            ErrorKind::Locked,
+            ErrorKind::ReadOnly,
+            ErrorKind::NewerVersion,
+            ErrorKind::OutOfMemory,
+            ErrorKind::Unusable,
+            ErrorKind::Damaged,
+            ErrorKind::Exists,
+            ErrorKind::NotFound,
+            ErrorKind::Io,
+            ErrorKind::Random,
+            ErrorKind::Cancelled,
+            ErrorKind::TooLarge,
+        ] {
+            let words = restored_but_shut(kind);
+            assert!(words.starts_with("筆記沒有打開："), "{words}");
+            assert!(!words.contains("沒有更動"), "{kind:?}: {words}");
+            let earlier = matches!(
+                kind,
+                ErrorKind::Damaged | ErrorKind::Unusable | ErrorKind::NotFound | ErrorKind::Exists
+            );
+            assert_eq!(words.ends_with("請改用更早的備份。"), earlier, "{words}");
+            assert!(!words.contains("請從備份還原"), "{words}");
         }
     }
 

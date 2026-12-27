@@ -62,7 +62,7 @@ pub use self::save::Choice;
 use self::work::{Panes, Side, Work};
 use super::{current_theme, folder, window};
 use crate::backup::{explain_restore, Found, Report};
-use crate::desk::{changed_but_shut, explain_store, note};
+use crate::desk::{changed_but_shut, explain_store, note, restored_but_shut};
 use crate::export::{ArchiveFormat, TableFormat};
 use crate::files::{self, Picked};
 use crate::import;
@@ -752,7 +752,7 @@ impl App {
                 self.inbox = None;
                 let (done, left) = restored_words(&restored);
                 let left = left.map(|left| format!("{left}。")).unwrap_or_default();
-                let why = format!("筆記沒有打開：{}", explain_store(error.kind));
+                let why = restored_but_shut(error.kind);
                 let done = format!("{done}。{left}");
                 self.ask_telling(Ask::Password, &done, Some(&why));
             }
