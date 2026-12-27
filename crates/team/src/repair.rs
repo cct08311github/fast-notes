@@ -16,6 +16,7 @@ pub struct Repair {
     /// What is to be put there, and whether something else is in its place.
     fill: VecDeque<(Spot, bool)>,
     wrong: Vec<Spot>,
+    differs: usize,
     back: usize,
     lost: usize,
     /// Nobody asked for it, and nobody is told.
@@ -69,6 +70,12 @@ impl Repair {
         self.wrong.len()
     }
 
+    /// In the place of how many files is another one that their writer signed, which
+    /// cannot be replaced.
+    pub fn differs(&self) -> usize {
+        self.differs
+    }
+
     /// How many files are missing there and are damaged here, too.
     pub fn lost(&self) -> usize {
         self.lost
@@ -111,12 +118,14 @@ impl Repair {
     /// to an errand.
     pub(crate) fn filled(&mut self, done: Vec<Filled>) {
         for filled in done {
-            let Some((spot, _)) = self.fill.pop_front() else {
+            let Some((spot, instead)) = self.fill.pop_front() else {
                 return;
             };
             match filled {
                 Filled::Back => self.back += 1,
                 Filled::There => {}
+                // It was to be replaced, and only what nobody can replace stays then.
+                Filled::Other if instead => self.differs += 1,
                 Filled::Other => self.wrong.push(spot),
                 Filled::Lost => self.lost += 1,
             }

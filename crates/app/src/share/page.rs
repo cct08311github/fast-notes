@@ -283,6 +283,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 if wrong > 0 {
                     said += &format!("；{wrong} 個內容不符，由主管決定是否換掉");
                 }
+                if repair.differs() > 0 {
+                    said += &format!("；{} 個和這台不同、沒有替換", repair.differs());
+                }
                 if repair.lost() > 0 {
                     said += &format!("；{} 個這台電腦也沒有，請在別台再檢查一次", repair.lost());
                 }

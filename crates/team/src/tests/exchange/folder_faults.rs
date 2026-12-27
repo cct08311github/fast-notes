@@ -233,3 +233,119 @@ fn a_file_that_cannot_be_read_just_now_is_not_counted_as_lost() {
         assert_eq!(folder.0.borrow().files, whole, "{at}");
     }
 }
+
+/// A seat whose next file is made and not yet in the folder, with the place of it.
+fn made(all: &mut [Computer]) -> (Spot, Vec<u8>) {
+    all[1].write(NOTE, "one\n");
+    assert!(all[1].trip());
+    let seat = all[1].seat();
+    let number = all[1].exchange.received().next(seat) - 1;
+    (Spot::Change(seat, number), own_file(&mut all[1], number))
+}
+
+fn is_aside(folder: &Folder) -> bool {
+    folder.names().iter().any(|name| name.ends_with(".bad"))
+}
+
+#[test]
+fn a_file_left_under_another_name_is_given_its_own_back() {
+    let mut interrupted = 0;
+    for at in 1..60 {
+        let (folder, mut all) = team(1);
+        let (spot, file) = made(&mut all);
+        let space = all[1].space;
+        folder.put(space, spot.clone(), &file);
+        {
+            let mut inner = folder.0.borrow_mut();
+            inner.torn = Some(spot.path(space));
+            inner.fail_at = Some((inner.steps + at, false));
+        }
+        all[1].trip();
+        folder.0.borrow_mut().fail_at = None;
+        folder.0.borrow_mut().torn = None;
+        if !is_aside(&folder) || folder.get(space, spot.clone()).is_some() {
+            continue;
+        }
+        interrupted += 1;
+        all[1].again();
+        all[1].sync();
+        assert!(all[1].exchange.is_uploaded());
+        assert_eq!(folder.get(space, spot), Some(file));
+        assert!(!is_aside(&folder));
+    }
+    assert!(interrupted > 0);
+}
+
+#[test]
+fn another_file_of_the_seat_under_another_name_counts() {
+    let (folder, mut all) = team(1);
+    let mut twin = all[1].copied();
+    let (spot, _) = made(&mut all);
+    twin.write(NOTE, "two\n");
+    assert!(twin.trip());
+    let Spot::Change(_, number) = spot else {
+        unreachable!()
+    };
+    let theirs = own_file(&mut twin, number);
+    let space = all[1].space;
+    folder.put(space, spot.clone(), &theirs);
+    folder.set_aside(space, spot.clone());
+    all[1].sync();
+    assert!(all[1].exchange.troubles().contains(&Trouble::Copied));
+    assert_eq!(folder.get(space, spot), Some(theirs));
+    assert!(!is_aside(&folder));
+}
+
+#[test]
+fn a_later_file_of_the_seat_under_another_name_counts() {
+    let (folder, mut all) = team(1);
+    let mut twin = all[1].copied();
+    let (space, seat) = (all[1].space, all[1].seat());
+    let spot = Spot::Change(seat, twin.exchange.received().next(seat));
+    twin.write(NOTE, "two\n");
+    twin.sync();
+    folder.set_aside(space, spot.clone());
+    all[1].sync();
+    assert_eq!(all[1].exchange.troubles(), [Trouble::Copied]);
+    assert!(folder.get(space, spot).is_some());
+    assert!(!is_aside(&folder));
+}
+
+#[test]
+fn an_entry_of_the_list_left_under_another_name_is_given_its_own_back() {
+    let (folder, mut all) = team(1);
+    let space = all[0].space;
+    let spot = Spot::Member(all[0].exchange.received().roster().len());
+    let entry = folder.get(space, spot.clone()).unwrap();
+    folder.set_aside(space, spot.clone());
+    all[0].sync();
+    assert_eq!(folder.get(space, spot), Some(entry));
+    assert!(!is_aside(&folder));
+}
+
+#[test]
+fn what_cannot_be_replaced_is_counted_apart() {
+    let (folder, mut all) = team(1);
+    let mut twin = all[1].copied();
+    // The other file is made while the folder has neither.
+    twin.write(NOTE, "two\n");
+    assert!(twin.trip());
+    let (spot, _) = made(&mut all);
+    all[1].sync();
+    all[0].sync();
+    let Spot::Change(_, number) = spot else {
+        unreachable!()
+    };
+    let theirs = own_file(&mut twin, number);
+    let space = all[1].space;
+    folder.put(space, spot.clone(), &theirs);
+    all[0].exchange.repair();
+    all[0].sync();
+    let repair = all[0].exchange.repaired().unwrap();
+    assert_eq!((repair.wrong(), repair.differs()), (1, 0));
+    all[0].exchange.replace_wrong();
+    all[0].sync();
+    let repair = all[0].exchange.repaired().unwrap();
+    assert_eq!((repair.wrong(), repair.differs()), (0, 1));
+    assert_eq!(folder.get(space, spot), Some(theirs));
+}

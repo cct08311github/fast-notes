@@ -238,7 +238,6 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let anew = exchange.next().is_some();
         match &sharing.plan {
             _ if busy => Vec::new(),
-            Some(plan) if !plan.apart && anew => Vec::new(),
             Some(plan) if plan.apart => {
                 let detail = format!(
                     "{lacking}由你當主管，現有內容都帶過去，每個人都要重新邀請。修改歷史留不下來"
@@ -291,6 +290,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     }
 }
 
+impl Plan {
+    /// Whether it is for another space, to which everyone has to be invited.
+    pub(super) fn is_apart(&self) -> bool {
+        self.apart
+    }
+}
+
 fn turn(set: &mut BTreeSet<Id>, id: Id) {
     if !set.remove(&id) {
         set.insert(id);
@@ -305,6 +311,10 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             return Err(Error::new(ErrorKind::Cancelled).into());
         }
         self.may_plan()?;
+        // The plan is dropped when such a space comes without this computer.
+        if !self.is_planning() && self.is_made_anew() {
+            return Err(ShareError::GoOn);
+        }
         let plan = self.vaults().sharing.plan.clone();
         let plan = plan.ok_or(ShareError::NotYet)?;
         if !plan.apart && !self.lets_in() {

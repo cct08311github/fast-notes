@@ -408,6 +408,17 @@ impl Exchange {
         self.short().is_some()
     }
 
+    /// How many entries of the list someone has seen that are not here, as far as is
+    /// known.
+    pub fn behind(&self) -> u32 {
+        let seen = self.waits.values().filter_map(|wait| match wait {
+            Wait::Roster(number) => Some(*number),
+            _ => None,
+        });
+        let most = seen.max().unwrap_or(0);
+        most.saturating_sub(self.received.roster().len())
+    }
+
     /// One who has seen more of the list, or says so.
     fn short(&self) -> Option<Id> {
         let mut waits = self.waits.iter();
@@ -780,7 +791,9 @@ impl Exchange {
         // Its own files are in this vault, but for one that was retired from the start,
         // which never sends: what another computer writes for the seat comes to it as
         // from anyone, the copy of the space first.
-        let sent_none = self.state.retired && self.state.uploaded == 0;
+        // In a copy of a space its files cannot be told from written ones: left as it was.
+        let made_some = self.received.roster().origin.is_none() && self.last() > 0;
+        let sent_none = self.state.retired && self.state.uploaded == 0 && !made_some;
         if !self.state.retired || self.received.is_whole() && !sent_none {
             skip.insert(seat);
         }
@@ -845,11 +858,40 @@ impl Exchange {
             // If it cannot be read just now, this one stays as it is.
             let new = Exchange::open(library, keys, space)?;
             let old = std::mem::replace(self, new);
-            self.repair = old.repair.or(self.repair.take());
-            self.next = old.next;
-            self.started = self.started.max(old.started);
+            self.keep_seen(old);
         }
         result
+    }
+
+    /// Takes over what is only known in memory of the folder and of what the user said,
+    /// from before the vault was read again. What the vault has comes from there, and
+    /// `forks` are looked at again, as what followed from them may not be stored.
+    fn keep_seen(&mut self, old: Exchange) {
+        self.clear = old.clear;
+        self.list = old.list;
+        self.waits = old.waits;
+        self.here = old.here;
+        self.unsent = old.unsent;
+        self.split = old.split;
+        // One that did not come into the vault cannot be shown.
+        let received = &self.received;
+        self.split
+            .retain(|(seat, number)| received.file(*seat, *number).is_some());
+        self.shown = old.shown;
+        self.load = old.load;
+        self.allowed = old.allowed;
+        self.carried = old.carried;
+        self.asked = old.asked;
+        self.spoiled = old.spoiled;
+        self.absent = old.absent;
+        self.broken = old.broken;
+        self.brought = old.brought;
+        self.gone = old.gone;
+        self.more = old.more;
+        self.left_behind = old.left_behind;
+        self.repair = old.repair.or(self.repair.take());
+        self.next = old.next;
+        self.started = self.started.max(old.started);
     }
 
     fn take_in<D: Disk>(

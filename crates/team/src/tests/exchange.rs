@@ -79,6 +79,16 @@ impl Folder {
         self.0.borrow_mut().files.remove(&spot.path(space)).unwrap()
     }
 
+    /// Gives a file the name it has while it is out of the way.
+    fn set_aside(&self, space: Id, spot: Spot) {
+        let path = spot.path(space);
+        let mut name = path.clone().into_os_string();
+        name.push(".0123456789abcdef.bad");
+        let files = &mut self.0.borrow_mut().files;
+        let bytes = files.remove(&path).unwrap();
+        files.insert(name.into(), bytes);
+    }
+
     fn names(&self) -> Vec<String> {
         let inner = self.0.borrow();
         inner
@@ -826,6 +836,7 @@ fn nobody_is_let_in_while_part_of_the_list_is_missing() {
     old.owner = all[0].owner.take();
     old.sync();
     assert!(old.exchange.is_short());
+    assert_eq!(old.exchange.behind(), 1);
     let owner = old.owner.take().unwrap();
     let new = keys();
     let who = admission(&new, Role::Editor, Id([7; 16]), "Eve");
@@ -845,6 +856,7 @@ fn nobody_is_let_in_while_part_of_the_list_is_missing() {
     one.sync();
     old.sync();
     assert!(!old.exchange.is_short() && old.exchange.is_passed());
+    assert_eq!(old.exchange.behind(), 0);
     old.again();
     assert!(old.exchange.is_passed());
 }
@@ -1405,4 +1417,57 @@ fn an_attachment_that_cannot_be_read_holds_back_what_names_it() {
         assert!(all[1].has_all_files(), "{at}");
     }
     assert!(held > 0);
+}
+
+#[test]
+fn what_is_known_of_the_folder_stays_when_the_vault_is_read_again() {
+    use fastnotes_vault::disk::Fault;
+    let (folder, mut all) = team(3);
+    let (space, seat) = (all[1].space, all[1].seat());
+    let spot = Spot::Change(seat, all[1].exchange.received().next(seat));
+    all[1].write(NOTE, "one\n");
+    all[1].sync();
+    all[2].sync();
+    folder.take(space, spot);
+    all[2].write(NOTE, "two\n");
+    all[2].sync();
+    all[0].sync();
+    let gaps = all[0].exchange.gaps();
+    assert!(!gaps.is_empty());
+    let troubles = all[0].exchange.troubles();
+    all[0].exchange.brought = (7, 100);
+    all[3].write(Id([2; 16]), "three\n");
+    all[3].sync();
+    let one = &mut all[0];
+    let errand = one.exchange.errand(&mut one.library, true, Vec::new());
+    let found = errand
+        .unwrap()
+        .unwrap()
+        .run(&mut one.folder, &mut SystemRng);
+    one.disk.0.borrow_mut().fail_at(0, Fault::Once);
+    let env = (&SystemClock, &mut SystemRng);
+    assert!(one
+        .exchange
+        .take(&mut one.library, found, env.0, env.1)
+        .is_err());
+    assert_eq!(one.exchange.gaps(), gaps);
+    assert_eq!(one.exchange.troubles(), troubles);
+    assert_eq!(one.exchange.brought, (7, 100));
+}
+
+#[test]
+fn what_was_made_and_not_sent_stops_no_seat_when_it_is_retired() {
+    let (_, mut all) = team(1);
+    let mut twin = all[1].copied();
+    // It makes its first file, which is not in the folder yet.
+    all[1].write(NOTE, "one\n");
+    all[1].trip();
+    assert!(!all[1].exchange.is_uploaded());
+    for text in ["two\n", "three\n"] {
+        twin.write(NOTE, text);
+        twin.sync();
+    }
+    all[1].sync();
+    all[1].sync();
+    assert_eq!(all[1].exchange.troubles(), [Trouble::Copied]);
 }

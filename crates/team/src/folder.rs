@@ -28,6 +28,8 @@ const FORKS: usize = 16;
 const BUCKET: u64 = 1000;
 /// The most names in one folder. With more it is not listed at all.
 const MOST_NAMES: usize = 100_000;
+/// How many files that were given another name are looked at for one place.
+const MOST_ASIDE: usize = 64;
 
 /// What a shared folder can do. Paths start at its root and have only the names that
 /// this module gives.
@@ -149,10 +151,13 @@ fn is_hex(text: &str, digits: usize) -> bool {
 /// Whether this is a file that the program writes into before it gets its name, which is
 /// one for which `of` holds.
 fn is_left(name: &str, of: impl FnOnce(&str) -> bool) -> bool {
-    let parts = name
-        .strip_suffix(".tmp")
-        .and_then(|name| name.rsplit_once('.'));
-    parts.is_some_and(|(whole, random)| is_hex(random, 16) && of(whole))
+    stem(name, ".tmp").is_some_and(of)
+}
+
+/// The name of which [`beside`] has made this one, with this end.
+fn stem<'a>(name: &'a str, end: &str) -> Option<&'a str> {
+    let (whole, random) = name.strip_suffix(end)?.rsplit_once('.')?;
+    is_hex(random, 16).then_some(whole)
 }
 
 /// Whether the error is about what was asked for, and not about reaching the folder.
@@ -495,18 +500,37 @@ impl Errand {
                 continue;
             }
             let bucket = folder.join(bucket);
+            let mut aside = HashMap::new();
             for name in share.names(&bucket)? {
                 if !self.replaced && is_left(&name, |of| number(of, 20).is_some()) {
                     // This is not writing now. Whoever puts back what is missing here
                     // tries again.
                     let _ = share.remove(&bucket.join(&name));
                 }
-                let Some(number) = number(&name, 20).filter(|number| *number > last) else {
+                let moved = stem(&name, ".bad");
+                let found = number(moved.unwrap_or(&name), 20).filter(|number| *number > last);
+                let Some(found) = found else {
                     continue;
                 };
-                let spot = Spot::Change(seat, number);
-                let file = share.read(&spot.path(self.roster.space), spot.most())?;
+                if moved.is_some() {
+                    let seen = aside.entry(found).or_insert(0);
+                    *seen += 1;
+                    if *seen > MOST_ASIDE {
+                        continue;
+                    }
+                }
+                let spot = Spot::Change(seat, found);
+                let path = spot.path(self.roster.space);
+                let there = match moved {
+                    Some(_) => bucket.join(&name),
+                    None => path.clone(),
+                };
+                let file = share.read(&there, spot.most())?;
                 if file.is_some_and(|file| self.genuine(&spot, &file).is_some()) {
+                    if moved.is_some() && !self.replaced {
+                        // That it is there counts, also where it cannot get its name.
+                        let _ = share.rename(&there, &path);
+                    }
                     return Ok(true);
                 }
             }
@@ -525,6 +549,40 @@ impl Errand {
             }
         }
         Ok(())
+    }
+
+    /// A file for this place that still has the name it was given to be out of the way,
+    /// as the program ended before it got its own back. One other than `bytes` counts
+    /// first.
+    fn left_aside(
+        &self,
+        share: &mut impl Share,
+        spot: &Spot,
+        bytes: &[u8],
+    ) -> io::Result<Option<(PathBuf, There)>> {
+        if !matches!(spot, Spot::Member(_) | Spot::Change(..)) {
+            return Ok(None);
+        }
+        let path = spot.path(self.roster.space);
+        let whole = path.file_name().unwrap_or_default().to_string_lossy();
+        let folder = path.parent().unwrap_or(&path);
+        let names = share.names(folder)?.into_iter();
+        let ours = self.genuine(spot, bytes);
+        let mut same = None;
+        let moved = names.filter(|name| stem(name, ".bad") == Some(&whole));
+        for name in moved.take(MOST_ASIDE) {
+            let aside = folder.join(name);
+            let Some(file) = share.read(&aside, spot.most())? else {
+                continue;
+            };
+            let hash = self.genuine(spot, &file);
+            if file == bytes || hash.is_some() && hash == ours {
+                same = Some((aside, There::It));
+            } else if hash.is_some() {
+                return Ok(Some((aside, There::Other)));
+            }
+        }
+        Ok(same)
     }
 
     /// Sees to it that a file is where it belongs. What is in the way and is not from who
@@ -560,6 +618,14 @@ impl Errand {
                     }
                 }
                 found.aside += 1;
+            }
+            if let Some((aside, there)) = self.left_aside(share, spot, bytes)? {
+                match share.rename(&aside, &path) {
+                    Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                    // Something else has the name by now, so this is looked at anew.
+                    Err(_) if there == There::It => continue,
+                    _ => return Ok(there),
+                }
             }
             match place(share, &path, bytes, rng)? {
                 Placed::Done => return Ok(There::It),
@@ -598,7 +664,7 @@ impl Errand {
                     _ => match self.put(share, rng, &spot, &bytes, found)? {
                         There::It => Filled::Back,
                         // Another one that its writer signed cannot be replaced.
-                        There::Other => Filled::There,
+                        There::Other => Filled::Other,
                     },
                 },
             };

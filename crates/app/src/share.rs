@@ -61,9 +61,9 @@ pub struct Sharing {
     failed: Option<io::ErrorKind>,
     /// What stopped the last attempt to ask to be let in.
     asking_failed: Option<io::ErrorKind>,
-    /// The user was told what it means to take over while the list of members here lacks
-    /// its end.
-    warned_short: bool,
+    /// How many entries the list of members here lacked at its end when the user was last
+    /// told what it means to take over, or 0.
+    warned_short: u32,
     /// What to say about what stayed in the vault before this one.
     left: Option<String>,
     /// What became of asking to be let in.
@@ -80,21 +80,26 @@ pub struct Sharing {
 
 impl Sharing {
     /// Clears the warning about a list that lacks its end, once it does not.
-    fn list_is(&mut self, short: bool) {
-        self.warned_short &= short;
+    fn list_is(&mut self, behind: u32) {
+        if behind == 0 {
+            self.warned_short = 0;
+        }
     }
 
-    /// Whether the user has to be told first, as the list lacks its end.
-    fn warns(&mut self, short: bool) -> bool {
-        self.list_is(short);
-        short && !std::mem::replace(&mut self.warned_short, true)
+    /// Whether the user has to be told first, as the list lacks more at its end than the
+    /// user was told of.
+    fn warns(&mut self, behind: u32) -> bool {
+        self.list_is(behind);
+        let more = behind > self.warned_short;
+        self.warned_short = self.warned_short.max(behind);
+        more
     }
 
     /// Forgets what was seen in the folder, as another one takes its place.
     fn forget_folder(&mut self) {
         (self.reached_ms, self.failed, self.asking_failed) = (None, None, None);
         (self.listed, self.answer, self.plan) = (0, None, None);
-        self.warned_short = false;
+        self.warned_short = 0;
         self.requests.clear();
         if let Some(exchange) = &mut self.exchange {
             exchange.forget_folder();
@@ -995,8 +1000,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             vaults.sharing.failed = Some(io::ErrorKind::Other);
         })?;
         let now = clock.now_ms();
-        let short = exchange.is_short();
-        vaults.sharing.list_is(short);
+        let behind = exchange.behind();
+        let left_out = exchange.next().is_some_and(|next| !exchange.is_in(next));
+        vaults.sharing.list_is(behind);
+        // Who stays was chosen for a space that another has taken the place of by now.
+        if left_out {
+            vaults.sharing.plan.take_if(|plan| !plan.is_apart());
+        }
         vaults.sharing.failed = failed;
         if failed.is_none() {
             vaults.sharing.reached_ms = Some(now);
@@ -1306,8 +1316,8 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             return Err(ShareError::GoOn);
         }
         let exchange = self.vaults().sharing.exchange.as_ref();
-        let short = exchange.is_some_and(Exchange::is_short);
-        if self.vaults_mut().sharing.warns(short) {
+        let behind = exchange.map_or(0, Exchange::behind);
+        if self.vaults_mut().sharing.warns(behind) {
             return Err(ShareError::Behind);
         }
         let old = self.vaults().space().cloned();
@@ -1727,12 +1737,24 @@ mod tests {
     #[test]
     fn a_list_that_lacks_its_end_again_is_told_again() {
         let mut sharing = Sharing::default();
-        assert!(sharing.warns(true));
-        assert!(!sharing.warns(true));
-        sharing.list_is(true);
-        assert!(!sharing.warns(true));
-        sharing.list_is(false);
-        assert!(sharing.warns(true));
+        assert!(sharing.warns(1));
+        assert!(!sharing.warns(1));
+        sharing.list_is(1);
+        assert!(!sharing.warns(1));
+        sharing.list_is(0);
+        assert!(sharing.warns(1));
+    }
+
+    #[test]
+    fn a_list_that_lacks_more_than_before_is_told_again() {
+        let mut sharing = Sharing::default();
+        assert!(sharing.warns(2));
+        assert!(!sharing.warns(1));
+        assert!(!sharing.warns(2));
+        assert!(sharing.warns(3));
+        assert!(!sharing.warns(3));
+        assert!(!sharing.warns(0));
+        assert!(sharing.warns(1));
     }
 
     #[test]

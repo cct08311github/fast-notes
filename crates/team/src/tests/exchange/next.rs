@@ -939,3 +939,40 @@ fn a_seat_may_be_in_the_list_although_admitting_it_failed() {
     // So that who asked for it must look again before the keys are given up.
     assert!(stored);
 }
+
+#[test]
+fn two_of_one_count_stay_in_doubt_after_one_is_gone() {
+    let (folder, mut all) = team(1);
+    all[0].write(NOTE, "one\n");
+    everyone(&mut all);
+    let owner = || Signing::from_stored(all[0].owner.as_ref().unwrap().stored());
+    let (first, second) = (owner(), owner());
+    let mut twin = all[0].copied();
+    twin.owner = Some(first);
+    let mut third = all[0].copied();
+    third.owner = Some(second);
+    let keep = seats(&all[1..]);
+    build(&mut twin, &keep).sync();
+    let gone = build(&mut third, &keep);
+    let gone_space = gone.space;
+    let mut gone = gone;
+    gone.sync();
+    all[1].sync();
+    assert_eq!(all[1].exchange.troubles(), [Trouble::TwoNext]);
+    remove_space(&folder, gone_space);
+    for again in [false, true] {
+        if again {
+            all[1].again();
+        }
+        all[1].sync();
+        assert!(all[1].exchange.next().is_none());
+        assert_eq!(all[1].exchange.troubles(), [Trouble::TwoNext]);
+        assert!(!all[1].exchange.writes());
+    }
+    // One with a higher count settles it.
+    all[0].sync();
+    build(&mut all[0], &keep).sync();
+    all[1].sync();
+    assert_eq!(all[1].exchange.next().unwrap().count(), 2);
+    assert_eq!(all[1].exchange.troubles(), []);
+}

@@ -123,11 +123,11 @@ impl Exchange {
         Some((all.next()?, all.next().is_none()))
     }
 
-    /// Whether it has the count of one that was seen and is not that one. Only the owner
-    /// can say which of them is right.
+    /// Whether it has the count of those that were seen and is not the only one of them
+    /// that ever was. Only the owner can say which of them is right.
     fn is_another(&self, next: &Next) -> bool {
         let seen = self.state.replaced_by;
-        next.count() == self.state.replaced && seen.is_some_and(|seen| seen != next.space())
+        next.count() == self.state.replaced && seen != Some(next.space())
     }
 
     /// Whether this computer has a seat in it.
@@ -169,12 +169,12 @@ impl Exchange {
             .newest()
             .map(|(next, only)| (next.count(), next.space(), only));
         if let Some((count, space, only)) = newest {
+            // Which one it is, only as long as no two of one count were seen.
             if count > self.state.replaced {
-                self.state.replaced_by = None;
                 self.state.replaced = count;
-            }
-            if only && self.state.replaced_by.is_none() {
-                self.state.replaced_by = Some(space);
+                self.state.replaced_by = only.then_some(space);
+            } else if !only {
+                self.state.replaced_by = None;
             }
         }
     }
@@ -183,8 +183,9 @@ impl Exchange {
         let Some((newest, only)) = self.newest() else {
             return (self.state.replaced > 0).then_some(Trouble::Replaced);
         };
+        let two_seen = newest.count() == self.state.replaced && self.state.replaced_by.is_none();
         match self.next() {
-            _ if !only => Some(Trouble::TwoNext),
+            _ if !only || two_seen => Some(Trouble::TwoNext),
             _ if self.is_another(newest) => Some(Trouble::ChangedNext),
             None => Some(Trouble::OtherNext),
             Some(next) => (!self.is_in(next)).then_some(Trouble::Out),

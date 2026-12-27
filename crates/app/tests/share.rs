@@ -1280,7 +1280,15 @@ fn a_manager_who_cannot_be_let_in_again_is_not_left_waiting() {
     second.sync();
     assert!(second.desk().may_come_back());
     let place = second.place.clone();
-    assert!(second.desk().come_back(&place).is_err());
+    // Nothing more can go into this vault.
+    let refused = second.desk().come_back(&place);
+    assert!(
+        matches!(
+            &refused,
+            Err(ShareError::Save(SaveError::Store(error))) if error.kind == ErrorKind::ReadOnly
+        ),
+        "{refused:?}"
+    );
     assert_eq!(
         second.desk().stop_asking(&place),
         Err(ShareError::NoRequest)
@@ -1449,6 +1457,7 @@ fn a_file_that_is_damaged_everywhere_is_told_and_holds_nothing_up() {
     assert!(manager.desk().awaits_file(file));
     // The note went, and what comes later goes too.
     let mut other = join(&root, &mut manager, "李美玲", false);
+    assert_eq!(manager.text(id).as_deref(), Some("一\n"));
     assert_eq!(other.text(id), manager.text(id));
     let new = manager.write("新的", "二\n");
     manager.sync();
@@ -1471,6 +1480,7 @@ fn what_is_listed_to_choose_can_be_opened() {
         let listed = !computer.desk().undecided().is_empty();
         assert_eq!(listed, computer.desk().choices().is_ok());
         assert_eq!(listed, computer.desk().is_undecided());
+        assert!(!listed);
     }
 }
 
@@ -1749,7 +1759,7 @@ fn an_old_vault_that_does_not_open_stays_there_and_holds_nothing_up() {
 
 /// A manager who made the space anew, and whose computer was then put back to before
 /// that. A member who has not moved yet, the folder, the space of before, and a note.
-fn put_back_from_before_anew(name: &str) -> (Computer, Computer, PathBuf, PathBuf, Id) {
+fn put_back_from_before_anew(name: &str) -> (Computer, Computer, PathBuf, PathBuf, Id, Id) {
     let (root, mut manager) = shared(name);
     let mut other = join(&root, &mut manager, "李美玲", false);
     let id = manager.write("週會", "一\n");
@@ -1760,7 +1770,7 @@ fn put_back_from_before_anew(name: &str) -> (Computer, Computer, PathBuf, PathBu
     manager.desk = None;
     copy_all(&at, &root.join("copy"));
     manager.again();
-    manager.write("之後", "備份以後寫的\n");
+    let later = manager.write("之後", "備份以後寫的\n");
     manager.sync();
     manager.desk().plan(false).unwrap();
     let place = manager.place.clone();
@@ -1771,7 +1781,7 @@ fn put_back_from_before_anew(name: &str) -> (Computer, Computer, PathBuf, PathBu
     manager.desk = None;
     copy_all(&at, &root.join("original"));
     restore(&mut manager, &at, &root.join("copy"));
-    (manager, other, root, old, id)
+    (manager, other, root, old, id, later)
 }
 
 fn take_over_again(manager: &mut Computer) {
@@ -1794,7 +1804,7 @@ fn a_manager_put_back_from_before_makes_the_space_anew_again_if_it_is_gone() {
     // Whether or not the copy saw the other space before it went.
     for seen in [false, true] {
         let name = format!("share-anew-gone-{seen}");
-        let (mut manager, mut other, root, old, id) = put_back_from_before_anew(&name);
+        let (mut manager, mut other, root, old, id, later) = put_back_from_before_anew(&name);
         if seen {
             manager.sync();
         }
@@ -1847,7 +1857,12 @@ fn a_manager_put_back_from_before_makes_the_space_anew_again_if_it_is_gone() {
         }
         manager.sync();
         other.sync();
+        assert_eq!(manager.text(id).as_deref(), Some("一\n"));
         assert_eq!(other.text(id), manager.text(id));
+        // It went to the space of before, which is still there, so both take it in from it.
+        for computer in [&mut manager, &mut other] {
+            assert_eq!(computer.text(later).as_deref(), Some("備份以後寫的\n"));
+        }
         for computer in [&mut manager, &mut other] {
             assert_eq!(computer.desk().troubles(), [""; 0]);
         }
@@ -1856,7 +1871,8 @@ fn a_manager_put_back_from_before_makes_the_space_anew_again_if_it_is_gone() {
 
 #[test]
 fn a_manager_put_back_from_before_goes_to_the_space_that_is_there() {
-    let (mut manager, mut other, root, old, id) = put_back_from_before_anew("share-anew-there");
+    let (mut manager, mut other, root, old, id, later) =
+        put_back_from_before_anew("share-anew-there");
     let place = Place::new(&root.join("original"), 256 << 20);
     let mut original = Computer { place, desk: None };
     original.again();
@@ -1920,6 +1936,7 @@ fn a_manager_put_back_from_before_goes_to_the_space_that_is_there() {
         assert_eq!(computer.text(id).as_deref(), Some("一\n"));
         assert_eq!(computer.text(unsent).as_deref(), Some("還沒送出\n"));
         assert_eq!(computer.text(theirs).as_deref(), Some("三\n"));
+        assert_eq!(computer.text(later).as_deref(), Some("備份以後寫的\n"));
         computer.desk().open(unsent).unwrap();
         let file = computer.desk().vaults().note(unsent).unwrap().files[0].id;
         assert_eq!(*computer.desk().read_file(file).unwrap(), "附件".as_bytes());
@@ -1931,7 +1948,7 @@ fn a_manager_put_back_from_before_goes_to_the_space_that_is_there() {
 
 #[test]
 fn nobody_new_is_let_into_a_space_that_another_took_the_place_of() {
-    let (mut manager, _other, root, _, _) = put_back_from_before_anew("share-anew-admit");
+    let (mut manager, _other, root, ..) = put_back_from_before_anew("share-anew-admit");
     manager.sync();
     let handed = manager.desk().invite("陳大文", false).unwrap();
     let mut third = Computer::new(&root.join("third"));
@@ -1945,7 +1962,7 @@ fn nobody_new_is_let_into_a_space_that_another_took_the_place_of() {
 
 #[test]
 fn the_space_of_before_is_not_made_anew_while_the_other_one_is_there() {
-    let (mut manager, _other, root, old, _) = put_back_from_before_anew("share-anew-twice");
+    let (mut manager, _other, root, old, ..) = put_back_from_before_anew("share-anew-twice");
     let away = root.join("kept-away");
     let there = space_dirs(&root.join("share"))
         .into_iter()
@@ -2123,4 +2140,27 @@ fn what_was_brought_and_not_stored_is_missed_before_the_space_is_made_anew() {
     assert!(manager.desk().arrive(&place, brought).is_err());
     assert!(!manager.desk().troubles().is_empty());
     assert_eq!(manager.desk().plan(false), Err(ShareError::NotYet));
+}
+
+#[test]
+fn a_space_without_this_computer_ends_the_choice_of_who_stays() {
+    let (mut manager, _other, root, old, ..) = put_back_from_before_anew("share-anew-plan");
+    let away = root.join("kept-away");
+    let there = space_dirs(&root.join("share"))
+        .into_iter()
+        .find(|dir| *dir != old)
+        .unwrap();
+    std::fs::rename(&there, &away).unwrap();
+    take_over_again(&mut manager);
+    manager.desk().plan(false).unwrap();
+    std::fs::rename(&away, &there).unwrap();
+    manager.sync();
+    assert!(!manager.desk().is_planning());
+    assert!(row_of(&mut manager, Of::Plan).is_none());
+    let row = row_of(&mut manager, Of::Apart).unwrap();
+    assert_eq!(row.agree, Some("準備另建"), "{row:?}");
+    // What was chosen before cannot be done any more.
+    let place = manager.place.clone();
+    assert_eq!(manager.desk().rebuild(&place), Err(ShareError::GoOn));
+    assert_eq!(space_dirs(&root.join("share")).len(), 2);
 }
