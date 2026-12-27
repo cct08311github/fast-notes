@@ -438,3 +438,42 @@ fn what_others_changed_in_between_is_not_taken_for_my_own() {
     put(&mut space, &format!("{with}- 丙\n"));
     assert_eq!(log_states(&space), [LogState::Unverified]);
 }
+
+#[test]
+fn what_others_put_back_is_not_mine_again_by_cutting_and_pasting_it() {
+    let (_kept, mut space, with) = sent_log();
+    let without = "- [ ] 甲 ^t\n";
+    put(&mut space, without);
+    send(&mut space, 2);
+    // Her version follows mine and has the line just as it was, with nothing to choose.
+    let her = version(id(HERS, 1), &[id(MINE, 2)], Some(work(&with)));
+    receive(&mut space, vec![her]);
+    assert!(space.open_choices().is_empty());
+    assert_eq!(log_states(&space), [LogState::Unverified]);
+    put(&mut space, without);
+    put(&mut space, &with);
+    assert_eq!(log_states(&space), [LogState::Unverified]);
+}
+
+#[test]
+fn a_log_that_is_still_vouched_for_stays_so_when_cut_from_what_others_made() {
+    let (_kept, mut space, with) = sent_log();
+    let hers = format!("{with}- 丙\n");
+    let her = version(id(HERS, 1), &[id(MINE, 1)], Some(work(&hers)));
+    receive(&mut space, vec![her]);
+    put(&mut space, "- [ ] 甲 ^t\n- 丙\n");
+    put(&mut space, &hers);
+    assert_eq!(log_states(&space), [LogState::Used]);
+}
+
+#[test]
+fn my_log_can_be_put_back_if_what_others_made_does_not_name_it() {
+    let (_kept, mut space, with) = sent_log();
+    put(&mut space, "- [ ] 甲 ^t\n");
+    send(&mut space, 2);
+    let hers = "- [ ] 甲 ^t\n- 丙\n";
+    let her = version(id(HERS, 1), &[id(MINE, 2)], Some(work(hers)));
+    receive(&mut space, vec![her]);
+    put(&mut space, &format!("{with}- 丙\n"));
+    assert_eq!(log_states(&space), [LogState::Used]);
+}

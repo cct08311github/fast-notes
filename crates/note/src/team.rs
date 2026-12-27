@@ -557,6 +557,9 @@ impl Shelf for Team {
             let vouched = self.vouched(id);
             let mine = self.mine.entry(id).or_default();
             mine.show(&logs, document.text(), self.me, &vouched, own);
+            if !own {
+                mine.forget_brought();
+            }
         }
         let authors = self.authors(id, &logs, &self.vouched(id));
         self.work.replace(note, authors);
