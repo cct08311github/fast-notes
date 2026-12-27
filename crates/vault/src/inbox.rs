@@ -19,6 +19,8 @@ pub const MAX_TEXT: usize = 256 * 1024;
 pub const MAX_LINES: usize = 10_000;
 /// How many there may be before the vault has to be unlocked.
 pub const MOST: usize = 500;
+/// How many files one reading opens or clears away at most, whatever is in the folder.
+pub const MOST_TRIED: usize = 10 * MOST;
 /// The length of the longest file that one is kept in.
 pub const MAX_FILE: usize = SEAL + HEAD + MAX_TEXT;
 /// The version and the time before the text.
@@ -53,7 +55,8 @@ pub struct Read {
     pub jots: Vec<Jot>,
     /// How many could not be opened and were put aside.
     pub aside: usize,
-    /// How many could neither be read nor put aside, and stay as they are.
+    /// How many stay as they are: they could neither be read nor put aside, or there was
+    /// no room or time left to look at them.
     pub stuck: usize,
 }
 
@@ -154,8 +157,9 @@ impl Inbox {
 }
 
 /// What was jotted down, at most [`MOST`] that can be read. What cannot be opened is put
-/// aside, and no file keeps the others from being read. The file of one that `known` says
-/// is in the vault already is removed, and takes no place if that does not work.
+/// aside, and no file keeps the others from being read, up to [`MOST_TRIED`] of them. The
+/// file of one that `known` says is in the vault already is removed, and takes no place if
+/// that does not work.
 pub fn read<D: Disk>(
     disk: &mut D,
     layout: &Layout,
@@ -165,12 +169,21 @@ pub fn read<D: Disk>(
     let folder = folder(&layout.root);
     let secret = unlocked.header.inbox_secret(&unlocked.key)?;
     let mut read = Read::default();
+    let mut tried = 0;
     for path in disk.list(&folder)? {
-        if path.extension().is_some_and(|end| end == UNFINISHED) {
+        let unfinished = path.extension().is_some_and(|end| end == UNFINISHED);
+        if !unfinished && !is_one(&path) {
+            continue;
+        }
+        if tried >= MOST_TRIED || (!unfinished && read.jots.len() >= MOST) {
+            // What was never finished is nothing to tell of.
+            read.stuck += usize::from(!unfinished);
+            continue;
+        }
+        tried += 1;
+        if unfinished {
             // Nobody was told that it was kept.
             let _ = disk.remove(&path);
-        }
-        if !is_one(&path) || read.jots.len() >= MOST {
             continue;
         }
         // One that another program has open is there the next time.

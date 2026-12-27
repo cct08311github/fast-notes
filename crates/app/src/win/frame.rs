@@ -694,13 +694,13 @@ impl App {
                 self.work(new(library), true, false);
                 if let (Screen::Work(work), Some(old)) = (&mut self.screen, old) {
                     let name = old.file_name().unwrap_or_default().to_string_lossy();
-                    let mut words = format!("已還原。原來的檔案留在 FastNotes 資料夾的 {name}");
-                    if jots_left > 0 {
-                        words += &format!(
-                            "。有 {jots_left} 則鎖定時記下的內容沒有帶過來，還在原來的資料夾裡。"
-                        );
-                    }
+                    let words = format!("已還原。原來的檔案留在 FastNotes 資料夾的 {name}");
                     work.say(&words, Instant::now());
+                    if jots_left > 0 {
+                        work.warn([format!(
+                            "有 {jots_left} 則鎖定時記下的內容沒有帶過來，還在原來的資料夾裡"
+                        )]);
+                    }
                 }
             }
             Ok(Done::Unlocked(library, quick)) => {

@@ -3,7 +3,9 @@
 use fast_ui::paint::Rect;
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETPASSWORDCHAR, EM_SETREADONLY, EM_SETSEL};
+use windows::Win32::UI::Controls::{
+    EM_LIMITTEXT, EM_SETIMESTATUS, EM_SETPASSWORDCHAR, EM_SETREADONLY, EM_SETSEL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use zeroize::Zeroizing;
@@ -46,6 +48,14 @@ impl Edit {
         };
         let edit = Edit(hwnd);
         edit.send(EM_LIMITTEXT, if secret { SECRET } else { LINE }, 0);
+        if !secret {
+            // What is composed is finished when the keyboard leaves, and goes into the
+            // text at once: by default it comes as WM_CHAR, handled later, so that it
+            // is not there yet when the text is read right after.
+            let flags = EIMES_GETCOMPSTRATONCE | EIMES_COMPLETECOMPSTRKILLFOCUS;
+            let what = EMSIS_COMPOSITIONSTRING as usize;
+            edit.send(EM_SETIMESTATUS, what, flags as isize);
+        }
         Ok(edit)
     }
 

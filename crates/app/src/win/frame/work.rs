@@ -470,10 +470,17 @@ impl Work {
         let lost = self.desk.vaults().unreadable();
         let lost = (lost > 0).then(|| format!("有 {lost} 筆內容無法讀取，檔案保留著沒有更動"));
         let said = self.desk.warning();
-        let said = said.map(|words| words.trim_end_matches('。').to_string());
-        let parts: Vec<_> = [said, trouble, lost].into_iter().flatten().collect();
-        self.warning = (!parts.is_empty()).then(|| parts.join("；") + "。");
+        self.warning = None;
+        self.warn([said, trouble, lost].into_iter().flatten());
         told
+    }
+
+    /// Adds what is wrong to the line under the title.
+    pub fn warn(&mut self, more: impl IntoIterator<Item = String>) {
+        let parts = self.warning.take().into_iter().chain(more);
+        let parts = parts.map(|words| words.trim_end_matches('。').to_string());
+        let parts: Vec<_> = parts.collect();
+        self.warning = (!parts.is_empty()).then(|| parts.join("；") + "。");
     }
 
     /// Says why the list is empty, if it is.

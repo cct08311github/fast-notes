@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use fastnotes_vault::disk::{Disk, Fault, MemDisk};
 use fastnotes_vault::env::{CountingRng, SystemRng};
 use fastnotes_vault::header::{new_personal, new_team, write_new, Unlocked};
-use fastnotes_vault::inbox::{read, remove, Inbox, MAX_LINES, MAX_TEXT, MOST};
+use fastnotes_vault::inbox::{read, remove, Inbox, MAX_LINES, MAX_TEXT, MOST, MOST_TRIED};
 use fastnotes_vault::keys::Argon2Params;
 use fastnotes_vault::open::Layout;
 use fastnotes_vault::seal::seal;
@@ -317,6 +317,61 @@ fn what_was_never_finished_is_cleared_away() {
     let found = read(&mut disk, &layout, &unlocked, |_| false).unwrap();
     assert_eq!((found.jots.len(), found.aside, found.stuck), (MOST, 0, 0));
     assert!(disk.bytes(&unfinished).is_none());
+}
+
+#[test]
+fn only_so_many_files_are_tried_and_the_rest_are_told_of() {
+    let (mut disk, layout, unlocked) = vault(1);
+    let inbox = claimed(&mut disk).unwrap();
+    let real = inbox.put(&mut disk, "真的", 1, &mut SystemRng).unwrap();
+    // Before it by name.
+    let folder = Path::new(ROOT).join("inbox");
+    let shut: BTreeSet<_> = (0..MOST_TRIED)
+        .map(|at| folder.join(format!("{at:032x}.fni")))
+        .collect();
+    for path in &shut {
+        disk.put(path, vec![1]);
+    }
+    let all = files(&mut disk, "inbox");
+    assert!(is_of(all.last().unwrap(), &real));
+    let mut disk = Stubborn {
+        disk,
+        shut,
+        kept: BTreeSet::new(),
+    };
+    let found = read(&mut disk, &layout, &unlocked, |_| false).unwrap();
+    let told = (found.jots.len(), found.aside, found.stuck);
+    assert_eq!(told, (0, 0, MOST_TRIED + 1));
+    assert_eq!(files(&mut disk.disk, "inbox"), all);
+}
+
+#[test]
+fn what_is_more_than_can_be_taken_at_once_is_told_of() {
+    let (mut disk, layout, unlocked) = vault(1);
+    for _ in 0..=MOST {
+        forge(&mut disk, &unlocked, "a");
+    }
+    let found = read(&mut disk, &layout, &unlocked, |_| false).unwrap();
+    assert_eq!((found.jots.len(), found.aside, found.stuck), (MOST, 0, 1));
+    for jot in &found.jots {
+        remove(&mut disk, &layout, &jot.id).unwrap();
+    }
+    let found = read(&mut disk, &layout, &unlocked, |_| false).unwrap();
+    assert_eq!((found.jots.len(), found.aside, found.stuck), (1, 0, 0));
+}
+
+#[test]
+fn what_was_never_finished_counts_among_the_files_tried() {
+    let (mut disk, layout, unlocked) = vault(1);
+    let folder = Path::new(ROOT).join("inbox");
+    for at in 0..=MOST_TRIED {
+        disk.put(&folder.join(format!("{at:032x}.tmp")), vec![1]);
+    }
+    let found = read(&mut disk, &layout, &unlocked, |_| false).unwrap();
+    assert_eq!((found.jots.len(), found.aside, found.stuck), (0, 0, 0));
+    assert_eq!(files(&mut disk, "inbox").len(), 1);
+    read(&mut disk, &layout, &unlocked, |_| false).unwrap();
+    assert!(files(&mut disk, "inbox").is_empty());
 }
 
 /// Whether this file is the one of that id.

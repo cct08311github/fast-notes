@@ -21,6 +21,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::UI::Controls::EM_GETIMESTATUS;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -460,6 +461,14 @@ fn a_team_space_is_shared_from_an_invitation_on() {
 fn from_a_new_vault_to_notes_and_back_after_locking() {
     let root = folder("frame-round");
     let frame = begun(&root);
+    // Lines finish what an input method composes when the keyboard leaves them.
+    for line in [3, 11] {
+        let what = Some(WPARAM(EMSIS_COMPOSITIONSTRING as usize));
+        // SAFETY: a window of this thread, and no pointers.
+        let told = unsafe { SendMessageW(frame.control(line), EM_GETIMESTATUS, what, None) };
+        let wanted = (EIMES_GETCOMPSTRATONCE | EIMES_COMPLETECOMPSTRKILLFOCUS) as isize;
+        assert_eq!(told.0 & wanted, wanted, "control {line}");
+    }
     frame.picture("3-empty");
 
     frame.key(VK_N, true);
