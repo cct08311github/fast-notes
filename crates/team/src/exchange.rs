@@ -192,7 +192,7 @@ impl Exchange {
     }
 
     /// Whether this vault may still write for its seat.
-    fn writes(&self) -> bool {
+    pub fn writes(&self) -> bool {
         self.may_write() && !self.state.retired
     }
 

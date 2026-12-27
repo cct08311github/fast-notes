@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use fastnotes_app::desk::Desk;
 use fastnotes_app::place::{Place, Secret};
+use fastnotes_app::share::page::{Did, Line, Of};
 use fastnotes_app::share::{invited_to, Arrival, Asks, ShareError, Standing};
 use fastnotes_app::vaults::Home;
 use fastnotes_core::id::Id;
@@ -207,6 +208,84 @@ fn from_an_invitation_to_notes_that_come_and_go() {
     assert_eq!(seated.len(), 2);
     assert!(seated[0].here && seated[0].role == Role::Owner);
     assert!(seated[1].name == "李美玲" && seated[1].heard_ms.is_some());
+}
+
+#[test]
+fn the_page_leads_from_one_step_to_the_next() {
+    let root = folder("share-page");
+    let share = root.join("share");
+    std::fs::create_dir_all(&share).unwrap();
+    let path = share.to_str().unwrap();
+    let mut manager = Computer::new(&root.join("manager"));
+    let mut other = Computer::new(&root.join("other"));
+    let (ours, theirs) = (manager.place.clone(), other.place.clone());
+    assert_eq!(manager.desk().share_page().line, Some(Line::Invitation));
+    assert_eq!(manager.desk().pause(true), None);
+    manager.desk().found(&ours).unwrap();
+    manager.desk().add_person("王主任").unwrap();
+    let page = manager.desk().share_page();
+    assert_eq!((page.line, page.rows.len()), (Some(Line::Folder), 0));
+    let desk = manager.desk();
+    assert_eq!(
+        desk.preview_share(Line::Folder, "共用"),
+        Err(ShareError::NoFolder)
+    );
+    assert!(desk.preview_share(Line::Folder, path).is_ok());
+    let did = desk.share_line(&ours, Line::Folder, path);
+    assert_eq!(did, Ok(Did::Shared));
+    assert!(manager.desk().pause(true) < Some(std::time::Duration::from_secs(10)));
+    manager.sync();
+    assert!(manager.desk().pause(true) < manager.desk().pause(false));
+    assert!(manager.desk().tell_sync().unwrap().ends_with("同步"));
+
+    let did = manager
+        .desk()
+        .share_line(&ours, Line::Person, "李美玲 唯讀");
+    let Ok(Did::Invited(handed)) = did else {
+        panic!("{did:?}");
+    };
+    let row = manager.desk().share_page().rows.remove(0);
+    assert!(row.title == "李美玲" && row.agree.is_none() && row.take_back.is_some());
+    assert!(other.desk().preview_share(Line::Invitation, "x").is_err());
+    let did = other.desk().share_line(&theirs, Line::Invitation, &handed);
+    assert_eq!(did, Ok(Did::Asked));
+    // What a trip brings after the user thought better of it counts for nothing.
+    let late = other.desk().trip().unwrap().unwrap().run(move_new);
+    other.desk().stop_asking(&theirs).unwrap();
+    other.desk().arrive(&theirs, late).unwrap();
+    assert_eq!(other.desk().standing(), Standing::None);
+
+    manager.desk().withdraw(manager_invite(&row.of)).unwrap();
+    let did = manager
+        .desk()
+        .share_line(&ours, Line::Person, "李美玲 唯讀");
+    let Ok(Did::Invited(handed)) = did else {
+        panic!("{did:?}");
+    };
+    other
+        .desk()
+        .share_line(&theirs, Line::Invitation, &handed)
+        .unwrap();
+    other.sync();
+    let waits = other.desk().share_page();
+    let letters = waits.letters.unwrap();
+    assert!(waits.asks && waits.line.is_none());
+    manager.sync();
+    let row = manager.desk().share_page().rows.remove(0);
+    assert!(row.agree.is_some() && row.detail.contains(&letters));
+    manager.desk().admit(manager_invite(&row.of)).unwrap();
+    manager.sync();
+    other.sync();
+    let page = other.desk().share_page();
+    assert!(page.line.is_none() && page.rows.len() == 2 && !page.asks);
+    assert!(!other.desk().writes_team() && manager.desk().writes_team());
+}
+
+fn manager_invite(of: &Of) -> Id {
+    match of {
+        Of::Invite(id) => *id,
+        Of::Seat(_) => panic!("{of:?}"),
+    }
 }
 
 #[test]

@@ -1,11 +1,14 @@
 //! Sharing the team space with the others: founding it in a shared folder, letting people
 //! in, and going to the folder by turns. [`Desk::trip`] says what to do there, which
 //! [`Trip::run`] does off the window's thread, and [`Desk::arrive`] takes in what it
-//! brought.
+//! brought. What the page about it shows is in [`page`].
+
+pub mod page;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use fastnotes_core::id::Id;
 use fastnotes_note::library::SaveError;
@@ -28,6 +31,13 @@ use crate::vaults::{Home, Vaults};
 
 /// How long an invitation is good for, in milliseconds.
 const GOOD_FOR: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Between two trips: while the user does something here, and while not.
+const ACTIVE: Duration = Duration::from_secs(10);
+const QUIET: Duration = Duration::from_secs(60);
+/// The same if something was written that the others do not have.
+const UNSENT: Duration = Duration::from_secs(5);
+/// The same after a trip that failed.
+const FAILED: Duration = Duration::from_secs(30);
 /// Between the parts of an invitation. No folder has it in its name.
 const BAR: char = '|';
 
@@ -100,6 +110,8 @@ pub fn explain_share(error: &ShareError) -> &'static str {
 #[derive(Debug)]
 pub struct Trip {
     folder: PathBuf,
+    /// Which exchange, or which invitation, it is for.
+    of: Id,
     what: What,
 }
 
@@ -111,7 +123,11 @@ enum What {
 
 /// What a trip brought back.
 #[derive(Debug)]
-pub struct Brought(Back);
+pub struct Brought {
+    /// That of [`Trip`].
+    of: Id,
+    back: Back,
+}
 
 #[derive(Debug)]
 enum Back {
@@ -129,12 +145,13 @@ impl Trip {
 
     /// The same with another kind of folder.
     pub fn go(self, share: &mut impl Share) -> Brought {
-        Brought(match self.what {
+        let back = match self.what {
             What::Round(errand) => Back::Round(errand.run(share, &mut SystemRng)),
             What::Enter(invite, keys, name) => {
                 Back::Enter(enter(share, &invite, &keys, &name, &mut SystemRng))
             }
-        })
+        };
+        Brought { of: self.of, back }
     }
 }
 
@@ -257,6 +274,12 @@ fn keys(shared: &Shared) -> SeatKeys {
         signing: Signing::from_stored(signing),
         opening: Opening::from_stored(opening),
     }
+}
+
+/// What a trip is for now.
+fn purpose(shared: &Shared) -> Id {
+    let asking = shared.asking.as_ref();
+    asking.map_or(shared.space, |asking| asking.code.invite)
 }
 
 fn code(space: Id, asked: &Asked) -> Invite {
@@ -584,7 +607,23 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let vaults = self.vaults();
         let both = vaults.team.as_ref().zip(vaults.sharing.exchange.as_ref());
         both.is_some_and(|(team, exchange)| {
-            exchange.may_write() && (team.pending().next().is_some() || !exchange.is_uploaded())
+            exchange.writes() && (team.pending().next().is_some() || !exchange.is_uploaded())
+        })
+    }
+
+    /// How long to stay after a trip before the next one; `None` if there is nowhere to go.
+    /// `active` says whether the user does something here.
+    pub fn pause(&self, active: bool) -> Option<Duration> {
+        let vaults = self.vaults();
+        let asks = vaults.shared()?.asking.is_some();
+        if !asks && (vaults.sharing.exchange.is_none() || !vaults.team.as_ref()?.writes()) {
+            return None;
+        }
+        Some(match active {
+            _ if vaults.sharing.failed.is_some() => FAILED,
+            _ if self.unsent() => UNSENT,
+            true => ACTIVE,
+            false => QUIET,
         })
     }
 
@@ -594,10 +633,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let Some(shared) = self.vaults().shared().cloned() else {
             return Ok(None);
         };
-        let folder = PathBuf::from(&shared.folder);
+        let (folder, of) = (PathBuf::from(&shared.folder), purpose(&shared));
         if let Some(Asking { code: asked, name }) = &shared.asking {
             let what = What::Enter(code(shared.space, asked), keys(&shared), name.clone());
-            return Ok(Some(Trip { folder, what }));
+            return Ok(Some(Trip { folder, of, what }));
         }
         let (vaults, ..) = self.parts();
         let both = vaults.team.as_mut().zip(vaults.sharing.exchange.as_ref());
@@ -609,6 +648,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let errand = exchange.errand(team, shared.owner.is_some(), invites)?;
         Ok(errand.map(|errand| Trip {
             folder,
+            of,
             what: What::Round(Box::new(errand)),
         }))
     }
@@ -793,7 +833,11 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         if self.unsaved() {
             return Err(Error::new(ErrorKind::Cancelled).into());
         }
-        match brought.0 {
+        // Meanwhile the user may have turned to another space.
+        if self.vaults().shared().map(purpose) != Some(brought.of) {
+            return Ok(Arrival::default());
+        }
+        match brought.back {
             Back::Round(found) => self.come_round(found),
             Back::Enter(Err(error)) => {
                 self.vaults_mut().sharing.failed = Some(error.kind());
