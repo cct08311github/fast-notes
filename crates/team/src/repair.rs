@@ -18,12 +18,23 @@ pub struct Repair {
     wrong: Vec<Spot>,
     back: usize,
     lost: usize,
+    /// Nobody asked for it, and nobody is told.
+    pub(crate) quiet: bool,
 }
 
 impl Repair {
     pub(crate) fn new(spots: impl Iterator<Item = Spot>) -> Self {
         Repair {
             look: spots.collect(),
+            ..Repair::default()
+        }
+    }
+
+    /// Puts there what is missing of these, without a look at the rest.
+    pub(crate) fn fill(spots: impl Iterator<Item = Spot>) -> Self {
+        Repair {
+            fill: spots.map(|spot| (spot, false)).collect(),
+            quiet: true,
             ..Repair::default()
         }
     }

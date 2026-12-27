@@ -1,7 +1,10 @@
 //! A space that takes the place of another.
 
+use std::collections::BTreeSet;
+
 use fastnotes_core::date::Date;
 use fastnotes_core::syntax::Anchor;
+use fastnotes_vault::ErrorKind;
 use fastnotes_work::LogState;
 
 use super::*;
@@ -274,4 +277,205 @@ fn it_is_still_found_after_two_lists() {
     let member = follow(&mut all[1]);
     assert_eq!(member.text(NOTE), Some("one\n"));
     assert_eq!(member.exchange.troubles(), []);
+}
+
+/// The place of the only attachment in the folder of a space.
+fn file_in(folder: &Folder, space: Id) -> PathBuf {
+    let inner = folder.0.borrow();
+    let files = inner.files.keys().filter(|path| {
+        let names = path.to_string_lossy();
+        names.contains(&space.to_string()) && path.components().any(|c| c.as_os_str() == "att")
+    });
+    let files: Vec<_> = files.cloned().collect();
+    assert_eq!(files.len(), 1);
+    files[0].clone()
+}
+
+#[test]
+fn an_attachment_that_the_owner_lacks_comes_from_who_has_it() {
+    let (folder, mut all) = team(2);
+    all[1].attach(NOTE, "plan");
+    all[1].sync();
+    all[2].sync();
+    let path = file_in(&folder, all[0].space);
+    folder.0.borrow_mut().files.remove(&path);
+    all[0].sync();
+    all[0].sync();
+    assert_eq!(all[0].exchange.lacking(), 1);
+    assert_eq!(all[0].exchange.troubles(), [Trouble::Absent(1)]);
+    let mut old = all.remove(0);
+    let mut team = vec![build(&mut old, &seats(&all))];
+    team[0].sync();
+    assert!(!team[0].exchange.is_building());
+
+    // Whoever comes first brings it, even if it stops on the way.
+    all[0].sync();
+    let next = all[0].exchange.next().unwrap();
+    let (space, list) = (next.space(), next.list().to_vec());
+    let keys = copy(&all[0].keys);
+    let mut new = Computer::new(&folder, all[0].me, keys, space, &list);
+    new.sync();
+    while new.take_over(&mut all[0]) == Over::Again {}
+    new.again();
+    new.sync();
+    assert_eq!(new.exchange.repaired(), None);
+    file_in(&folder, space);
+    team.push(new);
+    assert!(team[1].has_all_files());
+    team.push(follow(&mut all[1]));
+    everyone(&mut team);
+    for one in &mut team {
+        assert!(one.has_all_files());
+        assert_eq!(one.exchange.troubles(), []);
+    }
+}
+
+#[test]
+fn what_was_brought_over_once_does_not_come_back() {
+    let (_, mut all) = team(1);
+    all[1].write(NOTE, "one\n");
+    everyone(&mut all);
+    let mut old = all.remove(0);
+    let mut team = vec![build(&mut old, &seats(&all))];
+    team[0].sync();
+    all[0].write(NOTE, "one\ntwo\n");
+    team.push(follow(&mut all[0]));
+    everyone(&mut team);
+    // The vault of before could not be removed, and is still there the next time.
+    team[1].write(NOTE, "three\n");
+    everyone(&mut team);
+    team[1].again();
+    let done = team[1].take_over(&mut all[0]);
+    assert!(matches!(done, Over::Done(changed) if changed.is_empty()));
+    assert_eq!(team[1].library.pending().count(), 0);
+    assert_eq!(team[1].text(NOTE), Some("three\n"));
+}
+
+#[test]
+fn who_has_the_other_file_of_a_seat_goes_along() {
+    for stays in [false, true] {
+        let (folder, mut all) = team(2);
+        everyone(&mut all);
+        let mut twin = all[1].copied();
+        all[1].write(NOTE, "one\n");
+        all[1].sync();
+        all[0].sync();
+        let (seat, space) = (all[1].seat(), all[1].space);
+        let spot = |all: &[Computer]| {
+            let last = all[0].exchange.received().last(seat).unwrap().number;
+            Spot::Change(seat, last)
+        };
+        let first = folder.take(space, spot(&all));
+        twin.write(NOTE, "other\n");
+        twin.sync();
+        all[2].sync();
+        assert_eq!(all[2].text(NOTE), Some("other\n"));
+        all[2].write(NOTE, "other\nmore\n");
+        if stays {
+            // Both are seen, so that nothing more is taken from this seat.
+            folder.take(space, spot(&all));
+            folder.put(space, spot(&all), &first);
+            all[2].exchange.repair();
+            all[2].sync();
+        }
+        let mut old = all.remove(0);
+        let keep = if stays { &all[..] } else { &all[1..] };
+        let mut new = build(&mut old, &seats(keep));
+        new.sync();
+        all[1].sync();
+        let next = all[1].exchange.next().unwrap();
+        assert_eq!(all[1].exchange.split_in(next), BTreeSet::from([seat]));
+        let mut team = vec![new, follow(&mut all[1])];
+        everyone(&mut team);
+        same(&team);
+        // What it was made from is not what is here, so both stay.
+        let states = team[0].library.states(NOTE);
+        let texts = states.iter().map(|(_, object)| match object {
+            Some(Object::Note(note)) => note.text.as_str(),
+            _ => "",
+        });
+        let texts: BTreeSet<&str> = texts.collect();
+        assert_eq!(texts, BTreeSet::from(["one\n", "other\nmore\n"]));
+    }
+}
+
+#[test]
+fn who_missed_two_spaces_brings_what_nobody_had() {
+    let (folder, mut all) = team(1);
+    all[1].write(NOTE, "one\n");
+    everyone(&mut all);
+    let member = all.pop().unwrap();
+    let mut old = all.pop().unwrap();
+    old.write(Id([9; 16]), "seen\n");
+    old.sync();
+    let mut member = {
+        let mut member = member;
+        member.sync();
+        member
+    };
+    let mut second = build(&mut old, &[(member.seat(), Role::Editor)]);
+    // It is in the folder, but too late.
+    member.write(MADE, "late\n");
+    member.sync();
+    assert!(member.exchange.is_uploaded());
+    second.sync();
+    second.write(NOTE, "one\ntwo\n");
+    second.sync();
+    let mut third = build(&mut second, &[]);
+    third.sync();
+    let mut new = anew(&folder, &mut third, member.me);
+    settle(&mut new, &mut member);
+    let mut team = [third, new];
+    everyone(&mut team);
+    same(&team);
+    assert_eq!(team[0].text(MADE), Some("late\n"));
+    // What the owner had seen does not come back.
+    assert_eq!(team[0].text(NOTE), Some("one\ntwo\n"));
+}
+
+#[test]
+fn who_may_only_read_from_now_on_keeps_what_was_not_sent() {
+    let (_, mut all) = team(1);
+    everyone(&mut all);
+    let mut old = all.remove(0);
+    let mut new = build(&mut old, &[(all[0].seat(), Role::Reader)]);
+    new.sync();
+    all[0].write(NOTE, "mine\n");
+    let mut member = follow(&mut all[0]);
+    member.again();
+    member.sync();
+    assert_eq!(member.text(NOTE), Some("mine\n"));
+    assert_eq!(member.library.pending().count(), 1);
+    new.sync();
+    assert_eq!(new.text(NOTE), None);
+}
+
+#[test]
+fn one_that_was_never_finished_counts() {
+    let (_, mut all) = team(1);
+    let owner = all[0].owner.take().unwrap();
+    let again = Signing::from_stored(owner.stored());
+    let keep = seats(&all[1..]);
+    let own = copy(&all[0].keys);
+    build_by(&mut all[0], owner, own, &keep).sync();
+    all[0].sync();
+    assert!(all[0].exchange.next().is_none());
+    all[0].owner = Some(again);
+    build(&mut all[0], &keep).sync();
+    all[1].sync();
+    assert_eq!(all[1].exchange.next().unwrap().count(), 2);
+}
+
+#[test]
+fn a_space_without_anything_is_not_made_anew() {
+    let (_, all) = team(0);
+    let one = &all[0];
+    let list = one.exchange.list(&one.library).unwrap();
+    let folder = Folder::default();
+    let mut bare = Computer::new(&folder, one.me, copy(&one.keys), one.space, &list);
+    let by = (one.owner.as_ref().unwrap(), &one.keys);
+    let built = bare
+        .exchange
+        .build(&mut bare.library, by, &[], &mut SystemRng);
+    assert_eq!(built.unwrap_err().kind, ErrorKind::NotFound);
 }

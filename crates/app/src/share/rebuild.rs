@@ -42,8 +42,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if exchange.is_building() || vaults.leaving().is_some() || vaults.waiting().is_some() {
             return Err(ShareError::Busy);
         }
+        let sent = vaults
+            .team
+            .as_ref()
+            .is_some_and(|team| !team.sent().is_empty());
         // Otherwise there may be something in the folder that is not here.
-        if sharing.reached_ms.is_none() || sharing.failed.is_some() || self.is_out() {
+        if sharing.reached_ms.is_none() || sharing.failed.is_some() || self.is_out() || !sent {
             return Err(ShareError::NotYet);
         }
         Ok(())
@@ -149,37 +153,44 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             if exchange.is_behind(next) {
                 detail += "；原來的空間還有沒收到的修改，可以等一下再換";
             }
+            if !exchange.split_in(next).is_empty() {
+                detail += "；有人的檔案出現過兩個版本，以主管那台電腦的為準";
+            }
             let agree = (!self.is_out() && self.may_plan().is_ok()).then_some("換過去");
             let title = "主管重建了團隊空間";
             return vec![row(Of::Next, title, detail, agree, None)];
         }
         let busy = self.may_plan() == Err(ShareError::Busy);
+        // Whoever has them brings them along, but nobody can be sure that someone does.
+        let (lacking, start) = match exchange.lacking() {
+            0 => (String::new(), ["開始重建", "開始另建"]),
+            n => (
+                format!("還缺 {n} 個附件，建議等下載完；沒有人有的會找不回來。"),
+                ["缺附件仍要重建", "缺附件仍要另建"],
+            ),
+        };
         match &sharing.plan {
             _ if busy => Vec::new(),
             Some(plan) if plan.apart => {
-                let detail = "由你當主管，現有內容都帶過去，每個人都要重新邀請。修改歷史留不下來";
+                let detail = format!(
+                    "{lacking}由你當主管，現有內容都帶過去，每個人都要重新邀請。修改歷史留不下來"
+                );
                 let title = "另建團隊空間";
-                vec![row(
-                    Of::Plan,
-                    title,
-                    detail.into(),
-                    Some("開始另建"),
-                    Some("取消"),
-                )]
+                vec![row(Of::Plan, title, detail, Some(start[1]), Some("取消"))]
             }
             Some(plan) => {
                 let out = match plan.out.len() {
                     0 => "換新的金鑰".to_string(),
                     out => format!("移出 {out} 台電腦（也請資訊人員收回資料夾權限）並換新的金鑰"),
                 };
-                let detail = format!("{out}，其他人按一次確認就能繼續。修改歷史留不下來");
+                let detail = format!("{lacking}{out}，其他人按一次確認就能繼續。修改歷史留不下來");
                 let apart = "主管的金鑰可能外洩時才用，每個人都要重新邀請";
                 vec![
                     row(
                         Of::Plan,
                         "重建團隊空間",
                         detail,
-                        Some("開始重建"),
+                        Some(start[0]),
                         Some("取消"),
                     ),
                     row(

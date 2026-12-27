@@ -59,3 +59,17 @@ fn links_lead_nowhere() {
     assert!(share.write(Path::new("x/dir/b"), b"1").is_err());
     assert_eq!(fs::read_dir(outside).unwrap().count(), 1);
 }
+
+#[test]
+fn a_folder_or_a_file_in_the_way_does_not_stop_the_reading() {
+    let root = empty("way");
+    let mut share = RealShare::new(root.clone(), |from, to| fs::rename(from, to));
+    let place = Path::new("x/a");
+    fs::create_dir_all(root.join("x/a/b")).unwrap();
+    assert_eq!(share.read(place, 9).unwrap(), Some(Vec::new()));
+    share.rename(place, Path::new("x/a.bad")).unwrap();
+    assert_eq!(share.read(place, 9).unwrap(), None);
+    share.write(place, b"1").unwrap();
+    assert_eq!(share.names(place).unwrap(), [""; 0]);
+    assert_eq!(share.read(Path::new("x/a/c"), 9).unwrap(), None);
+}

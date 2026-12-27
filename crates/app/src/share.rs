@@ -809,6 +809,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             let words = "換過來以前沒送出的修改有些帶不過來，舊的檔案都保留著，請不要刪除。";
             said.push(words.into());
         }
+        if let Some((team, exchange)) = self.vaults().team.as_ref().zip(sharing.exchange.as_ref()) {
+            let kept = team.pending().count();
+            if kept > 0 && !exchange.may_write() {
+                said.push(format!("有 {kept} 則修改在改成只能看以前沒送出，只留在這台電腦。要送給同事，請主管改回可以修改。"));
+            }
+        }
         if sharing.strange {
             said.push("那份邀請是另一個團隊的，沒有加入。這台電腦仍在原來的團隊空間。".into());
         }
@@ -861,6 +867,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 "重建的團隊空間和這裡的內容對不上，沒有換過去。請主管確認是不是本人重建的。".into()
             }
             Trouble::Unbuilt => "重建時有檔案讀不出來，還不能讓其他人換過來。請再重建一次。".into(),
+            Trouble::Absent(n) => {
+                format!("有 {n} 個附件不在共用資料夾裡。等有的人同步後會自動補上，也可以請對方選「檢查共用資料夾」。")
+            }
+            Trouble::Broken => {
+                "這台電腦有還沒送出的檔案損壞，之後的修改送不出去。請從每日備份還原，再重新加入。"
+                    .into()
+            }
             Trouble::Spoiled(n) => {
                 format!("共用資料夾裡有 {n} 個附件損壞。請有那些附件的人選「檢查共用資料夾」，再由主管換成正確的。")
             }

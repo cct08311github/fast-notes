@@ -31,7 +31,7 @@ pub trait Share {
     /// The names in a folder; none if it is not there.
     fn names(&mut self, folder: &Path) -> io::Result<Vec<String>>;
     /// What is in a file, but no more than one byte beyond `most`; `None` if it is not
-    /// there.
+    /// there. What is no file counts as one with nothing in it.
     fn read(&mut self, file: &Path, most: usize) -> io::Result<Option<Vec<u8>>>;
     /// Writes a new file so that it stays, and the folders it is in where they are missing.
     fn write(&mut self, file: &Path, bytes: &[u8]) -> io::Result<()>;
@@ -87,8 +87,11 @@ impl Spot {
             Spot::Member(number) => roster.signed_as(*number, file),
             // Whether it is one, only the owner can tell.
             Spot::Request(_) => Some(*blake3::hash(file).as_bytes()),
-            Spot::Change(seat, number) | Spot::Fork(seat, number, _) => {
-                roster.genuine(*seat, *number, file)
+            Spot::Change(seat, number) => roster.genuine(*seat, *number, file),
+            // Another one of that seat does not belong there.
+            Spot::Fork(seat, number, hash) => {
+                let there = roster.genuine(*seat, *number, file);
+                there.filter(|there| there == hash)
             }
             Spot::File(attached) => {
                 let open = attached.open(key, file);
@@ -152,6 +155,8 @@ pub struct Errand {
     pub(crate) fill: Vec<(Spot, Vec<u8>, Hash, bool)>,
     /// What should be there, with its hash.
     pub(crate) look: Vec<(Spot, Hash)>,
+    /// Whether a file of this seat that should go there cannot be read here.
+    pub(crate) broken: bool,
     /// Whether to look for nothing but a space that takes the place of this one.
     pub(crate) only_next: bool,
 }
@@ -186,6 +191,10 @@ pub struct Found {
     pub(crate) asked: Option<Id>,
     /// Attachments in whose place is something else.
     pub(crate) spoiled: Vec<Id>,
+    /// Attachments that are not there.
+    pub(crate) absent: Vec<Id>,
+    /// That of [`Errand::broken`].
+    pub(crate) broken: bool,
     /// Whether something is missing that was there.
     pub(crate) gone: bool,
     /// What there is of [`Errand::look`], as far as it came.
@@ -237,6 +246,7 @@ impl Errand {
             get: Vec::new(),
             fill: Vec::new(),
             look: Vec::new(),
+            broken: false,
             only_next: true,
         }
     }
@@ -248,7 +258,10 @@ impl Errand {
 
     /// Goes there and back.
     pub fn run(mut self, share: &mut impl Share, rng: &mut impl Rng) -> Found {
-        let mut found = Found::default();
+        let mut found = Found {
+            broken: self.broken,
+            ..Found::default()
+        };
         found.failed = self.go(share, rng, &mut found).err().map(|e| e.kind());
         found
     }
@@ -269,7 +282,7 @@ impl Errand {
         }
         if let Some((seat, last)) = self.own {
             found.copied = self.went_on(share, seat, last)?;
-            let there = last == 0 || !self.put.is_empty();
+            let there = last == 0 || !self.put.is_empty() || self.broken;
             found.gone |= !there && self.is_gone(share, seat, last)?;
         }
         for (spot, bytes) in std::mem::take(&mut self.put) {
@@ -535,6 +548,7 @@ impl Errand {
             let (id, spot) = (attached.id(), Spot::File(attached));
             found.asked = Some(id);
             let Some(file) = share.read(&spot.path(self.roster.space), spot.most())? else {
+                found.absent.push(id);
                 continue;
             };
             load += file.len();
@@ -716,7 +730,7 @@ impl RealShare {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
                 Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(e) if is_absent(&e) => {
                     // Nothing is behind it either. The rest are plain names.
                     return Ok(self.root.join(path));
                 }
@@ -727,20 +741,31 @@ impl RealShare {
     }
 }
 
-/// `None` for what is not there.
+/// `None` for what is not there, also as a file is where its folder should be.
 fn there<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Ok(there) => Ok(Some(there)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if is_absent(&e) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+fn is_absent(error: &io::Error) -> bool {
+    let kind = error.kind();
+    matches!(kind, io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
 }
 
 impl Share for RealShare {
     fn names(&mut self, folder: &Path) -> io::Result<Vec<String>> {
         // A folder that is not there and one that cannot be reached must not look alike.
         std::fs::symlink_metadata(&self.root)?;
-        let Some(entries) = there(std::fs::read_dir(self.at(folder)?))? else {
+        let folder = self.at(folder)?;
+        // Whoever puts a file there must not keep all others from going on.
+        let is_folder = there(std::fs::symlink_metadata(&folder))?.is_some_and(|it| it.is_dir());
+        let Some(entries) = is_folder.then(|| std::fs::read_dir(&folder)) else {
+            return Ok(Vec::new());
+        };
+        let Some(entries) = there(entries)? else {
             return Ok(Vec::new());
         };
         let mut names = Vec::new();
@@ -753,7 +778,13 @@ impl Share for RealShare {
     }
 
     fn read(&mut self, file: &Path, most: usize) -> io::Result<Option<Vec<u8>>> {
-        let Some(file) = there(File::open(self.at(file)?))? else {
+        let file = self.at(file)?;
+        let meta = there(std::fs::symlink_metadata(&file))?;
+        if meta.is_some_and(|it| !it.is_file()) {
+            // It cannot be read, but it is in the way as any wrong file is.
+            return Ok(Some(Vec::new()));
+        }
+        let Some(file) = there(File::open(file))? else {
             std::fs::symlink_metadata(&self.root)?;
             return Ok(None);
         };

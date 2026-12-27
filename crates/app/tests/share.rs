@@ -955,6 +955,74 @@ fn who_has_left_sees_nothing_more_and_the_others_go_on() {
     assert_eq!(leaves.desk().troubles(), [""; 0]);
 }
 
+/// The attachments in the shared folder.
+fn shared_files(folder: &Path, found: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => shared_files(&path, found),
+            false if path.components().any(|part| part.as_os_str() == "att") => found.push(path),
+            false => {}
+        }
+    }
+}
+
+#[test]
+fn a_file_that_the_manager_lacks_is_asked_about_and_comes_later() {
+    let (root, mut manager) = shared("share-lacks");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    let id = other.write("週會", "一\n");
+    let bytes = Zeroizing::new("附件".as_bytes().to_vec());
+    other.desk().attach(&[("a.txt".into(), bytes)]).unwrap();
+    other.sync();
+    let mut files = Vec::new();
+    shared_files(&root.join("share"), &mut files);
+    assert_eq!(files.len(), 1);
+    std::fs::remove_file(&files[0]).unwrap();
+    manager.sync();
+    manager.sync();
+    assert!(manager.desk().troubles()[0].contains("1 個附件不在共用資料夾"));
+    manager.desk().plan(false).unwrap();
+    let row = row_of(&mut manager, Of::Plan).unwrap();
+    assert_eq!(row.agree, Some("缺附件仍要重建"));
+    assert!(row.detail.contains("還缺 1 個附件"));
+    let place = manager.place.clone();
+    manager.desk().rebuild(&place).unwrap();
+    manager.sync();
+    assert_eq!(spaces(&root.join("manager")), 1);
+    go_on(&mut other);
+    manager.sync();
+    manager.sync();
+    for computer in [&mut manager, &mut other] {
+        assert_eq!(computer.desk().troubles(), [""; 0]);
+        computer.desk().open(id).unwrap();
+        let file = computer.desk().vaults().note(id).unwrap().files[0].id;
+        assert_eq!(*computer.desk().read_file(file).unwrap(), "附件".as_bytes());
+    }
+}
+
+#[test]
+fn who_may_only_read_is_told_what_was_not_sent() {
+    let (root, mut manager) = shared("share-reads");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    let id = other.write("週會", "一\n");
+    other.sync();
+    manager.sync();
+    manager.desk().plan(false).unwrap();
+    let seat = seat_of(&mut manager, "李美玲");
+    manager.desk().plan_role(seat);
+    let place = manager.place.clone();
+    manager.desk().rebuild(&place).unwrap();
+    manager.sync();
+    other.desk().open(id).unwrap();
+    other.type_in("週會", "一\n二\n").unwrap();
+    go_on(&mut other);
+    assert!(other.desk().troubles()[0].contains("1 則修改"));
+    assert_eq!(other.text(id).as_deref(), Some("一\n二\n"));
+    manager.sync();
+    assert_eq!(manager.text(id).as_deref(), Some("一\n"));
+}
+
 #[test]
 fn someone_goes_on_without_the_manager() {
     let (root, mut manager) = shared("share-apart");
