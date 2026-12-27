@@ -11,7 +11,7 @@ use fastnotes_vault::header::{new_personal, new_team, Unlocked};
 use fastnotes_vault::keys::{Argon2Params, MasterKey};
 use fastnotes_vault::open::*;
 use fastnotes_vault::segment::{Record, RecordKind};
-use fastnotes_vault::{ErrorKind, Id};
+use fastnotes_vault::{ErrorKind, Id, Result};
 use zeroize::Zeroizing;
 
 const NOW: u64 = 1_767_225_600_000;
@@ -443,4 +443,109 @@ fn a_restore_that_fails_leaves_what_is_outside_as_it_was() {
             assert_eq!(after, before, "failing at {at}, there before: {there}");
         }
     }
+}
+
+/// A disk on which files may not be opened for writing, or which answers a lock in
+/// this way.
+#[derive(Default)]
+struct Guarded {
+    disk: MemDisk,
+    read_only: bool,
+    lock: Option<ErrorKind>,
+}
+
+impl Disk for Guarded {
+    type File = usize;
+    type Lock = ();
+
+    fn lock(&mut self, _: &Path) -> Result<()> {
+        self.lock.map_or(Ok(()), |kind| Err(kind.into()))
+    }
+    fn create_new(&mut self, path: &Path) -> Result<usize> {
+        self.disk.create_new(path)
+    }
+    fn open(&mut self, path: &Path) -> Result<usize> {
+        match self.read_only {
+            true => Err(ErrorKind::Io.into()),
+            false => self.disk.open(path),
+        }
+    }
+    fn open_to_read(&mut self, path: &Path) -> Result<usize> {
+        self.disk.open_to_read(path)
+    }
+    fn read_at(&mut self, file: &usize, offset: u64, out: &mut [u8]) -> Result<usize> {
+        self.disk.read_at(file, offset, out)
+    }
+    fn write_at(&mut self, file: &usize, offset: u64, data: &[u8]) -> Result<()> {
+        self.disk.write_at(file, offset, data)
+    }
+    fn len(&mut self, file: &usize) -> Result<u64> {
+        self.disk.len(file)
+    }
+    fn sync_file(&mut self, file: &usize) -> Result<()> {
+        self.disk.sync_file(file)
+    }
+    fn sync_dir(&mut self, dir: &Path) -> Result<()> {
+        self.disk.sync_dir(dir)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        self.disk.rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> Result<()> {
+        self.disk.remove(path)
+    }
+    fn create_dir(&mut self, dir: &Path) -> Result<()> {
+        self.disk.create_dir(dir)
+    }
+    fn list(&mut self, dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+        self.disk.list(dir)
+    }
+}
+
+#[test]
+fn a_backup_that_may_only_be_read_comes_back() {
+    let mut from = Guarded::default();
+    let v = Vault::new(&mut from.disk, "v");
+    v.put(&mut from.disk, 1, b"one", vec![], NOW);
+    v.back_up(&mut from.disk, 20260101, NOW);
+    from.read_only = true;
+    let folder = v.folder();
+    let list = lists(&mut from, &folder).unwrap().pop().unwrap();
+    let backup = Backup::read(&mut from, &list).unwrap();
+    let l = Layout::new(Path::new("new"), Path::new("anchors"), &v.u.header.vault());
+    let mut to = MemDisk::default();
+    backup
+        .restore(&mut from, &folder, 0, &v.u, &mut to, &l, true)
+        .unwrap();
+    assert_eq!(contents(&mut to, &l, &v.u), [(1, b"one".to_vec())]);
+}
+
+#[test]
+fn only_the_one_with_the_lock_writes_and_clears() {
+    let mut disk = Guarded::default();
+    let v = Vault::new(&mut disk.disk, "v");
+    let folder = v.folder();
+    let back_up = |disk: &mut Guarded, now: u64| {
+        let place = Path::new(PLACE);
+        fastnotes_vault::backup::back_up(disk, place, &v.source(), &[], 20260101, now)
+    };
+    disk.lock = Some(ErrorKind::Locked);
+    assert_eq!(back_up(&mut disk, NOW).unwrap_err().kind, ErrorKind::Locked);
+    assert!(disk.list(&folder).unwrap().is_empty());
+    assert!(pool(&mut disk.disk, &folder).is_empty());
+
+    // Where nothing can be locked, backups are made and nothing is cleared.
+    disk.lock = Some(ErrorKind::Io);
+    let unfinished = folder.join("20250101-0000000000000001.new");
+    disk.disk.put(&unfinished, b"half".to_vec());
+    for now in [NOW, NOW + 1] {
+        assert!(!back_up(&mut disk, now).unwrap().cleared);
+    }
+    assert_eq!(lists(&mut disk, &folder).unwrap().len(), 2);
+    assert!(disk.disk.bytes(&unfinished).is_some());
+
+    disk.lock = None;
+    assert!(back_up(&mut disk, NOW + 2).unwrap().cleared);
+    assert_eq!(lists(&mut disk, &folder).unwrap().len(), 1);
+    assert!(disk.disk.bytes(&unfinished).is_none());
 }

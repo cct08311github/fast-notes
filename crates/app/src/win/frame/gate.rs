@@ -219,6 +219,16 @@ impl Gate {
         }
     }
 
+    /// What is under the title and what went wrong, for tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn told(&self) -> String {
+        let error = self
+            .fields
+            .first()
+            .and_then(|(field, _)| field.error.clone());
+        format!("{}{}", self.says.1, error.unwrap_or_default())
+    }
+
     /// Tells what went wrong.
     pub fn refuse(&mut self, why: &str) {
         if let Some((field, _)) = self.fields.first_mut() {

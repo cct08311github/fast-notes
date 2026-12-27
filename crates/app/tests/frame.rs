@@ -4,19 +4,26 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use fastnotes_app::desk::Desk;
 use fastnotes_app::export::{ArchiveFormat, Format, TableFormat};
 use fastnotes_app::page::Row;
+use fastnotes_app::place::Place;
 use fastnotes_app::share::Standing;
+use fastnotes_app::vaults::Home;
 use fastnotes_app::win::clipboard;
 use fastnotes_app::win::frame::{
-    back_up_into, backing, controls, create, dispatch, drop_files, end, export_file, export_listed,
-    export_open, export_tasks, import_files, restore_out_of, sharing, showing, stored, Choice,
+    back_up_into, backing, backup_stop, controls, create, dispatch, drop_files, end, export_file,
+    export_listed, export_open, export_tasks, import_files, refuse_next_opening, restore_out_of,
+    sharing, showing, stored, told, Choice,
 };
 use fastnotes_app::win::window::with_view;
 use fastnotes_core::id::Id;
+use fastnotes_vault::env::{SystemClock, SystemRng};
+use fastnotes_vault::inbox::MAX_FILE;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -1071,4 +1078,154 @@ fn a_new_password_is_checked_before_anything_is_made() {
     }
     frame.picture("8-refused");
     assert!(!root.join("vault").exists());
+}
+
+/// A vault made without the window, with one note that is backed up.
+fn backed_up_by(root: &Path, password: &str, backups: &Path, title: &str) {
+    let place = Place::new(root, 256 << 20);
+    let (made, _) = place.create(password).unwrap();
+    let mut desk = Desk::new(made, SystemClock, SystemRng, 0);
+    desk.start_writing(false).unwrap();
+    desk.begin(Home::Mine).unwrap();
+    let now = Instant::now();
+    desk.touched(now);
+    desk.save(title, "內容", now).unwrap();
+    std::fs::create_dir_all(backups).unwrap();
+    desk.back_up_to(&place, backups).unwrap();
+    let report = desk.back_up(true).unwrap().run();
+    assert!(desk.backed_up(report).is_none());
+}
+
+/// Puts the password into the form and sends it.
+fn answer_password(frame: &Frame) {
+    frame.write(0, PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+}
+
+fn says(words: &str) -> bool {
+    told().is_some_and(|told| told.contains(words))
+}
+
+#[test]
+fn locking_with_a_note_that_is_not_stored_stops_the_backup() {
+    let root = folder("frame-stop");
+    let backups = root.join("備份");
+    std::fs::create_dir_all(&backups).unwrap();
+    let frame = begun(&root.join("notes"));
+    back_up_into(&backups);
+    frame.key(VK_N, true);
+    // Longer than a title may be, which typing does not allow.
+    frame.write(3, &"長".repeat(400));
+    frame.type_note("還沒存檔的內容");
+    let stop = backup_stop().unwrap();
+    assert!(!stop.load(Ordering::Relaxed));
+    frame.key(VK_L, true);
+    assert_eq!(showing(), "password");
+    assert!(stop.load(Ordering::Relaxed));
+}
+
+#[test]
+fn another_persons_newer_backup_is_passed_over_after_being_shown() {
+    let root = folder("frame-shared");
+    let backups = root.join("備份");
+    backed_up_by(&root.join("mine"), PASSWORD, &backups, "我的");
+    std::thread::sleep(Duration::from_millis(5));
+    let other = "another long password";
+    backed_up_by(&root.join("theirs"), other, &backups, "別人的");
+
+    let frame = Frame::new(&root.join("new"));
+    restore_out_of(&backups);
+    frame.until_shown("restore");
+    answer_password(&frame);
+    frame.until("the other one is shown", || says("不只一個人的備份"));
+    assert_eq!(showing(), "restore");
+    frame.picture("77-switched");
+    assert!(!root.join("new/vault").exists());
+    answer_password(&frame);
+    frame.until_shown("notes");
+    assert_eq!(frame.read(3), "我的");
+}
+
+/// A vault with a backup, and two jottings of which one is too long to be taken along
+/// by a restore and the other cannot be opened.
+fn with_bad_jottings(root: &Path) {
+    backed_up_by(
+        &root.join("notes"),
+        PASSWORD,
+        &root.join("備份"),
+        "週會紀錄",
+    );
+    let inbox = root.join("notes/vault/inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("00.fni"), vec![0; MAX_FILE + 1]).unwrap();
+    std::fs::write(inbox.join("01.fni"), [1]).unwrap();
+}
+
+#[test]
+fn what_is_told_once_stays_after_locking() {
+    let root = folder("frame-told");
+    with_bad_jottings(&root);
+    let frame = Frame::new(&root.join("notes"));
+    restore_out_of(&root.join("備份"));
+    frame.until_shown("restore");
+    answer_password(&frame);
+    frame.until_shown("notes");
+    assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
+    assert!(says("有 1 則解不開"), "{:?}", told());
+
+    frame.key(VK_N, true);
+    frame.write(3, &"長".repeat(400));
+    frame.type_note("還沒存檔的內容");
+    frame.key(VK_L, true);
+    assert_eq!(showing(), "password");
+    // One more while it is locked.
+    std::fs::write(root.join("notes/vault/inbox/02.fni"), [2]).unwrap();
+    answer_password(&frame);
+    frame.until_shown("notes");
+    // What went wrong with saving is in the line until the note is stored.
+    frame.write(3, "短標題");
+    frame.key(VK_S, true);
+    assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
+    assert!(says("有 2 則解不開"), "{:?}", told());
+}
+
+#[test]
+fn a_restore_whose_notes_do_not_open_is_still_told_of() {
+    let root = folder("frame-unopened");
+    with_bad_jottings(&root);
+    let frame = Frame::new(&root.join("notes"));
+    restore_out_of(&root.join("備份"));
+    frame.until_shown("restore");
+    refuse_next_opening();
+    answer_password(&frame);
+    frame.until_shown("password");
+    for words in [
+        "已還原",
+        "before-restore-",
+        "1 則鎖定時記下的內容沒有帶過來",
+        "筆記沒有打開：",
+    ] {
+        assert!(says(words), "{words}: {:?}", told());
+    }
+    frame.picture("78-restored-but-shut");
+    answer_password(&frame);
+    frame.until_shown("notes");
+    assert_eq!(frame.read(3), "週會紀錄");
+}
+
+#[test]
+fn a_restore_that_was_cut_short_is_told_of_once_it_is_done() {
+    let root = folder("frame-settled");
+    drop(begun(&root));
+    let restoring = root.join("restoring");
+    std::fs::create_dir_all(&restoring).unwrap();
+    std::fs::write(restoring.join("whole"), "before-restore-1").unwrap();
+    let frame = Frame::new(&root);
+    assert_eq!(showing(), "password");
+    assert!(says("上次的還原中途停了，現在已經完成。"), "{:?}", told());
+    frame.picture("79-settled");
+    drop(frame);
+    let _frame = Frame::new(&root);
+    assert!(!says("上次的還原"), "{:?}", told());
 }

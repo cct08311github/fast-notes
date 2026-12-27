@@ -154,7 +154,7 @@ fn pass<D: Disk>(
 
 /// Whether a pool file is what its name says.
 fn holds<D: Disk>(disk: &mut D, path: &Path, len: u64, hash: &Hash) -> Result<Option<bool>> {
-    let file = match disk.open(path) {
+    let file = match disk.open_to_read(path) {
         Ok(file) => file,
         Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -329,6 +329,13 @@ pub fn back_up<D: Disk>(
     let vault = personal.unlocked.header.vault();
     let folder = folder(place, &vault);
     disk.create_dir(&folder)?;
+    // Another computer at it at the same time would have its files taken for leftovers.
+    let lock = match disk.lock(&folder.join("backup.lock")) {
+        Ok(lock) => Some(lock),
+        Err(e) if matches!(e.kind, ErrorKind::Locked | ErrorKind::Cancelled) => return Err(e),
+        // Some file servers cannot lock; then nothing is cleared.
+        Err(_) => None,
+    };
     let mut done = Done::default();
     let mut calm = true;
     // The personal vault holds the keys of the others, so it is read last and
@@ -376,7 +383,7 @@ pub fn back_up<D: Disk>(
     place_new(disk, &list, body.len() as u64, &hash, |disk, out| {
         disk.write_at(out, 0, &body)
     })?;
-    if calm && done.repaired == 0 {
+    if lock.is_some() && calm && done.repaired == 0 {
         done.cleared = clear(disk, &folder, personal.unlocked)?;
     }
     Ok(done)
@@ -417,6 +424,12 @@ fn clear<D: Disk>(disk: &mut D, folder: &Path, unlocked: &Unlocked) -> Result<bo
     for (path, _) in &all {
         if !kept.contains(path) {
             disk.remove(path)?;
+        }
+    }
+    // Lists that were never finished.
+    for path in disk.list(folder)? {
+        if path.extension().is_some_and(|e| e == "new") {
+            disk.remove(&path)?;
         }
     }
     disk.sync_dir(folder)?;
@@ -461,7 +474,7 @@ impl Backup {
     /// Reads a list. Nothing is authenticated yet.
     pub fn read<D: Disk>(disk: &mut D, path: &Path) -> Result<Backup> {
         let damaged = || Error::new(ErrorKind::Damaged);
-        let file = disk.open(path)?;
+        let file = disk.open_to_read(path)?;
         let len = disk.len(&file)?;
         if len > MAX_LIST {
             return Err(ErrorKind::TooLarge.into());
@@ -737,7 +750,7 @@ fn copy<S: Disk, T: Disk>(
     to: &mut T,
     path: &Path,
 ) -> Result<()> {
-    let source = from.open(&pool_file(folder, &entry.hash))?;
+    let source = from.open_to_read(&pool_file(folder, &entry.hash))?;
     let dir = path.parent().unwrap_or(Path::new("."));
     to.create_dir(dir)?;
     let file = to.create_new(path)?;

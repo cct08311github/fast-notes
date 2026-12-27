@@ -18,6 +18,8 @@ mod work;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "test-hooks")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -152,6 +154,10 @@ enum Done {
     Found(Found),
     /// Restored one.
     Restored(Notes, Restored),
+    /// Restored one, which then did not open.
+    Shut(Restored, Error),
+    /// Found that the secret opens the backup of another vault than the one shown.
+    Another(Found),
     /// Changed the master password, and then opened the notes or not.
     Changed(std::result::Result<Notes, Error>),
     /// Tried to change it, and it may be the old one or the new one.
@@ -210,6 +216,21 @@ struct App {
     unlocked: Instant,
     /// Whether the vaults were tidied since something was done.
     tidied: bool,
+}
+
+/// What to say of a backup that was restored: that it was and where what was here is,
+/// and what did not come along.
+fn restored_words(restored: &Restored) -> (String, Option<String>) {
+    let done = match &restored.old {
+        Some(old) => {
+            let name = old.file_name().unwrap_or_default().to_string_lossy();
+            format!("已還原。原來的檔案留在 FastNotes 資料夾的 {name}")
+        }
+        None => "已還原".into(),
+    };
+    let count = restored.jots_left;
+    let left = format!("有 {count} 則鎖定時記下的內容沒有帶過來，還在原來的資料夾裡");
+    (done, (count > 0).then_some(left))
 }
 
 /// The looks of the edit controls, apart from the state because they ask for them
@@ -500,8 +521,23 @@ impl App {
             };
             let restore = |secret| {
                 let found = found.ok_or(Error::new(ErrorKind::NotFound))?;
-                let restored = place.restore(&found, &secret)?;
-                Ok(Done::Restored(place.unlock(&secret)?, restored))
+                let restored = match place.restore(&found, &secret) {
+                    // It is not restored before the user has seen which one it is.
+                    Err(error) if error.kind == ErrorKind::WrongSecretOrDamaged => {
+                        return place.another(&found, &secret).map(Done::Another);
+                    }
+                    other => other?,
+                };
+                let notes = place.unlock(&secret);
+                #[cfg(feature = "test-hooks")]
+                let notes = match UNOPENED.swap(false, Ordering::Relaxed) {
+                    true => Err(ErrorKind::Io.into()),
+                    false => notes,
+                };
+                Ok(match notes {
+                    Ok(notes) => Done::Restored(notes, restored),
+                    Err(error) => Done::Shut(restored, error),
+                })
             };
             let change = |secret, new: Option<Zeroizing<String>>| {
                 let mut vault = place.open(&secret)?;
@@ -547,9 +583,13 @@ impl App {
 
     /// Asks for a password, or for a new one if there are no notes yet.
     fn first(&mut self) {
-        match self.place.settle().and_then(|()| self.place.is_empty()) {
-            Ok(true) => self.ask(Ask::New, None),
-            Ok(false) => self.ask(Ask::Password, None),
+        let settled = self.place.settle();
+        match settled.and_then(|went_on| Ok((went_on, self.place.is_empty()?))) {
+            Ok((went_on, empty)) => {
+                let ask = if empty { Ask::New } else { Ask::Password };
+                let words = "上次的還原中途停了，現在已經完成。";
+                self.ask_telling(ask, if went_on { words } else { "" }, None);
+            }
             Err(error) => self.screen = Screen::Notice(Notice::failed(explain_store(error.kind))),
         }
     }
@@ -688,20 +728,35 @@ impl App {
                 // The way to unlock it stays as it was chosen.
                 self.ask(self.asked, None);
             }
-            Ok(Done::Restored(library, Restored { old, jots_left })) => {
+            Ok(Done::Restored(library, restored)) => {
                 self.quick = None;
                 self.found = None;
                 self.work(new(library), true, false);
-                if let (Screen::Work(work), Some(old)) = (&mut self.screen, old) {
-                    let name = old.file_name().unwrap_or_default().to_string_lossy();
-                    let words = format!("已還原。原來的檔案留在 FastNotes 資料夾的 {name}");
-                    work.say(&words, Instant::now());
-                    if jots_left > 0 {
-                        work.warn([format!(
-                            "有 {jots_left} 則鎖定時記下的內容沒有帶過來，還在原來的資料夾裡"
-                        )]);
+                if let Screen::Work(work) = &mut self.screen {
+                    let (done, left) = restored_words(&restored);
+                    if restored.old.is_some() {
+                        work.say(&done, Instant::now());
+                    }
+                    if let Some(left) = left {
+                        work.left_behind(left);
                     }
                 }
+            }
+            Ok(Done::Shut(restored, error)) => {
+                self.quick = None;
+                self.found = None;
+                // It is of the notes that were here before.
+                self.inbox = None;
+                let (done, left) = restored_words(&restored);
+                let left = left.map(|left| format!("{left}。")).unwrap_or_default();
+                let why = format!("筆記沒有打開：{}", explain_store(error.kind));
+                let done = format!("{done}。{left}");
+                self.ask_telling(Ask::Password, &done, Some(&why));
+            }
+            Ok(Done::Another(found)) => {
+                self.found = Some(Arc::new(found));
+                let words = "這裡有不只一個人的備份，已換成這個密碼打得開的那一份。確認時間後請再還原一次。";
+                self.ask(self.asked, Some(words));
             }
             Ok(Done::Unlocked(library, quick)) => {
                 // Not if the computer slept meanwhile: its memory may be on the disk.
@@ -856,6 +911,8 @@ impl App {
             drop(work);
             self.ask_again(None);
         } else {
+            // The key of the notes must not be in use long after this.
+            work.stop_backups();
             work.veil();
             self.kept = Some(work);
             let words = "有一則筆記還沒存檔，內容仍留著。解鎖後會再存一次。";
@@ -1759,6 +1816,37 @@ pub fn export_listed(path: &Path, format: ArchiveFormat) {
 #[cfg(feature = "test-hooks")]
 pub fn back_up_into(path: &Path) {
     back_up_to(path);
+}
+
+/// Set by [`refuse_next_opening`].
+#[cfg(feature = "test-hooks")]
+static UNOPENED: AtomicBool = AtomicBool::new(false);
+
+/// Has the notes not open after the next restore, for tests.
+#[cfg(feature = "test-hooks")]
+pub fn refuse_next_opening() {
+    UNOPENED.store(true, Ordering::Relaxed);
+}
+
+/// What tells the backup that is going on to stop, for tests.
+#[cfg(feature = "test-hooks")]
+pub fn backup_stop() -> Option<Arc<AtomicBool>> {
+    with(|app| match &app.screen {
+        Screen::Work(work) => Some(work.backup_stop()),
+        _ => None,
+    })
+    .flatten()
+}
+
+/// The words of a form, or the line under the title of the notes, for tests.
+#[cfg(feature = "test-hooks")]
+pub fn told() -> Option<String> {
+    with(|app| match &app.screen {
+        Screen::Ask(gate) => Some(gate.told()),
+        Screen::Work(work) => work.said().map(|(words, _)| words),
+        _ => None,
+    })
+    .flatten()
 }
 
 /// Takes a folder with backups to restore from, for tests, without the dialog.

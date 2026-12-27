@@ -33,6 +33,8 @@ const RESTORES: &str = "restore.lock";
 /// Written once all of a backup is there. In it is the name of the folder for what was
 /// here before.
 const WHOLE: &str = "whole";
+/// What the name of that folder begins with.
+const ASIDE: &str = "before-restore-";
 /// In the folder of a space while its vault is made and its key is not yet kept.
 const MAKING: &str = "making";
 /// How many templates are offered.
@@ -178,16 +180,16 @@ impl Place {
         cfg!(windows) && start(&self.root) == start(folder)
     }
 
+    /// See [`Found::opened_by`].
+    pub fn another(&self, found: &Found, secret: &Secret) -> Result<Found, Error> {
+        found.opened_by(secret, self.memory)
+    }
+
     /// Puts what is in a backup in the place of what is here. Until all of it is copied and
     /// checked, nothing changes.
     pub fn restore(&self, found: &Found, secret: &Secret) -> Result<Restored, Error> {
         let (backup, from) = found.backup();
-        let own = match secret {
-            Secret::Password(password) => backup.unlock(password, self.memory)?,
-            Secret::Recovery(key) => backup.unlock_with_recovery(&RecoveryKey::parse(key)?)?,
-            // That is for the vault it was made with, while the program runs.
-            Secret::Quick(..) => return Err(ErrorKind::WrongSecretOrDamaged.into()),
-        };
+        let own = found.unlock(secret, self.memory)?;
         std::fs::create_dir_all(&self.vault).map_err(io)?;
         let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
@@ -214,11 +216,15 @@ impl Place {
         let jots_left = self.keep_jots(&there);
         // Nothing can be moved while it is open.
         drop((mine, lock));
-        let old = format!("before-restore-{}", SystemClock.now_ms());
-        let mut whole = File::create(there.root.join(WHOLE)).map_err(io)?;
+        let old = format!("{ASIDE}{}", SystemClock.now_ms());
+        // Under its name only once all of it is written.
+        let part = there.root.join("whole.tmp");
+        let mut whole = File::create(&part).map_err(io)?;
         whole.write_all(old.as_bytes()).map_err(io)?;
         whole.sync_all().map_err(io)?;
         drop(whole);
+        std::fs::rename(&part, there.root.join(WHOLE)).map_err(io)?;
+        RealDisk.sync_dir(&there.root)?;
         self.swap()?;
         let old = had.then(|| self.root.join(old));
         Ok(Restored { old, jots_left })
@@ -263,10 +269,11 @@ impl Place {
     }
 
     /// Ends what [`Place::restore`] could not, as the computer went off: the notes from the
-    /// backup are whole, but not all in their place. Goes before all else.
-    pub fn settle(&self) -> Result<(), Error> {
+    /// backup are whole, but not all in their place. Goes before all else. Gives whether
+    /// there was something to go on with.
+    pub fn settle(&self) -> Result<bool, Error> {
         match self.next().root.join(WHOLE).try_exists() {
-            Ok(false) => return Ok(()),
+            Ok(false) => return Ok(false),
             Ok(true) => {}
             Err(error) => return Err(io(error)),
         }
@@ -286,11 +293,24 @@ impl Place {
     }
 
     /// Moves what is here aside and what was restored to here, or nothing. What was done
-    /// already is not done again, as nothing of it is there any more.
-    fn swap(&self) -> Result<(), Error> {
+    /// already is not done again, as nothing of it is there any more. False if the mark
+    /// is not one of this program.
+    fn swap(&self) -> Result<bool, Error> {
+        self.swap_by(|from, to| std::fs::rename(from, to))
+    }
+
+    fn swap_by(
+        &self,
+        mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<bool, Error> {
         let there = self.next();
         let whole = there.root.join(WHOLE);
-        let old = std::fs::read_to_string(&whole).map_err(io)?;
+        let mark = std::fs::read(&whole).map_err(io)?;
+        let Some(old) = aside(&mark) else {
+            // It must not keep the program from starting.
+            let _ = std::fs::remove_file(&whole);
+            return Ok(false);
+        };
         let old = Place::new(&self.root.join(old), self.memory);
         std::fs::create_dir_all(&old.root).map_err(io)?;
         let mut moves: Vec<(&PathBuf, &PathBuf)> = Vec::new();
@@ -303,14 +323,14 @@ impl Place {
             }
         }
         for (at, (from, to)) in moves.iter().enumerate() {
-            if let Err(error) = std::fs::rename(from, to) {
-                let done = moves.iter().take(at).rev();
-                for (from, to) in done {
-                    let _ = std::fs::rename(to, from);
+            if let Err(error) = rename(from, to) {
+                let mut back = true;
+                for (from, to) in moves.iter().take(at).rev() {
+                    back &= rename(to, from).is_ok();
                 }
                 // The vault is the first to go, so nothing has moved if both are there.
                 // Otherwise the next start goes on with it.
-                if self.vault.exists() && there.vault.exists() {
+                if back && self.vault.exists() && there.vault.exists() {
                     let _ = std::fs::remove_file(&whole);
                 }
                 return Err(io(error));
@@ -318,7 +338,7 @@ impl Place {
         }
         // It is empty by now, and does no harm.
         let _ = remove_all(&there.root);
-        Ok(())
+        Ok(true)
     }
 
     /// Whether there is anything of a vault here, whole or not.
@@ -569,10 +589,70 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
     }
 }
 
+/// The folder name in a mark of [`WHOLE`], if it is one that this program writes.
+fn aside(mark: &[u8]) -> Option<&str> {
+    let name = std::str::from_utf8(mark).ok()?;
+    let digits = name.strip_prefix(ASIDE)?;
+    let number = (1..=20).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+    number.then_some(name)
+}
+
 fn folder(vault: &[u8; 16]) -> String {
     Id(*vault).to_string()
 }
 
 fn is_empty_dir(path: &Path) -> bool {
     std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A place with something in every part, and something restored that is whole.
+    fn stopped(name: &str) -> Place {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        let root = root.join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        let place = Place::new(&root, 0);
+        for (at, words) in [(&place, "here"), (&place.next(), "restored")] {
+            for part in at.parts() {
+                std::fs::create_dir_all(part).unwrap();
+                std::fs::write(part.join("x"), words).unwrap();
+            }
+        }
+        std::fs::write(place.next().root.join(WHOLE), "before-restore-1").unwrap();
+        place
+    }
+
+    /// Fails the renames with these numbers, counting from 0.
+    fn failing(place: &Place, at: &[usize]) {
+        let mut number = 0;
+        let done = place.swap_by(|from, to| {
+            number += 1;
+            match at.contains(&(number - 1)) {
+                true => Err(std::io::ErrorKind::PermissionDenied.into()),
+                false => std::fs::rename(from, to),
+            }
+        });
+        assert!(done.is_err());
+    }
+
+    #[test]
+    fn the_mark_goes_only_if_every_step_back_worked() {
+        let place = stopped("swap-back");
+        failing(&place, &[3]);
+        assert!(!place.next().root.join(WHOLE).exists());
+
+        // The first step back fails too.
+        let place = stopped("swap-stuck");
+        failing(&place, &[4, 5]);
+        assert!(place.next().root.join(WHOLE).exists());
+        assert!(place.settle().unwrap());
+        for part in place.parts() {
+            assert_eq!(std::fs::read(part.join("x")).unwrap(), b"restored");
+        }
+        assert!(!place.next().root.exists());
+    }
 }

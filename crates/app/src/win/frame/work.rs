@@ -3,6 +3,10 @@
 
 use std::ops::Range;
 use std::path::Path;
+#[cfg(feature = "test-hooks")]
+use std::sync::atomic::AtomicBool;
+#[cfg(feature = "test-hooks")]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fast_ui::d2d::{wheel_step, Renderer};
@@ -51,6 +55,7 @@ use crate::export::{
 };
 use crate::files::{self, Picked};
 use crate::import;
+use crate::jot::Collected;
 use crate::kind::explain_kind;
 #[cfg(feature = "test-hooks")]
 use crate::page::Page;
@@ -305,6 +310,10 @@ pub struct Work {
     fixed: Option<&'static str>,
     /// What the user should know about the vault.
     warning: Option<String>,
+    /// What is told once and not found again, so that it is kept for the warning: what
+    /// a restore left behind, and how many jottings were put aside.
+    left_behind: Option<String>,
+    aside: usize,
     /// What went wrong when saving last.
     trouble: Option<&'static str>,
     /// See [`Work::is_closed`].
@@ -375,6 +384,8 @@ impl Work {
             panes,
             fixed: Some("目前只能看，不能修改。"),
             warning: None,
+            left_behind: None,
+            aside: 0,
             trouble: None,
             closed: false,
             side: Side::Notes,
@@ -460,19 +471,30 @@ impl Work {
     /// of that for a moment. What is wrong, with them or with the vaults, stays in the line
     /// under the title.
     fn jots(&mut self) -> Option<String> {
-        let (told, trouble) = match self.desk.collect_jots() {
-            Ok(jots) => (jots.words(), jots.trouble()),
-            Err(_) => (
-                None,
-                Some("鎖定時記下的內容讀不出來，下次解鎖會再試".into()),
-            ),
+        let (mut jots, unread) = match self.desk.collect_jots() {
+            Ok(jots) => (jots, None),
+            Err(_) => {
+                let words = "鎖定時記下的內容讀不出來，下次解鎖會再試";
+                (Collected::default(), Some(words.into()))
+            }
         };
+        let told = jots.words();
+        self.aside += jots.aside;
+        jots.aside = self.aside;
         let lost = self.desk.vaults().unreadable();
         let lost = (lost > 0).then(|| format!("有 {lost} 筆內容無法讀取，檔案保留著沒有更動"));
         let said = self.desk.warning();
         self.warning = None;
-        self.warn([said, trouble, lost].into_iter().flatten());
+        let left = self.left_behind.clone();
+        let parts = [said, unread, jots.trouble(), lost, left];
+        self.warn(parts.into_iter().flatten());
         told
+    }
+
+    /// Warns of what a restore left behind, also after locking.
+    pub fn left_behind(&mut self, words: String) {
+        self.left_behind = Some(words.clone());
+        self.warn([words]);
     }
 
     /// Adds what is wrong to the line under the title.
@@ -2445,7 +2467,7 @@ impl Work {
     }
 
     /// The line under the title, if there is something to say, and whether it is bad.
-    fn said(&self) -> Option<(String, bool)> {
+    pub fn said(&self) -> Option<(String, bool)> {
         if let Some(words) = self.trouble {
             return Some((words.into(), true));
         }
@@ -3077,6 +3099,19 @@ impl Work {
     /// What tells whether a password is the one of these notes.
     pub fn header(&self) -> &Header {
         self.desk.library().header()
+    }
+
+    /// Stops what a thread does about the backups, and drops what was not begun. Nothing
+    /// is begun while the notes are locked.
+    pub fn stop_backups(&mut self) {
+        self.task = None;
+        self.desk.begin_backups();
+    }
+
+    /// See [`Desk::backup_stop`].
+    #[cfg(feature = "test-hooks")]
+    pub fn backup_stop(&self) -> Arc<AtomicBool> {
+        self.desk.backup_stop()
     }
 
     /// Goes on after [`Work::veil`].
