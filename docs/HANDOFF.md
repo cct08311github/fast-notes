@@ -7,7 +7,7 @@
 ## 接手第一件事：併回工作分支
 
 1. 錯誤日誌 PR 2 已合進工作分支（62e482c），也已併入 `claude/project-thread-f169yd`，並為審查修正新增的失敗補了日誌。
-2. Fable 複查完、外部審查有收據後，才把這個分支併回工作分支，再在 PR 1 貼 `check` 跑 Windows 檢查。
+2. 917add7 的審查意見全部處理完、併回的差異有 ai-review 收據後，才把這個分支併回工作分支，再在 PR 1 貼 `check` 跑 Windows 檢查。
 3. 新增失敗時：在說明錯誤的地方用 `desk::note("階段", kind)` 記一次，不寫內容、檔名、路徑。`Io` 已由 vault 的 `disk_failed` 或 `place::failed` 記過。當機由 `win/crash.rs` 處理，不可呼叫 `fast_log::catch_crashes`。
 
 ## 現況
@@ -26,15 +26,15 @@
 | 73f8927 到 9299f0d 的修正 | Fable 複查過，意見已修 |
 | 9299f0d 到 f740ac8 的修正與日誌合併 | Fable 複查過，意見已修 |
 | f740ac8 到 8ce5b08 | Fable 複查過 |
-| 8ce5b08 之後（還原說明、合併與搜尋） | 待外部審查 |
 | core 的 syntax、edit、work（73f8927） | 外部審查由 Claude 審完，意見已修 |
 | core 其餘（73f8927） | 外部審查由 Claude 審完，意見已修 |
-| note、vault、team、app | 待外部審查 |
+| 917add7 的全部程式（不含測試檔、圖片、docx 範本） | ai-review 審完 20 份，**有意見待修，沒有通過** |
+| 917add7 之後的修正 | 待複審 |
 | 其他範圍 | 見 history.md「審查狀態」 |
 
 ## 下一步（併回之後）
 
-1. 等上表的審查結果，屬實的修正後再複查。
+1. 處理 917add7 的審查意見。明細不在儲存庫，因為有些還沒修；Claude 的討論串從私人專案檔案讀，其他人請向使用者索取。已修的看提交紀錄。
 2. 接 `fast-protocol`（fast-common 的 `protocol/SPEC.md`）；接好前不要列進 `--capabilities`，細節在 history.md「其他」。
 3. 從損壞檔案救援；假磁碟測試（`storage-tests.md` 第 2 節）；偵測網路磁碟與同步資料夾。
 4. 真機測試：強制關機、共用資料夾、鎖定與睡眠、拖放、Word 與 Excel 開啟匯出檔；注音組字到一半就用滑鼠按「記下」、或在「新增工作」按 Ctrl+1／2。
