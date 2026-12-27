@@ -27,21 +27,24 @@ pub(crate) enum Tidying {
 }
 
 impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
-    /// Does what there is to do, until `cancel` says that the user is back. Something is
-    /// said if it cannot be done; after [`ErrorKind::Unusable`] the notes have to be opened
+    /// Does what there is to do, until `cancel` says that the user is back. False if
+    /// something was in the way that will be over. Something is said if it cannot be done; after [`ErrorKind::Unusable`] the notes have to be opened
     /// again.
-    pub fn tidy_up(&mut self, cancel: &dyn Fn() -> bool) -> Result<(), Error> {
-        if self.tidying() == Tidying::Failed || self.is_backing_up() || self.unsaved() {
-            return Ok(());
+    pub fn tidy_up(&mut self, cancel: &dyn Fn() -> bool) -> Result<bool, Error> {
+        if self.tidying() == Tidying::Failed {
+            return Ok(true);
+        }
+        if self.is_backing_up() || self.unsaved() {
+            return Ok(false);
         }
         let done = self.tidy_all(cancel);
         match done {
-            Err(error) if error.kind == ErrorKind::Cancelled => Ok(()),
+            Err(error) if error.kind == ErrorKind::Cancelled => Ok(true),
             Err(error) => {
                 self.set_tidying(Tidying::Failed);
                 Err(error)
             }
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(true),
         }
     }
 

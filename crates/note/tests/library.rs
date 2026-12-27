@@ -29,6 +29,14 @@ impl Clock for Fixed {
     }
 }
 
+/// A computer whose time is more than a year behind.
+struct Early;
+impl Clock for Early {
+    fn now_ms(&self) -> u64 {
+        NOW - 400 * 24 * 3600 * 1000
+    }
+}
+
 struct Seeded(u64);
 impl Rng for Seeded {
     fn fill(&mut self, out: &mut [u8]) -> fastnotes_vault::Result<()> {
@@ -366,6 +374,7 @@ fn files_go_only_when_no_version_names_them() {
     let mut again = Library::open(shared.clone(), (), layout(), unlocked, shelf).unwrap();
     assert_eq!(again.put_files_aside(&Fixed).unwrap(), 0);
     again.start_writing(false, &Fixed).unwrap();
+    assert_eq!(again.put_files_aside(&Early).unwrap(), 0);
     assert_eq!(again.put_files_aside(&Fixed).unwrap(), 1);
     assert_eq!(&*again.read_file(&files[0]).unwrap(), b"one");
     assert_eq!(&*again.read_file(&files[1]).unwrap(), b"two");

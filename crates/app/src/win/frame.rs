@@ -268,7 +268,11 @@ impl App {
                 let times = [work.wake(now), trip, work.task_at(now)]
                     .into_iter()
                     .flatten();
-                wake = Some(times.fold(look, Instant::min));
+                // The timer locks them.
+                wake = Some(match work.is_closed() {
+                    true => now,
+                    false => times.fold(look, Instant::min),
+                });
             }
         }
         // SAFETY: a window of this thread.
@@ -957,7 +961,7 @@ impl App {
         self.tidied = quiet >= REST;
         if let (true, Screen::Work(work)) = (begins, &mut self.screen) {
             // Nobody waits for the window meanwhile, and whoever comes back ends it.
-            work.tidy(&|| idle() < REST);
+            self.tidied = work.tidy(&|| idle() < REST);
         }
         if matches!(&self.screen, Screen::Work(work) if work.is_closed()) {
             self.lock();

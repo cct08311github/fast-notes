@@ -43,10 +43,22 @@ jobs:
       - name: Lint
         if: env.FULL == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # A test breaks the program on purpose, to see that nothing of its memory is left.
+      - name: Keep the memory of programs that break
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $key = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
+          New-Item -Path $key -Force | Out-Null
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\dumps" | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value "$env:RUNNER_TEMP\dumps" -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 2 -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpCount -PropertyType DWord -Value 50 -Force | Out-Null
       - name: Test
         run: cargo test --locked --workspace
         env:
           # Pictures of every screen, left by the tests of the main window.
+          FASTNOTES_DUMPS: ${{ runner.os == 'Windows' && format('{0}/dumps', runner.temp) || '' }}
           FASTNOTES_PICTURES: ${{ runner.os == 'Windows' && format('{0}/out/screens', github.workspace) || '' }}
       # Which faces the headings get, kept in the log.
       - name: Show the fonts

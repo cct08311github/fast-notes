@@ -709,11 +709,13 @@ impl Work {
     }
 
     /// Tidies the vaults until `cancel` says that the user is back.
-    pub fn tidy(&mut self, cancel: &dyn Fn() -> bool) {
-        if let Err(error) = self.desk.tidy_up(cancel) {
+    /// False if something was in the way that will be over.
+    pub fn tidy(&mut self, cancel: &dyn Fn() -> bool) -> bool {
+        self.desk.tidy_up(cancel).unwrap_or_else(|error| {
             self.trouble = Some(explain_tidy(error.kind));
             self.closed = error.kind == ErrorKind::Unusable;
-        }
+            true
+        })
     }
 
     /// Whether the notes have to be opened again before anything can be saved.

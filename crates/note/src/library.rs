@@ -791,6 +791,11 @@ impl<D: Disk, S: Shelf> Library<D, S> {
     /// Puts files aside that nothing names any more, and no older version either. Gives how
     /// many. Reads the whole vault if there may be any.
     pub fn put_files_aside(&mut self, clock: &impl Clock) -> Result<usize, Error> {
+        // They are kept for some days from the time that is noted with them.
+        let now = clock.now_ms();
+        if !self.opened.clock_agrees(now) {
+            return Ok(0);
+        }
         let mut keep: BTreeSet<[u8; 16]> = self.named.iter().map(|id| id.0).collect();
         let (disk, layout) = (&mut self.disk, &self.layout);
         if self.writer.is_none() || attachment::others(disk, layout, &keep)?.is_empty() {
@@ -801,7 +806,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             return Err(ErrorKind::Damaged.into());
         }
         keep.extend(older.iter().flat_map(|record| &record.attachments));
-        attachment::discard(disk, layout, &keep, clock.now_ms())
+        attachment::discard(disk, layout, &keep, now)
     }
 
     /// Deletes the files that were put aside before that time. Nothing goes while the clock
