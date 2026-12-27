@@ -116,6 +116,9 @@ pub struct Heading {
     pub level: u8,
     /// The first note it links to, such as the project of an agenda item.
     pub link: Option<Id>,
+    /// What stands under it is about this note: its own link, or else that of
+    /// the nearest heading above it that has one.
+    pub about: Option<Id>,
 }
 
 /// A task with its logs.
@@ -253,6 +256,8 @@ impl NoteWork {
         let visible = document.visible_text();
         // The open list items above, outermost first, with their task if any.
         let mut open: Vec<(u8, Option<usize>)> = Vec::new();
+        // Level and subject of the headings the line is under, outermost first.
+        let mut above: Vec<(u8, Option<Id>)> = Vec::new();
         let lines = document.lines().iter().zip(visible.text.split('\n'));
         let mut offset = 0;
         for (number, (line, shown)) in lines.enumerate() {
@@ -273,7 +278,17 @@ impl NoteWork {
                 LineKind::Heading(level) => {
                     open.clear();
                     let link = first_link(line);
-                    note.headings.push(Heading { at, level, link });
+                    while above.last().is_some_and(|(other, _)| *other >= level) {
+                        above.pop();
+                    }
+                    let about = link.or_else(|| above.last()?.1);
+                    above.push((level, about));
+                    note.headings.push(Heading {
+                        at,
+                        level,
+                        link,
+                        about,
+                    });
                 }
                 _ => open.clear(),
             }

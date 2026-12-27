@@ -36,6 +36,16 @@ fn marks(document: &Document, skip: Range<usize>) -> usize {
     count
 }
 
+/// Signs that format text or draw a rule; fence lines are told apart elsewhere.
+fn delimiters(document: &Document) -> usize {
+    let lines = document.lines().iter();
+    lines
+        .filter(|line| line.kind != LineKind::Fence)
+        .flat_map(|line| &line.inlines)
+        .filter(|inline| inline.kind == InlineKind::Delimiter)
+        .count()
+}
+
 /// For every byte of the text: is it on a fence line, is it code.
 fn code_bytes(document: &Document) -> Vec<(bool, bool)> {
     let mut bytes = vec![(false, false); document.text().len()];
@@ -214,6 +224,8 @@ fn random_pastes_add_no_mark_and_undo_restores() {
                 }
                 let had = marks(before.document(), before.selection().range());
                 let has = marks(note.document(), 0..0);
+                assert!(has <= had, "{text:?} became {:?}", note.text());
+                let (had, has) = (delimiters(before.document()), delimiters(note.document()));
                 assert!(has <= had, "{text:?} became {:?}", note.text());
                 note.undo().unwrap();
             }
@@ -448,4 +460,30 @@ fn no_field_name_takes_its_colon() {
         let across = pasted(&format!("x {name}"), 2 + name.len(), ":1").unwrap();
         assert_eq!(across, format!("x {name}\\:1"));
     }
+}
+
+#[test]
+fn pasted_text_does_not_turn_the_signs_around_it_into_a_format() {
+    let refused = Err(EditorError::WouldCreateMark);
+    for (text, at) in [("**", 1), ("****", 2), ("~~~~", 2)] {
+        let mut note = editor(text, 0);
+        note.insert("q").unwrap();
+        note.select(at + 1, at + 1).unwrap();
+        let before = note.selection();
+        assert_eq!(
+            note.paste("甲"),
+            Err(EditorError::WouldCreateMark),
+            "{text}"
+        );
+        assert_eq!(note.selection(), before);
+        check_state(&note, false);
+        note.undo().unwrap();
+        assert_eq!(note.text(), text);
+    }
+    assert_eq!(pasted("**", 1, "甲"), refused);
+    assert_eq!(pasted("a*b*c", 3, "x").unwrap(), "a*bx*c");
+    assert_eq!(pasted("a*b*c", 1, "x").unwrap(), "ax*b*c");
+    assert_eq!(pasted_over("*甲乙*", 4, 4, "丙").unwrap(), "*甲丙乙*");
+    // A format that goes is no harm.
+    assert_eq!(pasted("*b*", 2, " ").unwrap(), "*b *");
 }

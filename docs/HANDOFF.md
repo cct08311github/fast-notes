@@ -17,7 +17,7 @@
 
 - 規則：`format.md`（加密）、`team.md` 與 `team-format.md`（同步）、`work.md`、`note-syntax.md`、`exports.md`。入口：`crates/app/src/desk.rs`（不含畫面）、`win/frame.rs`、`win/frame/`。
 - ad578e8：Windows 檢查全部通過（含 `crash`），圖看過。
-- 2026-12-27 的四批審查修正（備份還原、共用附件、匯入匯出、作證清單）已在 `claude/project-thread-f169yd`；全部測試與兩個目標的 clippy 通過，Wine 主視窗還沒跑完。**未在 Windows 驗證。**
+- 2026-12-27 的四批審查修正（備份還原、共用附件、匯入匯出、作證清單）已在 `claude/project-thread-f169yd`；全部測試、兩個目標的 clippy 與 Wine 主視窗 13 項通過。**未在 Windows 驗證。**
 
 ## 審查
 

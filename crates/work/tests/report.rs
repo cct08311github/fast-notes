@@ -493,3 +493,60 @@ fn order_is_kept_and_new_entries_follow() {
     assert_eq!(entries[2].since, Since::New);
     assert_eq!(entries[0].entry.items[0].due, Due::parse("2027-01-01"));
 }
+
+#[test]
+fn words_about_unnamed_work_follow_it_when_lines_move() {
+    // Work in no project stands alone, known by its line.
+    let alone = |body: &str| {
+        let mut team = TeamSnapshot::new(BOSS);
+        let document = Document::parse(body.to_string()).unwrap();
+        team.replace(
+            NoteWork::read(TOPIC, NoteKind::Work, "w", &document),
+            HashMap::new(),
+        );
+        report(&team)
+    };
+    let mine = |body: &str, saved: &Changes| {
+        let arranged = apply(&alone(body), saved);
+        let mut found: Vec<(String, Option<String>, Since)> = arranged
+            .entries(Section::Progress)
+            .iter()
+            .map(|e| {
+                let task = texts(&e.entry)[0].to_string();
+                (task, e.text.clone(), e.since.clone())
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        (found, arranged.changes())
+    };
+    let mut saved = Changes::of(&alone("- [ ] a\n- [ ] b"));
+    for change in &mut saved.0 {
+        let task = change.seen[0].text.clone();
+        change.text = Some(format!("on {task}"));
+    }
+    let kept = |task: &str| {
+        (
+            task.to_string(),
+            Some(format!("on {task}")),
+            Since::Unchanged,
+        )
+    };
+    let new = |task: &str| (task.to_string(), None, Since::New);
+
+    let (found, next) = mine("x\n- [ ] a\n- [ ] b", &saved);
+    assert_eq!(found, [kept("a"), kept("b")]);
+    assert_eq!(next.0.len(), 2);
+    assert_eq!(mine("x\n- [ ] a\n- [ ] b", &next).0, [kept("a"), kept("b")]);
+    assert_eq!(mine("- [ ] b", &saved).0, [kept("b")]);
+    assert_eq!(mine("- [ ] b\n- [ ] a", &saved).0, [kept("a"), kept("b")]);
+    // Another task on the line drops what was said of the one before.
+    let (found, next) = mine("- [ ] c", &saved);
+    assert_eq!(found, [new("c")]);
+    assert!(next.0.iter().all(|c| c.seen[0].text != "a"));
+
+    let mut saved = Changes::of(&alone("- [ ] a\n- [ ] a"));
+    saved.0[0].text = Some("first".to_string());
+    saved.0[1].text = Some("second".to_string());
+    let (found, _) = mine("x\nx\n- [ ] a\n- [ ] a", &saved);
+    assert_eq!(found, [new("a"), new("a")]);
+}

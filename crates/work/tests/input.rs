@@ -432,3 +432,13 @@ fn a_prefix_needs_a_blank_a_colon_or_the_end() {
     assert_eq!(meeting("风险\u{3000}延誤"), risk("延誤"));
     assert_eq!(meeting("决议:通過"), decision("通過"));
 }
+
+#[test]
+fn a_range_or_a_decimal_is_no_percentage() {
+    let found = |text: &str| progress(text).map(Percent::get);
+    for mark in ["~", "～", "–", "—", "－", "−", "．"] {
+        assert_eq!(found(&format!("40{mark}50%")), None, "{mark}");
+    }
+    assert_eq!(found("進度——50%"), Some(50));
+    assert_eq!(found("約～50%"), Some(50));
+}

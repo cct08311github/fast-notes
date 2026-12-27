@@ -156,3 +156,24 @@ fn what_the_line_leaves_out_is_kept() {
     let kept = kind("重點 2026/12-2027/1", today(), &old, |_| None).unwrap();
     assert_eq!(kept, focus((2026, 12), Some((2027, 1)), Some(GOAL)));
 }
+
+#[test]
+fn the_last_month_of_a_focus_follows_the_first() {
+    let span = |from, to| Ok(focus(from, Some(to), None));
+    assert_eq!(read("重點 6月-8月"), span((2027, 6), (2027, 8)));
+    assert_eq!(read("重點 11月-1月"), span((2026, 11), (2027, 1)));
+    assert_eq!(read("重點 2026/11-1月"), span((2026, 11), (2027, 1)));
+    assert_eq!(read("重點 2025/11-1月"), span((2025, 11), (2026, 1)));
+}
+
+#[test]
+fn a_day_year_or_month_left_out_is_kept() {
+    let again = |line: &str, now: &NoteKind| kind(line, today(), now, find);
+    let old = meeting((2026, 3, 5), Some("14:00"), Some("週會"));
+    let found = again("會議 月會", &old);
+    assert_eq!(found, Ok(meeting((2026, 3, 5), None, Some("月會"))));
+    let old = goal(2025, Some(2027), None, "");
+    assert_eq!(again("目標", &old), Ok(old.clone()));
+    let old = focus((2026, 3), Some((2026, 5)), None);
+    assert_eq!(again("重點", &old), Ok(old.clone()));
+}

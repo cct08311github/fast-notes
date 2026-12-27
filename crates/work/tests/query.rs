@@ -463,3 +463,68 @@ fn the_logs_of_a_task_share_its_title() {
     let first = &theirs.moved[0].title;
     assert!(theirs.moved.iter().all(|m| Arc::ptr_eq(&m.title, first)));
 }
+
+#[test]
+fn a_meeting_without_a_time_is_the_last_of_its_day() {
+    let at = |n, date: &str, time: Option<&str>, body: &str| {
+        let kind = NoteKind::Meeting {
+            date: day(date),
+            series: Some("s".to_string()),
+            time: time.map(str::to_string),
+        };
+        note(n, kind, "weekly", body)
+    };
+    let team = team_of(vec![
+        at(1, "2026-12-24", Some("09:00"), "- [ ] morning"),
+        at(2, "2026-12-24", None, "- [ ] untimed"),
+        at(3, "2026-12-24", Some("14:00"), "- [ ] noon"),
+    ]);
+    let carried = |n| meeting(&team, id(n), today()).unwrap().carried;
+    assert_eq!(texts(&carried(2)), ["noon"]);
+    assert_eq!(texts(&carried(3)), ["morning"]);
+}
+
+#[test]
+fn a_call_for_help_without_a_day_comes_last() {
+    let ann = person(ANN);
+    let body = format!(
+        "- [ ] undated @{ann}\n  - [!log] x k:help ^a1\n- [ ] dated @{ann}\n  - [!log] y k:help on:2026-12-20 ^a2"
+    );
+    let team = team_of(vec![note(1, NoteKind::Work, "w", &body)]);
+    let vault = PersonalSnapshot::new(BOSS);
+    let found = page(Some(&team), &vault, BOSS, today(), &HashSet::new());
+    let asks: Vec<_> = found
+        .needs_me
+        .iter()
+        .map(|a| a.task.text.as_str())
+        .collect();
+    assert_eq!(asks, ["dated", "undated"]);
+}
+
+#[test]
+fn headings_below_a_link_belong_to_it() {
+    let project_kind = || NoteKind::Project { major: false };
+    let link = |n| format!("[[n:{}]]", id(n));
+    let body = format!(
+        "# {p}\n## one\n- [!decision] under\n- [ ] act\n## {q}\n- [!decision] own\n### deeper\n- [!decision] deeper\n## two\n- [!decision] back\n# next\n- [!decision] after",
+        p = link(7),
+        q = link(8),
+    );
+    let team = team_of(vec![
+        meet(1, "2026-12-17", "s", &body),
+        note(7, project_kind(), "P", ""),
+        note(8, project_kind(), "Q", ""),
+    ]);
+    let decisions = |n| {
+        let view = project(&team, id(n), today()).unwrap();
+        let found: Vec<String> = view.timeline.iter().map(|e| e.text.clone()).collect();
+        found
+    };
+    assert_eq!(decisions(7), ["under", "back"]);
+    assert_eq!(decisions(8), ["own", "deeper"]);
+    let view = project(&team, id(7), today()).unwrap();
+    assert_eq!(texts(&view.tasks.open), ["act"]);
+    // The agenda still shows what each heading links to itself.
+    let agenda = meeting(&team, id(1), today()).unwrap().agenda;
+    assert_eq!(agenda[1].link, None);
+}

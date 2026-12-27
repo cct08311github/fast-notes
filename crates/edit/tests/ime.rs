@@ -309,3 +309,10 @@ fn a_long_preedit_is_cut_at_a_character() {
     assert_eq!(shown.runs.last().unwrap().range.end, 4095);
     assert_eq!(note.caret(), (0, 4095));
 }
+
+#[test]
+fn carriage_returns_in_the_preedit_show_as_spaces() {
+    let mut note = editor("y");
+    note.move_caret(Motion::TextEnd, false).unwrap();
+    script(&mut note, &[(update("中\r文", &[], 7), "y{中 文|}")]);
+}

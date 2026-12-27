@@ -27,10 +27,10 @@ pub(crate) struct Step {
 }
 
 impl Step {
-    /// What the step counts against the limit; the fixed part keeps a huge
-    /// number of tiny steps bounded too.
+    /// What the step counts against the limit: what it holds, not only what it
+    /// says. The fixed part keeps a huge number of tiny steps bounded too.
     fn size(&self) -> usize {
-        size_of::<Step>() + self.removed.len() + self.inserted.len()
+        size_of::<Step>() + self.removed.capacity() + self.inserted.capacity()
     }
 
     /// Neither step wrote anything, such as a space before fields.
@@ -144,5 +144,31 @@ impl History {
     pub fn redone(&mut self) {
         self.done.extend(self.undone.pop());
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Editor;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn steps_in_a_long_line_hold_no_more_than_their_text() {
+        let mut note = Editor::new("a".repeat(100_000)).unwrap();
+        let count = 20;
+        for n in 0..count {
+            note.select(n * 10, n * 10 + 1).unwrap();
+            note.insert("").unwrap();
+            note.delete(crate::Direction::Backward).unwrap();
+        }
+        let history = &note.history;
+        assert_eq!(history.done.len(), count);
+        let held: usize = history
+            .done
+            .iter()
+            .map(|step| step.removed.capacity() + step.inserted.capacity())
+            .sum();
+        assert!(held < 1000, "{held}");
+        assert!(history.size < count * 200, "{}", history.size);
     }
 }

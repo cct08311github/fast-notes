@@ -209,12 +209,20 @@ pub fn progress(text: &str) -> Option<Percent> {
             continue;
         }
         // A sign, a decimal point or a thousands mark: not a whole number.
-        if found.is_some() || head.ends_with(['.', ',', '-']) {
+        if found.is_some() || head.ends_with(['.', ',', '-']) || ends_a_range(head) {
             return None;
         }
         found = Some(digits.parse().ok().and_then(Percent::new)?);
     }
     found
+}
+
+/// A number and a dash or the like: the digits behind are the end of a range,
+/// or the decimals of a number.
+fn ends_a_range(head: &str) -> bool {
+    let mut before = head.chars().rev();
+    let joins = |c| matches!(c, '~' | '～' | '–' | '—' | '－' | '−' | '．');
+    before.next().is_some_and(joins) && before.next().is_some_and(char::is_numeric)
 }
 
 /// The line of a task in the personal vault, where everything is its owner's, so that

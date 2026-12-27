@@ -433,6 +433,9 @@ impl Editor {
         }
         removed.truncate(removed.len() - same);
         inserted.truncate(inserted.len() - same);
+        // Both held the rest of the line, which the history must not keep.
+        removed.shrink_to_fit();
+        inserted.shrink_to_fit();
         let written = Written {
             at: splice.range.start,
             removed,

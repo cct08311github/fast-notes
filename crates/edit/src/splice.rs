@@ -171,14 +171,14 @@ fn attach(line: &str, fields: &mut Vec<String>, merged: bool) -> String {
     if fields.is_empty() {
         return String::new();
     }
-    let alone = Document::parse(line.to_string()).ok();
-    let first = alone.as_ref().and_then(|document| document.lines().first());
     if merged {
         fields.retain(|field| fits(line, field));
         if fields.is_empty() {
             return String::new();
         }
     }
+    let alone = Document::parse(line.to_string()).ok();
+    let first = alone.as_ref().and_then(|document| document.lines().first());
     // No space is needed when nothing follows the line start marker.
     let marker = first.map_or(0, |line| line.content.start as usize);
     let space = if line.len() > marker { " " } else { "" };

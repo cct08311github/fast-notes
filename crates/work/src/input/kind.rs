@@ -74,7 +74,7 @@ pub fn kind(
         "重大專案" | "重大专案" | "重大項目" | "重大项目" => {
             (NoteKind::Project { major: true }, rest)
         }
-        "會議" | "会议" => return meeting(rest, today),
+        "會議" | "会议" => return meeting(rest, today, now),
         "目標" | "目标" => return year_goal(rest, today, now),
         "重點" | "重点" => return focus(rest, today, now, goal),
         _ => {
@@ -129,8 +129,11 @@ fn clock(word: &str) -> Option<Result<String, KindError>> {
     Some(time)
 }
 
-fn meeting(mut rest: &str, today: Date) -> Result<NoteKind, KindError> {
-    let mut day = today;
+fn meeting(mut rest: &str, today: Date, now: &NoteKind) -> Result<NoteKind, KindError> {
+    let mut day = match now {
+        NoteKind::Meeting { date, .. } => *date,
+        _ => today,
+    };
     let (first, after) = word(rest);
     if let Some(found) = meeting_day(first, today)? {
         (day, rest) = (found, after);
@@ -147,17 +150,19 @@ fn meeting(mut rest: &str, today: Date) -> Result<NoteKind, KindError> {
     })
 }
 
-/// A beginning and an end, joined by a dash.
+/// A beginning and an end, joined by a dash; the end may be read by what the
+/// beginning says.
 fn span<T: PartialOrd>(
     word: &str,
     read: impl Fn(&str) -> Option<T>,
+    end: impl Fn(&str, &T) -> Option<T>,
 ) -> Option<Result<(T, Option<T>), KindError>> {
     let (from, to) = match word.split_once(['-', '～', '~']) {
         Some((from, to)) => (from, Some(to)),
         None => (word, None),
     };
     let from = read(from)?;
-    Some(match to.map(&read) {
+    Some(match to.map(|to| end(to, &from)) {
         None => Ok((from, None)),
         Some(Some(to)) if to >= from => Ok((from, Some(to))),
         Some(Some(_)) => Err(KindError::Backwards),
@@ -174,12 +179,15 @@ fn year(text: &str) -> Option<u16> {
 
 fn year_goal(mut rest: &str, today: Date, now: &NoteKind) -> Result<NoteKind, KindError> {
     let (first, after) = word(rest);
-    let (from, to) = match span(first, year).transpose()? {
+    let (from, to) = match span(first, year, |text, _| year(text)).transpose()? {
         Some(years) => {
             rest = after;
             years
         }
-        None => (today.year(), None),
+        None => match now {
+            NoteKind::Goal { from, to, .. } => (*from, *to),
+            _ => (today.year(), None),
+        },
     };
     let (first, reason) = word(rest);
     let light = LIGHTS.iter().find(|(_, names)| names.contains(&first));
@@ -213,9 +221,22 @@ fn year_goal(mut rest: &str, today: Date, now: &NoteKind) -> Result<NoteKind, Ki
     })
 }
 
+/// The number of a month written as `N月`.
+fn month_number(text: &str) -> Option<u8> {
+    u8::try_from(date::number(text.strip_suffix('月')?, 2)?).ok()
+}
+
+/// The last month of a span: `N月` alone is the first such month from `from` on.
+fn last_month(text: &str, from: Month, today: Date) -> Option<Month> {
+    match month_number(text) {
+        Some(number) => Month::new(from.year() + u16::from(number < from.number()), number),
+        None => month(text, today),
+    }
+}
+
 fn month(text: &str, today: Date) -> Option<Month> {
-    if let Some(number) = text.strip_suffix('月') {
-        let number = u8::try_from(date::number(number, 2)?).ok()?;
+    if text.ends_with('月') {
+        let number = month_number(text)?;
         // Far back means next year, as for the day of a task.
         let next = number + 6 <= today.month();
         return Month::new(today.year() + u16::from(next), number);
@@ -232,12 +253,17 @@ fn focus(
     goal: impl Fn(&str) -> Option<Id>,
 ) -> Result<NoteKind, KindError> {
     let (first, after) = word(rest);
-    let (from, to) = match span(first, |text| month(text, today)).transpose()? {
+    let start = |text: &str| month(text, today);
+    let end = |text: &str, from: &Month| last_month(text, *from, today);
+    let (from, to) = match span(first, start, end).transpose()? {
         Some(months) => {
             rest = after;
             months
         }
-        None => (today.in_month(), None),
+        None => match now {
+            NoteKind::Focus { from, to, .. } => (*from, *to),
+            _ => (today.in_month(), None),
+        },
     };
     let goal = match (rest, now) {
         ("", NoteKind::Focus { goal, .. }) => *goal,

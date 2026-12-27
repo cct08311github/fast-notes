@@ -591,3 +591,35 @@ fn one_edit_does_the_whole_action_and_one_undo_takes_it_back() {
         assert_eq!(editor.text(), outcome.before);
     }
 }
+
+#[test]
+fn work_reopened_and_ticked_by_hand_was_finished_by_no_one_known() {
+    let done = |on: &str, logs: &str| {
+        format!(
+            "- [x] a @{a} done:{on} by:{b} ^t1\n  - [!log] k:done on:2026-12-20 ^d1{logs}",
+            a = person(ANN),
+            b = person(BOSS)
+        )
+    };
+    let ask = |text: &str, signed: &[(&str, Id)]| {
+        let mut found = case(text);
+        found.signed = signed;
+        run(&found, reopen_without_reason()).map(|_| ())
+    };
+    let signed = [("d1", ANN), ("r1", BOB)];
+    assert_eq!(ask(&done("2026-12-20", ""), &signed), Ok(()));
+    let reopened = "\n  - [!log] k:reopen on:2026-12-21 ^r1";
+    let needed = Err(ActionError::ReasonNeeded);
+    assert_eq!(ask(&done("2026-12-20", reopened), &signed), needed);
+    assert_eq!(ask(&done("2026-12-22", ""), &signed), needed);
+}
+
+#[test]
+fn finished_work_is_not_moved() {
+    let text = base().replace("- [ ]", "- [x]");
+    let moved = Action::Postpone {
+        due: Due::parse("2027-01-05"),
+        reason: "r".to_string(),
+    };
+    assert_eq!(run(&case(&text), moved), Err(ActionError::AlreadyDone));
+}

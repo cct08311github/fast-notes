@@ -60,12 +60,85 @@ impl Changes {
     }
 
     /// The records by what they are about, the first of each.
-    fn by_place(&self) -> HashMap<(Key, Section), &Change> {
+    fn by_place(&self) -> HashMap<(Key, Section), usize> {
         let mut found = HashMap::new();
-        for change in &self.0 {
-            found.entry((change.key, change.section)).or_insert(change);
+        for (number, change) in self.0.iter().enumerate() {
+            found.entry((change.key, change.section)).or_insert(number);
         }
         found
+    }
+}
+
+/// A line number may name another task in the next period, so work known only
+/// by its line is told by its text too.
+#[derive(Default)]
+struct Lines<'a> {
+    /// The only record with this text, `None` if there are several.
+    records: HashMap<(Id, Section, &'a str), Option<usize>>,
+    /// How many entries of this period have this text.
+    entries: HashMap<(Id, Section, &'a str), usize>,
+    /// What each line holds now.
+    held: HashMap<(Id, usize), &'a str>,
+}
+
+fn said(change: &Change) -> Option<&str> {
+    change.seen.first().map(|item| item.text.as_str())
+}
+
+impl<'a> Lines<'a> {
+    fn of(report: &'a Report, changes: &'a Changes) -> Lines<'a> {
+        let mut lines = Lines::default();
+        for (number, change) in changes.0.iter().enumerate() {
+            let (Key::Line(note, _), Some(text)) = (change.key, said(change)) else {
+                continue;
+            };
+            let key = (note, change.section, text);
+            let only = lines.records.entry(key).or_insert(Some(number));
+            if *only != Some(number) {
+                *only = None;
+            }
+        }
+        for &section in Section::ALL {
+            for entry in report.entries(section) {
+                for item in &entry.items {
+                    let at = (item.source.note, item.source.line);
+                    lines.held.insert(at, &item.text);
+                }
+                if let (Some(Key::Line(note, _)), Some(item)) = (key(entry), entry.items.first()) {
+                    let key = (note, section, item.text.as_str());
+                    *lines.entries.entry(key).or_default() += 1;
+                }
+            }
+        }
+        lines
+    }
+
+    /// The record of an entry known by its line: the one of the same line if it
+    /// says the same, or else the only one that does, if the entry is the only
+    /// one too.
+    fn record(
+        &self,
+        same_line: Option<usize>,
+        changes: &Changes,
+        note: Id,
+        section: Section,
+        text: &str,
+    ) -> Option<usize> {
+        let says = |&n: &usize| changes.0.get(n).and_then(said) == Some(text);
+        same_line.filter(says).or_else(|| {
+            let key = (note, section, text);
+            let only = self.entries.get(&key) == Some(&1);
+            self.records.get(&key).copied().flatten().filter(|_| only)
+        })
+    }
+
+    /// Whether the line of a record now holds other work.
+    fn stale(&self, change: &Change) -> bool {
+        let Key::Line(note, line) = change.key else {
+            return false;
+        };
+        let held = self.held.get(&(note, line));
+        held.is_some_and(|&text| said(change) != Some(text))
     }
 }
 
@@ -197,7 +270,8 @@ struct Group<'a> {
     host: usize,
     entries: Vec<&'a TopicEntry>,
     parts: Vec<Change>,
-    before: Vec<&'a Change>,
+    /// The tasks each of them stood for before, where they were found again.
+    before: Vec<Vec<Item>>,
 }
 
 fn place(group: Group) -> Option<Placed> {
@@ -219,7 +293,7 @@ fn place(group: Group) -> Option<Placed> {
     let uncovered = silent
         .filter(|_| !texts.is_empty())
         .flat_map(|part| part.seen.iter().map(|item| item.source));
-    let seen = group.before.iter().flat_map(|c| &c.seen);
+    let seen = group.before.iter().flatten();
     Some(Placed {
         computed: host.section,
         text: (!texts.is_empty()).then(|| texts.join("；")),
@@ -244,6 +318,8 @@ pub fn apply(report: &Report, changes: &Changes) -> Arranged {
         entries.map(move |entry| (section, entry))
     });
     let records = changes.by_place();
+    let lines = Lines::of(report, changes);
+    let mut used = HashSet::new();
     let mut occurred = HashSet::new();
     let mut groups: Vec<Group> = Vec::new();
     let mut index: HashMap<(Key, Section), usize> = HashMap::new();
@@ -252,7 +328,12 @@ pub fn apply(report: &Report, changes: &Changes) -> Arranged {
             continue;
         };
         occurred.insert((key, computed));
-        let before = records.get(&(key, computed)).copied();
+        let mut found = records.get(&(key, computed)).copied();
+        if let (Key::Line(note, _), Some(item)) = (key, entry.items.first()) {
+            found = lines.record(found, changes, note, computed, &item.text);
+        }
+        used.extend(found);
+        let before = found.and_then(|n| changes.0.get(n));
         let moved = before.and_then(|c| c.moved);
         let shown = moved.unwrap_or(computed);
         let number = *index.entry((key, shown)).or_insert(groups.len());
@@ -273,7 +354,16 @@ pub fn apply(report: &Report, changes: &Changes) -> Arranged {
             (group.host, group.at) = (group.parts.len(), at);
         }
         group.entries.push(entry);
-        group.before.extend(before);
+        group.before.extend(before.map(|record| {
+            let mut seen = record.seen.clone();
+            // Found on another line, it is compared as if it had been here.
+            if let (Key::Line(..), Some(item), Some(old)) =
+                (key, entry.items.first(), seen.first_mut())
+            {
+                old.source.line = item.source.line;
+            }
+            seen
+        }));
         group.parts.push(Change {
             key,
             section: computed,
@@ -284,10 +374,11 @@ pub fn apply(report: &Report, changes: &Changes) -> Arranged {
         });
     }
     groups.sort_by_key(|group| group.at);
-    let dormant = changes.0.iter();
-    let dormant = dormant.filter(|c| !occurred.contains(&(c.key, c.section)));
+    let dormant = changes.0.iter().enumerate().filter(|(number, c)| {
+        !used.contains(number) && !occurred.contains(&(c.key, c.section)) && !lines.stale(c)
+    });
     Arranged {
         placed: groups.into_iter().filter_map(place).collect(),
-        dormant: dormant.cloned().collect(),
+        dormant: dormant.map(|(_, c)| c.clone()).collect(),
     }
 }

@@ -45,6 +45,8 @@ struct Kept {
     spans: Vec<Range<usize>>,
     /// The marks there may be.
     marks: HashSet<Range<usize>>,
+    /// The signs that format text or draw a rule there may be.
+    formats: HashSet<Range<usize>>,
     /// The fields there may be, as written.
     fields: Vec<String>,
 }
@@ -168,6 +170,11 @@ impl Kept {
             behind: (text_behind && !cut_language).then_some(end_line.kind),
             spans: spans.collect(),
             marks: touched.iter().flat_map(marks).filter_map(shifted).collect(),
+            formats: touched
+                .iter()
+                .flat_map(formats)
+                .filter_map(shifted)
+                .collect(),
             fields: Vec::new(),
         })
     }
@@ -216,7 +223,11 @@ impl Kept {
         let marks_known = touched
             .iter()
             .flat_map(marks)
-            .all(|m| self.marks.contains(&m));
+            .all(|m| self.marks.contains(&m))
+            && touched
+                .iter()
+                .flat_map(formats)
+                .all(|f| self.formats.contains(&f));
         let fields_known = touched
             .iter()
             .flat_map(|line| line.fields().written())
@@ -247,6 +258,18 @@ fn marks(line: &Line) -> impl Iterator<Item = Range<usize>> + '_ {
         .iter()
         .filter(|inline| is_atom(&inline.kind) && inline.kind != InlineKind::Escape);
     marks.map(|inline| {
+        line.start + inline.range.start as usize..line.start + inline.range.end as usize
+    })
+}
+
+/// Where the format signs and rules of a line are. A fence line changes with its
+/// language name; the fence checks tell about it.
+fn formats(line: &Line) -> impl Iterator<Item = Range<usize>> + '_ {
+    let signs = line
+        .inlines
+        .iter()
+        .filter(|inline| line.kind != LineKind::Fence && inline.kind == InlineKind::Delimiter);
+    signs.map(|inline| {
         line.start + inline.range.start as usize..line.start + inline.range.end as usize
     })
 }

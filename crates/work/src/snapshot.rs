@@ -26,11 +26,11 @@ impl Notes {
     }
 
     /// The project a task belongs to: the one it names, the note it is in, or
-    /// the one its heading links to.
+    /// the one the headings above it link to.
     fn topic_of<'a>(&'a self, note: &'a NoteWork, task: &Task) -> Option<&'a NoteWork> {
         let project = |found: &&NoteWork| matches!(found.kind, NoteKind::Project { .. });
         let named = task.project.and_then(|id| self.0.get(&id)).filter(project);
-        let heading = || note.headings.get(task.heading?)?.link;
+        let heading = || note.headings.get(task.heading?)?.about;
         named
             .or_else(|| Some(note).filter(project))
             .or_else(|| self.0.get(&heading()?).filter(project))

@@ -279,7 +279,16 @@ fn needs_me(team: &TeamSnapshot, today: Date) -> Vec<Ask> {
             })
         })
         .collect();
-    found.sort_by_key(|a| (a.answered, a.since, a.task.source.note, a.task.source.line));
+    found.sort_by_key(|a| {
+        let source = a.task.source;
+        (
+            a.answered,
+            a.since.is_none(),
+            a.since,
+            source.note,
+            source.line,
+        )
+    });
     found
 }
 

@@ -88,7 +88,7 @@ impl Editor {
                 let removal = self.begin()?;
                 let shown = self.preedit_paragraph();
                 let kept = text.get(..inside(&text, PREEDIT_LIMIT)).unwrap_or_default();
-                let text = kept.replace('\n', " ");
+                let text = kept.replace(['\n', '\r'], " ");
                 if let Some(composition) = &mut self.composition {
                     composition.cursor = inside(&text, cursor);
                     composition.segments = tiled(&text, segments);
@@ -151,11 +151,7 @@ impl Editor {
             return self.cancel();
         }
         if self.composition.is_none() {
-            let text = incoming(text)?;
-            self.leave_field();
-            let group = (!text.contains('\n')).then_some(Group::Typing);
-            let splice = splice::plan(&self.document, self.selection.range(), &text)?;
-            return self.put(splice, group, false);
+            return self.commit_alone(text);
         }
         let shown = self.preedit_paragraph();
         let Some(composition) = self.composition.take() else {
@@ -175,6 +171,15 @@ impl Editor {
             }),
             Err(other) => Err(other),
         }
+    }
+
+    /// A commit without a composition types its text.
+    fn commit_alone(&mut self, text: &str) -> Result<Change, EditorError> {
+        let text = incoming(text)?;
+        self.leave_field();
+        let group = (!text.contains('\n')).then_some(Group::Typing);
+        let splice = splice::plan(&self.document, self.selection.range(), &text)?;
+        self.put(splice, group, false)
     }
 
     fn cancel(&mut self) -> Result<Change, EditorError> {

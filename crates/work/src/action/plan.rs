@@ -85,7 +85,11 @@ pub(super) fn plan(
             change.log.until = Some(Value::Person(*to));
             LogKind::Assign
         }
-        Action::Postpone { due, reason } => postpone(request, task.due, *due, reason, &mut change)?,
+        Action::Postpone { due, reason } => {
+            // A moved task could not take back the next one it brought.
+            open()?;
+            postpone(request, task.due, *due, reason, &mut change)?
+        }
         Action::Wait { to, text } => {
             open()?;
             change.log.to = Some(LogText::new(&flat(to)).ok_or(ActionError::BadTo)?);
@@ -122,7 +126,8 @@ pub(super) fn plan(
 }
 
 /// Reopening what someone else, or nobody known, finished needs a reason. Only
-/// the last finish counts: an older one says nothing about this one.
+/// the last finish or reopen counts, and only a finish of the day the task says
+/// it was done: an older one says nothing about a box ticked by hand since.
 fn reopen(
     request: &Request,
     found: &Found,
@@ -134,8 +139,9 @@ fn reopen(
     }
     change.text = flat(reason);
     let mut logs = found.task.logs.iter().rev();
-    let last = logs.find(|log| log.kind == Some(LogKind::Done));
-    let finisher = last.and_then(|log| author(request, log).ok());
+    let last = logs.find(|log| matches!(log.kind, Some(LogKind::Done | LogKind::Reopen)));
+    let finish = last.filter(|log| log.kind == Some(LogKind::Done) && log.on == found.task.done_on);
+    let finisher = finish.and_then(|log| author(request, log).ok());
     let team = matches!(request.space, Space::Team(_));
     if team && finisher != Some(request.person) && change.text.is_empty() {
         return Err(ActionError::ReasonNeeded);

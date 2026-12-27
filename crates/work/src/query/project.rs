@@ -152,7 +152,7 @@ fn events(team: &TeamSnapshot, note: &NoteWork, id: Id, found: &mut Vec<Event>) 
         return;
     }
     let here = |heading: Option<usize>| {
-        let link = heading.and_then(|h| note.headings.get(h)?.link);
+        let link = heading.and_then(|h| note.headings.get(h)?.about);
         note.id == id || link == Some(id)
     };
     let held = match note.kind {
@@ -186,17 +186,22 @@ fn carried(
     now: (Date, Option<&str>, Id),
     today: Date,
 ) -> Vec<TaskView> {
+    // Within a day those without a time come last, as on the page of the day.
+    let order = |date: Date, time: Option<&'_ str>, id: Id| {
+        (date, time.is_none(), time.map(str::to_string), id)
+    };
+    let now = order(now.0, now.1, now.2);
     let earlier = team.notes().filter_map(|note| match &note.kind {
         NoteKind::Meeting {
             date,
             series: Some(found),
             time,
-        } if found == series => Some(((*date, time.as_deref(), note.id), note)),
+        } if found == series => Some((order(*date, time.as_deref(), note.id), note)),
         _ => None,
     });
     let previous = earlier
         .filter(|(at, _)| *at < now)
-        .max_by_key(|(at, _)| *at);
+        .max_by(|(a, _), (b, _)| a.cmp(b));
     let Some((_, note)) = previous else {
         return Vec::new();
     };

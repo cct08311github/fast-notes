@@ -50,8 +50,9 @@ pub fn split_report(text: &str) -> OldReport {
 /// The title and the rest of a line that starts a topic.
 fn heading(line: &str) -> Option<(&str, &str)> {
     let mut near = line.char_indices().take(TITLE + 1);
-    let (at, colon) =
-        near.find(|&(at, c)| matches!(c, ':' | '：') && !between_digits(line, at, c))?;
+    let (at, colon) = near.find(|&(at, c)| {
+        matches!(c, ':' | '：') && !between_digits(line, at, c) && !before_slashes(line, at, c)
+    })?;
     let title = line.get(..at)?.trim();
     let rest = line.get(at + colon.len_utf8()..)?.trim();
     (!title.is_empty()).then_some((title, rest))
@@ -65,6 +66,12 @@ fn between_digits(line: &str, at: usize, colon: char) -> bool {
         .get(at + colon.len_utf8()..)
         .and_then(|text| text.chars().next());
     before.is_some_and(digit) && after.is_some_and(digit)
+}
+
+/// `http://` and the like: part of an address.
+fn before_slashes(line: &str, at: usize, colon: char) -> bool {
+    let rest = line.get(at + colon.len_utf8()..);
+    rest.is_some_and(|rest| rest.starts_with("//"))
 }
 
 /// The line without the bullets and numbers in front of it.

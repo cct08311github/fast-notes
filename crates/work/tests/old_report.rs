@@ -82,3 +82,13 @@ fn a_colon_between_digits_is_part_of_a_figure() {
         ]
     );
 }
+
+#[test]
+fn the_colon_of_an_address_names_no_topic() {
+    let found = split_report("見 http://example.com\n網站 http://example.com：已上線");
+    assert_eq!(found.before, ["見 http://example.com"]);
+    assert_eq!(
+        found.topics,
+        [topic("網站 http://example.com", &["已上線"])]
+    );
+}
