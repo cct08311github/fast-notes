@@ -316,10 +316,14 @@ fn an_attachment_that_the_owner_lacks_comes_from_who_has_it() {
     let mut new = Computer::new(&folder, all[0].me, keys, space, &list);
     new.sync();
     while new.take_over(&mut all[0]) == Over::Again {}
+    // Nor does it help to put something else there first.
+    let file = new.exchange.files.values().next().unwrap();
+    folder.put(space, Spot::File(file.attached.clone()), b"x");
     new.again();
     new.sync();
     assert_eq!(new.exchange.repaired(), None);
-    file_in(&folder, space);
+    let names = folder.names();
+    assert!(names.iter().any(|name| name.ends_with(".bad")));
     team.push(new);
     assert!(team[1].has_all_files());
     team.push(follow(&mut all[1]));
@@ -429,8 +433,69 @@ fn who_missed_two_spaces_brings_what_nobody_had() {
     everyone(&mut team);
     same(&team);
     assert_eq!(team[0].text(MADE), Some("late\n"));
-    // What the owner had seen does not come back.
-    assert_eq!(team[0].text(NOTE), Some("one\ntwo\n"));
+    // Nobody can say whether the one in between was made with this, so that the user
+    // chooses.
+    assert_eq!(states(&team[0], NOTE), ["one\n", "one\ntwo\n"]);
+    assert_eq!(states(&team[0], Id([9; 16])), ["seen\n"]);
+}
+
+/// The versions of a note that no other took the place of.
+fn states(of: &Computer, id: Id) -> Vec<String> {
+    let states = of.library.states(id).into_iter();
+    let text = |object: Option<&Object>| match object {
+        Some(Object::Note(note)) => note.text.clone(),
+        _ => String::new(),
+    };
+    let mut texts: Vec<_> = states.map(|(_, object)| text(object)).collect();
+    texts.sort_unstable();
+    texts
+}
+
+#[test]
+fn what_only_another_computer_of_the_owner_had_seen_is_not_lost() {
+    let (folder, mut all) = team(1);
+    let mut other = join(&folder, &mut all[0], Role::Owner, OWNER);
+    other.sync();
+    let mut member = all.pop().unwrap();
+    let mut old = all.pop().unwrap();
+    old.sync();
+    let mut second = build(&mut old, &[(member.seat(), Role::Editor)]);
+    member.write(MADE, "late\n");
+    member.sync();
+    other.sync();
+    other.write(NOTE, "theirs\n");
+    other.sync();
+    member.sync();
+    second.sync();
+    let mut third = build(&mut second, &[]);
+    third.sync();
+    let mut new = anew(&folder, &mut third, member.me);
+    settle(&mut new, &mut member);
+    third.sync();
+    assert_eq!(third.text(MADE), Some("late\n"));
+}
+
+#[test]
+fn what_someone_who_left_had_changed_comes_as_it_was_before() {
+    let (folder, mut all) = team(2);
+    let mut gone = all.pop().unwrap();
+    let mut member = all.pop().unwrap();
+    let mut old = all.pop().unwrap();
+    let mut second = build(&mut old, &[(member.seat(), Role::Editor)]);
+    member.write(MADE, "late\n");
+    member.sync();
+    gone.sync();
+    gone.write(MADE, "late\nchanged\n");
+    gone.sync();
+    member.sync();
+    assert_eq!(member.text(MADE), Some("late\nchanged\n"));
+    second.sync();
+    let mut third = build(&mut second, &[]);
+    third.sync();
+    let mut new = anew(&folder, &mut third, member.me);
+    settle(&mut new, &mut member);
+    third.sync();
+    assert_eq!(third.text(MADE), Some("late\n"));
 }
 
 #[test]

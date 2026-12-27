@@ -100,7 +100,16 @@ impl Share for Folder {
     }
 
     fn write(&mut self, file: &Path, bytes: &[u8]) -> io::Result<()> {
+        if self.in_the_way(file)?.is_some() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
         self.step(|files| assert!(files.insert(file.into(), bytes.to_vec()).is_none()))
+    }
+
+    fn in_the_way(&mut self, file: &Path) -> io::Result<Option<PathBuf>> {
+        let files = &self.0.borrow().files;
+        let mut folders = file.ancestors().skip(1);
+        Ok(folders.find(|f| files.contains_key(*f)).map(Into::into))
     }
 
     fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
@@ -899,6 +908,28 @@ fn many_attachments_go_in_several_trips() {
         let bytes = one.exchange.read_file(&mut one.library, *id).unwrap();
         assert!(bytes.len() == 20 << 20 && bytes.iter().all(|b| usize::from(*b) == n));
     }
+}
+
+#[test]
+fn a_file_where_a_folder_should_be_gets_another_name() {
+    let (folder, mut all) = team(1);
+    let place = Spot::Change(all[1].seat(), 1).path(all[1].space);
+    let seat = place.ancestors().nth(2).unwrap().to_path_buf();
+    let was: Vec<_> = {
+        let inner = &mut *folder.0.borrow_mut();
+        let below = inner.files.keys().filter(|path| path.starts_with(&seat));
+        below.cloned().collect()
+    };
+    for path in was {
+        folder.0.borrow_mut().files.remove(&path);
+    }
+    folder.0.borrow_mut().files.insert(seat.clone(), vec![1]);
+    all[1].write(NOTE, "one\n");
+    all[1].sync();
+    assert!(all[1].exchange.is_uploaded());
+    let moved = format!("{}.", seat.display()).replace('\\', "/");
+    let bad = |name: &String| name.starts_with(&moved) && name.ends_with(".bad");
+    assert!(folder.names().iter().any(bad));
 }
 
 #[test]
