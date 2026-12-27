@@ -36,7 +36,10 @@ impl Segment {
 
 impl VisibleText {
     /// The source bytes behind a range of `text`, or `None` if the range is not
-    /// a valid slice of it. An escape or mark is always taken whole.
+    /// a valid slice of it. An escape, and a mark shown as one character, is
+    /// taken whole. An attachment label and a code span give only what is
+    /// selected, without the mark around it, so the range must not be used as it
+    /// is to delete or replace.
     pub fn source_range(&self, range: Range<usize>) -> Option<Range<usize>> {
         self.text.get(range.clone())?;
         let start = self.source_start(range.start);

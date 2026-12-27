@@ -2,6 +2,9 @@
 
 use super::fields::NAMES;
 
+/// Characters in the written form of an identifier.
+const ID_LENGTH: usize = 32;
+
 /// What precedes a position on its line, as far as line start markers care.
 #[derive(Clone, Copy)]
 enum Head {
@@ -33,6 +36,15 @@ fn ends_in_field_name(line: &str) -> bool {
     })
 }
 
+/// True when a `)` here could close an attachment target. No more than one
+/// identifier is looked back over, so long text stays linear.
+fn ends_in_attachment_target(line: &str) -> bool {
+    let tail = line.bytes().rev().take(ID_LENGTH + 1);
+    let digits = tail.take_while(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let head = line.get(..line.len() - digits.count());
+    head.is_some_and(|head| head.ends_with("](a:"))
+}
+
 /// Returns `text` in the form that shows as itself, with no mark, format or
 /// trailing field, when inserted after `before` on the same line. `\r\n` and
 /// `\r` become `\n`.
@@ -55,6 +67,8 @@ pub fn escape(before: &str, text: &str) -> String {
             ':' => ends_in_field_name(&line),
             // `](` would let a bracket left of the insertion start an attachment target.
             '(' => line.ends_with(']'),
+            // The same for a target that is only half written there.
+            ')' if ends_in_attachment_target(&line) => true,
             '#' | '-' | '+' | '>' => matches!(head, Head::Markers),
             '.' | ')' => matches!(head, Head::Digits),
             _ => false,

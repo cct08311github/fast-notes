@@ -531,3 +531,53 @@ fn a_word_that_only_ends_in_a_field_name_is_not_escaped() {
         assert_eq!(escape(before, "by:1"), "by\\:1", "{before:?}");
     }
 }
+
+#[test]
+fn inserted_text_cannot_finish_an_attachment_target() {
+    let (half, rest) = ID.split_at(16);
+    let cases = [
+        ("[x](".to_string(), format!("a:{ID})")),
+        ("![x](a".to_string(), format!(":{ID})")),
+        ("[x](a:".to_string(), format!("{ID})")),
+        (format!("![x](a:{half}"), format!("{rest})")),
+        (format!("[x](a:{ID}"), ")".to_string()),
+    ];
+    let shown = |text: String| Document::parse(text).unwrap().visible_text().text;
+    for (before, text) in cases {
+        let whole = format!("{before}{}", escape(&before, &text));
+        let doc = Document::parse(whole.clone()).unwrap();
+        let attached = doc.lines()[0]
+            .inlines
+            .iter()
+            .any(|i| matches!(i.kind, InlineKind::Attachment { .. }));
+        assert!(!attached, "{whole}");
+        assert_eq!(shown(whole), shown(before) + &text);
+    }
+}
+
+/// Current behaviour that escaping cannot prevent, see "做不到的情況".
+#[test]
+fn an_unpaired_backtick_on_the_left_can_pair_with_an_inserted_one() {
+    for (before, text) in [("`a", "b`"), ("`a", "b``"), ("\\``a", "b`")] {
+        let whole = format!("{before}{}", escape(before, text));
+        let doc = Document::parse(whole.clone()).unwrap();
+        let code = doc.lines()[0]
+            .inlines
+            .iter()
+            .any(|i| i.kind == InlineKind::Code);
+        assert!(code, "{whole}");
+    }
+    // Every inserted backtick stands alone, so a longer run stays unpaired.
+    let whole = format!("``a{}", escape("``a", "b``"));
+    let doc = Document::parse(whole).unwrap();
+    assert_eq!(doc.visible_text().text, "``ab``");
+}
+
+/// Current behaviour that escaping cannot prevent, see "做不到的情況".
+#[test]
+fn a_bar_on_the_left_and_an_inserted_last_bar_make_a_table_row() {
+    let whole = format!("|a{}", escape("|a", "b|"));
+    assert_eq!(whole, "|ab\\|");
+    let doc = Document::parse(whole).unwrap();
+    assert_eq!(doc.lines()[0].kind, LineKind::TableRow);
+}
