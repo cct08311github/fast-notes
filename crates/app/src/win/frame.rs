@@ -692,6 +692,8 @@ impl App {
             Ok(Done::Restored(library, old)) => {
                 self.quick = None;
                 self.found = None;
+                // It encrypts for the vault opened before, which may be another.
+                self.inbox = None;
                 let kept = old.map(|old| {
                     let name = old.file_name().unwrap_or_default().to_string_lossy();
                     format!("原來的檔案留在 FastNotes 資料夾的 {name}")
@@ -704,10 +706,19 @@ impl App {
                         }
                     }
                     Err(error) => {
-                        let why = explain_store(error.kind);
+                        note("Store", error.kind);
+                        // `explain_store` could say that nothing was changed.
+                        let why = match error.kind {
+                            ErrorKind::Damaged | ErrorKind::Unusable | ErrorKind::NotFound => {
+                                "已還原，但這份備份的筆記打不開，請改用更早的備份。"
+                            }
+                            ErrorKind::NewerVersion => {
+                                "已還原，但備份是較新的版本寫的，請先更新程式。"
+                            }
+                            _ => "已還原，但筆記沒有打開，請再輸入一次密碼試試。",
+                        };
                         let kept = kept.unwrap_or_default();
-                        let words = format!("已還原，但筆記沒有打開：{why}{kept}");
-                        self.ask(Ask::Password, Some(&words));
+                        self.ask(Ask::Password, Some(&format!("{why}{kept}")));
                     }
                 }
             }
