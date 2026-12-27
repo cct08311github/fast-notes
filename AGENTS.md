@@ -37,7 +37,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 - 行尾欄位是保護區，只能用專用動作修改。
 - `TeamSnapshot` 的作者必須由呼叫端先驗過簽章。
 - 個人庫與團隊快照刻意用不同型別，不可為了方便合併。
-- 使用者的週報原文含公司資訊，不可放進儲存庫。`docs/fixtures/week-report.json` 是代稱版。
+- 真實的工作內容不可放進儲存庫，換成代稱也不行。`docs/fixtures/week-report.json` 是完全自造的。
 
 ## 接力規則（八個儲存庫相同）
 
