@@ -1,6 +1,6 @@
 # FastNotes 交接
 
-**接力棒：** 可接手（Claude，2026-12-27 18:45 台灣時間）。工作分支：claude/project-thread-rg87sw（草稿 PR 1）。
+**接力棒：** 進行中（Claude，2026-12-27 18:50 台灣時間起）。工作分支：claude/project-thread-rg87sw（草稿 PR 1）；目前的修改在 `claude/project-thread-f169yd`，從交接分支接續，等 PR 2 合併後一起併回。
 
 這份在交接分支 `claude/notes-handoff`，比工作分支多三個提交，還沒併回。這裡只寫現況；各功能的位置與做法、歷次審查的逐項處理在 [history.md](history.md)，用 grep 查，不要整份讀。
 

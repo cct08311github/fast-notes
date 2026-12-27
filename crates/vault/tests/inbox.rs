@@ -10,6 +10,7 @@ use fastnotes_vault::header::{new_personal, new_team, write_new, Unlocked};
 use fastnotes_vault::inbox::{read, remove, Inbox, MAX_LINES, MAX_TEXT, MOST, MOST_TRIED};
 use fastnotes_vault::keys::Argon2Params;
 use fastnotes_vault::open::Layout;
+use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::seal::seal;
 use fastnotes_vault::{ErrorKind, Id, Result};
 
@@ -405,4 +406,29 @@ fn what_is_in_the_vault_already_takes_no_place() {
     let found = read(&mut disk, &layout, &unlocked, known).unwrap();
     assert_eq!(found.jots.len(), 1);
     assert_eq!(files(&mut disk.disk, "inbox"), std::slice::from_ref(&new));
+}
+
+#[test]
+fn what_has_its_name_taken_in_bad_is_put_aside_under_another() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("inbox-taken");
+    let _ = std::fs::remove_dir_all(&root);
+    let (_, _, unlocked) = vault(1);
+    let layout = Layout::new(&root, &root.join(ANCHORS), &unlocked.header.vault());
+    let folder = root.join("inbox");
+    std::fs::create_dir_all(folder.join("bad/00.fni")).unwrap();
+    std::fs::write(folder.join("00.fni"), [1]).unwrap();
+    let mut disk = RealDisk;
+    let found = read(&mut disk, &layout, &unlocked, |_| false).unwrap();
+    assert_eq!((found.aside, found.stuck), (1, 0));
+    assert_eq!(std::fs::read(folder.join("bad/00.fni.1")).unwrap(), [1]);
+    let again = read(&mut disk, &layout, &unlocked, |_| false).unwrap();
+    assert_eq!((again.aside, again.stuck), (0, 0));
+
+    // With `bad` a file, nothing can be moved.
+    std::fs::remove_dir_all(folder.join("bad")).unwrap();
+    std::fs::write(folder.join("bad"), [2]).unwrap();
+    std::fs::write(folder.join("00.fni"), [1]).unwrap();
+    let found = read(&mut disk, &layout, &unlocked, |_| false).unwrap();
+    assert_eq!((found.aside, found.stuck), (0, 1));
+    assert_eq!(std::fs::read(folder.join("00.fni")).unwrap(), [1]);
 }

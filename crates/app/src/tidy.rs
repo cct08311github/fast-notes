@@ -12,7 +12,7 @@ use crate::desk::Desk;
 const DAY: u64 = 24 * 60 * 60 * 1000;
 /// Files that were put aside go so long after that, if there is a backup made since.
 const BACKED_UP: u64 = 7 * DAY;
-/// And so long after that if the user has no backups.
+/// And so long after that in any case.
 const ALONE: u64 = 30 * DAY;
 
 /// How far it is since the notes were unlocked.
@@ -71,8 +71,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     fn files_until(&self) -> u64 {
         let ago = |time| self.now_ms().saturating_sub(time);
         match self.last_backup() {
-            // It was made after they were put aside, so that nothing it has is lost.
-            Some(made) => made.unwrap_or(0).min(ago(BACKED_UP)),
+            // Sooner if it was made after they were put aside. Without a new one they go
+            // all the same: no note or older version names them any more.
+            Some(made) => made.unwrap_or(0).min(ago(BACKED_UP)).max(ago(ALONE)),
             None => ago(ALONE),
         }
     }

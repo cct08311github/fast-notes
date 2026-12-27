@@ -26,6 +26,8 @@ pub type Objects = BTreeMap<Id, Record>;
 const RECOVERED: usize = 10;
 /// How many Commit times are compared with the clock.
 const RECENT: usize = 100;
+/// How many claimed vault ids [`unlock`] tries.
+const CLAIMS: usize = 4;
 /// How far the clock may be from them, in milliseconds: 30 days.
 const CLOCK_SLACK: u64 = 30 * 24 * 3600 * 1000;
 
@@ -100,6 +102,64 @@ pub fn unlock<D: Disk>(
     mut with: impl FnMut(&mut D, &HeaderPaths) -> Result<Unlocked>,
 ) -> Result<(Layout, Unlocked)> {
     let claimed = Layout::find(disk, root, anchors)?;
+    let first = match unlock_at(disk, root, anchors, &claimed, &mut with) {
+        Err(error) if may_be_misled(error.kind) => error,
+        done => return done,
+    };
+    // Changed header copies can name a vault that is not there; other files may still
+    // name the right one.
+    for id in claims(disk, root) {
+        let other = Layout::new(root, anchors, &id);
+        if other.mark == claimed.mark {
+            continue;
+        }
+        match unlock_at(disk, root, anchors, &other, &mut with) {
+            Err(error) if may_be_misled(error.kind) => {}
+            done => return done,
+        }
+    }
+    Err(first)
+}
+
+/// Whether looking in the places of another vault id could end this failure.
+fn may_be_misled(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::WrongSecretOrDamaged
+            | ErrorKind::Damaged
+            | ErrorKind::NotFound
+            | ErrorKind::ParamsOutOfRange
+    )
+}
+
+/// The different vault ids that the files claim, at most [`CLAIMS`], in the order in
+/// which [`Layout::find`] looks. What cannot be read claims nothing.
+fn claims<D: Disk>(disk: &mut D, root: &Path) -> Vec<Id> {
+    let mut found = Vec::new();
+    let copies = ["vault.hdr", "vault.hdr2"].map(|name| (root.join(name), b"FNVH", 8));
+    let live = disk.list(&root.join("live")).unwrap_or_default();
+    let segments = live.into_iter().map(|path| (path, b"FNSG", 7));
+    for (path, magic, at) in copies.into_iter().chain(segments) {
+        if found.len() == CLAIMS {
+            break;
+        }
+        if let Ok(id) = claimed(disk, &path, magic, at) {
+            if !found.contains(&id) {
+                found.push(id);
+            }
+        }
+    }
+    found
+}
+
+/// [`unlock`] in the places that one claim leads to.
+fn unlock_at<D: Disk>(
+    disk: &mut D,
+    root: &Path,
+    anchors: &Path,
+    claimed: &Layout,
+    with: &mut impl FnMut(&mut D, &HeaderPaths) -> Result<Unlocked>,
+) -> Result<(Layout, Unlocked)> {
     let unlocked = with(disk, &claimed.header)?;
     let layout = Layout::new(root, anchors, &unlocked.header.vault());
     if layout.mark == claimed.mark {

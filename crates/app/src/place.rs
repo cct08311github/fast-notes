@@ -33,6 +33,8 @@ const RESTORES: &str = "restore.lock";
 /// Written once all of a backup is there. In it is the name of the folder for what was
 /// here before.
 const WHOLE: &str = "whole";
+/// In the folder of a space while its vault is made and its key is not yet kept.
+const MAKING: &str = "making";
 /// How many templates are offered.
 const MOST_TEMPLATES: usize = 20;
 /// The templates there are at first.
@@ -469,7 +471,10 @@ impl Place {
             None => space.me,
         };
         let shelf = Team::new(manager, space.me);
-        Library::open(RealDisk, lock, layout, unlocked, shelf)
+        let library = Library::open(RealDisk, lock, layout, unlocked, shelf)?;
+        // Left over if the program stopped right after the key was kept.
+        let _ = std::fs::remove_file(root.join(MAKING));
+        Ok(library)
     }
 
     /// Whether there is a vault below the spaces that no key was kept for.
@@ -481,8 +486,10 @@ impl Place {
         folders.flatten().any(|found| {
             let name = found.file_name();
             let kept = known.iter().any(|folder| name == folder.as_str());
-            // Making it may have stopped before there was anything in it.
-            !kept && found.path().join("vault.hdr").exists()
+            // Making it may have stopped before there was anything in it, or before its
+            // key was kept: then nobody has written in it.
+            let folder = found.path();
+            !kept && folder.join("vault.hdr").exists() && !folder.join(MAKING).exists()
         })
     }
 
@@ -526,9 +533,16 @@ impl Place {
         std::fs::create_dir_all(&root).map_err(|_| Error::new(ErrorKind::Io))?;
         let layout = Layout::new(&root, &self.anchors, &space.vault);
         let _lock = RealDisk.lock(&layout.lock)?;
+        let making = root.join(MAKING);
+        File::create_new(&making)
+            .and_then(|file| file.sync_all())
+            .map_err(io)?;
+        RealDisk.sync_dir(&root)?;
         let now = SystemClock.now_ms();
         create(&mut RealDisk, &layout, &unlocked, now, &mut SystemRng)?;
         mine.keep_space(space.clone(), &SystemClock, &mut SystemRng)?;
+        // One that stays is removed when the space is next opened.
+        let _ = std::fs::remove_file(&making);
         Ok(space)
     }
 

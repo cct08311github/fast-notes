@@ -411,3 +411,36 @@ fn a_restore_that_fails_leaves_the_place_empty() {
             .unwrap_or_else(|e| panic!("again after failing at {at}: {e:?}"));
     }
 }
+
+#[test]
+fn a_restore_that_fails_leaves_what_is_outside_as_it_was() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    v.put(&mut disk, 1, b"one", vec![], NOW);
+    v.back_up(&mut disk, 20260101, NOW);
+    let list = lists(&mut disk, &v.folder()).unwrap().pop().unwrap();
+    let backup = Backup::read(&mut disk, &list).unwrap();
+    let l = Layout::new(Path::new("new"), Path::new("anchors"), &v.u.header.vault());
+    let folder = v.folder();
+    let outside = [&l.header.outside, &l.mark];
+    for there in [false, true] {
+        // One failure only, so that putting back works. A disk that stays broken after
+        // the failure cannot be helped, and is left out.
+        for at in 0.. {
+            let mut other = MemDisk::default();
+            if there {
+                for path in outside {
+                    other.put(path, b"what was there before".to_vec());
+                }
+            }
+            let before = outside.map(|path| other.bytes(path).map(<[u8]>::to_vec));
+            other.fail_at(at, Fault::Once);
+            let done = backup.restore(&mut disk, &folder, 0, &v.u, &mut other, &l, true);
+            if done.is_ok() {
+                break;
+            }
+            let after = outside.map(|path| other.bytes(path).map(<[u8]>::to_vec));
+            assert_eq!(after, before, "failing at {at}, there before: {there}");
+        }
+    }
+}

@@ -11,6 +11,7 @@ use crate::attachment;
 use crate::disk::{Disk, MemDisk};
 use crate::header::{self, Header, HeaderPaths, Kind, Unlocked, HEADER_LEN};
 use crate::keys::{sub_key, MasterKey, Purpose};
+use crate::mark::MARK_LEN;
 use crate::open::{open, save_mark, Layout, MarkCheck};
 use crate::recovery::RecoveryKey;
 use crate::segment::{file_name, Chain};
@@ -615,6 +616,12 @@ impl Backup {
         if !to.list(&layout.live)?.is_empty() || !to.list(&layout.root)?.is_empty() {
             return Err(ErrorKind::Exists.into());
         }
+        // What is outside the vault may be there already, and is put back on failure.
+        let (header, mark) = (&layout.header.outside, &layout.mark);
+        let before = [
+            (header, content(to, header, HEADER_LEN + 1)?),
+            (mark, content(to, mark, MARK_LEN + 1)?),
+        ];
         let outside = layout.mark.parent().unwrap_or(Path::new("."));
         for dir in [&*layout.root, &*layout.live, &*layout.hist, outside] {
             to.create_dir(dir)?;
@@ -652,6 +659,10 @@ impl Backup {
             for path in made {
                 let _ = to.remove(&path);
             }
+            for (path, was) in before {
+                // The first failure is the one to tell of.
+                let _ = put_back(to, path, was.as_deref());
+            }
         }
         restored
     }
@@ -681,6 +692,41 @@ impl Backup {
             other => other,
         }
     }
+}
+
+/// What is in a small file, up to `most` bytes, or none if it is not there.
+fn content<D: Disk>(disk: &mut D, path: &Path, most: usize) -> Result<Option<Vec<u8>>> {
+    let file = match disk.open_to_read(path) {
+        Ok(file) => file,
+        Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = vec![0; most];
+    let read = disk.read_at(&file, 0, &mut bytes)?;
+    bytes.truncate(read);
+    Ok(Some(bytes))
+}
+
+/// Makes a file hold what it held before, or be gone again. A new file is renamed over
+/// it, so that a failure on the way leaves it whole.
+fn put_back<D: Disk>(disk: &mut D, path: &Path, was: Option<&[u8]>) -> Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let gone = |done: Result<()>| match done {
+        Err(e) if e.kind != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    let Some(bytes) = was else {
+        gone(disk.remove(path))?;
+        return disk.sync_dir(dir);
+    };
+    let new = path.with_extension("new");
+    gone(disk.remove(&new))?;
+    let file = disk.create_new(&new)?;
+    disk.write_at(&file, 0, bytes)?;
+    disk.sync_file(&file)?;
+    drop(file);
+    disk.rename(&new, path)?;
+    disk.sync_dir(dir)
 }
 
 /// Copies a pool file to a new place, checking it on the way and once there.

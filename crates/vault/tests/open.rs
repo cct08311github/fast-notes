@@ -9,7 +9,10 @@ use fastnotes_vault::checkpoint::{Checkpoint, Listed};
 use fastnotes_vault::compact::{self, due, read_history, read_older, thin, Task};
 use fastnotes_vault::disk::{Disk, Fault, MemDisk};
 use fastnotes_vault::env::{Clock, CountingRng, Rng, SystemRng};
-use fastnotes_vault::header::{new_team, open_team, Unlocked};
+use fastnotes_vault::header::{
+    new_personal, new_team, open_team, open_with_password, open_with_recovery, Unlocked,
+};
+use fastnotes_vault::keys::Argon2Params;
 use fastnotes_vault::open::*;
 use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::segment::*;
@@ -1001,4 +1004,100 @@ fn writing_is_prepared_only_once() {
         }
     }
     assert!(failures > 3);
+}
+
+const PASSWORD: &str = "invented password 01";
+
+/// A personal vault of which an old copy is put back, keeping the newer mark and header
+/// outside, and with these vault ids written into the two header copies.
+fn renamed_and_old(ids: [u8; 2]) -> (MemDisk, Layout, fastnotes_vault::recovery::RecoveryKey) {
+    let mut disk = MemDisk::default();
+    let (u, recovery) = new_personal(
+        PASSWORD,
+        Argon2Params::MINIMUM,
+        8 << 30,
+        &mut CountingRng(3),
+    )
+    .unwrap();
+    let l = layout(&u);
+    create(&mut disk, &l, &u, NOW, &mut Seeded(1)).unwrap();
+    session(&mut disk, &l, &u, 10, &[(1, b"one")]);
+    let mut old = disk.clone();
+    session(&mut disk, &l, &u, 20, &[(1, b"two")]);
+    for path in [&l.mark, &l.header.outside] {
+        old.put(path, disk.bytes(path).unwrap().to_vec());
+    }
+    for (path, id) in [&l.header.first, &l.header.second].into_iter().zip(ids) {
+        let mut bytes = old.bytes(path).unwrap().to_vec();
+        bytes[8..24].fill(id);
+        old.put(path, bytes);
+    }
+    (old, l, recovery)
+}
+
+#[test]
+fn both_header_copies_naming_another_vault_do_not_keep_it_shut() {
+    let (root, anchors) = (Path::new("vault"), Path::new("anchors"));
+    for ids in [[0xaa, 0xaa], [0xaa, 0xbb]] {
+        let (mut disk, l, recovery) = renamed_and_old(ids);
+        let by_password = unlock(&mut disk, root, anchors, |disk, paths| {
+            open_with_password(disk, paths, PASSWORD, 8 << 30)
+        });
+        let by_recovery = unlock(&mut disk, root, anchors, |disk, paths| {
+            open_with_recovery(disk, paths, &recovery)
+        });
+        for (found, unlocked) in [by_password.unwrap(), by_recovery.unwrap()] {
+            assert_eq!(found.mark, l.mark);
+            assert!(unlocked.copies.only_outside);
+            let opened = open(&mut disk, &found, &unlocked).unwrap();
+            assert_eq!(opened.findings.mark, MarkCheck::Older);
+        }
+        let wrong = unlock(&mut disk, root, anchors, |disk, paths| {
+            open_with_password(disk, paths, "some other password", 8 << 30)
+        });
+        assert_eq!(wrong.unwrap_err().kind, ErrorKind::WrongSecretOrDamaged);
+    }
+}
+
+#[test]
+fn a_wrong_secret_is_tried_once_when_all_files_name_one_vault() {
+    let (mut disk, ..) = sample();
+    let mut tried = 0;
+    let wrong = unlock(
+        &mut disk,
+        Path::new("vault"),
+        Path::new("anchors"),
+        |_, _| {
+            tried += 1;
+            Err(ErrorKind::WrongSecretOrDamaged.into())
+        },
+    );
+    assert_eq!(wrong.unwrap_err().kind, ErrorKind::WrongSecretOrDamaged);
+    assert_eq!(tried, 1);
+}
+
+#[test]
+fn only_a_few_claimed_vaults_are_tried_and_other_failures_end_it() {
+    let (mut disk, ..) = sample();
+    let (root, anchors) = (Path::new("vault"), Path::new("anchors"));
+    for number in 0..8u8 {
+        let mut bytes = b"FNSG\x01\x00\x01".to_vec();
+        bytes.extend_from_slice(&[number; 16]);
+        disk.put(&root.join("live").join(format!("{number}.fns")), bytes);
+    }
+    for (kind, times) in [
+        (ErrorKind::Damaged, 4),
+        (ErrorKind::NotFound, 4),
+        (ErrorKind::ParamsOutOfRange, 4),
+        (ErrorKind::NewerVersion, 1),
+        (ErrorKind::Io, 1),
+        (ErrorKind::Cancelled, 1),
+    ] {
+        let mut tried = 0;
+        let failed = unlock(&mut disk, root, anchors, |_, _| {
+            tried += 1;
+            Err(kind.into())
+        });
+        assert_eq!((failed.unwrap_err().kind, tried), (kind, times));
+    }
 }

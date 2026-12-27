@@ -1,13 +1,19 @@
 //! Tidying on the disk, as it is done while nobody is there.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod common;
+
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Instant;
+
+use common::{Hands, HOUR};
 
 use fastnotes_app::desk::Desk;
 use fastnotes_app::place::{Place, Secret};
 use fastnotes_app::vaults::Home;
-use fastnotes_vault::env::{SystemClock, SystemRng};
+use fastnotes_vault::env::{Clock, SystemClock, SystemRng};
 use zeroize::Zeroizing;
 
 const PASSWORD: &str = "夠長的主密碼 一二三四五六";
@@ -65,4 +71,44 @@ fn what_is_out_of_date_goes_and_the_notes_stay() {
     assert_eq!(desk.undo().unwrap(), None);
     assert!(desk.deleted().unwrap().rows.is_empty());
     assert!(size(&root) < 100 << 10);
+}
+
+const DAY: u64 = 24 * HOUR;
+
+/// Which of the files put aside so many days ago stay after tidying up, with a folder for
+/// backups in which the last one was made `backed` days ago, if there is one.
+fn stay(name: &str, backed: Option<u64>, ages: &[u64]) -> Vec<u64> {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("backups")).unwrap();
+    let place = Place::new(&root.join("notes"), 256 << 20);
+    let (made, _) = place.create(PASSWORD).unwrap();
+    let now = SystemClock.now_ms();
+    let hands = Hands(Rc::new(Cell::new(now)));
+    let mut desk = Desk::new(made, hands.clone(), SystemRng, 0);
+    desk.start_writing(false).unwrap();
+    desk.back_up_to(&place, &root.join("backups")).unwrap();
+    if let Some(days) = backed {
+        hands.0.set(now - days * DAY);
+        let report = desk.back_up(true).unwrap().run();
+        assert!(desk.backed_up(report).is_none());
+        hands.0.set(now);
+    }
+    let trash = root.join("notes/vault/att/trash");
+    std::fs::create_dir_all(&trash).unwrap();
+    let file = |days: u64| trash.join(format!("{:016x}-{days}.fna", now - days * DAY));
+    for days in ages {
+        std::fs::write(file(*days), b"x").unwrap();
+    }
+    desk.tidy_up(&|| false).unwrap();
+    let left = ages.iter().copied().filter(|days| file(*days).exists());
+    left.collect()
+}
+
+#[test]
+fn files_put_aside_go_in_time_even_without_a_new_backup() {
+    assert_eq!(stay("tidy-never", None, &[29, 31]), [29]);
+    assert_eq!(stay("tidy-old", Some(60), &[29, 31]), [29]);
+    // With a new one, a week is enough.
+    assert_eq!(stay("tidy-new", Some(0), &[6, 8, 31]), [6]);
 }
