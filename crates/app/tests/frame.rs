@@ -1,0 +1,667 @@
+//! The main window from making a vault to unlocking it again, driven with messages.
+//! With `FASTNOTES_PICTURES` set to a folder it leaves a picture of every screen there.
+#![cfg(windows)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use fastnotes_app::export::{ArchiveFormat, Format, TableFormat};
+use fastnotes_app::win::frame::{
+    controls, create, dispatch, drop_files, end, export_file, export_listed, export_open,
+    export_tasks, import_files, showing, stored, Choice,
+};
+use fastnotes_app::win::window::with_view;
+use fastnotes_core::id::Id;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const PASSWORD: &str = "correct horse battery";
+
+/// One window at a time: the system gives the keyboard to only one of them, and a
+/// dialog of another test would take it away in the middle of this one.
+static ALONE: Mutex<()> = Mutex::new(());
+
+struct Frame(HWND, #[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Frame {
+    fn new(root: &Path) -> Frame {
+        // A test that failed is no reason for the others to.
+        let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let hwnd = create(root).unwrap();
+        // Wholly on the screen, as only that part is drawn.
+        // SAFETY: a window of this thread.
+        unsafe {
+            SetWindowPos(hwnd, None, 0, 0, 1000, 700, SWP_NOZORDER).unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let frame = Frame(hwnd, alone);
+        frame.run();
+        frame
+    }
+
+    /// Hands on every message there is.
+    fn run(&self) {
+        let mut message = MSG::default();
+        // SAFETY: the message outlives the call.
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            dispatch(&message);
+        }
+    }
+
+    fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "{what}: still {}",
+                showing()
+            );
+            self.run();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn until_shown(&self, screen: &str) {
+        self.until(screen, || showing() == screen);
+        self.run();
+    }
+
+    fn control(&self, index: usize) -> HWND {
+        controls().unwrap()[index]
+    }
+
+    fn write(&self, index: usize, text: &str) {
+        let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        // SAFETY: the text ends with a zero and outlives the call.
+        unsafe { SetWindowTextW(self.control(index), PCWSTR(units.as_ptr())).unwrap() };
+        self.run();
+    }
+
+    fn read(&self, index: usize) -> String {
+        let mut units = [0u16; 256];
+        // SAFETY: the length goes with the buffer.
+        let n = unsafe { GetWindowTextW(self.control(index), &mut units) };
+        String::from_utf16(&units[..n as usize]).unwrap()
+    }
+
+    /// A key for whichever window has the keyboard, by the way of the message loop.
+    fn key(&self, key: VIRTUAL_KEY, ctrl: bool) {
+        let mut keys = [0u8; 256];
+        keys[usize::from(VK_CONTROL.0)] = if ctrl { 0x80 } else { 0 };
+        // SAFETY: the arrays outlive the calls.
+        unsafe {
+            SetKeyboardState(&keys).unwrap();
+            let focus = GetFocus();
+            if focus.is_invalid() {
+                eprintln!("no control has the keyboard for {key:?}");
+            }
+            let hwnd = if focus.is_invalid() { self.0 } else { focus };
+            dispatch(&MSG {
+                hwnd,
+                message: WM_KEYDOWN,
+                wParam: WPARAM(usize::from(key.0)),
+                ..Default::default()
+            });
+            SetKeyboardState(&[0; 256]).unwrap();
+        }
+        self.run();
+    }
+
+    fn focus(&self, hwnd: HWND) {
+        // SAFETY: a window of this thread.
+        unsafe { SetFocus(Some(hwnd)).unwrap() };
+        self.run();
+    }
+
+    fn type_note(&self, text: &str) {
+        for unit in text.encode_utf16() {
+            // SAFETY: a window of this thread, and no pointers.
+            unsafe {
+                let to = (self.control(4), Some(WPARAM(usize::from(unit))));
+                SendMessageW(to.0, WM_CHAR, to.1, Some(LPARAM(0)));
+            }
+        }
+        self.run();
+    }
+
+    fn picture(&self, name: &str) {
+        let Some(folder) = std::env::var_os("FASTNOTES_PICTURES").filter(|f| !f.is_empty()) else {
+            return;
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        self.run();
+        // What was drawn reaches the screen a moment later.
+        std::thread::sleep(Duration::from_millis(100));
+        let file = PathBuf::from(folder).join(format!("{name}.bmp"));
+        std::fs::write(file, bitmap(self.0)).unwrap();
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        // SAFETY: a window of this thread, or one that has gone.
+        let _ = unsafe { DestroyWindow(self.0) };
+        end();
+    }
+}
+
+/// The window as it is on the screen, as a BMP file.
+/// Waits on another thread for a dialog, which holds up this one, and dismisses it.
+fn close_dialog(title: &'static str) -> std::thread::JoinHandle<bool> {
+    std::thread::spawn(move || {
+        let units: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        for _ in 0..300 {
+            std::thread::sleep(Duration::from_millis(100));
+            // SAFETY: the text ends with a zero and outlives the call.
+            if let Ok(dialog) = unsafe { FindWindowW(None, PCWSTR(units.as_ptr())) } {
+                let cancel = WPARAM(IDCANCEL.0 as usize);
+                // SAFETY: no pointers.
+                let _ = unsafe { PostMessageW(Some(dialog), WM_COMMAND, cancel, LPARAM(0)) };
+                // It may not have been ready; once it is gone it is not found again.
+                std::thread::sleep(Duration::from_millis(500));
+                // SAFETY: as above.
+                if unsafe { FindWindowW(None, PCWSTR(units.as_ptr())) }.is_err() {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
+fn bitmap(hwnd: HWND) -> Vec<u8> {
+    let mut r = RECT::default();
+    // SAFETY: every handle is released, and every pointer is to a value that outlives
+    // its call.
+    unsafe {
+        GetWindowRect(hwnd, &mut r).unwrap();
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let screen = GetDC(None);
+        let (dc, picture) = (
+            CreateCompatibleDC(Some(screen)),
+            CreateCompatibleBitmap(screen, w, h),
+        );
+        let old = SelectObject(dc, picture.into());
+        // 2 is PW_RENDERFULLCONTENT: also what Direct2D draws.
+        let _ = PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(2));
+        // Wine draws nothing then, but the window is wholly on the screen.
+        if GetPixel(dc, w / 2, h - 20) == COLORREF(0) {
+            let _ = BitBlt(dc, 0, 0, w, h, Some(screen), r.left, r.top, SRCCOPY);
+        }
+        SelectObject(dc, old);
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let to = Some(pixels.as_mut_ptr().cast());
+        GetDIBits(dc, picture, 0, h as u32, to, &mut info, DIB_RGB_COLORS);
+        let _ = DeleteObject(picture.into());
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        let mut file = b"BM".to_vec();
+        file.extend((54 + pixels.len() as u32).to_le_bytes());
+        file.extend([0; 4]);
+        file.extend(54u32.to_le_bytes());
+        file.extend(40u32.to_le_bytes());
+        file.extend(w.to_le_bytes());
+        file.extend((-h).to_le_bytes());
+        file.extend([1, 0, 32, 0]);
+        file.extend([0; 24]);
+        file.extend(pixels);
+        file
+    }
+}
+
+fn folder(name: &str) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&folder);
+    folder
+}
+
+/// Makes a vault and goes on to its notes.
+fn begun(root: &Path) -> Frame {
+    let frame = Frame::new(root);
+    assert_eq!(showing(), "new");
+    frame.picture("1-new");
+    frame.write(0, PASSWORD);
+    frame.write(1, PASSWORD);
+    frame.focus(frame.control(1));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("key");
+    frame.picture("2-key");
+    // Enter may still be down from the form.
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "key");
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    frame
+}
+
+#[test]
+fn from_a_new_vault_to_notes_and_back_after_locking() {
+    let root = folder("frame-round");
+    let frame = begun(&root);
+    frame.picture("3-empty");
+
+    frame.key(VK_N, true);
+    frame.write(3, "週會紀錄");
+    frame.type_note("討論新版時程");
+    frame.key(VK_S, true);
+    frame.key(VK_N, true);
+    frame.write(3, "採購清單");
+    frame.type_note("螢幕兩台");
+    frame.picture("4-notes");
+
+    // Locking stores what was typed a moment ago, and leaves nothing on the screen.
+    frame.key(VK_L, true);
+    assert_eq!(showing(), "password");
+    for control in 0..4 {
+        assert_eq!(frame.read(control), "", "control {control}");
+    }
+    assert_eq!(with_view(|v| v.editor.text().to_string()).unwrap(), "");
+
+    frame.write(0, "not the password");
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until("refused", || showing() == "password");
+    frame.picture("5-wrong");
+    frame.write(0, PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    assert_eq!(frame.read(3), "採購清單");
+    assert_eq!(
+        with_view(|v| v.editor.text().to_string()).unwrap(),
+        "螢幕兩台"
+    );
+
+    // Looking for words of the other note, and opening it from there.
+    frame.key(VK_F, true);
+    frame.write(2, "時程");
+    frame.key(VK_RETURN, false);
+    assert_eq!(frame.read(3), "週會紀錄");
+    frame.picture("6-search");
+
+    // Making a meeting of it.
+    frame.key(VK_K, true);
+    assert_eq!(frame.read(7), "一般筆記");
+    frame.write(7, "會議 2/30");
+    frame.picture("17-kind-refused");
+    frame.key(VK_RETURN, false);
+    assert_eq!(frame.read(7), "會議 2/30");
+    frame.write(7, "會議 今天 9:30 週會");
+    frame.picture("18-kind");
+    frame.key(VK_RETURN, false);
+    assert_eq!(frame.read(7), "");
+    frame.picture("19-meeting");
+
+    // A tag, a link after two brackets, and what links here.
+    let text = || with_view(|v| v.editor.text().to_string()).unwrap();
+    frame.key(VK_R, true);
+    frame.write(8, "#專案A");
+    frame.picture("30-new-tag");
+    frame.key(VK_RETURN, false);
+    assert_eq!((frame.read(8), stored()), (String::new(), Some(3)));
+    frame.key(VK_ESCAPE, false);
+    frame.key(VK_END, true);
+    frame.type_note(" [[");
+    frame.write(8, "採購");
+    frame.key(VK_RETURN, false);
+    assert!(text().starts_with("討論新版時程 [[n:") && text().ends_with("]]"));
+    frame.key(VK_R, true);
+    frame.key(VK_RETURN, false);
+    frame.key(VK_DOWN, false);
+    frame.picture("31-related");
+    frame.key(VK_RETURN, false);
+    assert_eq!(frame.read(3), "採購清單");
+    frame.key(VK_R, true);
+    frame.key(VK_DOWN, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(frame.read(3), "週會紀錄");
+    // Brackets are left alone when it is dismissed.
+    frame.key(VK_END, true);
+    frame.type_note("[[");
+    frame.key(VK_ESCAPE, false);
+    assert!(text().ends_with("]][["));
+    frame.key(VK_BACK, false);
+    frame.key(VK_BACK, false);
+
+    // Taking the other note in, and taking that back.
+    frame.key(VK_R, true);
+    frame.key(VK_TAB, false);
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    frame.write(8, "採購");
+    frame.picture("32-merge");
+    frame.key(VK_RETURN, false);
+    assert!(text().ends_with("\n## 採購清單\n螢幕兩台"), "{}", text());
+    frame.picture("33-merged");
+    frame.key(VK_F6, false);
+    frame.key(VK_Z, true);
+    assert!(text().ends_with("]]"));
+
+    // What the note was before, which is only looked at until it is brought back.
+    let whole = text();
+    frame.key(VK_H, true);
+    let old = text();
+    assert!(old != whole, "{old}");
+    frame.picture("34-older");
+    frame.key(VK_F6, false);
+    frame.type_note("沒有用");
+    assert_eq!(text(), old);
+    frame.key(VK_H, true);
+    assert_eq!((text(), frame.read(3)), (whole.clone(), "週會紀錄".into()));
+    frame.key(VK_H, true);
+    frame.key(VK_RETURN, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(text(), old);
+    frame.picture("35-brought-back");
+    frame.key(VK_F6, false);
+    frame.key(VK_Z, true);
+    assert_eq!(text(), whole);
+
+    // Files dropped on it are kept with it and given out again.
+    let file = root.join("合約.pdf");
+    std::fs::write(&file, b"%PDF").unwrap();
+    drop_files(vec![file, root.join("沒有.txt")]);
+    frame.until("the file that was dropped", || {
+        text().contains("[合約.pdf](a:")
+    });
+    frame.picture("39-file");
+    let whole = text();
+    let id = whole.split("](a:").nth(1).and_then(|rest| rest.get(..32));
+    let id = Id::parse(id.unwrap()).unwrap();
+    let given = root.join("另存.pdf");
+    export_file(id, &given);
+    assert_eq!(std::fs::read(&given).unwrap(), b"%PDF");
+    let asked = close_dialog("匯出（匯出的檔案不加密）");
+    with_view(|view| view.asked = Some(id));
+    frame.key(VK_F6, false);
+    frame.run();
+    assert!(asked.join().unwrap());
+    frame.key(VK_R, true);
+    frame.picture("40-files");
+    frame.key(VK_ESCAPE, false);
+    frame.key(VK_F, true);
+    frame.write(2, "時程");
+    frame.key(VK_RETURN, false);
+    frame.key(VK_DOWN, false);
+
+    // Deleting it from the list, and bringing it back.
+    frame.key(VK_DELETE, false);
+    assert_ne!(frame.read(3), "週會紀錄");
+    frame.picture("7-deleted");
+    // Later it is found among those that were deleted, after the button to import.
+    frame.key(VK_TAB, false);
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(text(), whole);
+    frame.picture("36-gone");
+    frame.key(VK_ESCAPE, false);
+    frame.key(VK_Z, true);
+    assert_eq!(frame.read(3), "週會紀錄");
+}
+
+#[test]
+fn the_day_from_a_typed_line_to_a_finished_task() {
+    let root = folder("frame-day");
+    let frame = begun(&root);
+    let text = || with_view(|v| v.editor.text().to_string()).unwrap();
+    // The line that adds tasks, and what it does.
+    frame.key(VK_T, true);
+    frame.write(5, "看不懂的日期 2/30");
+    frame.picture("9-refused");
+    for line in ["寄報告給內控單位 今天", "整理提案", "準備會議資料 明天"] {
+        frame.write(5, line);
+        frame.key(VK_RETURN, false);
+        assert_eq!(frame.read(5), "", "{line}");
+    }
+    assert_eq!(stored(), Some(1));
+    frame.key(VK_DOWN, false);
+    frame.key(VK_HOME, false);
+    assert!(text().contains("寄報告給內控單位"));
+    frame.picture("10-day");
+
+    // Typing on a task begins the words for it.
+    // SAFETY: a window of this thread, and no pointers.
+    unsafe {
+        SendMessageW(
+            frame.0,
+            WM_CHAR,
+            Some(WPARAM(usize::from(b'4'))),
+            Some(LPARAM(0)),
+        )
+    };
+    frame.run();
+    assert_eq!(frame.read(6), "4");
+    frame.write(6, "寫到 40%");
+    frame.picture("11-report");
+    frame.key(VK_RETURN, false);
+    assert!(text().contains("pct:40"), "{}", text());
+
+    frame.key(VK_SPACE, false);
+    assert_eq!(text().matches("- [x]").count(), 1);
+    frame.picture("12-finished");
+    frame.key(VK_Z, true);
+    assert_eq!(text().matches("- [x]").count(), 0);
+
+    // After unlocking the day is what is shown first.
+    frame.key(VK_L, true);
+    for control in 5..7 {
+        assert_eq!(frame.read(control), "");
+    }
+    frame.write(0, PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    frame.picture("13-again");
+    frame.key(VK_2, true);
+    frame.picture("14-notes");
+}
+
+#[test]
+fn the_team_from_its_first_name_to_its_report() {
+    let root = folder("frame-team");
+    let frame = begun(&root);
+    let text = || with_view(|v| v.editor.text().to_string()).unwrap();
+    let add = |line: &str| {
+        frame.write(5, line);
+        frame.focus(frame.control(5));
+        frame.key(VK_RETURN, false);
+        assert_eq!(frame.read(5), "", "{line}");
+    };
+    // A private line half written stays with the private notes.
+    frame.key(VK_T, true);
+    frame.write(5, "私人的事");
+    frame.key(VK_3, true);
+    assert_eq!(frame.read(5), "");
+    frame.picture("20-no-team");
+    assert!(!root.join("spaces").exists());
+    for line in ["王主任", "人員 李美玲", "人員 陳志明"] {
+        add(line);
+    }
+    frame.write(5, "人員 陳志明");
+    frame.focus(frame.control(5));
+    frame.key(VK_RETURN, false);
+    assert_eq!(frame.read(5), "人員 陳志明");
+    for line in ["寄報告 @李美玲 今天", "整理提案 @陳志明 1/5", "看合約 週五"] {
+        add(line);
+    }
+    frame.picture("21-overview");
+    // Personal notes only are counted here.
+    assert_eq!(stored(), Some(0));
+
+    // A note begun here is one of the team.
+    frame.key(VK_N, true);
+    frame.write(3, "系統更換");
+    frame.type_note("- [ ] 訂測試日期 due:2026-12-20\n");
+    frame.key(VK_K, true);
+    frame.write(7, "重大專案");
+    frame.key(VK_RETURN, false);
+    assert_eq!(stored(), Some(0));
+    // Again goes on to the next page.
+    for name in ["22-new", "23-plan", "24-projects", "25-week"] {
+        frame.key(VK_3, true);
+        frame.picture(name);
+    }
+
+    // A draft of the week is a private note, and goes to a file.
+    let near = |back: usize| (0..back).for_each(|_| frame.key(VK_TAB, false));
+    frame.key(VK_HOME, false);
+    near(1);
+    frame.key(VK_RETURN, false);
+    assert!(frame.read(3).starts_with("週報 "), "{}", frame.read(3));
+    assert!(text().contains("系統更換：訂測試日期"), "{}", text());
+    assert_eq!(stored(), Some(1));
+    frame.picture("25a-draft");
+    let choice = |format, template: Option<&str>, simplified| Choice {
+        format,
+        template: template.map(|name| root.join("templates").join(name)),
+        simplified,
+    };
+    let file = root.join("out.txt");
+    export_open(&file, choice(Format::Plain, None, false));
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("- 系統更換："), "{written}");
+    // Wine cannot do this, and then nothing is written.
+    let file = root.join("simple.txt");
+    export_open(&file, choice(Format::Plain, None, true));
+    match std::fs::read_to_string(&file) {
+        Ok(written) => assert!(written.contains("- 系统更换："), "{written}"),
+        Err(_) => assert!(std::env::var_os("WINEPREFIX").is_some()),
+    }
+
+    let asked = close_dialog("匯出（匯出的檔案不加密）");
+    frame.key(VK_E, true);
+    assert!(asked.join().unwrap());
+    // Asking put the first templates there.
+    let file = root.join("out.docx");
+    export_open(&file, choice(Format::Word, Some("週報.docx"), false));
+    assert!(std::fs::read(&file).unwrap().starts_with(b"PK"));
+
+    // All the tasks of the team, from the button of the first page.
+    frame.key(VK_3, true);
+    let file = root.join("out.xlsx");
+    export_tasks(&file, TableFormat::Excel);
+    assert!(std::fs::read(&file).unwrap().starts_with(b"PK"));
+    // All notes, from the button under their list.
+    frame.key(VK_2, true);
+    frame.picture("27-all-notes");
+    let file = root.join("out.zip");
+    export_listed(&file, ArchiveFormat::Markdown);
+    assert!(std::fs::read(&file).unwrap().starts_with(b"PK"));
+    // Notes of others, in the code page of the system or not, taken in and back.
+    let folder = root.join("舊筆記");
+    std::fs::create_dir_all(folder.join("pages")).unwrap();
+    std::fs::write(folder.join("pages/採購.md"), "- TODO 比價 [[廠商]]\n").unwrap();
+    std::fs::write(folder.join("pages/廠商.md"), "- 三家\n").unwrap();
+    std::fs::write(folder.join("合約.docx"), "x").unwrap();
+    import_files(vec![folder]);
+    frame.until("the notes that are brought in", || stored() == Some(4));
+    assert!(text().contains("合約.docx：還不能匯入"), "{}", text());
+    frame.picture("37-import");
+    frame.key(VK_Z, true);
+    assert_eq!(stored(), Some(1));
+    frame.key(VK_3, true);
+    let file = root.join("out.csv");
+    export_tasks(&file, TableFormat::Csv);
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("寄報告"), "{written}");
+    // The report of any other month is typed.
+    frame.write(5, "產生月報 2024/2");
+    frame.picture("38-typed-draft");
+    add("產生月報 2024/2");
+    assert_eq!(frame.read(3), "月報 2024 年 2 月");
+    assert_eq!(stored(), Some(2));
+    frame.key(VK_3, true);
+    frame.picture("25b-table");
+
+    frame.key(VK_1, true);
+    assert_eq!(frame.read(5), "私人的事");
+    frame.picture("26-day");
+    frame.key(VK_L, true);
+    frame.write(0, PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    frame.key(VK_3, true);
+    frame.picture("27-again");
+    assert!(!text().is_empty());
+}
+
+#[test]
+fn what_cannot_be_stored_is_locked_all_the_same() {
+    let root = folder("frame-kept");
+    let frame = begun(&root);
+    frame.key(VK_N, true);
+    // Longer than a title may be, which typing does not allow.
+    frame.write(3, &"長".repeat(400));
+    frame.type_note("還沒存檔的內容");
+    frame.key(VK_L, true);
+    assert_eq!(showing(), "password");
+    for control in 2..7 {
+        // SAFETY: a window of this thread.
+        let visible = unsafe { IsWindowVisible(frame.control(control)) };
+        assert!(!visible.as_bool(), "control {control}");
+    }
+    frame.picture("15-kept");
+    for password in ["not the password", PASSWORD] {
+        frame.write(0, password);
+        frame.focus(frame.control(0));
+        frame.key(VK_RETURN, false);
+        assert_eq!(showing(), "busy");
+        frame.until("checked", || showing() != "busy");
+        let there = password == PASSWORD;
+        assert_eq!(showing(), if there { "notes" } else { "password" });
+    }
+    let text = with_view(|v| v.editor.text().to_string()).unwrap();
+    assert_eq!(text, "還沒存檔的內容");
+    assert_eq!(stored(), Some(0));
+    frame.picture("16-back");
+    frame.write(3, "短標題");
+    frame.key(VK_L, true);
+    frame.write(0, PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    assert_eq!((stored(), frame.read(3)), (Some(1), "短標題".into()));
+}
+
+#[test]
+fn a_note_is_stored_by_itself() {
+    let root = folder("frame-saves");
+    let frame = begun(&root);
+    frame.key(VK_N, true);
+    frame.type_note("只有內文");
+    frame.until("saving by itself", || stored() == Some(1));
+}
+
+#[test]
+fn a_new_password_is_checked_before_anything_is_made() {
+    let root = folder("frame-check");
+    let frame = Frame::new(&root);
+    for (first, again) in [("short", "short"), (PASSWORD, "correct horse battler")] {
+        frame.write(0, first);
+        frame.write(1, again);
+        frame.focus(frame.control(1));
+        frame.key(VK_RETURN, false);
+        assert_eq!(showing(), "new");
+    }
+    frame.picture("8-refused");
+    assert!(!root.join("vault").exists());
+}

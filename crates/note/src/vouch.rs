@@ -1,0 +1,473 @@
+//! Which logs of the notes in a team space are vouched for, and by what the user did
+//! (`docs/format.md` 15.10).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use fastnotes_core::id::Id;
+use fastnotes_core::syntax::{Anchor, Document};
+use fastnotes_work::{NoteKind, NoteWork};
+
+use crate::{derived, Damaged};
+
+/// Stands for one log, exactly as it is written, below one task, by one person.
+pub(crate) type Print = [u8; 16];
+
+/// One log that a person vouches for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Vouch {
+    /// The log.
+    pub(crate) log: Print,
+    /// The words of the task when it was written, or the title if it is below none.
+    pub(crate) words: Print,
+}
+
+/// A list of these as it is stored and sent.
+pub fn vouched_bytes(vouched: &[Vouch]) -> Vec<u8> {
+    let parts = vouched.iter().flat_map(|vouch| [vouch.log, vouch.words]);
+    parts.collect::<Vec<_>>().into_flattened()
+}
+
+/// Reads what [`vouched_bytes`] gave, which is in order and names no log twice.
+pub fn read_vouched(bytes: &[u8]) -> Result<Vec<Vouch>, Damaged> {
+    let vouch = |bytes: &[u8]| {
+        let (log, words) = bytes.split_at_checked(16)?;
+        Some(Vouch {
+            log: log.try_into().ok()?,
+            words: words.try_into().ok()?,
+        })
+    };
+    let vouched: Option<Vec<_>> = bytes.chunks(32).map(vouch).collect();
+    let vouched = vouched.ok_or(Damaged)?;
+    let ordered = vouched
+        .windows(2)
+        .all(|two| matches!(two, [a, b] if a.log < b.log));
+    ordered.then_some(vouched).ok_or(Damaged)
+}
+
+/// How a state of a note came to be, as far as it matters for the logs in it.
+#[derive(Clone, Copy, Debug)]
+pub enum Cause<'a> {
+    /// It was typed, pasted or put together.
+    Written,
+    /// An action of this program that the user asked for wrote the log of this name.
+    Said(Anchor),
+    /// It is an older state of the note, for which this was vouched.
+    Older(&'a [Vouch]),
+    /// The user chose between versions that others made at the same time.
+    Chosen,
+}
+
+/// A log that names who wrote it, as it stands in a note.
+pub(crate) struct Written {
+    pub anchor: Anchor,
+    pub by: Id,
+    pub vouch: Vouch,
+    /// Stands for the line alone, wherever it is.
+    line: Print,
+    /// Neither it nor the task above it shares its name with another line.
+    pub alone: bool,
+}
+
+/// The logs of a note that name who wrote them, and that have a name themselves as has
+/// the task above them.
+pub(crate) fn written(id: Id, title: &str, document: &Document) -> Vec<Written> {
+    let mut names: HashMap<Anchor, usize> = HashMap::new();
+    for anchor in document.lines().iter().filter_map(|l| l.fields().anchor) {
+        *names.entry(anchor).or_default() += 1;
+    }
+    let alone = |anchor: &Anchor| names.get(anchor) == Some(&1);
+    // The kind and the title do not change what the logs are.
+    let read = NoteWork::read(id, NoteKind::Plain, "", document);
+    let below = read.tasks.iter().filter_map(|task| {
+        let name = task.at.anchor?;
+        let words = words(content(document, task.at.line)?);
+        let logs = task.logs.iter();
+        Some(logs.map(move |log| (Some(name), words, log)))
+    });
+    let title = words(title);
+    let loose = read.loose_logs.iter().map(|log| (None, title, log));
+    let logs = below.flatten().chain(loose);
+    logs.filter_map(|(task, words, log)| {
+        let (anchor, by) = (log.at.anchor?, log.by?);
+        let range = document.lines().get(log.at.line)?.range();
+        let line = document.text().get(range)?;
+        let line = bare(line);
+        let name = task.as_ref().map_or("", Anchor::as_str).as_bytes();
+        let length = [u8::try_from(name.len()).ok()?];
+        let parts: [&[u8]; 5] = [&id.0, &by.0, &length, name, line.as_bytes()];
+        let log = derived(b"fastnotes/v1/team-log", &parts).0;
+        Some(Written {
+            anchor,
+            by,
+            vouch: Vouch { log, words },
+            line: print_of(line),
+            alone: alone(&anchor) && task.as_ref().is_none_or(alone),
+        })
+    })
+    .collect()
+}
+
+/// A line without what sets it in and without its end.
+fn bare(line: &str) -> &str {
+    let line = line.trim_start_matches([' ', '\t']);
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+fn print_of(line: &str) -> Print {
+    derived(b"fastnotes/v1/team-line", &[line.as_bytes()]).0
+}
+
+/// The lines in which something like the name of a line is, whatever else they are, by
+/// the name and with how often they are there.
+type Lines = BTreeMap<String, BTreeMap<Print, usize>>;
+
+fn named(text: &str) -> Lines {
+    let mut found = Lines::new();
+    for line in text.split('\n').filter(|line| line.contains('^')) {
+        let print = print_of(bare(line));
+        for rest in line.split('^').skip(1) {
+            let end = rest.find(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit());
+            let name = rest.get(..end.unwrap_or(rest.len())).unwrap_or_default();
+            if !name.is_empty() {
+                let lines = found.entry(name.into()).or_default();
+                *lines.entry(print).or_default() += 1;
+            }
+        }
+    }
+    found
+}
+
+/// What a line says between its marker and its fields.
+fn content(document: &Document, line: usize) -> Option<&str> {
+    let line = document.lines().get(line)?;
+    let (from, to) = (line.content.start as usize, line.content.end as usize);
+    document.text().get(line.start + from..line.start + to)
+}
+
+fn words(text: &str) -> Print {
+    let text = text.trim_matches([' ', '\t']);
+    derived(b"fastnotes/v1/team-words", &[text.as_bytes()]).0
+}
+
+/// What one person vouches for in one note, and what that rests on.
+#[derive(Debug, Default)]
+pub(crate) struct Mine {
+    /// What is vouched for.
+    pub vouched: Vec<Vouch>,
+    /// Their logs in the note as it was last shown to them, also once it is deleted: what
+    /// was there without being vouched for must not be so by bringing the note back.
+    seen: BTreeSet<Print>,
+    /// Everything vouched for since the vault was opened, so that a line taken out and
+    /// put back again by the user is still theirs, about the words it was written for.
+    known: BTreeMap<Print, Print>,
+    /// The lines with a name in the note as it was last shown, but for the logs that count.
+    lines: Lines,
+    /// Names in it that others put there, or put into another line. A log of this name
+    /// may be hidden, such as in code, and come out by whatever the user does next.
+    foreign: BTreeSet<String>,
+}
+
+impl Mine {
+    /// Someone who vouches for this, before they saw the note.
+    pub fn new(vouched: Vec<Vouch>) -> Self {
+        Mine {
+            vouched,
+            ..Mine::default()
+        }
+    }
+
+    /// Takes note of what is shown now, which the user made if `own`.
+    pub fn show(&mut self, logs: &[Written], text: &str, me: Id, vouched: &[Vouch], own: bool) {
+        let mine: Vec<&Written> = logs.iter().filter(|log| log.by == me).collect();
+        self.seen = mine.iter().map(|log| log.vouch.log).collect();
+        let prints: BTreeSet<Print> = vouched.iter().map(|vouch| vouch.log).collect();
+        let mut lines = named(text);
+        // Logs that count are where they belong.
+        for log in mine.iter().filter(|log| prints.contains(&log.vouch.log)) {
+            let count = lines.get_mut(log.anchor.as_str());
+            if let Some(count) = count.and_then(|lines| lines.get_mut(&log.line)) {
+                *count = count.saturating_sub(1);
+            }
+        }
+        let foreign = lines.iter().filter(|(name, lines)| {
+            let before = self.lines.get(*name);
+            let new = |(line, count): (&Print, &usize)| {
+                count > before.and_then(|lines| lines.get(line)).unwrap_or(&0)
+            };
+            match self.foreign.contains(*name) {
+                true => lines.values().any(|count| *count > 0),
+                false => !own && lines.iter().any(new),
+            }
+        });
+        self.foreign = foreign.map(|(name, _)| name.clone()).collect();
+        self.lines = lines;
+        let vouches = vouched.iter().map(|vouch| (vouch.log, vouch.words));
+        self.known.extend(vouches);
+        self.vouched = vouched.to_vec();
+    }
+
+    /// What is vouched for when the user makes the note into one with these logs.
+    ///
+    /// Only what the user did counts, which is how it differs from what was shown to
+    /// them. What someone else took out or changed in it stays vouched for as it was.
+    /// The words a log was written about never change, whoever changes the task.
+    pub fn next(&self, logs: &[Written], me: Id, cause: Cause) -> Vec<Vouch> {
+        let mine = logs.iter().filter(|log| log.by == me);
+        let now: BTreeMap<Print, &Written> = mine.map(|log| (log.vouch.log, log)).collect();
+        let kept = self.vouched.iter();
+        // What they saw and is not there any more they took out.
+        let kept = kept.filter(|v| !self.seen.contains(&v.log) || now.contains_key(&v.log));
+        let mut next: BTreeMap<Print, Print> = kept.map(|v| (v.log, v.words)).collect();
+        for (print, log) in now {
+            if self.seen.contains(&print) {
+                continue;
+            }
+            let words = match cause {
+                Cause::Said(name) if log.anchor == name => Some(log.vouch.words),
+                Cause::Older(vouched) => {
+                    let vouch = vouched.iter().find(|vouch| vouch.log == print);
+                    vouch.map(|vouch| vouch.words)
+                }
+                _ => None,
+            };
+            let known = || self.known.get(&print).filter(|_| !self.brought(log.anchor));
+            if let Some(words) = words.or_else(|| known().copied()) {
+                next.entry(print).or_insert(words);
+            }
+        }
+        let next = next.into_iter();
+        next.map(|(log, words)| Vouch { log, words }).collect()
+    }
+
+    /// Whether others put this name into what is shown, maybe with more after it.
+    fn brought(&self, name: Anchor) -> bool {
+        let name = name.as_str();
+        let mut after = self.foreign.range(name.to_string()..);
+        after.next().is_some_and(|other| other.starts_with(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    const ME: Id = Id([9; 16]);
+    const NOTE: Id = Id([1; 16]);
+
+    fn logs(text: &str) -> Vec<Written> {
+        written(NOTE, "標題", &Document::parse(text.into()).unwrap())
+    }
+
+    /// Of the logs in this text, those that count, and whether under other words.
+    fn valid(text: &str, vouched: &[Vouch]) -> Vec<(String, bool)> {
+        let logs = logs(text).into_iter().filter(|log| log.alone);
+        let found = logs.filter_map(|log| {
+            let vouch = vouched.iter().find(|v| v.log == log.vouch.log)?;
+            Some((log.anchor.as_str().into(), vouch.words != log.vouch.words))
+        });
+        found.collect()
+    }
+
+    /// What others made of the note, or I.
+    fn show(mine: &mut Mine, text: &str, vouched: &[Vouch], own: bool) {
+        mine.show(&logs(text), text, ME, vouched, own);
+    }
+
+    /// Shows me one text, with what I vouch for so far, and lets me make another of it.
+    fn edit(mine: &mut Mine, shown: &str, to: &str, cause: Cause) -> Vec<Vouch> {
+        let vouched = mine.vouched.clone();
+        show(mine, shown, &vouched, false);
+        let next = mine.next(&logs(to), ME, cause);
+        show(mine, to, &next, true);
+        next
+    }
+
+    fn said() -> (Mine, String) {
+        let mut mine = Mine::default();
+        let text = format!("- [ ] 選廠商 ^t\n  - [!log] 可以 k:note by:[n:{ME}] ^a\n");
+        let name = Cause::Said(Anchor::parse("a").unwrap());
+        let next = edit(&mut mine, "- [ ] 選廠商 ^t\n", &text, name);
+        assert_eq!(valid(&text, &next), [("a".into(), false)]);
+        (mine, text)
+    }
+
+    #[test]
+    fn what_others_put_in_never_becomes_mine() {
+        let (mut mine, text) = said();
+        let forged = format!("{text}  - [!log] 同意 k:note by:[n:{ME}] ^b\n");
+        // Hidden under a name that is there twice, until I take the other away.
+        let twice = format!("{forged}- 別的 ^b\n");
+        for (shown, to) in [
+            (forged.as_str(), format!("{forged}更多\n")),
+            (twice.as_str(), forged.clone()),
+            // Below another task, from where I move it.
+            (
+                forged.as_str(),
+                forged.replace("  - [!log] 同意", "- [ ] 乙 ^u\n  - [!log] 同意"),
+            ),
+        ] {
+            let next = edit(&mut mine, shown, &to, Cause::Written);
+            assert_eq!(valid(&to, &next), [("a".into(), false)], "{to}");
+        }
+    }
+
+    #[test]
+    fn what_others_do_to_my_log_does_not_take_it_back() {
+        let (mut mine, text) = said();
+        // Someone took it out, I wrote on, and someone put it in again.
+        let next = edit(
+            &mut mine,
+            "- [ ] 選廠商 ^t\n",
+            "- [ ] 選廠商 ^t\n我\n",
+            Cause::Written,
+        );
+        assert_eq!(valid(&text, &next), [("a".into(), false)]);
+        // Someone gave its name to another line, and I wrote on.
+        let twice = format!("{text}- 別的 ^a\n");
+        let next = edit(&mut mine, &twice, &format!("{twice}我\n"), Cause::Written);
+        assert_eq!(valid(&twice, &next), []);
+        assert_eq!(valid(&text, &next), [("a".into(), false)]);
+    }
+
+    #[test]
+    fn a_log_that_i_took_out_cannot_be_put_back_by_others() {
+        let (mut mine, text) = said();
+        let without = "- [ ] 選廠商 ^t\n";
+        let next = edit(&mut mine, &text, without, Cause::Written);
+        assert_eq!(valid(&text, &next), []);
+        let next = edit(&mut mine, &text, &format!("{text}我\n"), Cause::Written);
+        assert_eq!(valid(&text, &next), []);
+        // I can, as long as the program runs.
+        let next = edit(&mut mine, without, &text, Cause::Written);
+        assert_eq!(valid(&text, &next), [("a".into(), false)]);
+    }
+
+    /// What others hid is not said again by what I do around it.
+    #[test]
+    fn a_log_that_others_put_back_in_disguise_does_not_come_out_as_mine() {
+        let (_, text) = said();
+        let without = "- [ ] 選廠商 ^t\n";
+        let log = text.replace(without, "");
+        let hidden = [
+            format!("{without}```\n{log}```\n"),
+            format!("{without}\n{log}"),
+            format!("{without}  - 別的\n  {log}"),
+            text.replace(" ^t", ""),
+            text.replace("  - [!log]", "  x- [!log]"),
+            text.replace("^a", "^ab"),
+            format!("- 又\n{log}{without}"),
+        ];
+        for hidden in &hidden {
+            let (mut mine, text) = said();
+            edit(&mut mine, &text, without, Cause::Written);
+            let next = edit(&mut mine, hidden, &text, Cause::Written);
+            assert_eq!(valid(&text, &next), [], "{hidden}");
+            // Also not after some other thing, or if they put it there before I took mine
+            // out.
+            let (mut mine, text) = said();
+            let both = format!("{text}{hidden}");
+            edit(&mut mine, &both, &format!("{hidden}我\n"), Cause::Written);
+            edit(&mut mine, &format!("{hidden}我\n"), hidden, Cause::Written);
+            let next = edit(&mut mine, hidden, &text, Cause::Written);
+            assert_eq!(valid(&text, &next), [], "{hidden}");
+            // What I did to my own I can take back, also at the next start.
+            for restarted in [false, true] {
+                let (mut mine, text) = said();
+                if restarted {
+                    let last = mine.vouched.clone();
+                    mine = Mine::default();
+                    show(&mut mine, &text, &last, false);
+                }
+                let next = mine.next(&logs(hidden), ME, Cause::Written);
+                show(&mut mine, hidden, &next, true);
+                let next = mine.next(&logs(&text), ME, Cause::Written);
+                assert_eq!(valid(&text, &next), [("a".into(), false)], "{hidden}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_words_above_my_log_are_told() {
+        let (mut mine, text) = said();
+        let others = text.replace("選廠商", "不選廠商");
+        let next = edit(&mut mine, &others, &format!("{others}我\n"), Cause::Written);
+        assert_eq!(valid(&others, &next), [("a".into(), true)]);
+        // Its fields are not its words.
+        let due = text.replace("選廠商 ", "選廠商 due:2027-01-05 ");
+        assert_eq!(valid(&due, &next), [("a".into(), false)]);
+
+        // Nor does it stay the same if it is I who change them.
+        let better = text.replace("選廠商", "選新的廠商");
+        let next = edit(&mut mine, &text, &better, Cause::Written);
+        assert_eq!(valid(&better, &next), [("a".into(), true)]);
+        assert_eq!(valid(&text, &next), [("a".into(), false)]);
+        // What others made of it does not become what I said by my changing that.
+        let last = others.replace("不選", "都不選");
+        let next = edit(&mut mine, &others, &last, Cause::Written);
+        assert_eq!(valid(&last, &next), [("a".into(), true)]);
+    }
+    /// Deletes the note and brings it back, in one way or the other.
+    fn back(mine: &mut Mine, text: &str, restarted: bool) -> Vec<(String, bool)> {
+        let last = mine.vouched.clone();
+        let mut new = Mine::default();
+        let (mine, cause) = match restarted {
+            true => (&mut new, Cause::Older(&last)),
+            false => (mine, Cause::Written),
+        };
+        let next = mine.next(&logs(text), ME, cause);
+        show(mine, text, &next, true);
+        valid(text, &next)
+    }
+
+    #[test]
+    fn deleting_and_bringing_back_says_nothing_new() {
+        for restarted in [false, true] {
+            // Under words that others put there.
+            let (mut mine, text) = said();
+            let others = text.replace("選廠商", "不選廠商");
+            let vouched = mine.vouched.clone();
+            show(&mut mine, &others, &vouched, false);
+            assert_eq!(back(&mut mine, &others, restarted), [("a".into(), true)]);
+
+            // A log that I took out, and that others put back.
+            let (mut mine, text) = said();
+            let next = edit(&mut mine, &text, "- [ ] 選廠商 ^t\n", Cause::Written);
+            show(&mut mine, &text, &next, false);
+            assert_eq!(back(&mut mine, &text, restarted), []);
+        }
+        // One that others took out is not lost.
+        let (mut mine, text) = said();
+        let without = "- [ ] 選廠商 ^t\n";
+        let vouched = mine.vouched.clone();
+        show(&mut mine, without, &vouched, false);
+        back(&mut mine, without, false);
+        assert_eq!(valid(&text, &mine.vouched), [("a".into(), false)]);
+    }
+
+    #[test]
+    fn a_copy_under_other_words_does_not_take_my_log() {
+        let (mut mine, text) = said();
+        let others = text.replace("選廠商", "不選廠商");
+        let vouched = mine.vouched.clone();
+        for twice in [format!("{others}{text}"), format!("{text}{others}")] {
+            show(&mut mine, &twice, &vouched, false);
+            let next = mine.next(&logs(&others), ME, Cause::Written);
+            assert_eq!(valid(&others, &next), [("a".into(), true)]);
+        }
+    }
+
+    #[test]
+    fn a_name_that_others_use_does_not_keep_my_log_out() {
+        let mut mine = Mine::default();
+        let shown = "- [ ] 甲 ^t\n";
+        let to = format!("- [ ] 甲 ^t\n  - [!log] 好 k:note by:[n:{ME}] ^a\n- 別的 ^t\n");
+        let name = Cause::Said(Anchor::parse("a").unwrap());
+        let next = edit(&mut mine, shown, &to, name);
+        assert_eq!(valid(&to, &next), []);
+        let alone = to.replace("- 別的 ^t\n", "");
+        assert_eq!(valid(&alone, &next), [("a".into(), false)]);
+    }
+}

@@ -1,0 +1,530 @@
+//! The shared folder (§2). An [`Errand`] says what to bring there and what to look for,
+//! and [`Errand::run`] gives back what was [`Found`]. It needs nothing of the vault, so
+//! that a slow server holds up nobody who writes.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use fastnotes_core::id::Id;
+use fastnotes_vault::env::Rng;
+
+use crate::change::{self, MAX_NUMBER};
+use crate::roster::{self, Roster};
+use crate::{invite, Hash};
+
+/// How many bytes and files one errand brings back, but for the last file.
+const LOAD: usize = 32 << 20;
+const FILES: usize = 2_000;
+/// How many files of `fork/` one errand brings back.
+const FORKS: usize = 16;
+/// Files in one folder below `new/`.
+const BUCKET: u64 = 1000;
+
+/// What a shared folder can do. Paths start at its root and have only the names that
+/// this module gives.
+pub trait Share {
+    /// The names in a folder; none if it is not there.
+    fn names(&mut self, folder: &Path) -> io::Result<Vec<String>>;
+    /// What is in a file, but no more than one byte beyond `most`; `None` if it is not
+    /// there.
+    fn read(&mut self, file: &Path, most: usize) -> io::Result<Option<Vec<u8>>>;
+    /// Writes a new file so that it stays, and the folders it is in where they are missing.
+    fn write(&mut self, file: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// Gives a file another name, or fails with [`io::ErrorKind::AlreadyExists`] if there
+    /// is one of that name.
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Removes a file.
+    fn remove(&mut self, file: &Path) -> io::Result<()>;
+}
+
+/// Where a file belongs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Spot {
+    /// An entry of the list of members.
+    Member(u32),
+    /// The answer to an invitation.
+    Request(Id),
+    /// What a seat changed.
+    Change(Id, u64),
+    /// One of two files that a seat signed with the same number.
+    Fork(Id, u64, Hash),
+}
+
+impl Spot {
+    pub(crate) fn path(&self, space: Id) -> PathBuf {
+        let path = root(space);
+        match self {
+            Spot::Member(number) => path.join("members").join(format!("{number:010}")),
+            Spot::Request(invite) => path.join("join").join(invite.to_string()),
+            Spot::Change(seat, number) => {
+                let seat = path.join("new").join(seat.to_string());
+                let bucket = seat.join(format!("{:010}", number / BUCKET));
+                bucket.join(format!("{number:020}"))
+            }
+            Spot::Fork(seat, number, hash) => {
+                let seat = path.join("fork").join(seat.to_string());
+                seat.join(fork_name(*number, hash))
+            }
+        }
+    }
+
+    /// The hash of a file that nobody but its writer can have put there, unless it is not
+    /// one.
+    fn genuine(&self, roster: &Roster, file: &[u8]) -> Option<Hash> {
+        match self {
+            Spot::Member(number) => roster.signed_as(*number, file),
+            // Whether it is one, only the owner can tell.
+            Spot::Request(_) => Some(*blake3::hash(file).as_bytes()),
+            Spot::Change(seat, number) | Spot::Fork(seat, number, _) => {
+                roster.genuine(*seat, *number, file)
+            }
+        }
+    }
+
+    fn most(&self) -> usize {
+        match self {
+            Spot::Member(_) => roster::MAX_FILE,
+            Spot::Request(_) => invite::MAX_FILE,
+            Spot::Change(..) | Spot::Fork(..) => change::MAX_FILE,
+        }
+    }
+}
+
+fn root(space: Id) -> PathBuf {
+    Path::new("spaces").join(space.to_string())
+}
+
+pub(crate) fn fork_name(number: u64, hash: &Hash) -> String {
+    let start = hash.first_chunk().copied().unwrap_or_default();
+    format!("{number:020}-{}", Id(start))
+}
+
+/// The number that a name stands for, if it is written with as many digits as it must.
+fn number(name: &str, digits: usize) -> Option<u64> {
+    let right = name.len() == digits && name.bytes().all(|b| b.is_ascii_digit());
+    let number = right.then(|| name.parse().ok())??;
+    (number <= MAX_NUMBER).then_some(number)
+}
+
+/// What to do in the folder.
+#[derive(Debug)]
+pub struct Errand {
+    pub(crate) roster: Roster,
+    /// The whole list, if this is its owner, who has to see to it that it is there.
+    pub(crate) entries: Vec<Vec<u8>>,
+    /// The seat of this computer, and its last file. Only if it may write.
+    pub(crate) own: Option<(Id, u64)>,
+    /// What has to be there, in this order.
+    pub(crate) put: Vec<(Spot, Vec<u8>)>,
+    /// The next file of every seat.
+    pub(crate) next: HashMap<Id, u64>,
+    /// The seats from which nothing is wanted.
+    pub(crate) skip: HashSet<Id>,
+    /// The names below `fork/` that were looked at.
+    pub(crate) forks: HashSet<String>,
+    /// The invitations that may have been answered.
+    pub(crate) invites: Vec<Id>,
+}
+
+/// What an errand brought back. Nothing in it is to be trusted.
+#[derive(Debug, Default)]
+pub struct Found {
+    /// The next entries of the list, in order.
+    pub(crate) entries: Vec<Vec<u8>>,
+    /// Another entry than that which is known, signed by the owner.
+    pub(crate) split: bool,
+    /// A file of this seat that this vault did not make.
+    pub(crate) copied: bool,
+    /// Whether the files of this seat were looked at, and end where they should.
+    pub(crate) clear: bool,
+    /// The last file of this seat that is known to be there now.
+    pub(crate) uploaded: u64,
+    /// The next files of the others.
+    pub(crate) files: Vec<(Id, u64, Vec<u8>)>,
+    /// What is below `fork/`, with its name there.
+    pub(crate) forks: Vec<(Id, u64, String, Vec<u8>)>,
+    /// The answers to invitations.
+    pub(crate) requests: Vec<(Id, Vec<u8>)>,
+    /// How many files were in the way and have another name now.
+    pub(crate) aside: usize,
+    /// Whether there may be more.
+    pub(crate) more: bool,
+    /// What stopped it before the end.
+    pub(crate) failed: Option<io::ErrorKind>,
+}
+
+/// What is where a file has to be now.
+#[derive(PartialEq, Eq)]
+enum There {
+    /// The file.
+    It,
+    /// Another one that the same writer signed for this place.
+    Other,
+}
+
+impl Errand {
+    /// Goes there and back.
+    pub fn run(mut self, share: &mut impl Share, rng: &mut impl Rng) -> Found {
+        let mut found = Found::default();
+        found.failed = self.go(share, rng, &mut found).err().map(|e| e.kind());
+        found
+    }
+
+    fn go(
+        &mut self,
+        share: &mut impl Share,
+        rng: &mut impl Rng,
+        found: &mut Found,
+    ) -> io::Result<()> {
+        self.members(share, rng, found)?;
+        if found.split {
+            return Ok(());
+        }
+        if let Some((seat, last)) = self.own {
+            found.copied = self.went_on(share, seat, last)?;
+        }
+        for (spot, bytes) in std::mem::take(&mut self.put) {
+            if found.copied {
+                return Ok(());
+            }
+            let there = self.put(share, rng, spot, &bytes, found)?;
+            if let Spot::Change(_, number) = spot {
+                match there {
+                    There::It => found.uploaded = number,
+                    There::Other => found.copied = true,
+                }
+            }
+        }
+        found.clear = self.own.is_some() && !found.copied;
+        self.changes(share, found)?;
+        self.forks(share, found)?;
+        for invite in &self.invites {
+            let spot = Spot::Request(*invite);
+            if let Some(file) = share.read(&spot.path(self.roster.space), spot.most())? {
+                found.requests.push((*invite, file));
+            }
+        }
+        Ok(())
+    }
+
+    /// The list: that it is what is known here, and what came after that.
+    fn members(
+        &mut self,
+        share: &mut impl Share,
+        rng: &mut impl Rng,
+        found: &mut Found,
+    ) -> io::Result<()> {
+        let last = Spot::Member(self.roster.len());
+        let there = share.read(&last.path(self.roster.space), last.most())?;
+        let hash = there.and_then(|file| last.genuine(&self.roster, &file));
+        found.split = hash.is_some_and(|hash| hash != *self.roster.last());
+        if hash.is_none() {
+            for (number, entry) in (1..).zip(std::mem::take(&mut self.entries)) {
+                let spot = Spot::Member(number);
+                if self.put(share, rng, spot, &entry, found)? == There::Other {
+                    found.split = true;
+                }
+            }
+        }
+        while !found.split {
+            let next = Spot::Member(self.roster.len().saturating_add(1));
+            let Some(file) = share.read(&next.path(self.roster.space), next.most())? else {
+                break;
+            };
+            let good = self.roster.add(&file).is_ok();
+            found.entries.push(file);
+            if !good {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether another vault has gone on writing for this seat. Clears away what this one
+    /// did not finish.
+    fn went_on(&self, share: &mut impl Share, seat: Id, last: u64) -> io::Result<bool> {
+        let folder = root(self.roster.space).join("new").join(seat.to_string());
+        for bucket in share.names(&folder)? {
+            if number(&bucket, 10).is_none_or(|bucket| bucket < last / BUCKET) {
+                continue;
+            }
+            let bucket = folder.join(bucket);
+            for name in share.names(&bucket)? {
+                if name.ends_with(".tmp") {
+                    // Nobody else writes here, and this is not writing now.
+                    let _ = share.remove(&bucket.join(&name));
+                }
+                let Some(number) = number(&name, 20).filter(|number| *number > last) else {
+                    continue;
+                };
+                let spot = Spot::Change(seat, number);
+                let file = share.read(&spot.path(self.roster.space), spot.most())?;
+                if file.is_some_and(|file| spot.genuine(&self.roster, &file).is_some()) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Sees to it that a file is where it belongs. What is in the way and is not from who
+    /// writes there gets another name.
+    fn put(
+        &self,
+        share: &mut impl Share,
+        rng: &mut impl Rng,
+        spot: Spot,
+        bytes: &[u8],
+        found: &mut Found,
+    ) -> io::Result<There> {
+        let path = spot.path(self.roster.space);
+        // Whoever puts something there again and again only keeps this from being done.
+        for _ in 0..3 {
+            if let Some(there) = share.read(&path, spot.most())? {
+                let hash = spot.genuine(&self.roster, &there);
+                if there == bytes || hash.is_some() && hash == spot.genuine(&self.roster, bytes) {
+                    return Ok(There::It);
+                }
+                if hash.is_some() {
+                    return Ok(There::Other);
+                }
+                share.rename(&path, &beside(&path, "bad", rng)?)?;
+                found.aside += 1;
+            }
+            let new = beside(&path, "tmp", rng)?;
+            let done = share.write(&new, bytes);
+            match done.and_then(|()| share.rename(&new, &path)) {
+                Ok(()) => return Ok(There::It),
+                Err(e) => {
+                    let _ = share.remove(&new);
+                    if e.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
+
+    /// The next files of the others. By turns, as they refer to each other.
+    fn changes(&self, share: &mut impl Share, found: &mut Found) -> io::Result<()> {
+        let own = self.own.map(|(seat, _)| seat);
+        let seats = self.roster.seats.iter().map(|seat| seat.id);
+        let seats = seats.filter(|seat| Some(*seat) != own && !self.skip.contains(seat));
+        let next = |seat: Id| (seat, self.next.get(&seat).copied().unwrap_or(1));
+        let mut seats: Vec<_> = seats.map(next).collect();
+        let mut load = 0;
+        while !seats.is_empty() {
+            let mut there = Vec::with_capacity(seats.len());
+            for (seat, number) in seats {
+                if load >= LOAD || found.files.len() >= FILES {
+                    found.more = true;
+                    return Ok(());
+                }
+                let spot = Spot::Change(seat, number);
+                let Some(file) = share.read(&spot.path(self.roster.space), spot.most())? else {
+                    continue;
+                };
+                load += file.len();
+                if spot.genuine(&self.roster, &file).is_some() {
+                    there.push((seat, number.saturating_add(1)));
+                }
+                found.files.push((seat, number, file));
+            }
+            seats = there;
+        }
+        Ok(())
+    }
+
+    fn forks(&self, share: &mut impl Share, found: &mut Found) -> io::Result<()> {
+        let folder = root(self.roster.space).join("fork");
+        for name in share.names(&folder)? {
+            let mut seats = self.roster.seats.iter().map(|seat| seat.id);
+            let Some(seat) = seats.find(|seat| seat.to_string() == name) else {
+                continue;
+            };
+            for name in share.names(&folder.join(&name))? {
+                let number = name
+                    .split_once('-')
+                    .and_then(|(start, _)| number(start, 20));
+                let Some(number) = number.filter(|_| !self.forks.contains(&name)) else {
+                    continue;
+                };
+                if found.forks.len() == FORKS {
+                    found.more = true;
+                    return Ok(());
+                }
+                let path = folder.join(seat.to_string()).join(&name);
+                let Some(file) = share.read(&path, change::MAX_FILE)? else {
+                    continue;
+                };
+                // The name has to be right, so that one file is there but once.
+                let hash = self.roster.genuine(seat, number, &file);
+                let right = hash.is_some_and(|hash| fork_name(number, &hash) == name);
+                let file = if right { file } else { Vec::new() };
+                found.forks.push((seat, number, name, file));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The same name with something after it that no other has.
+fn beside(path: &Path, end: &str, rng: &mut impl Rng) -> io::Result<PathBuf> {
+    let mut random = [0; 8];
+    rng.fill(&mut random)
+        .map_err(|_| io::Error::from(io::ErrorKind::Other))?;
+    let random = u64::from_le_bytes(random);
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{random:016x}.{end}"));
+    Ok(name.into())
+}
+
+/// Reads the list of a space from its first entry on, for who was invited: as far as it
+/// is in order.
+pub fn list(share: &mut impl Share, space: Id) -> io::Result<Vec<Vec<u8>>> {
+    let mut entries: Vec<Vec<u8>> = Vec::new();
+    let mut list: Option<Roster> = None;
+    for number in 1.. {
+        let spot = Spot::Member(number);
+        let Some(file) = share.read(&spot.path(space), spot.most())? else {
+            break;
+        };
+        let good = match &mut list {
+            Some(list) => list.add(&file).is_ok(),
+            None => match Roster::begin(space, &file) {
+                Ok(first) => {
+                    list = Some(first);
+                    true
+                }
+                Err(_) => false,
+            },
+        };
+        if !good {
+            break;
+        }
+        entries.push(file);
+    }
+    Ok(entries)
+}
+
+/// Leaves the answer to an invitation. The one that is there already, if any, stays, and
+/// then this gives false.
+pub fn ask(
+    share: &mut impl Share,
+    space: Id,
+    invite: Id,
+    file: &[u8],
+    rng: &mut impl Rng,
+) -> io::Result<bool> {
+    let path = Spot::Request(invite).path(space);
+    if let Some(there) = share.read(&path, invite::MAX_FILE)? {
+        return Ok(there == file);
+    }
+    let new = beside(&path, "tmp", rng)?;
+    let done = share
+        .write(&new, file)
+        .and_then(|()| share.rename(&new, &path));
+    if done.is_err() {
+        let _ = share.remove(&new);
+    }
+    match done {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        done => done.map(|()| true),
+    }
+}
+
+/// A folder of the system.
+#[derive(Debug)]
+pub struct RealShare {
+    root: PathBuf,
+    /// Gives a file another name, but fails if there is one of that name. The standard
+    /// library has no such thing for every system.
+    move_new: fn(&Path, &Path) -> io::Result<()>,
+}
+
+impl RealShare {
+    /// The one with this path. `move_new` has to be as [`Share::rename`] says.
+    pub fn new(root: PathBuf, move_new: fn(&Path, &Path) -> io::Result<()>) -> Self {
+        RealShare { root, move_new }
+    }
+
+    /// The whole path, unless a link on the way leads somewhere else: whoever may write
+    /// there could have files read and written outside.
+    fn at(&self, path: &Path) -> io::Result<PathBuf> {
+        let mut whole = self.root.clone();
+        for part in path {
+            whole.push(part);
+            match std::fs::symlink_metadata(&whole) {
+                Ok(there) if there.is_symlink() => {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // Nothing is behind it either. The rest are plain names.
+                    return Ok(self.root.join(path));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(whole)
+    }
+}
+
+/// `None` for what is not there.
+fn there<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(there) => Ok(Some(there)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+impl Share for RealShare {
+    fn names(&mut self, folder: &Path) -> io::Result<Vec<String>> {
+        // A folder that is not there and one that cannot be reached must not look alike.
+        std::fs::symlink_metadata(&self.root)?;
+        let Some(entries) = there(std::fs::read_dir(self.at(folder)?))? else {
+            return Ok(Vec::new());
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            // Every name that means something can be read as text.
+            names.extend(entry?.file_name().into_string());
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    fn read(&mut self, file: &Path, most: usize) -> io::Result<Option<Vec<u8>>> {
+        let Some(file) = there(File::open(self.at(file)?))? else {
+            std::fs::symlink_metadata(&self.root)?;
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        let most = u64::try_from(most).unwrap_or(u64::MAX).saturating_add(1);
+        file.take(most).read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    fn write(&mut self, file: &Path, bytes: &[u8]) -> io::Result<()> {
+        std::fs::symlink_metadata(&self.root)?;
+        let path = self.at(file)?;
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let mut file = File::create_new(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        (self.move_new)(&self.at(from)?, &self.at(to)?)
+    }
+
+    fn remove(&mut self, file: &Path) -> io::Result<()> {
+        std::fs::remove_file(self.at(file)?)
+    }
+}

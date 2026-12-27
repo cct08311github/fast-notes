@@ -1,0 +1,1292 @@
+//! The main window: first the way in, then the notes.
+//!
+//! Two rules keep it simple. Nothing here is told what was typed: after every event
+//! [`Work::sync`] looks at the controls, so a notice that arrives while the state is
+//! busy is not missed. And slow work is done by a thread that posts a message.
+
+mod day;
+mod edits;
+mod gate;
+mod kind;
+mod open;
+mod past;
+mod relate;
+mod save;
+mod work;
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use fast_ui::d2d::{notification_time, EditStyle, Renderer};
+use fast_ui::input::{Event, Key};
+use fast_ui::paint::{Font, Painter, Rect, Text};
+use fast_ui::theme::Theme;
+use fastnotes_core::id::Id;
+use fastnotes_vault::{Error, ErrorKind};
+use windows::core::{w, Result};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect, HDC};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
+use windows::Win32::System::SystemInformation::{
+    GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
+use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use zeroize::Zeroizing;
+
+use self::edits::Edit;
+use self::gate::{Answer, Ask, Gate, Notice, Then};
+pub use self::save::Choice;
+use self::work::{Panes, Side, Work};
+use super::{current_theme, window};
+use crate::desk::explain_store;
+use crate::export::{ArchiveFormat, TableFormat};
+use crate::files::{self, Picked};
+use crate::import;
+use crate::paragraph::Names;
+use crate::place::{Notes, Place, Secret};
+use crate::vaults::Home;
+
+const TIMER: usize = 1;
+/// `TIME_ZONE_ID_DAYLIGHT`, which the bindings leave out.
+const DAYLIGHT: u32 = 2;
+/// Posted by the thread that made or unlocked the vault.
+const ARRIVED: u32 = WM_APP + 2;
+/// Posted to ask for a file with one of the dialogs in [`Dialog`], which cannot be done
+/// while the state is busy.
+const DIALOG: u32 = WM_APP + 3;
+/// Posted by the thread that read the files to be brought in.
+const GATHERED: u32 = WM_APP + 4;
+/// Locks after so long without keyboard and mouse.
+const IDLE: Duration = Duration::from_secs(10 * 60);
+/// Looks at least so often whether that time has come.
+const LOOK: Duration = Duration::from_secs(20);
+
+/// What a file is asked for.
+#[derive(Clone, Copy)]
+enum Dialog {
+    /// The open note.
+    Note,
+    /// The table of tasks.
+    Table,
+    /// The listed notes.
+    Notes,
+    /// Notes that come from files.
+    Import,
+    /// Files that are to belong to the open note.
+    Attach,
+    /// A file of the open note.
+    File,
+}
+
+/// What files are read for.
+#[derive(Clone, Copy)]
+enum For {
+    /// Notes are made of them.
+    Notes,
+    /// They are to belong to the open note.
+    Files,
+}
+
+/// Files that a thread has read.
+enum Taken {
+    Notes(Vec<import::Source>),
+    /// For the note with this id.
+    Files(Id, Vec<Picked>),
+}
+
+/// What the window shows.
+enum Screen {
+    Ask(Gate),
+    /// Making or unlocking the vault.
+    Busy(&'static str),
+    Notice(Notice),
+    Work(Box<Work>),
+}
+
+/// What the thread has done.
+enum Done {
+    /// Made a vault, with this recovery key.
+    Made(Notes, Zeroizing<String>),
+    Unlocked(Notes),
+    /// Found that the secret is the one of the notes that are kept.
+    Same,
+}
+
+type Arrived = std::result::Result<Done, Error>;
+type Gathered = (u64, Taken);
+
+struct App {
+    hwnd: HWND,
+    renderer: Renderer,
+    d2d: ID2D1Factory,
+    target: Option<ID2D1HwndRenderTarget>,
+    theme: Theme,
+    scale: f32,
+    place: Place,
+    secrets: [Edit; 2],
+    panes: Panes,
+    screen: Screen,
+    /// Notes that were locked with something that could not be stored. They stay in
+    /// memory behind the password.
+    kept: Option<Box<Work>>,
+    /// What the running thread was asked for, to ask again if it fails.
+    asked: Ask,
+    sender: Sender<Arrived>,
+    arrived: Receiver<Arrived>,
+    /// Files read by a thread, with the number of the notes they are for.
+    gathering: (Sender<Gathered>, Receiver<Gathered>),
+    /// Counts how often notes were unlocked, so that files that were read for notes that
+    /// were locked meanwhile are not taken.
+    count: u64,
+    /// When the notes were unlocked, which counts as doing something: programs that
+    /// type for the user may leave the system's own count alone.
+    unlocked: Instant,
+}
+
+/// The looks of the edit controls, apart from the state because they ask for them
+/// while it is busy.
+struct Styles {
+    body: EditStyle,
+    title: EditStyle,
+    title_edit: Edit,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static STYLES: RefCell<Option<Styles>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` unless the state is busy, which it is when a call made with it sends the
+/// window a message at once.
+fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
+    APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// Changes the state and shows what came of it.
+fn update<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
+    with(|app| {
+        let result = f(app);
+        app.refresh();
+        result
+    })
+}
+
+impl App {
+    fn size(&self) -> Rect {
+        let mut r = RECT::default();
+        // SAFETY: `r` outlives the call.
+        let _ = unsafe { GetClientRect(self.hwnd, &mut r) };
+        let dip = |v: i32| v as f32 / self.scale;
+        Rect::new(0.0, 0.0, dip(r.right), dip(r.bottom))
+    }
+
+    /// Follows what was typed, places and draws everything again, and sets the timer.
+    fn refresh(&mut self) {
+        let now = Instant::now();
+        if let Screen::Work(work) = &mut self.screen {
+            work.sync(now);
+        }
+        let bounds = self.size();
+        let mut wake = None;
+        match &mut self.screen {
+            Screen::Ask(gate) => gate.layout(bounds, self.scale, &self.renderer),
+            // A message can be missed while the state is busy.
+            Screen::Busy(_) => wake = Some(now + Duration::from_secs(1)),
+            Screen::Notice(notice) => {
+                notice.layout(bounds, &self.renderer);
+                wake = Some(now + LOOK);
+            }
+            Screen::Work(work) => {
+                work.layout(bounds, self.scale, &self.renderer);
+                let look = now + LOOK;
+                wake = Some(work.wake(now).map_or(look, |at| at.min(look)));
+            }
+        }
+        // SAFETY: a window of this thread.
+        unsafe {
+            match wake {
+                Some(at) => {
+                    let ms = at.saturating_duration_since(now).as_millis() as u32;
+                    SetTimer(Some(self.hwnd), TIMER, ms + 1, None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), TIMER);
+                }
+            }
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Takes the colours and sizes of the system.
+    fn restyle(&mut self) {
+        self.theme = current_theme();
+        let style = |font| self.renderer.edit_style(&self.theme, self.scale, font);
+        let styles = Styles {
+            body: style(Font::Body),
+            title: style(Font::Title),
+            title_edit: self.panes.title,
+        };
+        for edit in self.secrets.into_iter().chain(self.panes.task) {
+            styles.body.apply(edit.0, "");
+        }
+        styles.body.apply(self.panes.kind.0, "");
+        styles.body.apply(self.panes.relate.0, "");
+        styles.body.apply(self.panes.search.0, "搜尋筆記");
+        styles.title.apply(self.panes.title.0, "標題");
+        // The controls have the new fonts by now, so the old ones can go.
+        STYLES.with(|s| *s.borrow_mut() = Some(styles));
+        if let Screen::Work(work) = &mut self.screen {
+            work.settings();
+            if let Some(time) = notification_time() {
+                work.toast.set_stay(time, time.saturating_mul(2));
+            }
+        }
+    }
+
+    fn paint(&mut self) -> Result<()> {
+        let mut r = RECT::default();
+        // SAFETY: `r` outlives the call.
+        unsafe { GetClientRect(self.hwnd, &mut r) }?;
+        let size = D2D_SIZE_U {
+            width: r.right.max(1) as u32,
+            height: r.bottom.max(1) as u32,
+        };
+        let target = match &self.target {
+            Some(target) => target.clone(),
+            None => {
+                let window = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                    hwnd: self.hwnd,
+                    pixelSize: size,
+                    ..Default::default()
+                };
+                // SAFETY: the window is alive and the structures outlive the call.
+                let target = unsafe {
+                    self.d2d
+                        .CreateHwndRenderTarget(&Default::default(), &window)?
+                };
+                self.target.insert(target).clone()
+            }
+        };
+        let bounds = self.size();
+        let mut p = Painter::new(self.theme, self.scale, &self.renderer);
+        p.fill(bounds, 0.0, self.theme.bg);
+        match &mut self.screen {
+            Screen::Ask(gate) => gate.paint(&mut p),
+            Screen::Busy(words) => {
+                let at = Rect::new(0.0, (bounds.h * 0.4).floor(), bounds.w, Font::Title.line());
+                p.text(Text::new(at, words, Font::Title, self.theme.text_dim).centered());
+            }
+            Screen::Notice(notice) => notice.paint(&mut p),
+            Screen::Work(work) => work.paint(&mut p),
+        }
+        let shapes = p.finish();
+        // SAFETY: drawing is between BeginDraw and EndDraw.
+        unsafe {
+            target.SetDpi(96.0 * self.scale, 96.0 * self.scale);
+            let _ = target.Resize(&size);
+            target.BeginDraw();
+            let drawn = self.renderer.draw(&target, &shapes);
+            // A lost device: the next frame makes a new target.
+            if target.EndDraw(None, None).is_err() {
+                self.target = None;
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            drawn
+        }
+    }
+
+    fn ask(&mut self, ask: Ask, error: Option<&str>) {
+        let gate = Gate::new(ask, self.secrets, error);
+        gate.start();
+        self.screen = Screen::Ask(gate);
+    }
+
+    /// Goes on with what a form was filled in with.
+    fn answered(&mut self, answer: Answer) {
+        let Screen::Ask(gate) = &mut self.screen else {
+            return;
+        };
+        if answer == Answer::Other {
+            gate.clear();
+            let other = match gate.ask {
+                Ask::Password => Ask::Recovery,
+                Ask::Recovery => Ask::Password,
+                Ask::New => return,
+            };
+            return self.ask(other, None);
+        }
+        let Some(secret) = gate.secret() else {
+            return;
+        };
+        gate.clear();
+        self.asked = gate.ask;
+        self.screen = Screen::Busy(match self.asked {
+            Ask::New => "正在建立筆記庫…",
+            Ask::Password | Ask::Recovery => "正在解鎖…",
+        });
+        self.keyboard_here();
+        let (place, asked, sender) = (self.place.clone(), self.asked, self.sender.clone());
+        let kept = self.kept.as_ref().map(|work| work.header().clone());
+        // Handles are plain numbers to other threads; posting to one is allowed.
+        let window = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let open = |secret| match &kept {
+                Some(header) => place.check(header, &secret).map(|()| Done::Same),
+                None => place.unlock(&secret).map(Done::Unlocked),
+            };
+            let done = match asked {
+                Ask::New => place.create(&secret).map(|(u, key)| Done::Made(u, key)),
+                Ask::Password => open(Secret::Password(secret)),
+                Ask::Recovery => open(Secret::Recovery(secret)),
+            };
+            // If the window has gone nobody waits, and the vault is closed again.
+            let _ = sender.send(done);
+            // SAFETY: no pointers are passed; a window that has gone is an error.
+            let _ = unsafe {
+                PostMessageW(Some(HWND(window as *mut _)), ARRIVED, WPARAM(0), LPARAM(0))
+            };
+        });
+    }
+
+    fn keyboard_here(&self) {
+        // SAFETY: a window of this thread.
+        let _ = unsafe { SetFocus(Some(self.hwnd)) };
+    }
+
+    /// The files to be brought in were read.
+    fn gathered(&mut self) {
+        while let Ok((count, files)) = self.gathering.1.try_recv() {
+            let Screen::Work(work) = &mut self.screen else {
+                continue;
+            };
+            match files {
+                _ if count != self.count => {}
+                Taken::Notes(files) => work.bring_in(files, Instant::now()),
+                Taken::Files(note, files) => work.take_in(note, files, Instant::now()),
+            }
+        }
+    }
+
+    /// The vault is open, or could not be opened.
+    fn arrived(&mut self) {
+        let Ok(done) = self.arrived.try_recv() else {
+            return;
+        };
+        self.unlocked = Instant::now();
+        let new = |notes| Box::new(Work::new(notes, self.place.clone(), self.panes, zone_ms()));
+        match done {
+            Err(error) => self.refused(error),
+            Ok(Done::Made(library, key)) => {
+                self.screen = Screen::Notice(Notice::key(key, new(library)));
+            }
+            Ok(Done::Unlocked(library)) => {
+                let work = new(library);
+                if let Some(which) = work.doubted() {
+                    self.screen = Screen::Notice(Notice::older(which, work));
+                } else {
+                    self.work(work, true, false);
+                }
+            }
+            Ok(Done::Same) => {
+                if let Some(work) = self.kept.take() {
+                    self.show(work);
+                    if let Screen::Work(work) = &mut self.screen {
+                        work.resume(Instant::now());
+                    }
+                }
+            }
+        }
+    }
+
+    fn refused(&mut self, error: Error) {
+        let why = explain_store(error.kind);
+        match error.kind {
+            // Something that another try can put right.
+            ErrorKind::WrongSecretOrDamaged
+            | ErrorKind::BadRecoveryKey
+            | ErrorKind::PasswordTooShort
+            | ErrorKind::Locked
+            | ErrorKind::OutOfMemory
+            | ErrorKind::Io => self.ask(self.asked, Some(why)),
+            _ if self.kept.is_some() => self.ask(self.asked, Some(why)),
+            _ => self.screen = Screen::Notice(Notice::failed(why)),
+        }
+    }
+
+    fn work(&mut self, mut work: Box<Work>, write: bool, confirmed: bool) {
+        work.start(write, confirmed, Instant::now());
+        self.show(work);
+    }
+
+    fn show(&mut self, work: Box<Work>) {
+        self.count += 1;
+        self.screen = Screen::Work(work);
+        self.restyle();
+    }
+
+    /// Goes on after a notice. True if the window is to be closed.
+    fn noticed(&mut self, button: usize) -> bool {
+        let busy = Screen::Busy("");
+        match std::mem::replace(&mut self.screen, busy) {
+            Screen::Notice(notice) => match notice.then {
+                Then::Key(work) => self.work(work, true, false),
+                Then::Older(work) => self.work(work, button == 1, true),
+                Then::Close => return true,
+            },
+            other => self.screen = other,
+        }
+        false
+    }
+
+    /// Stores and closes the notes. If they cannot be stored they are kept behind the
+    /// password. Nothing is locked while the recovery key is shown, which would be lost.
+    fn lock(&mut self) {
+        match std::mem::replace(&mut self.screen, Screen::Busy("")) {
+            Screen::Work(work) => self.put_away(work),
+            Screen::Notice(Notice {
+                then: Then::Older(_),
+                ..
+            }) => self.ask(Ask::Password, None),
+            other => self.screen = other,
+        }
+    }
+
+    fn put_away(&mut self, mut work: Box<Work>) {
+        let now = Instant::now();
+        let stored = work.leave(now);
+        work.mark(now);
+        if stored {
+            work.wipe();
+            // Closed before the password can be asked for, as that opens it again.
+            drop(work);
+            self.ask(Ask::Password, None);
+        } else {
+            work.veil();
+            self.kept = Some(work);
+            let words = "有一則筆記還沒存檔，內容仍留著。解鎖後會再存一次。";
+            self.ask(Ask::Password, Some(words));
+        }
+        self.renderer.clear_cache();
+    }
+
+    fn mouse(&mut self, event: Event) -> bool {
+        match &mut self.screen {
+            Screen::Ask(gate) => {
+                if let Some(answer) = gate.mouse(&event) {
+                    self.answered(answer);
+                }
+            }
+            Screen::Busy(_) => {}
+            Screen::Notice(notice) => {
+                if let Some(button) = notice.mouse(&event) {
+                    return self.noticed(button);
+                }
+            }
+            Screen::Work(work) => {
+                if work.mouse(&event, Instant::now()) {
+                    self.lock();
+                }
+            }
+        }
+        false
+    }
+
+    /// A key for the widgets: whether it was used, and whether the window closes.
+    fn key(&mut self, code: u16, ctrl: bool, shift: bool) -> (bool, bool) {
+        let now = Instant::now();
+        let hwnd = self.hwnd;
+        match &mut self.screen {
+            Screen::Ask(gate) => {
+                let Some(key) = key_of(code).filter(|_| !ctrl) else {
+                    return (false, false);
+                };
+                // SAFETY: a window of this thread.
+                let leave = || drop(unsafe { SetFocus(Some(hwnd)) });
+                if let Some(answer) = gate.key(key, shift, leave) {
+                    self.answered(answer);
+                }
+                (matches!(key, Key::Tab | Key::Enter), false)
+            }
+            Screen::Busy(_) => (false, false),
+            Screen::Notice(notice) => {
+                let pressed = key_of(code).and_then(|key| notice.key_down(key, shift));
+                (true, pressed.is_some_and(|button| self.noticed(button)))
+            }
+            Screen::Work(work) => {
+                let used = match (ctrl, VIRTUAL_KEY(code)) {
+                    (true, VK_N) => {
+                        work.begin(now);
+                        true
+                    }
+                    (true, VK_F) => {
+                        work.look();
+                        true
+                    }
+                    (true, VK_S) => {
+                        work.save_now(now);
+                        true
+                    }
+                    (true, VK_T) => {
+                        work.plan();
+                        true
+                    }
+                    (true, VK_K) => {
+                        work.turn_kind();
+                        true
+                    }
+                    (true, VK_R) => {
+                        work.turn_relate(now);
+                        true
+                    }
+                    (true, VK_H) => {
+                        work.look_back(now);
+                        true
+                    }
+                    (true, VK_E) => {
+                        work.ask_export(now);
+                        true
+                    }
+                    (true, VK_1) => {
+                        work.turn_to(Side::Day);
+                        true
+                    }
+                    (true, VK_2) => {
+                        work.turn_to(Side::Notes);
+                        true
+                    }
+                    (true, VK_3) => {
+                        work.turn_team();
+                        true
+                    }
+                    (true, VK_L) => {
+                        self.lock();
+                        true
+                    }
+                    (true, VK_Z) => work.undo_key(now),
+                    (false, VK_DELETE) => work.delete_key(now),
+                    (false, VK_F6) => {
+                        work.switch();
+                        true
+                    }
+                    (true, _) => false,
+                    (false, _) => {
+                        let Some(key) = key_of(code) else {
+                            return (false, false);
+                        };
+                        let (used, lock) = work.key(key, shift, now);
+                        if lock {
+                            self.lock();
+                        }
+                        used
+                    }
+                };
+                (used, false)
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        if let Screen::Work(work) = &mut self.screen {
+            work.tick(Instant::now());
+        }
+        if let Screen::Busy(_) = self.screen {
+            self.arrived();
+        }
+        if idle().min(self.unlocked.elapsed()) >= IDLE {
+            self.lock();
+        }
+    }
+
+    fn wheel(&mut self, screen: LPARAM, notches: f32) {
+        let mut at = POINT {
+            x: i32::from(screen.0 as u16 as i16),
+            y: i32::from((screen.0 >> 16) as u16 as i16),
+        };
+        // SAFETY: `at` outlives the call.
+        let _ = unsafe { ScreenToClient(self.hwnd, &mut at) };
+        if let Screen::Work(work) = &mut self.screen {
+            let (x, y) = (at.x as f32 / self.scale, at.y as f32 / self.scale);
+            work.wheel(x, y, notches);
+        }
+    }
+}
+
+/// How long keyboard and mouse have been quiet.
+fn idle() -> Duration {
+    let mut last = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: the structure knows its size and outlives the call.
+    unsafe {
+        if !GetLastInputInfo(&mut last).as_bool() {
+            return Duration::ZERO;
+        }
+        Duration::from_millis(u64::from(GetTickCount().wrapping_sub(last.dwTime)))
+    }
+}
+
+/// Local time less UTC, in milliseconds.
+fn zone_ms() -> i64 {
+    let mut zone = TIME_ZONE_INFORMATION::default();
+    // SAFETY: `zone` outlives the call.
+    let kind = unsafe { GetTimeZoneInformation(&mut zone) };
+    let extra = if kind == DAYLIGHT {
+        zone.DaylightBias
+    } else {
+        zone.StandardBias
+    };
+    -i64::from(zone.Bias + extra) * 60_000
+}
+
+/// Bytes of memory of this computer.
+fn memory() -> u64 {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the structure knows its size and outlives the call.
+    let known = unsafe { GlobalMemoryStatusEx(&mut status) };
+    known.map_or(0, |()| status.ullTotalPhys)
+}
+
+fn key_of(code: u16) -> Option<Key> {
+    Some(match VIRTUAL_KEY(code) {
+        VK_UP => Key::Up,
+        VK_DOWN => Key::Down,
+        VK_HOME => Key::Home,
+        VK_END => Key::End,
+        VK_PRIOR => Key::PageUp,
+        VK_NEXT => Key::PageDown,
+        VK_RETURN => Key::Enter,
+        VK_TAB => Key::Tab,
+        VK_SPACE => Key::Space,
+        VK_ESCAPE => Key::Escape,
+        _ => return None,
+    })
+}
+
+/// Keys that belong to the window, whichever part has the keyboard. While an input
+/// method is composing, the key code is not one of these.
+fn take_key(message: &MSG) -> bool {
+    if message.message != WM_KEYDOWN {
+        return false;
+    }
+    let down = |key: VIRTUAL_KEY| {
+        // SAFETY: no pointers.
+        unsafe { GetKeyState(i32::from(key.0)) < 0 }
+    };
+    // Ctrl and Alt together write characters on some keyboards.
+    let (ctrl, shift) = (down(VK_CONTROL) && !down(VK_MENU), down(VK_SHIFT));
+    let (used, close) = with(|app| {
+        let (used, close) = app.key(message.wParam.0 as u16, ctrl, shift);
+        if used {
+            app.refresh();
+        }
+        (used, close)
+    })
+    .unwrap_or_default();
+    if close {
+        shut();
+    }
+    used
+}
+
+/// Ends the window. The state must not be borrowed.
+fn shut() {
+    if let Some(hwnd) = with(|app| app.hwnd) {
+        // SAFETY: a window of this thread.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+}
+
+/// Asks before something is lost. The state must not be borrowed, as the window goes
+/// on getting messages meanwhile.
+fn agreed(hwnd: HWND, question: windows::core::PCWSTR) -> bool {
+    let style = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
+    // SAFETY: both strings are static.
+    unsafe { MessageBoxW(Some(hwnd), question, w!("FastNotes"), style) == IDYES }
+}
+
+/// Stores and closes, unless the user wants to stay.
+fn close(hwnd: HWND) {
+    enum Then {
+        Stay,
+        Shut,
+        Ask(windows::core::PCWSTR),
+    }
+    const LOSES: Then = Then::Ask(w!("這則筆記還沒存檔，關閉後最近的修改會消失。仍要關閉嗎？"));
+    let then = update(|app| match &mut app.screen {
+        // The vault that is being made has a recovery key that nobody has seen.
+        Screen::Busy(_) if app.asked == Ask::New => Then::Stay,
+        _ if app.kept.is_some() => LOSES,
+        Screen::Work(work) => {
+            let now = Instant::now();
+            if !work.leave(now) {
+                return LOSES;
+            }
+            work.mark(now);
+            Then::Shut
+        }
+        Screen::Notice(Notice {
+            then: gate::Then::Key(_),
+            ..
+        }) => Then::Ask(w!("復原金鑰只會顯示這一次。確定已經抄下，要關閉嗎？")),
+        _ => Then::Shut,
+    });
+    let shuts = match then {
+        Some(Then::Shut) => true,
+        Some(Then::Ask(words)) => agreed(hwnd, words),
+        // Nothing can be stored while the state is busy.
+        Some(Then::Stay) | None => false,
+    };
+    if shuts {
+        shut();
+    }
+}
+
+/// Asks where the open note is to go as a file, and writes it. If the notes were locked
+/// meanwhile, nothing is written.
+fn export(hwnd: HWND) {
+    let open = with(|app| match &app.screen {
+        Screen::Work(work) => work.to_export().map(|open| (open, app.place.clone())),
+        _ => None,
+    });
+    let Some(((id, name), place)) = open.flatten() else {
+        return;
+    };
+    match save::ask(hwnd, &name, save::note_kinds(place.templates())) {
+        Ok(Some((path, choice))) => export_to(id, &path, choice),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
+    }
+}
+
+/// The same for the table of the tasks that are shown.
+fn export_table(hwnd: HWND) {
+    let shown = with(|app| match &app.screen {
+        Screen::Work(work) => Some(work.home()),
+        _ => None,
+    });
+    let Some(home) = shown.flatten() else {
+        return;
+    };
+    let name = match home {
+        Home::Mine => "我的工作總表",
+        Home::Team => "團隊工作總表",
+    };
+    match save::ask(hwnd, name, save::table_kinds()) {
+        Ok(Some((path, format))) => table_to(home, &path, format),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
+    }
+}
+
+fn table_to(home: Home, path: &Path, format: TableFormat) {
+    update(|app| {
+        if let Screen::Work(work) = &mut app.screen {
+            work.export_table(home, path, format, Instant::now());
+        }
+    });
+}
+
+/// The same for the notes that are listed.
+fn export_notes(hwnd: HWND) {
+    match save::ask(hwnd, "筆記", save::archive_kinds()) {
+        Ok(Some((path, format))) => notes_to(&path, format),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
+    }
+}
+
+fn notes_to(path: &Path, format: ArchiveFormat) {
+    update(|app| {
+        if let Screen::Work(work) = &mut app.screen {
+            work.export_notes(path, format, Instant::now());
+        }
+    });
+}
+
+/// Asks for files with notes and brings them in.
+fn bring_in(hwnd: HWND) {
+    match open::ask(hwnd) {
+        Ok(Some(paths)) => gather(paths, For::Notes),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
+    }
+}
+
+/// Asks for files that are to belong to the open note.
+fn attach(hwnd: HWND) {
+    match open::ask_any(hwnd) {
+        Ok(Some(paths)) => gather(paths, For::Files),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
+    }
+}
+
+/// Asks where a file of the open note is to go, and writes it.
+fn give_out(hwnd: HWND) {
+    let wanted = with(|app| match &mut app.screen {
+        Screen::Work(work) => work.wanted_file(),
+        _ => None,
+    });
+    let Some((id, name)) = wanted.flatten() else {
+        return;
+    };
+    match save::ask(hwnd, &name, save::any_kind()) {
+        Ok(Some((path, ()))) => file_to(id, &path),
+        Ok(None) => {}
+        Err(error) => no_dialog(&error),
+    }
+}
+
+fn file_to(id: Id, path: &Path) {
+    update(|app| {
+        if let Screen::Work(work) = &mut app.screen {
+            work.give_out(id, path, Instant::now());
+        }
+    });
+}
+
+/// Files dropped on the open note are to belong to it; others, and folders, are notes to
+/// be brought in.
+fn dropped(paths: Vec<PathBuf>, at: POINT) {
+    let on_note = with(|app| match &app.screen {
+        Screen::Work(work) => work.over_note(at.x as f32 / app.scale, at.y as f32 / app.scale),
+        _ => false,
+    });
+    let files = on_note == Some(true) && !paths.iter().any(|path| path.is_dir());
+    gather(paths, if files { For::Files } else { For::Notes });
+}
+
+/// Has a thread read the files, which may take a while.
+fn gather(paths: Vec<PathBuf>, what: For) {
+    let (Some(first), more) = (paths.first().cloned(), paths.len() > 1) else {
+        return;
+    };
+    let ready = update(|app| {
+        let Screen::Work(work) = &mut app.screen else {
+            return None;
+        };
+        let note = match what {
+            For::Notes => work.brings_in(&first, more, Instant::now()).then_some(None),
+            For::Files => work.takes_in(&first, more, Instant::now()).map(Some),
+        };
+        // Handles are plain numbers to other threads; posting to one is allowed.
+        Some((
+            note?,
+            app.count,
+            app.gathering.0.clone(),
+            app.hwnd.0 as isize,
+        ))
+    });
+    let Some((note, count, sender, window)) = ready.flatten() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let read = match note {
+            None => Taken::Notes(import::gather(&paths)),
+            Some(note) => Taken::Files(note, files::read(&paths)),
+        };
+        let _ = sender.send((count, read));
+        let window = Some(HWND(window as *mut _));
+        // SAFETY: no pointers are passed; a window that has gone is an error.
+        let _ = unsafe { PostMessageW(window, GATHERED, WPARAM(0), LPARAM(0)) };
+    });
+}
+
+fn no_dialog(error: &windows::core::Error) {
+    let words = format!("無法開啟選檔視窗（{:08X}）", error.code().0);
+    #[cfg(feature = "test-hooks")]
+    eprintln!("{words} {error}");
+    update(|app| {
+        if let Screen::Work(work) = &mut app.screen {
+            work.say(&words, Instant::now());
+        }
+    });
+}
+
+fn export_to(id: Id, path: &Path, choice: Choice) {
+    update(|app| {
+        if let Screen::Work(work) = &mut app.screen {
+            work.export(id, path, choice, Instant::now());
+        }
+    });
+}
+
+extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let mouse = |make: fn(f32, f32) -> Event| {
+        let close = update(|app| {
+            let part = |shift: u32| f32::from((lparam.0 >> shift) as u16 as i16) / app.scale;
+            app.mouse(make(part(0), part(16)))
+        });
+        if close == Some(true) {
+            shut();
+        }
+    };
+    match msg {
+        WM_PAINT => {
+            // Validated first, so that painting can ask for another frame.
+            // SAFETY: a window of this thread.
+            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            let _ = with(App::paint);
+            return LRESULT(0);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_SIZE => drop(update(|_| ())),
+        WM_MOUSEMOVE => {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: `track` outlives the call.
+            let _ = unsafe { TrackMouseEvent(&mut track) };
+            mouse(Event::Move);
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            // SAFETY: a window of this thread.
+            unsafe {
+                SetCapture(hwnd);
+                let _ = SetFocus(Some(hwnd));
+            }
+            mouse(if msg == WM_LBUTTONDOWN {
+                Event::Down
+            } else {
+                Event::DoubleClick
+            });
+        }
+        WM_LBUTTONUP => {
+            mouse(Event::Up);
+            // SAFETY: no pointers.
+            let _ = unsafe { ReleaseCapture() };
+        }
+        WM_MOUSELEAVE => mouse(|_, _| Event::Leave),
+        WM_CAPTURECHANGED => mouse(|_, _| Event::CaptureLost),
+        WM_MOUSEWHEEL => {
+            let notches = f32::from((wparam.0 >> 16) as u16 as i16) / 120.0;
+            update(|app| app.wheel(lparam, notches));
+        }
+        WM_CHAR => {
+            update(|app| match &mut app.screen {
+                Screen::Work(work) => work.typed(wparam.0 as u16),
+                _ => false,
+            });
+        }
+        WM_TIMER => drop(update(App::tick)),
+        ARRIVED => drop(update(App::arrived)),
+        // Asked a second time while the dialog is up.
+        // SAFETY: a window of this thread.
+        DIALOG if !unsafe { IsWindowEnabled(hwnd) }.as_bool() => {}
+        DIALOG if wparam.0 == Dialog::Note as usize => export(hwnd),
+        DIALOG if wparam.0 == Dialog::Table as usize => export_table(hwnd),
+        DIALOG if wparam.0 == Dialog::Notes as usize => export_notes(hwnd),
+        DIALOG if wparam.0 == Dialog::Import as usize => bring_in(hwnd),
+        DIALOG if wparam.0 == Dialog::Attach as usize => attach(hwnd),
+        DIALOG if wparam.0 == Dialog::File as usize => give_out(hwnd),
+        GATHERED => drop(update(App::gathered)),
+        WM_DROPFILES => {
+            let (paths, at) = open::dropped(HDROP(wparam.0 as *mut _));
+            dropped(paths, at);
+            return LRESULT(0);
+        }
+        // Something was typed, or the keyboard went elsewhere: refreshing sees to it.
+        window::NEWS | WM_COMMAND => drop(update(|_| ())),
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+            let (dc, edit) = (HDC(wparam.0 as *mut _), Edit(HWND(lparam.0 as *mut _)));
+            let brush = STYLES.with(|s| {
+                let styles = s.try_borrow().ok()?;
+                let styles = styles.as_ref()?;
+                let title = edit == styles.title_edit;
+                let style = if title { &styles.title } else { &styles.body };
+                Some(style.colors(dc))
+            });
+            if let Some(brush) = brush {
+                return LRESULT(brush.0 as isize);
+            }
+        }
+        WM_DPICHANGED if lparam.0 != 0 && wparam.0 & 0xffff != 0 => {
+            // SAFETY: with this message the parameter points to the suggested rectangle.
+            let r = unsafe { *(lparam.0 as *const RECT) };
+            let scale = f32::from(wparam.0 as u16) / 96.0;
+            update(|app| {
+                app.scale = scale;
+                window::rescale(scale);
+                app.restyle();
+            });
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            // SAFETY: a window of this thread, and no borrow is held.
+            let _ = unsafe { SetWindowPos(hwnd, None, r.left, r.top, w, h, SWP_NOZORDER) };
+            return LRESULT(0);
+        }
+        WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            update(App::restyle);
+            if let Some(note) = with(|app| app.panes.note) {
+                // Only windows without a parent are told by the system.
+                // SAFETY: a window of this thread; its procedure reads no pointer.
+                unsafe { SendMessageW(note, WM_SYSCOLORCHANGE, None, None) };
+            }
+        }
+        WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_LOCK => drop(update(App::lock)),
+        WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => drop(update(App::lock)),
+        // The session ends in a moment: there is no time to ask.
+        WM_ENDSESSION if wparam.0 != 0 => drop(update(App::lock)),
+        WM_CLOSE => {
+            close(hwnd);
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            // SAFETY: a window of this thread.
+            unsafe {
+                let _ = WTSUnRegisterSessionNotification(hwnd);
+                PostQuitMessage(0);
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    // SAFETY: the arguments are the ones received.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Makes the window, not yet shown, for the vault below a folder.
+pub fn create(root: &Path) -> Result<HWND> {
+    // SAFETY: plain window setup; every string is static, and the window procedure has
+    // the right signature.
+    let (hwnd, instance) = unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = HINSTANCE::from(GetModuleHandleW(None)?);
+        let class = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: w!("FastNotes"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class.lpszClassName,
+            w!("FastNotes"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+        // Without this the notes lock by the time that passes alone.
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        DragAcceptFiles(hwnd, true);
+        (hwnd, instance)
+    };
+    let edit = |secret| Edit::new(hwnd, instance, secret);
+    let secrets = [edit(true)?, edit(true)?];
+    let panes = Panes {
+        main: hwnd,
+        search: edit(false)?,
+        title: edit(false)?,
+        task: [edit(false)?, edit(false)?],
+        kind: edit(false)?,
+        relate: edit(false)?,
+        note: window::create_in(Some(hwnd), String::new(), Names::default(), None)?,
+    };
+    window::with_view(|view| (view.links, view.locked) = (true, true));
+    // SAFETY: a window of this thread.
+    let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+    let (sender, arrived) = channel();
+    let mut app = App {
+        hwnd,
+        renderer: Renderer::new()?,
+        // SAFETY: no pointers.
+        d2d: unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? },
+        target: None,
+        theme: current_theme(),
+        scale,
+        place: Place::new(root, memory()),
+        secrets,
+        panes,
+        screen: Screen::Busy(""),
+        kept: None,
+        asked: Ask::Password,
+        sender,
+        arrived,
+        gathering: channel(),
+        count: 0,
+        unlocked: Instant::now(),
+    };
+    app.restyle();
+    match app.place.is_empty() {
+        Ok(true) => app.ask(Ask::New, None),
+        Ok(false) => app.ask(Ask::Password, None),
+        Err(error) => app.screen = Screen::Notice(Notice::failed(explain_store(error.kind))),
+    }
+    APP.with(|a| *a.borrow_mut() = Some(app));
+    let px = |v: f32| (v * scale) as i32;
+    // SAFETY: a window of this thread, and no borrow is held.
+    unsafe {
+        let flags = SWP_NOMOVE | SWP_NOZORDER;
+        SetWindowPos(hwnd, None, 0, 0, px(1080.0), px(720.0), flags)?;
+    }
+    Ok(hwnd)
+}
+
+/// Hands on one message, keys of the window first.
+pub fn dispatch(message: &MSG) {
+    if !take_key(message) {
+        // SAFETY: the message outlives the calls.
+        unsafe {
+            let _ = TranslateMessage(message);
+            DispatchMessageW(message);
+        }
+    }
+}
+
+/// Lets go of the state once the window has gone, the notes included.
+pub fn end() {
+    APP.with(|a| a.borrow_mut().take());
+    STYLES.with(|s| s.borrow_mut().take());
+}
+
+/// Opens the notes of this user and runs until the window is closed.
+pub fn open() -> std::result::Result<(), String> {
+    let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let root = root
+        .filter(|path| path.is_absolute())
+        .ok_or("LOCALAPPDATA is not set")?;
+    let run = || -> Result<()> {
+        let hwnd = create(&root.join("FastNotes"))?;
+        // SAFETY: a window of this thread, and `message` outlives the calls.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                dispatch(&message);
+            }
+        }
+        end();
+        Ok(())
+    };
+    run().map_err(|e| e.to_string())
+}
+
+/// What the window shows, for tests.
+#[cfg(feature = "test-hooks")]
+pub fn showing() -> &'static str {
+    let name = |app: &mut App| match &app.screen {
+        Screen::Ask(gate) => match gate.ask {
+            Ask::New => "new",
+            Ask::Password => "password",
+            Ask::Recovery => "recovery",
+        },
+        Screen::Busy(_) => "busy",
+        Screen::Notice(notice) => match notice.then {
+            Then::Key(_) => "key",
+            Then::Older(_) => "older",
+            Then::Close => "failed",
+        },
+        Screen::Work(_) => "notes",
+    };
+    with(name).unwrap_or("nothing")
+}
+
+/// The controls of the window for tests: two for secrets, search, title, note, a new
+/// task, words for one, what the note is, and what it belongs with.
+#[cfg(feature = "test-hooks")]
+pub fn controls() -> Option<[HWND; 9]> {
+    with(|app| {
+        let [first, again] = app.secrets;
+        let Panes {
+            search,
+            title,
+            note,
+            task: [add, say],
+            kind,
+            relate,
+            ..
+        } = app.panes;
+        [
+            first.0, again.0, search.0, title.0, note, add.0, say.0, kind.0, relate.0,
+        ]
+    })
+}
+
+/// Writes the open note to a file, for tests, without the dialog.
+#[cfg(feature = "test-hooks")]
+pub fn export_open(path: &Path, choice: Choice) {
+    let open = with(|app| match &app.screen {
+        Screen::Work(work) => work.to_export(),
+        _ => None,
+    });
+    if let Some((id, _)) = open.flatten() {
+        export_to(id, path, choice);
+    }
+}
+
+/// Writes the tasks of the shown side to a file, for tests, without the dialog.
+#[cfg(feature = "test-hooks")]
+pub fn export_tasks(path: &Path, format: TableFormat) {
+    let shown = with(|app| match &app.screen {
+        Screen::Work(work) => Some(work.home()),
+        _ => None,
+    });
+    if let Some(home) = shown.flatten() {
+        table_to(home, path, format);
+    }
+}
+
+/// Writes the listed notes to a file, for tests, without the dialog.
+#[cfg(feature = "test-hooks")]
+pub fn export_listed(path: &Path, format: ArchiveFormat) {
+    notes_to(path, format);
+}
+
+/// Brings in files, for tests, without the dialog.
+#[cfg(feature = "test-hooks")]
+pub fn import_files(paths: Vec<PathBuf>) {
+    gather(paths, For::Notes);
+}
+
+/// Drops files on the open note, for tests.
+#[cfg(feature = "test-hooks")]
+pub fn drop_files(paths: Vec<PathBuf>) {
+    let place = with(|app| match &app.screen {
+        Screen::Work(work) => work.note_place(app.scale),
+        _ => POINT::default(),
+    });
+    dropped(paths, place.unwrap_or_default());
+}
+
+/// Writes the file that is asked for, for tests, without the dialog.
+#[cfg(feature = "test-hooks")]
+pub fn export_file(id: Id, path: &Path) {
+    file_to(id, path);
+}
+
+/// How many notes are stored, for tests.
+#[cfg(feature = "test-hooks")]
+pub fn stored() -> Option<usize> {
+    with(|app| match &app.screen {
+        Screen::Work(work) => Some(work.stored()),
+        _ => None,
+    })
+    .flatten()
+}

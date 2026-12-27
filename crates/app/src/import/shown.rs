@@ -1,0 +1,182 @@
+//! Pictures and other files that the notes being brought in show or name.
+
+use std::collections::{HashMap, HashSet};
+
+use fastnotes_note::File;
+use fastnotes_vault::Error;
+
+use super::{short, Maker, Report, Source};
+
+/// How large they are together.
+pub const LARGEST: usize = crate::files::LARGEST;
+
+/// What a page may use of the files that were found with it.
+#[derive(Default)]
+pub struct Shown {
+    files: Vec<One>,
+    /// How large they are together.
+    size: usize,
+    /// By the whole name, and by the last part of it, both in small letters.
+    paths: HashMap<String, usize>,
+    names: HashMap<String, usize>,
+}
+
+struct One {
+    name: String,
+    bytes: Option<Vec<u8>>,
+    /// What it is in the vault, once a note uses it.
+    kept: Option<File>,
+}
+
+impl Shown {
+    /// Has this file ready for the notes. One that was not read, so that it is empty, or
+    /// for which there is no room is only told of.
+    pub fn add(&mut self, file: Source) {
+        let at = self.files.len();
+        let path = file.name.to_lowercase();
+        self.names.entry(last(&path).into()).or_insert(at);
+        self.paths.entry(path).or_insert(at);
+        let bytes = file.bytes.unwrap_or_default();
+        let fits = !bytes.is_empty() && self.size + bytes.len() <= LARGEST;
+        self.size += if fits { bytes.len() } else { 0 };
+        self.files.push(One {
+            name: file.name,
+            bytes: fits.then_some(bytes),
+            kept: None,
+        });
+    }
+
+    /// The place of the file that a page names like this: beside itself, by the whole
+    /// name, or as Obsidian does by the last part alone.
+    fn find(&self, page: &str, target: &str) -> Option<usize> {
+        if target.contains("://") {
+            return None;
+        }
+        let target = decoded(target).replace('\\', "/").to_lowercase();
+        let folder = page.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let beside = joined(&folder.to_lowercase(), &target);
+        let beside = beside.and_then(|path| self.paths.get(&path));
+        let whole = || self.paths.get(target.trim_start_matches('/'));
+        let last = || self.names.get(last(&target));
+        let at = beside.or_else(whole).or_else(last).copied()?;
+        self.files.get(at)?.bytes.as_ref()?;
+        Some(at)
+    }
+
+    /// Whether there is such a file.
+    pub fn has(&self, page: &str, target: &str) -> bool {
+        self.find(page, target).is_some()
+    }
+
+    /// Stores the file that a page names like this, if there is one. Notes that name the
+    /// same file have it together.
+    pub fn take(
+        &mut self,
+        page: &str,
+        target: &str,
+        make: &mut dyn Maker,
+    ) -> Result<Option<File>, Error> {
+        let at = self.find(page, target);
+        let Some(one) = at.and_then(|at| self.files.get_mut(at)) else {
+            return Ok(None);
+        };
+        if one.kept.is_none() {
+            let bytes = one.bytes.as_deref().unwrap_or_default();
+            one.kept = Some(make.keep(&short(last(&one.name)), bytes)?);
+        }
+        Ok(one.kept.clone())
+    }
+
+    /// Tells of those that no note has.
+    pub fn tell(self, report: &mut Report) {
+        for one in self.files.into_iter().filter(|one| one.kept.is_none()) {
+            let end = one.name.rsplit_once('.').map(|(_, end)| end.to_lowercase());
+            match end.as_deref() {
+                Some("org" | "html" | "htm" | "docx" | "pdf" | "xlsx") => {
+                    report.failed.push((one.name, "還不能匯入這種檔案"));
+                }
+                _ => report.left += 1,
+            }
+        }
+    }
+}
+
+fn last(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, last)| last)
+}
+
+/// A name in a folder, without `.` and `..`; `None` if it leads out of all that was
+/// chosen.
+fn joined(folder: &str, target: &str) -> Option<String> {
+    let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()?),
+            part => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// An address with what is written like `%20` as it is meant.
+fn decoded(target: &str) -> String {
+    let digit = |b: Option<&u8>| char::from(*b?).to_digit(16);
+    let bytes = target.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(byte) = bytes.get(at) {
+        let code = digit(bytes.get(at + 1)).zip(digit(bytes.get(at + 2)));
+        match code.filter(|_| *byte == b'%') {
+            Some((high, low)) => {
+                out.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            None => {
+                out.push(*byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| target.into())
+}
+
+/// The words of notes that could be the names of files, to read only those from a disk.
+#[derive(Default)]
+pub struct Mentioned {
+    names: HashSet<String>,
+    /// There is a note that could not be read here, so it may name any.
+    any: bool,
+}
+
+/// What can be before or after a name, or in it.
+const AROUND: &[char] = &[
+    '(', ')', '[', ']', '<', '>', '|', '"', '/', '\\', '\n', '\r', '#',
+];
+
+impl Mentioned {
+    /// Takes note of what is in the text of a note.
+    pub fn read(&mut self, note: &[u8]) {
+        let Ok(text) = std::str::from_utf8(note) else {
+            self.any = true;
+            return;
+        };
+        // A title may be after an address.
+        let words = text.split(AROUND);
+        let words = words.flat_map(|word| [word.trim(), word.split(' ').next().unwrap_or("")]);
+        for word in words.filter(|word| word.contains('.') && word.len() < 1024) {
+            self.names.insert(end_of(&decoded(word)));
+        }
+    }
+
+    /// Whether a file of this name may be meant. The end of it is enough, as it may be
+    /// in pieces above.
+    pub fn has(&self, name: &str) -> bool {
+        self.any || self.names.contains(&end_of(last(name)))
+    }
+}
+
+fn end_of(name: &str) -> String {
+    let end = name.rsplit(AROUND).next().unwrap_or_default();
+    end.trim().to_lowercase()
+}

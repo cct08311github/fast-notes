@@ -1,0 +1,236 @@
+//! Notes as files, and drafts of reports.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::path::Path;
+
+use common::{team_desk, write_in};
+use fastnotes_app::day::Deed;
+use fastnotes_app::draft::Draft;
+use fastnotes_app::export::{export, file_name, store, unpack, Format, Manner};
+use fastnotes_app::paragraph::Names;
+use fastnotes_app::vaults::Home;
+use fastnotes_core::date::Date;
+use fastnotes_core::id::Id;
+use fastnotes_note::Note;
+
+const TEXT: &str = "# 一\n\n段落 **粗** *斜* ~~刪~~ `a<b`\n- 甲 & 乙\n  - 內層\n\
+1. 第一\n- [x] 完成 due:2026-01-05 ^abc\n- [!decision] 用甲案\n> 引用\n\
+| 名 | 值 |\n|---|---|\n| <x> | \"1\" |\n\n---\n```\n  let x = 1;\n```\n@[n:01010101010101010101010101010101] 您好\n";
+
+fn written(format: Format) -> Vec<u8> {
+    let mut note = Note::new(1);
+    note.title = "報告 <一> \u{202e}反".into();
+    note.text = TEXT.into();
+    let mut names = Names::new();
+    names.insert(Id([1; 16]), "李<美>玲".into());
+    let manner = Manner {
+        format,
+        words: &str::to_string,
+        simplified: false,
+    };
+    export(&note, &names, manner).unwrap()
+}
+
+#[test]
+fn a_page_for_a_browser_has_words_only() {
+    let page = String::from_utf8(written(Format::Html)).unwrap();
+    assert!(page.contains("<title>報告 &lt;一&gt; ‹202E›反</title>"));
+    assert!(page.contains("<b>粗</b> <i>斜</i> <s>刪</s> <code>a&lt;b</code>"));
+    assert!(page.contains("<td> &lt;x&gt; </td><td> &quot;1&quot; </td>"));
+    assert!(page.contains("@李&lt;美&gt;玲"));
+    assert!(page.contains("default-src 'none'"));
+    assert!(!page.contains("---") && !page.contains("0101") && !page.contains("^abc"));
+}
+
+#[test]
+fn code_with_fences_in_it_stays_code_in_markdown() {
+    let mut note = Note::new(1);
+    note.text = "````\n```\n<b>甲</b>\n````\n**乙**\n".into();
+    let manner = Manner {
+        format: Format::Markdown,
+        words: &str::to_string,
+        simplified: false,
+    };
+    let page = String::from_utf8(export(&note, &Names::new(), manner).unwrap()).unwrap();
+    assert!(page.contains("````\n```\n<b>甲</b>\n````\n"), "{page}");
+}
+
+#[test]
+fn markdown_keeps_the_form_and_escapes_the_words() {
+    let page = String::from_utf8(written(Format::Markdown)).unwrap();
+    assert!(
+        page.starts_with("# 報告 \\<一\\> ‹202E›反\n\n## 一\n\n段落 **粗** *斜* ~~刪~~ `a<b`\n")
+    );
+    assert!(page.contains("- 甲 \\& 乙\n    - 內層\n1. 第一\n- [x] 完成 到期 2026-01-05\n- **決議** 用甲案\n\n> 引用\n\n"));
+    assert!(page.contains("| 名 | 值 |\n| --- | --- |\n| \\<x\\> | \"1\" |\n"));
+    assert!(page.contains("```\n  let x = 1;\n```\n"));
+}
+
+#[test]
+fn plain_text_is_for_any_program() {
+    let page = String::from_utf8(written(Format::Plain)).unwrap();
+    assert!(page.starts_with("\u{feff}報告 <一> ‹202E›反\r\n\r\n一\r\n"));
+    assert!(page.contains("- 甲 & 乙\r\n  - 內層\r\n1. 第一\r\n[x] 完成"));
+    assert!(page.contains("名\t值\r\n<x>\t\"1\"\r\n"));
+}
+
+#[test]
+fn a_word_file_is_well_formed() {
+    let file = written(Format::Word);
+    assert!(file.starts_with(b"PK\x03\x04"));
+    let parts = unpack(&file).unwrap();
+    let main = parts.iter().find(|(name, _)| name == "word/document.xml");
+    let text = std::str::from_utf8(&main.unwrap().1).unwrap();
+    assert!(text.contains("<w:pStyle w:val=\"Heading1\"/>"));
+    assert!(text.contains("a&lt;b") && text.contains("李&lt;美&gt;玲"));
+    assert!(!text.contains("0101010101"));
+    // For a look with another program.
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export.docx");
+    std::fs::write(out, &file).unwrap();
+}
+
+#[test]
+fn names_of_files_that_windows_accepts() {
+    assert_eq!(file_name("週報 2026/1/5–1/11"), "週報 2026-1-5–1-11");
+    assert_eq!(file_name(" ..\\..\\a:b. "), "-..-a-b");
+    assert_eq!(file_name("con.txt"), "_con.txt");
+    assert_eq!(file_name("COM1"), "_COM1");
+    assert_eq!(file_name("conout$"), "_conout$");
+    assert_eq!(file_name("Company"), "Company");
+    assert_eq!(file_name("?"), "-");
+    assert_eq!(file_name(""), "筆記");
+}
+
+#[test]
+fn a_file_is_replaced_as_a_whole() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export-store");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("a.txt");
+    store(&path, b"1", Id([1; 16])).unwrap();
+    store(&path, b"2", Id([2; 16])).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"2");
+    // It cannot take the place of a folder, and nothing is left behind.
+    std::fs::create_dir(root.join("b")).unwrap();
+    std::fs::write(root.join("b/c"), "").unwrap();
+    assert!(store(&root.join("b"), b"3", Id([3; 16])).is_err());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+}
+
+#[test]
+fn a_draft_is_a_private_note_that_is_not_written_twice() {
+    let mut desk = team_desk();
+    desk.add_person("王主任").unwrap();
+    write_in(
+        &mut desk,
+        Home::Team,
+        "系統更換",
+        "- [ ] 訂測試日期 due:2025-12-30\n",
+    );
+    desk.set_kind("重大專案").unwrap();
+    let at = desk.add_task(Home::Team, "寄報告 今天").unwrap();
+    desk.act(at, Deed::Finish).unwrap();
+    let at = desk.add_task(Home::Team, "- 看*合約* 1/9").unwrap();
+    desk.act(at, Deed::Report("看了 40%")).unwrap();
+
+    let (id, new) = desk
+        .draft(Draft::near(0, desk.today().unwrap()).unwrap())
+        .unwrap();
+    assert!(new);
+    assert_eq!(desk.vaults().home(id), Some(Home::Mine));
+    let note = desk.vaults().note(id).unwrap();
+    assert_eq!(note.title, "週報 2025/12/29–1/4");
+    assert_eq!(
+        note.text,
+        "## 本週完成\n- 寄報告，已完成\n\n## 其他推進\n\
+         - \\- 看\\*合約\\*，進度 40%，預計 1/9 完成\n\n## 重大項目進度\n\
+         - 系統更換：訂測試日期，原訂 12/30，已逾期\n"
+    );
+    assert_eq!(
+        desk.draft(Draft::near(0, desk.today().unwrap()).unwrap())
+            .unwrap(),
+        (id, false)
+    );
+    let (month, _) = desk
+        .draft(Draft::near(3, desk.today().unwrap()).unwrap())
+        .unwrap();
+    assert_eq!(
+        desk.vaults().note(month).unwrap().title,
+        "月報 2025 年 12 月"
+    );
+}
+
+#[test]
+fn the_report_of_a_year_goes_by_its_goals() {
+    let mut desk = team_desk();
+    desk.add_person("王主任").unwrap();
+    for (title, kind) in [
+        ("降低*成本*", "目標 2024-2026 黃燈 廠商延後"),
+        ("沒有動靜", "目標 2025"),
+        ("明年的事", "目標 2026"),
+    ] {
+        write_in(&mut desk, Home::Team, title, "");
+        desk.set_kind(kind).unwrap();
+    }
+    write_in(
+        &mut desk,
+        Home::Team,
+        "雜項",
+        "- [x] 換鎖 done:2025-05-02\n",
+    );
+    let (id, _) = desk
+        .draft(Draft::near(5, desk.today().unwrap()).unwrap())
+        .unwrap();
+    let note = desk.vaults().note(id).unwrap();
+    assert_eq!(note.title, "年終報告 2025 年");
+    assert_eq!(
+        note.text,
+        "## 降低\\*成本\\*\n黃燈：廠商延後\n沒有記錄到工作\n\n## 沒有動靜\n沒有記錄到工作\n\n\
+         ## 其他工作\n\n### 全年完成\n- 換鎖，已完成\n"
+    );
+}
+
+#[test]
+fn the_days_of_a_draft() {
+    let today = Date::parse("2027-03-01").unwrap();
+    let days = |draft: Option<Draft>| {
+        let period = draft.unwrap().period().unwrap();
+        (period.from.to_string(), period.to.to_string())
+    };
+    let of = |from: &str, to: &str| (from.to_string(), to.to_string());
+    let near = |at| days(Draft::near(at, today));
+    assert_eq!(near(0), of("2027-03-01", "2027-03-07"));
+    assert_eq!(near(1), of("2027-02-22", "2027-02-28"));
+    assert_eq!(near(3), of("2027-02-01", "2027-02-28"));
+    assert_eq!(near(5), of("2026-01-01", "2026-12-31"));
+    assert_eq!(Draft::near(Draft::NEAR.len(), today), None);
+
+    for (line, from, to) in [
+        ("產生週報", "2027-03-01", "2027-03-07"),
+        // Later in this week, and no day of this year yet.
+        ("產生週報 3/7", "2027-03-01", "2027-03-07"),
+        ("產生 週報 3/8", "2026-03-02", "2026-03-08"),
+        ("生成周报 2025/12/31", "2025-12-29", "2026-01-04"),
+        ("產生月報", "2027-03-01", "2027-03-31"),
+        ("產生月報 3月", "2027-03-01", "2027-03-31"),
+        ("產生月報 10月", "2026-10-01", "2026-10-31"),
+        ("產生月報 2024/2", "2024-02-01", "2024-02-29"),
+        ("產生月報 2024年2月", "2024-02-01", "2024-02-29"),
+        ("產生年終 2025", "2025-01-01", "2025-12-31"),
+    ] {
+        assert_eq!(days(Draft::parse(line, today)), of(from, to), "{line}");
+    }
+    for task in [
+        "週報 3/5",
+        "產生週報 給主管 3/5",
+        "產生週報 2/30",
+        "產生月報 13月",
+        "產生月報 3/5",
+        "產生年終 25",
+        "產生報告",
+    ] {
+        assert_eq!(Draft::parse(task, today), None, "{task}");
+    }
+}
