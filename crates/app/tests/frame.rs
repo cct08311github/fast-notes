@@ -18,10 +18,11 @@ use fastnotes_app::win::frame::{
 };
 use fastnotes_app::win::window::with_view;
 use fastnotes_core::id::Id;
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -163,27 +164,54 @@ impl Drop for Frame {
 }
 
 /// The window as it is on the screen, as a BMP file.
-/// Waits on another thread for a dialog, which holds up this one, and dismisses it.
+/// Waits on another thread for a dialog, which holds up this one, and dismisses it. Only
+/// windows of the calling thread count, as other tests open dialogs of the same name.
 fn close_dialog(title: &'static str) -> std::thread::JoinHandle<bool> {
+    // SAFETY: no pointers.
+    let thread = unsafe { GetCurrentThreadId() };
     std::thread::spawn(move || {
-        let units: Vec<u16> = title.encode_utf16().chain([0]).collect();
-        for _ in 0..300 {
+        let start = Instant::now();
+        let mut dismissed = false;
+        while start.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(100));
-            // SAFETY: the text ends with a zero and outlives the call.
-            if let Ok(dialog) = unsafe { FindWindowW(None, PCWSTR(units.as_ptr())) } {
+            if let Some(dialog) = window_of(thread, title) {
                 let cancel = WPARAM(IDCANCEL.0 as usize);
                 // SAFETY: no pointers.
                 let _ = unsafe { PostMessageW(Some(dialog), WM_COMMAND, cancel, LPARAM(0)) };
+                dismissed = true;
                 // It may not have been ready; once it is gone it is not found again.
                 std::thread::sleep(Duration::from_millis(500));
-                // SAFETY: as above.
-                if unsafe { FindWindowW(None, PCWSTR(units.as_ptr())) }.is_err() {
-                    return true;
-                }
+            }
+            if dismissed && window_of(thread, title).is_none() {
+                return true;
             }
         }
         false
     })
+}
+
+/// The visible window of a thread that has this title.
+fn window_of(thread: u32, title: &str) -> Option<HWND> {
+    unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: the value given to `EnumThreadWindows` below, which outlives the call.
+        let (title, found) = unsafe { &mut *(found.0 as *mut (&str, Option<HWND>)) };
+        let mut text = [0; 128];
+        // Unlike `GetWindowTextW` it does not wait for the thread of the window, which
+        // may itself be waiting for this one.
+        // SAFETY: the length goes with the slice.
+        let length = unsafe { InternalGetWindowText(window, &mut text) };
+        let text = String::from_utf16_lossy(&text[..length.max(0) as usize]);
+        // SAFETY: no pointers.
+        if text == *title && unsafe { IsWindowVisible(window) }.as_bool() {
+            *found = Some(window);
+        }
+        found.is_none().into()
+    }
+    let mut found = (title, None);
+    let to = LPARAM(&mut found as *mut (&str, Option<HWND>) as isize);
+    // SAFETY: `found` outlives the call, and only `each` uses it meanwhile.
+    let _ = unsafe { EnumThreadWindows(thread, Some(each), to) };
+    found.1
 }
 
 fn bitmap(hwnd: HWND) -> Vec<u8> {
