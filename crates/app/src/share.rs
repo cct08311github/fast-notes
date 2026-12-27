@@ -499,7 +499,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     }
 
     /// Whose seat it is: by their note, or as they were called when they came.
-    fn seat_name(&self, id: Id) -> String {
+    pub(crate) fn seat_name(&self, id: Id) -> String {
         let exchange = self.vaults().sharing.exchange.as_ref();
         let seat = exchange.and_then(|e| e.received().roster().seat(id));
         let noted = seat.and_then(|seat| self.names().get(&seat.person).cloned());

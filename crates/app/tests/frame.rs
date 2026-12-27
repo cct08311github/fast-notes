@@ -355,6 +355,61 @@ fn a_team_space_is_shared_from_an_invitation_on() {
     frame.key(VK_RETURN, false);
     assert!(locked());
     frame.picture("59-only-read");
+
+    // Both change the same line while the folder is out of reach.
+    let away = root.join("away");
+    let moved = |from: &std::path::Path, to: &std::path::Path| {
+        frame.until("nothing uses the folder", || {
+            std::fs::rename(from, to).is_ok()
+        });
+    };
+    moved(&share, &away);
+    let edit = |frame: &Frame, words: &str| {
+        frame.key(VK_F, true);
+        frame.write(2, "週會");
+        frame.key(VK_RETURN, false);
+        frame.type_note(words);
+        frame.key(VK_S, true);
+    };
+    edit(&frame, "下週");
+    drop(frame);
+    let frame = unlocked(&ours);
+    edit(&frame, "明天");
+    let mine = text();
+    frame.until("out of reach", || said("連不上"));
+    frame.until("the folder is back", || {
+        std::fs::rename(&away, &share).is_ok()
+    });
+    frame.until("mine is sent", || said("都已送出"));
+    drop(frame);
+    let frame = unlocked(&theirs);
+    let undecided = || sharing().unwrap().2;
+    frame.until("both are there", || undecided() == 1);
+    frame.key(VK_3, true);
+    frame.picture("60-undecided");
+    frame.key(VK_F, true);
+    frame.write(2, "週會");
+    frame.key(VK_RETURN, false);
+    frame.picture("61-to-choose");
+    // Past the buttons of the title.
+    frame.focus(frame.control(3));
+    for _ in 0..5 {
+        frame.key(VK_TAB, false);
+    }
+    frame.key(VK_RETURN, false);
+    frame.picture("62-versions");
+    assert!(text().contains("明天") && text().contains("下週"));
+    frame.key(VK_DOWN, false);
+    if text() != mine {
+        frame.key(VK_DOWN, false);
+    }
+    assert_eq!(text(), mine);
+    frame.picture("63-theirs");
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!((text(), undecided()), (mine, 0));
+    frame.until("the choice is sent", || said("都已送出"));
+    frame.picture("64-chosen");
 }
 
 #[test]

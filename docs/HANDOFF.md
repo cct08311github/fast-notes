@@ -2,7 +2,7 @@
 
 **接力棒：** 進行中（Claude，2026-12-27 13:55 台灣時間起）。工作分支：claude/project-thread-rg87sw。
 
-最後更新：2026-12-25 15:10 台灣時間，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
+最後更新：2026-12-27 14:35 台灣時間，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
 
 ## 現況
 
@@ -11,8 +11,12 @@
 - **「格式混排編輯」的 Windows 試作通過，畫面決定繼續用 Rust**（`crates/app`）。量測與已知限制見 `docs/screen-trial.md`。真實的注音選字與目標電腦還沒測。
 - 加密筆記庫（`crates/vault`）：開庫、寫入、中斷後接續、防回退、整理與永久清除、附件、每日備份與還原都已寫好。做法在 `docs/format.md` 第 14、15 節。
 - 物件內容（`crates/note`）：筆記、標籤、範本的存放格式，見 `docs/format.md` 15.9。`Library` 把筆記庫、搜尋、反向連結與工作管理接在一起，是畫面唯一要用的入口。開啟時要交給它 `vault.lock` 的鎖。
-- 團隊庫可以存同一物件的多個版本（`crates/note/src/team.rs`、合併規則 `merge.rs`，`format.md` 15.10）：頭、待送與各席位的作證清單分開存，自動合併顯示，有衝突的列在 `Library::open_choices()`，用 `Change::Choose` 選定。`Library::receive` 收下已驗過的版本。**還沒有畫面，也還沒送審。**
-- 團隊同步（`crates/team`）：名單、邀請碼與申請、異動檔的讀寫，以及「下一檔能不能收」的判斷（`receive.rs`，`team-format.md` 第 5 節）。`folder.rs` 只讀寫共用資料夾，可在背景執行；`exchange.rs` 把收到的寫進團隊庫、把待送的做成檔案。用法是輪流呼叫 `Exchange::errand` → `Errand::run`（背景）→ `Exchange::take` → `Exchange::send`。模擬的多台電腦在記憶體資料夾上測過：每一步資料夾或磁碟失敗、重開、缺檔、佔住檔名、複製的庫、兩份名單、隨機操作後內容一致（1,500 輪）。**還沒接上畫面，也還沒送 Fable 或 Gemini 審查，Windows 上只編譯過、沒執行過**；Windows 的「不取代的改名」要由 `crates/app` 提供給 `RealShare`。固定樣本另用 Python 的 PyNaCl、cryptography、blake3 獨立解過一次，結果相同；四台電腦亂序收檔的模擬通過。還沒送審。
+- 團隊庫可以存同一物件的多個版本（`crates/note/src/team.rs`、合併規則 `merge.rs`，`format.md` 15.10）：頭、待送與各席位的作證清單分開存，自動合併顯示，有衝突的列在 `Library::open_choices()`，用 `Change::Choose` 選定。`Library::receive` 收下已驗過的版本。選擇畫面在 `crates/app/src/choice.rs` 與「舊版本」共用的面板（`win/frame/past.rs`）；規則見 `team.md` 第 6 節。還沒送審。
+- 團隊同步（`crates/team`）：名單、邀請碼與申請、異動檔的讀寫，以及「下一檔能不能收」的判斷（`receive.rs`，`team-format.md` 第 5 節）。`folder.rs` 只讀寫共用資料夾，可在背景執行；`exchange.rs` 把收到的寫進團隊庫、把待送的做成檔案。用法是輪流呼叫 `Exchange::errand` → `Errand::run`（背景）→ `Exchange::take` → `Exchange::send`。模擬的多台電腦在記憶體資料夾上測過：每一步資料夾或磁碟失敗、重開、缺檔、佔住檔名、複製的庫、兩份名單、隨機操作後內容一致（1,500 輪）。已接上畫面（見下一項），**還沒送 Fable 或 Gemini 審查，也未在 Windows 驗證**；Windows 的「不取代的改名」在 `crates/app/src/win/folder.rs`。固定樣本另用 Python 的 PyNaCl、cryptography、blake3 獨立解過一次，結果相同；四台電腦亂序收檔的模擬通過。還沒送審。
+- **同事共用**：「團隊」頁右下的「共用」或 Ctrl+4。主管輸入共用資料夾、再輸入姓名邀請（邀請碼自動複製）；同事在「團隊」頁貼上，兩邊核對六個字後由主管核准。流程在 `crates/app/src/share.rs`，畫面文字在 `share/page.rs`，視窗在 `win/frame/share.rs`。
+  - 同步在背景執行緒讀寫資料夾（`Desk::trip` → `Trip::run`），結果回到視窗執行緒才寫入（`Desk::arrive`）；組字中或有未存檔的修改時先不收。間隔由 `Desk::pause` 決定：失敗 30 秒、有未送出 5 秒、使用中 10 秒、閒置 60 秒。
+  - Linux 上測過邀請、核准、收送、離線、衝突選擇（`crates/app/tests/share.rs`），Wine 測過兩台電腦的整段操作。**網路磁碟與真正的 Windows 都還沒測。**
+  - 還沒做：團隊附件、修復共用資料夾、重建空間與協助重新加入的畫面；標籤名稱兩人同時改時沒有選擇畫面。
 - **主視窗已接上筆記庫**：不加參數執行就會開啟 `%LOCALAPPDATA%\FastNotes`。有建立（主密碼輸入兩次、復原金鑰只顯示一次）、解鎖、改用復原金鑰、筆記清單、搜尋、新增、自動存檔、刪除與復原、點連結開筆記、筆記庫比上次舊時的警告、鎖定。閒置 10 分鐘、Windows 鎖定與睡眠時自動鎖定；當下存不了檔也會鎖，內容留在記憶體，用主密碼（比對記憶體裡的標頭，不讀磁碟）回來。快速鍵：Ctrl+N、F、S、L、Z，F6 在清單與筆記間切換。
 - **「今天」頁**（左欄，Ctrl+1；Ctrl+2 回筆記清單）：Ctrl+T 打一行新增工作，選到工作後直接打字寫進度，空白鍵完成，另有「等回覆」「改期」，每一步都能復原。解鎖後有事要做就先顯示這頁。規則在 `crates/app/src/day.rs`，畫面在 `win/frame/day.rs`。新工作寫進當月的 `NoteKind::Work` 筆記；手寫的工作第一次操作時才加上代號。
   - `crates/app/src/desk.rs`（清單、開啟中的筆記、何時存檔）與 `place.rs`（位置、建立、解鎖）不含畫面，在 Linux 也能測。`win/frame.rs`、`win/frame/` 是視窗；`win/window.rs` 是筆記本文，成為主視窗的一部分。
@@ -24,7 +28,7 @@
   - `crates/app/src/vaults.rs` 把兩個庫並排：找得到筆記在哪個庫，筆記不會自己換庫；搜尋結果合併，團隊的列標「團隊」。`team.rs` 是頁面與名單，`board.rs` 把查詢結果整理成「標題＋列」。
   - 團隊空間打不開或只能讀時，不影響個人筆記，標題下方會說明。
   - 人員筆記不能刪除（工作與紀錄靠它認人）。有空間但打不開時，不提供建立第二個。
-  - **還不能和同事同步**，也還沒有退出、改派、協助重新加入的畫面。同一個人只用一個空間。
+  - 還沒有改派、協助重新加入的畫面。同一個人只用一個空間。
 - **週報、月報與年終草稿**：「團隊」的「週報」頁下方按本週、上週、本月、上月，「計畫」頁下方按今年、去年（年終依目標分組，附燈號與原因），產生一則個人筆記，直接在編輯器修改；其他期間在團隊頁的輸入框打「產生週報 10/5」「產生月報 2026/10」「產生年終 2025」；同一期已有草稿時只開啟、不覆蓋（`crates/app/src/draft.rs`）。核心裡「沿用上期、移段」的功能（`Changes`）沒有接上畫面。
 - **關聯、標籤、敏感標記、併入另一則**：標題右邊的「關聯」或 Ctrl+R（核心在 `crates/app/src/relate.rs`，畫面在 `win/frame/relate.rs`）。
   - 打標題插入連結，打 `#名稱` 加標籤（沒有就建立）；空白時列出標籤、連到這則的、這則連過去的。在本文打 `[[` 會自動打開，選好後取代那兩個字；程式碼區塊裡不插入。
@@ -38,7 +42,7 @@
   - 看舊版本時沒有開啟中的筆記（`Desk` 的 page 是空的），所以畫面上的舊內容不會被當成修改存回去。改這裡時要保留這一點。
   - 時間相近的版本只列最後一個，規則和整理時相同（`compact::thin`）。歷史檔缺損時仍列出讀得到的，並說明。
   - 每次打開都在視窗執行緒讀完整個庫；大量筆記的耗時還沒量。Windows 檢查（d0ece55）通過，圖看過；未審。沒有逐行標示差異。
-- **逐段合併（給同步用）**：`crates/core/src/merge.rs` 由共同祖先與兩份修改算出合併結果或要人選的地方（team.md 第 6 節）。隨機測試 150 萬組通過；團隊庫已使用，還沒接上畫面。
+- **逐段合併（給同步用）**：`crates/core/src/merge.rs` 由共同祖先與兩份修改算出合併結果或要人選的地方（team.md 第 6 節）。隨機測試 150 萬組通過；團隊庫與選擇畫面已使用。
 - **匯出**：標題右邊的「匯出」或 Ctrl+E，把開啟中的筆記存成 Word、Word（轉成簡體字）、網頁、Markdown、純文字（`crates/app/src/export/`，存檔對話框在 `win/frame/save.rs`）。Word 檔由程式自己產生，不含作者資訊。
   - 簡體字由 Windows 逐字轉換，不改用詞。2026-12-25 的 Windows 檢查確認轉換正確（Wine 沒有這個功能）；產生的 Word 檔只用 LibreOffice 開過，**還沒用 Word 開過**。
 - **Word 範本**：資料夾 `templates/` 裡的 .docx 會列在匯出的檔案類型。記號與安全規則見 `docs/exports.md` 第 3 節。讀範本用 `quick-xml` 與 `miniz_oxide`（都禁用 `unsafe`）；`cargo deny` 加入這兩個之後還沒重跑。

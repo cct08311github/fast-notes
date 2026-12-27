@@ -64,7 +64,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let Some((team, today)) = team.zip(self.today()) else {
             return Vec::new();
         };
-        match board {
+        let mut parts = match board {
             Board::Overview => overview_page(team, today),
             Board::Plan => plan_page(team, today),
             Board::Projects => {
@@ -79,8 +79,6 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                         ..part
                     });
                     parts.extend(named);
-                    // Both pages counted their rows from the start.
-                    name_parts(&mut parts);
                 }
                 parts
             }
@@ -92,7 +90,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                     report_page(&weekly(team, week, today), today)
                 })
             }
+        };
+        if let Some(undecided) = self.undecided_rows() {
+            parts.insert(0, undecided);
         }
+        // Each of the pages counted its rows from the start.
+        name_parts(&mut parts);
+        parts
     }
 
     /// Adds a person to the team. The first one is the user, for whom the space was made.

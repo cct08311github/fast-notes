@@ -7,6 +7,7 @@
 //! None of these knows about Windows; the `win` module draws them.
 
 pub mod board;
+pub mod choice;
 pub mod day;
 pub mod desk;
 pub mod draft;

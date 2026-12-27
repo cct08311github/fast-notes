@@ -83,8 +83,18 @@ impl PastPane {
     /// Shows these, of which there is at least one, each with its words.
     pub fn open(&mut self, pasts: Pasts, told: Vec<(String, String)>, title: String) {
         (self.pasts, self.told, self.title) = (Some(pasts), told, title);
+        self.take.label = match self.chooses() {
+            true => "用這個".into(),
+            false => "還原".into(),
+        };
         self.list.reset();
         self.list.update(&Told(&self.told));
+    }
+
+    /// Whether it is about versions to choose from.
+    pub fn chooses(&self) -> bool {
+        let rows = self.pasts.iter().flat_map(|pasts| &pasts.rows);
+        rows.take(1).any(Past::is_choice)
     }
 
     /// Takes it away and gives what was shown.

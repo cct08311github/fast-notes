@@ -31,7 +31,7 @@ fn a_note_goes_back_to_what_it_was_and_forth() {
     let [old] = &pasts.rows[..] else {
         panic!("{}", pasts.rows.len());
     };
-    let told = desk.tell_past(old, false);
+    let told = desk.tell_past(old);
     assert_eq!(told, ("今天 08:00".into(), "計畫，3 個字".into()));
     let words = "和現在比：標題不同、多 2 行、少 1 行";
     assert_eq!(desk.tell_change(old), words);
@@ -67,7 +67,7 @@ fn deleted_notes_come_back_to_where_they_were() {
     }
     assert_eq!(desk.vaults().home(mine), Some(Home::Mine));
     assert_eq!(desk.vaults().home(team), Some(Home::Team));
-    let told = desk.tell_past(gone.rows.iter().find(|p| p.id == team).unwrap(), true);
+    let told = desk.tell_past(gone.rows.iter().find(|p| p.id == team).unwrap());
     assert_eq!(told, ("大家的".into(), "團隊　今天 08:00 刪除".into()));
     assert!(desk.deleted().unwrap().rows.is_empty());
 }

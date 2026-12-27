@@ -10,6 +10,7 @@ use fastnotes_app::desk::Desk;
 use fastnotes_app::place::{Place, Secret};
 use fastnotes_app::share::page::{Did, Line, Of};
 use fastnotes_app::share::{invited_to, Arrival, Asks, ShareError, Standing};
+use fastnotes_app::team::Board;
 use fastnotes_app::vaults::Home;
 use fastnotes_core::id::Id;
 use fastnotes_note::library::SaveError;
@@ -521,4 +522,124 @@ fn copy_all(from: &Path, to: &Path) {
             false => drop(std::fs::copy(entry.path(), to).unwrap()),
         }
     }
+}
+
+/// Two computers that changed a note at the same time, and the note.
+fn both_changed(name: &str, manager: &str, other: &str) -> (Computer, Computer, Id) {
+    let (root, mut first) = shared(name);
+    let id = first.write("週會", "- [ ] 訂會議室\n預算");
+    let mut second = join(&root, &mut first, "李美玲", false);
+    second.sync();
+    for (computer, text) in [(&mut first, manager), (&mut second, other)] {
+        computer.desk().open(id).unwrap();
+        computer.type_in("週會", text).unwrap();
+    }
+    first.sync();
+    second.sync();
+    first.sync();
+    (first, second, id)
+}
+
+fn told(computer: &mut Computer) -> Vec<(String, String)> {
+    let choices = computer.desk().choices().unwrap();
+    let rows = choices.rows.iter();
+    rows.map(|past| computer.desk().tell_past(past)).collect()
+}
+
+#[test]
+fn what_both_changed_is_chosen_by_one_of_them() {
+    let (mut manager, mut other, id) = both_changed(
+        "share-both",
+        "- [ ] 訂大會議室\n預算\n甲",
+        "- [ ] 訂小會議室\n預算\n",
+    );
+    for computer in [&mut manager, &mut other] {
+        assert!(computer.desk().is_undecided());
+        assert_eq!(computer.desk().undecided(), [(id, "週會".into())]);
+        let page = computer.desk().board(Board::Week);
+        assert_eq!(page[0].title, "請選擇版本");
+        assert_eq!(page[0].items[0].at.note, id);
+    }
+    let mut rows = told(&mut manager);
+    assert_eq!(rows.remove(0).0, "兩邊都保留");
+    rows.sort();
+    let row = |who: &str, line: &str| (who.to_string(), format!("「{line}」"));
+    let found = [
+        row("您的版本", "訂大會議室"),
+        row("李美玲的版本", "訂小會議室"),
+    ];
+    assert_eq!(rows, found);
+
+    // What only one changed is in each of them.
+    let choices = manager.desk().choices().unwrap();
+    for past in &choices.rows {
+        assert!(past.note.text.contains("甲"), "{}", past.note.text);
+    }
+    let both = &choices.rows[0].note.text;
+    assert!(both.contains("大會議室") && both.contains("小會議室"));
+
+    let names = told(&mut manager);
+    let at = names.iter().position(|(who, _)| who == "李美玲的版本");
+    let hers = &choices.rows[at.unwrap()];
+    manager.desk().bring_back(hers).unwrap();
+    assert!(!manager.desk().is_undecided() && manager.desk().choices().is_err());
+    manager.sync();
+    other.sync();
+    let text = other.text(id).unwrap();
+    assert!(text.contains("小會議室") && !text.contains("大會議室") && text.contains("甲"));
+    assert!(other.desk().undecided().is_empty());
+
+    // It can be taken back, and that is a change like any other.
+    manager.desk().undo().unwrap();
+    manager.sync();
+    other.sync();
+    assert_eq!(manager.text(id), other.text(id));
+    assert!(other.desk().undecided().is_empty());
+}
+
+#[test]
+fn nobody_chooses_over_what_they_have_not_seen() {
+    let (mut manager, mut other, id) =
+        both_changed("share-unseen", "- [ ] 甲\n預算", "- [ ] 乙\n預算");
+    let choices = manager.desk().choices().unwrap();
+    other.type_in("週會", "- [ ] 丙\n預算").unwrap();
+    other.sync();
+    manager.sync();
+    let refused = manager.desk().bring_back(&choices.rows[1]);
+    assert_eq!(
+        refused,
+        Err(SaveError::Store(ErrorKind::NotFound.into())),
+        "a version came that was not among them"
+    );
+    let choices = manager.desk().choices().unwrap();
+    let texts: String = choices.rows.iter().map(|r| r.note.text.as_str()).collect();
+    assert!(texts.contains('丙') || manager.text(id).unwrap().contains('丙'));
+}
+
+#[test]
+fn a_note_someone_deleted_and_someone_changed_stays_or_goes() {
+    let (root, mut manager) = shared("share-gone");
+    let id = manager.write("週會", "預算");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    other.sync();
+    manager.desk().open(id).unwrap();
+    manager.type_in("週會", "預算\n時程").unwrap();
+    other.desk().delete(id).unwrap();
+    manager.sync();
+    other.sync();
+    manager.sync();
+    assert_eq!(other.text(id).as_deref(), Some("預算\n時程"));
+    let rows = told(&mut manager);
+    assert!(rows.contains(&("李美玲的版本".into(), "刪除這則筆記".into())));
+    assert!(rows.contains(&("您的版本".into(), "整則使用「週會」".into())));
+    let at = rows.iter().position(|(_, what)| what == "刪除這則筆記");
+    let choices = manager.desk().choices().unwrap();
+    manager
+        .desk()
+        .bring_back(&choices.rows[at.unwrap()])
+        .unwrap();
+    assert_eq!(manager.text(id), None);
+    manager.sync();
+    other.sync();
+    assert_eq!(other.text(id), None);
 }
