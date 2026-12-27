@@ -25,6 +25,7 @@ use super::clipboard::{self, Fault};
 use super::current_theme;
 use super::times;
 use super::view::{Held, View};
+use crate::decide::{drops_char, typed_text, Redraws};
 use crate::paragraph::Names;
 use crate::sample;
 use fastnotes_core::id::Id;
@@ -59,6 +60,7 @@ struct App {
     d2d: ID2D1Factory,
     /// Made when needed, and dropped when the device is lost.
     target: Option<ID2D1HwndRenderTarget>,
+    redraws: Redraws,
     /// A theme asked for on the command line stays.
     fixed: Option<Theme>,
     scale: f32,
@@ -178,11 +180,16 @@ impl App {
             .is_err_and(|e| e.code() == D2DERR_RECREATE_TARGET)
         {
             self.target = None;
-            self.repaint();
+            if self.redraws.failed() {
+                self.repaint();
+            }
             return Ok(());
         }
         match &ended {
-            Ok(()) => self.frames += 1,
+            Ok(()) => {
+                self.redraws.worked();
+                self.frames += 1;
+            }
             Err(error) => fast_log::error("Draw", error.code().0),
         }
         ended
@@ -229,12 +236,10 @@ impl App {
 
     /// One UTF-16 unit of typed text.
     fn character(&mut self, unit: u16) {
-        if (0xd800..0xdc00).contains(&unit) {
-            self.high = Some(unit);
+        if drops_char(unit, held().ctrl) {
             return;
         }
-        let units: Vec<u16> = self.high.take().into_iter().chain([unit]).collect();
-        let Ok(text) = String::from_utf16(&units) else {
+        let Some(text) = typed_text(&mut self.high, unit) else {
             return;
         };
         // The other control characters come with keys that are handled as keys.
@@ -267,9 +272,11 @@ impl App {
         let (x, y) = (x / self.scale, y / self.scale);
         match msg {
             WM_PAINT => {
-                let _ = self.paint();
+                // Validated first: what asks for another frame while this one is drawn
+                // must not be undone.
                 // SAFETY: a window of this thread.
                 let _ = unsafe { ValidateRect(Some(self.hwnd), None) };
+                let _ = self.paint();
             }
             WM_SIZE => self.resize(),
             WM_KEYDOWN => {
@@ -706,6 +713,7 @@ pub fn create_in(
                 view,
                 d2d,
                 target: None,
+                redraws: Redraws::default(),
                 fixed,
                 scale,
                 high: None,

@@ -62,6 +62,7 @@ pub use self::save::Choice;
 use self::work::{Panes, Side, Work};
 use super::{current_theme, folder, window};
 use crate::backup::{explain_refused, Found, Report};
+use crate::decide::{ignores_repeat, Redraws, Typing};
 use crate::desk::{changed_but_shut, explain_store, maybe_changed, note, restored_but_shut};
 use crate::export::{ArchiveFormat, TableFormat};
 use crate::files::{self, Picked};
@@ -176,6 +177,7 @@ struct App {
     renderer: Renderer,
     d2d: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
+    redraws: Redraws,
     theme: Theme,
     scale: f32,
     place: Place,
@@ -395,7 +397,11 @@ impl App {
                     fast_log::error("Draw", error.code().0);
                 }
                 self.target = None;
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                if self.redraws.failed() {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            } else {
+                self.redraws.worked();
             }
             drawn
         }
@@ -423,6 +429,25 @@ impl App {
     fn inbox(&self) -> Option<Inbox> {
         let known = self.inbox.clone();
         known.or_else(|| self.place.inbox(None))
+    }
+
+    /// Whether something is typed in the line for jotting that is not kept yet.
+    fn jotted(&self) -> bool {
+        matches!(&self.screen, Screen::Ask(gate) if gate.ask == Ask::Jot)
+            && !self.jot.text().trim().is_empty()
+    }
+
+    /// Keeps what is in that line, a word that is half composed included. False if it
+    /// could not be kept and is still there.
+    fn keep_jot(&mut self) -> bool {
+        if self.jot.focused() {
+            // An input method gives its text to the control when it loses the focus.
+            self.keyboard_here();
+        }
+        if self.jotted() {
+            self.jot();
+        }
+        !self.jotted()
     }
 
     /// Keeps what was typed until the notes are unlocked, or says why not and leaves it
@@ -546,7 +571,15 @@ impl App {
                 let mut vault = place.open(&secret)?;
                 let new = new.ok_or(Error::new(ErrorKind::PasswordTooShort))?;
                 Ok(match place.change_password(&mut vault, &new) {
-                    Ok(()) => Done::Changed(place.read(vault)),
+                    Ok(()) => {
+                        let notes = place.read(vault);
+                        #[cfg(feature = "test-hooks")]
+                        let notes = match UNOPENED.swap(false, Ordering::Relaxed) {
+                            true => Err(ErrorKind::Io.into()),
+                            false => notes,
+                        };
+                        Done::Changed(notes)
+                    }
                     Err(error) => Done::Unsure(error),
                 })
             };
@@ -791,10 +824,13 @@ impl App {
                 }
             }
             Ok(Done::Changed(Err(error))) => {
+                // It was made under the old password.
+                self.quick = None;
                 let words = changed_but_shut(error.kind);
                 self.ask(Ask::Password, Some(&words));
             }
             Ok(Done::Unsure(error)) => {
+                self.quick = None;
                 let words = maybe_changed(error.kind);
                 self.ask(Ask::Password, Some(&words));
             }
@@ -815,6 +851,12 @@ impl App {
     /// Shows notes that were unlocked, unless there is something to read first.
     fn opened(&mut self, work: Box<Work>) {
         match work.doubted() {
+            // They were to be locked meanwhile, and what has to be read first would keep
+            // them open. It is shown the next time.
+            Some(_) if std::mem::take(&mut self.late) => {
+                drop(work);
+                self.ask_again(None);
+            }
             Some(which) => self.screen = Screen::Notice(Notice::older(which, work)),
             None => self.work(work, true, false),
         }
@@ -899,10 +941,10 @@ impl App {
         false
     }
 
-    /// Whether ending now cuts nothing off: there is no note that could not be stored, and
-    /// no thread is at making or restoring notes or changing the password.
+    /// Whether ending now cuts nothing off: there is no note or jotting that could not be
+    /// stored, and no thread is at making or restoring notes or changing the password.
     fn settled(&self) -> bool {
-        self.kept.is_none() && !matches!(self.screen, Screen::Busy(_))
+        self.kept.is_none() && !self.jotted() && !matches!(self.screen, Screen::Busy(_))
     }
 
     /// Stores and closes the notes. If they cannot be stored they are kept behind the
@@ -962,6 +1004,8 @@ impl App {
             if gate.ask == Ask::Quick {
                 gate.clear();
                 self.ask(Ask::Password, None);
+            } else if gate.ask != Ask::Jot {
+                gate.empty();
             }
         }
     }
@@ -1196,10 +1240,16 @@ fn take_key(message: &MSG) -> bool {
         // SAFETY: no pointers.
         unsafe { GetKeyState(i32::from(key.0)) < 0 }
     };
+    let code = message.wParam.0 as u16;
+    // Set for a key that repeats.
+    let repeated = message.lParam.0 & (1 << 30) != 0;
+    if repeated && ignores_repeat(code, typing_in(message.hwnd)) {
+        return true;
+    }
     // Ctrl and Alt together write characters on some keyboards.
     let (ctrl, shift) = (down(VK_CONTROL) && !down(VK_MENU), down(VK_SHIFT));
     let (used, close) = with(|app| {
-        let (used, close) = app.key(message.wParam.0 as u16, ctrl, shift);
+        let (used, close) = app.key(code, ctrl, shift);
         if used {
             app.refresh();
         }
@@ -1210,6 +1260,15 @@ fn take_key(message: &MSG) -> bool {
         shut();
     }
     used
+}
+
+/// What has the keyboard: all parts of the window but the note are lines.
+fn typing_in(hwnd: HWND) -> Typing {
+    match with(|app| (app.hwnd, app.panes.note)) {
+        Some((_, note)) if hwnd == note => Typing::Note,
+        Some((main, _)) if hwnd != main => Typing::Line,
+        _ => Typing::Elsewhere,
+    }
 }
 
 /// Ends the window. The state must not be borrowed.
@@ -1236,6 +1295,14 @@ fn close(hwnd: HWND) {
         Ask(windows::core::PCWSTR),
     }
     const LOSES: Then = Then::Ask(w!("這則筆記還沒存檔，關閉後最近的修改會消失。仍要關閉嗎？"));
+    // Kept as the button does it, without asking.
+    if update(App::keep_jot) == Some(false) {
+        let words = w!("記下的內容還沒存起來，關閉後會消失。仍要關閉嗎？");
+        if !agreed(hwnd, words) {
+            update(|app| app.jot.focus());
+            return;
+        }
+    }
     let then = update(|app| match &mut app.screen {
         // The vault that is being made has a recovery key that nobody has seen.
         // One that is being restored is moved to its place at the end. A new password
@@ -1604,6 +1671,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         // The session ends in a moment: there is no time to ask.
         WM_ENDSESSION if wparam.0 != 0 => {
             let settled = update(|app| {
+                app.keep_jot();
                 app.sleep();
                 app.settled()
             });
@@ -1691,6 +1759,7 @@ pub fn create(root: &Path) -> Result<HWND> {
         // SAFETY: no pointers.
         d2d: unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? },
         target: None,
+        redraws: Redraws::default(),
         theme: current_theme(),
         scale,
         place: Place::new(root, memory()),
@@ -1867,7 +1936,7 @@ pub fn back_up_into(path: &Path) {
 #[cfg(feature = "test-hooks")]
 static UNOPENED: AtomicBool = AtomicBool::new(false);
 
-/// Has the notes not open after the next restore, for tests.
+/// Has the notes not open after the next restore or change of the password, for tests.
 #[cfg(feature = "test-hooks")]
 pub fn refuse_next_opening() {
     UNOPENED.store(true, Ordering::Relaxed);
@@ -1889,6 +1958,21 @@ pub fn told() -> Option<String> {
     with(|app| match &app.screen {
         Screen::Ask(gate) => Some(gate.told()),
         Screen::Work(work) => work.said().map(|(words, _)| words),
+        _ => None,
+    })
+    .flatten()
+}
+
+/// The words told above the toast, where they are and where the line under the title is,
+/// each as left, top, width and height, and the height of the window; for tests.
+#[cfg(feature = "test-hooks")]
+pub fn noticed() -> Option<(String, [f32; 4], [f32; 4], f32)> {
+    with(|app| match &app.screen {
+        Screen::Work(work) => {
+            let four = |r: Rect| [r.x, r.y, r.w, r.h];
+            let (words, at, line) = work.noticed()?;
+            Some((words, four(at), four(line), app.size().h))
+        }
         _ => None,
     })
     .flatten()

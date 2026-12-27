@@ -230,17 +230,19 @@ impl Day {
         }
     }
 
-    /// Selects a task, if it is on the page.
-    pub fn select(&mut self, at: Source) {
+    /// Selects a task, if it is on the page; false if it is not.
+    pub fn select(&mut self, at: Source) -> bool {
         let found = |line: &Line| match line {
             Line::Item(item) => item.at.note == at.note && item.at.anchor == at.anchor,
             Line::Heading { .. } => false,
         };
-        if let Some(index) = self.lines.iter().position(found) {
-            let headed = self.headed();
-            self.list.select(index, &Rows(&self.lines, headed));
-            self.mean(Meaning::Report);
-        }
+        let Some(index) = self.lines.iter().position(found) else {
+            return false;
+        };
+        let headed = self.headed();
+        self.list.select(index, &Rows(&self.lines, headed));
+        self.mean(Meaning::Report);
+        true
     }
 
     /// The selected row.

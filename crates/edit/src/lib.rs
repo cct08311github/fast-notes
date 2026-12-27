@@ -367,6 +367,13 @@ impl Editor {
         Ok(change)
     }
 
+    /// Undoes what was just applied and turned down: it is not there to be done again.
+    pub fn take_back(&mut self) -> Result<Change, EditorError> {
+        let change = self.undo()?;
+        self.history.forget_undone();
+        Ok(change)
+    }
+
     /// Does the last step taken back again.
     pub fn redo(&mut self) -> Result<Change, EditorError> {
         self.idle()?;

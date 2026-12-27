@@ -7,11 +7,14 @@ use windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush;
 use windows::Win32::Graphics::DirectWrite::*;
 
 use crate::paragraph::{ChipKind, Kind, Paragraph, Sign};
+use crate::text::{piece_at, pieces, Units};
 
 /// Characters only simplified Chinese writes, to pick the glyph shapes of a line.
 const SIMPLIFIED: &str = "们这说对为发还过时会个简体车门问见长开关讨论认试结书请";
 /// Left and right padding of the page.
 pub const MARGIN: f32 = 32.0;
+/// Most bytes of text in one layout.
+const PIECE: usize = 4096;
 /// Indent of one list level.
 const LEVEL: f32 = 24.0;
 /// Room between the frame of a chip and its text, and between it and its neighbours.
@@ -46,6 +49,8 @@ pub struct Part {
     pub y: f32,
     /// Bytes of the paragraph text.
     pub range: Range<usize>,
+    /// Positions in that range, as DirectWrite counts them.
+    units: Units,
     /// Chips that start a wrapped row and so have no room outside their frame.
     flush: Vec<usize>,
 }
@@ -62,22 +67,16 @@ impl Part {
     }
 
     /// Colours a range of the paragraph text.
-    pub fn set_color(
-        &self,
-        text: &str,
-        range: &Range<usize>,
-        brush: &ID2D1SolidColorBrush,
-    ) -> Result<()> {
-        let text = text.get(self.range.clone()).unwrap_or_default();
+    pub fn set_color(&self, range: &Range<usize>, brush: &ID2D1SolidColorBrush) -> Result<()> {
         let from = range.start.clamp(self.range.start, self.range.end) - self.range.start;
         let to = range.end.clamp(self.range.start, self.range.end) - self.range.start;
         if from >= to {
             return Ok(());
         }
-        let start = to_units(text, from);
+        let start = self.units.at(from);
         let at = DWRITE_TEXT_RANGE {
             startPosition: start,
-            length: to_units(text, to) - start,
+            length: self.units.at(to) - start,
         };
         // SAFETY: the brush outlives the call, and the layout keeps its own reference.
         unsafe { self.layout.SetDrawingEffect(brush, at) }
@@ -113,27 +112,6 @@ pub fn metrics(kind: &Kind) -> (f32, f32) {
     (size, (size * 1.6).round())
 }
 
-fn units(text: &str) -> u32 {
-    text.encode_utf16().count() as u32
-}
-
-/// The UTF-16 position of a byte position.
-fn to_units(text: &str, at: usize) -> u32 {
-    text.get(..at).map_or_else(|| units(text), units)
-}
-
-/// The byte position of a UTF-16 position; inside a character means its start.
-fn to_bytes(text: &str, at: u32) -> usize {
-    let mut seen = 0;
-    for (byte, c) in text.char_indices() {
-        seen += c.len_utf16() as u32;
-        if seen > at {
-            return byte;
-        }
-    }
-    text.len()
-}
-
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
@@ -162,8 +140,19 @@ impl Shaper {
         p: &Paragraph,
         range: Range<usize>,
         width: f32,
-    ) -> Result<(IDWriteTextLayout, Vec<usize>)> {
+    ) -> Result<(IDWriteTextLayout, Units, Vec<usize>)> {
         let text = p.text.get(range.clone()).unwrap_or_default();
+        let units = Units::new(text);
+        // Only what is in the range, so that the work grows with its length.
+        let first = p.runs.partition_point(|run| run.range.end <= range.start);
+        let runs = p.runs.get(first..).unwrap_or_default().iter();
+        let runs = runs.take_while(|run| run.range.start < range.end);
+        let first = p
+            .chips
+            .partition_point(|chip| chip.range.end <= range.start);
+        let chips = p.chips.get(first..).unwrap_or_default();
+        let after = chips.partition_point(|chip| chip.range.start < range.end);
+        let chips = chips.get(..after).unwrap_or_default();
         let (size, row) = metrics(&p.kind);
         let code = matches!(p.kind, Kind::Code | Kind::Fence);
         let main = family(fast_look::FONT_MAIN, 0);
@@ -195,16 +184,16 @@ impl Shaper {
                 .dw
                 .CreateTextLayout(&utf16, &format, width.max(1.0), 1.0e6)?;
             layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
-            for run in &p.runs {
+            for run in runs {
                 let from = run.range.start.clamp(range.start, range.end) - range.start;
                 let to = run.range.end.clamp(range.start, range.end) - range.start;
                 if from >= to {
                     continue;
                 }
-                let start = to_units(text, from);
+                let start = units.at(from);
                 let at = DWRITE_TEXT_RANGE {
                     startPosition: start,
-                    length: to_units(text, to) - start,
+                    length: units.at(to) - start,
                 };
                 if run.style.bold {
                     layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, at)?;
@@ -219,7 +208,7 @@ impl Shaper {
             // Room for the frames of the chips; it belongs to the characters at
             // their ends, so that positions and points still agree.
             let spaced: IDWriteTextLayout1 = layout.cast()?;
-            for chip in &p.chips {
+            for chip in chips {
                 let from = chip.range.start.clamp(range.start, range.end) - range.start;
                 let to = chip.range.end.clamp(range.start, range.end) - range.start;
                 let inside = text.get(from..to).unwrap_or_default();
@@ -230,11 +219,11 @@ impl Shaper {
                 let before = INNER + if from == 0 { 0.0 } else { OUTER };
                 let after = INNER + OUTER;
                 let head = DWRITE_TEXT_RANGE {
-                    startPosition: to_units(text, from),
+                    startPosition: units.at(from),
                     length: first.len_utf16() as u32,
                 };
                 let tail = DWRITE_TEXT_RANGE {
-                    startPosition: to_units(text, to) - last.len_utf16() as u32,
+                    startPosition: units.at(to) - last.len_utf16() as u32,
                     length: last.len_utf16() as u32,
                 };
                 if head.startPosition == tail.startPosition {
@@ -245,7 +234,7 @@ impl Shaper {
                 }
             }
             let mut flush = Vec::new();
-            for chip in &p.chips {
+            for chip in chips {
                 if chip.range.start <= range.start || chip.range.end > range.end {
                     continue;
                 }
@@ -253,7 +242,7 @@ impl Shaper {
                 let Some(first) = inside.and_then(|t| t.chars().next()) else {
                     continue;
                 };
-                let start = to_units(text, chip.range.start - range.start);
+                let start = units.at(chip.range.start - range.start);
                 let head = DWRITE_TEXT_RANGE {
                     startPosition: start,
                     length: first.len_utf16() as u32,
@@ -278,7 +267,7 @@ impl Shaper {
                     flush.push(chip.range.start);
                 }
             }
-            Ok((layout, flush))
+            Ok((layout, units, flush))
         }
     }
 
@@ -299,6 +288,8 @@ impl Shaper {
             _ => 0.0,
         };
         let width = (page - 2.0 * MARGIN).max(120.0);
+        // A deep item on a narrow page stays on it.
+        let indent = indent.min(width / 2.0);
         let gap = if apart { GAP } else { 0.0 };
         let (above, below) = match paragraph.kind {
             Kind::Heading(1 | 2) => (16.0, 4.0),
@@ -327,19 +318,26 @@ impl Shaper {
         };
         let mut parts = Vec::with_capacity(ranges.len());
         let mut tallest = row;
+        let chips = paragraph.chips.iter().map(|chip| chip.range.clone());
+        let chips: Vec<Range<usize>> = chips.collect();
         for (range, x, w) in ranges {
-            let (layout, flush) = self.part(&paragraph, range.clone(), w)?;
-            let mut m = DWRITE_TEXT_METRICS::default();
-            // SAFETY: `m` outlives the call.
-            unsafe { layout.GetMetrics(&mut m)? };
-            tallest = tallest.max(m.height);
-            parts.push(Part {
-                layout,
-                x,
-                y: top + pad / 2.0,
-                range,
-                flush,
-            });
+            let mut used = 0.0;
+            for range in pieces(&paragraph.text, range, &chips, PIECE) {
+                let (layout, units, flush) = self.part(&paragraph, range.clone(), w)?;
+                let mut m = DWRITE_TEXT_METRICS::default();
+                // SAFETY: `m` outlives the call.
+                unsafe { layout.GetMetrics(&mut m)? };
+                parts.push(Part {
+                    layout,
+                    x,
+                    y: top + pad / 2.0 + used,
+                    range,
+                    units,
+                    flush,
+                });
+                used += m.height;
+            }
+            tallest = tallest.max(used);
         }
         let height = match paragraph.kind {
             Kind::Fence if paragraph.text.is_empty() => gap + 10.0,
@@ -361,18 +359,13 @@ impl LineLayout {
     pub fn areas(&self, range: Range<usize>) -> Vec<Area> {
         let mut areas = Vec::new();
         for part in &self.parts {
-            let text = self
-                .paragraph
-                .text
-                .get(part.range.clone())
-                .unwrap_or_default();
             let from = range.start.clamp(part.range.start, part.range.end) - part.range.start;
             let to = range.end.clamp(part.range.start, part.range.end) - part.range.start;
             if from >= to {
                 continue;
             }
-            let start = to_units(text, from);
-            let length = to_units(text, to) - start;
+            let start = part.units.at(from);
+            let length = part.units.at(to) - start;
             let mut found = vec![DWRITE_HIT_TEST_METRICS::default(); 32];
             // A long selection has more rows than the first buffer: ask again.
             for _ in 0..2 {
@@ -430,12 +423,8 @@ impl LineLayout {
     pub fn stops(&self) -> Vec<usize> {
         let mut stops = Vec::new();
         for part in &self.parts {
-            let text = self
-                .paragraph
-                .text
-                .get(part.range.clone())
-                .unwrap_or_default();
-            let mut clusters = vec![DWRITE_CLUSTER_METRICS::default(); units(text) as usize + 1];
+            let units = part.units.at(part.range.len()) as usize;
+            let mut clusters = vec![DWRITE_CLUSTER_METRICS::default(); units + 1];
             let mut count = 0;
             // SAFETY: there are no more clusters than UTF-16 units.
             let done = unsafe {
@@ -449,27 +438,34 @@ impl LineLayout {
             stops.push(part.range.start);
             for cluster in clusters.iter().take(count as usize) {
                 at += u32::from(cluster.length);
-                stops.push(part.range.start + to_bytes(text, at));
+                stops.push(part.range.start + part.units.byte(at));
             }
         }
         stops.dedup();
         stops
     }
 
+    /// The first piece that holds a position; where one piece ends and the next one below
+    /// begins, the lower one unless `upstream`.
+    fn part_of(&self, at: usize, upstream: bool, holds: impl Fn(&Part) -> bool) -> Option<&Part> {
+        let first = self.parts.iter().position(holds)?;
+        let part = self.parts.get(first)?;
+        let below = self.parts.get(first + 1);
+        let below = below.filter(|below| below.x == part.x && below.range.start == at);
+        Some(below.filter(|_| !upstream).unwrap_or(part))
+    }
+
     /// A point inside the leading half of the character at a shown position.
     pub fn point_of(&self, at: usize) -> Option<(f32, f32)> {
-        let part = self
-            .parts
-            .iter()
-            .find(|p| at >= p.range.start && at <= p.range.end)?;
-        let text = self.paragraph.text.get(part.range.clone())?;
+        let holds = |p: &Part| at >= p.range.start && at <= p.range.end;
+        let part = self.part_of(at, false, holds)?;
         let (mut x, mut y) = (0.0, 0.0);
         let mut m = DWRITE_HIT_TEST_METRICS::default();
         // SAFETY: the results are written to locals.
         unsafe {
             part.layout
                 .HitTestTextPosition(
-                    to_units(text, at - part.range.start),
+                    part.units.at(at - part.range.start),
                     false,
                     &mut x,
                     &mut y,
@@ -490,7 +486,7 @@ impl LineLayout {
     /// Where a caret at a shown position is: its left, top and height. At a
     /// wrap, `upstream` says that it is at the end of the upper row.
     pub fn caret(&self, at: usize, upstream: bool) -> Area {
-        let holds = |p: &&Part| {
+        let holds = |p: &Part| {
             let after = if upstream {
                 at > p.range.start
             } else {
@@ -499,9 +495,7 @@ impl LineLayout {
             after && at <= p.range.end
         };
         let part = self
-            .parts
-            .iter()
-            .find(holds)
+            .part_of(at, upstream, holds)
             .or_else(|| self.parts.iter().find(|p| at <= p.range.end))
             .or_else(|| self.parts.last());
         let mut area = Area {
@@ -511,13 +505,8 @@ impl LineLayout {
             h: metrics(&self.paragraph.kind).1,
         };
         let Some(part) = part else { return area };
-        let text = self
-            .paragraph
-            .text
-            .get(part.range.clone())
-            .unwrap_or_default();
         let inside = at.clamp(part.range.start, part.range.end) - part.range.start;
-        let unit = to_units(text, inside);
+        let unit = part.units.at(inside);
         let trailing = upstream && unit > 0;
         let (mut x, mut y) = (0.0, 0.0);
         let mut m = DWRITE_HIT_TEST_METRICS::default();
@@ -550,20 +539,10 @@ impl LineLayout {
     /// The same, and whether the point is behind the character before it, which
     /// at a wrap means the upper row.
     pub fn hit(&self, x: f32, y: f32) -> (usize, bool) {
-        let part = self
-            .parts
-            .iter()
-            .rev()
-            .find(|p| x >= p.x - 6.0)
-            .or_else(|| self.parts.first());
-        let Some(part) = part else {
+        let places: Vec<(f32, f32)> = self.parts.iter().map(|p| (p.x, p.y)).collect();
+        let Some(part) = self.parts.get(piece_at(&places, x, y)) else {
             return (0, false);
         };
-        let text = self
-            .paragraph
-            .text
-            .get(part.range.clone())
-            .unwrap_or_default();
         let (mut trailing, mut inside) = (BOOL::default(), BOOL::default());
         let mut m = DWRITE_HIT_TEST_METRICS::default();
         // SAFETY: the results are written to locals.
@@ -575,7 +554,7 @@ impl LineLayout {
             return (part.range.start, false);
         }
         let after = if trailing.as_bool() { m.length } else { 0 };
-        let at = part.range.start + to_bytes(text, m.textPosition + after);
+        let at = part.range.start + part.units.byte(m.textPosition + after);
         (at, after > 0)
     }
 

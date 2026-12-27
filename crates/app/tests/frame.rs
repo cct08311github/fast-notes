@@ -17,8 +17,8 @@ use fastnotes_app::vaults::Home;
 use fastnotes_app::win::clipboard;
 use fastnotes_app::win::frame::{
     back_up_into, backing, backup_stop, controls, create, dispatch, drop_files, end, export_file,
-    export_listed, export_open, export_tasks, import_files, refuse_next_opening, restore_out_of,
-    settled, sharing, showing, stored, told, Choice,
+    export_listed, export_open, export_tasks, import_files, noticed, refuse_next_opening,
+    restore_out_of, settled, sharing, showing, stored, told, Choice,
 };
 use fastnotes_app::win::window::with_view;
 use fastnotes_core::id::Id;
@@ -174,6 +174,11 @@ impl Drop for Frame {
 /// Waits on another thread for a dialog, which holds up this one, and dismisses it. Only
 /// windows of the calling thread count, as other tests open dialogs of the same name.
 fn close_dialog(title: &'static str) -> std::thread::JoinHandle<bool> {
+    answer_dialog(title, IDCANCEL)
+}
+
+/// The same with another answer.
+fn answer_dialog(title: &'static str, answer: MESSAGEBOX_RESULT) -> std::thread::JoinHandle<bool> {
     // SAFETY: no pointers.
     let thread = unsafe { GetCurrentThreadId() };
     std::thread::spawn(move || {
@@ -182,7 +187,7 @@ fn close_dialog(title: &'static str) -> std::thread::JoinHandle<bool> {
         while start.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(100));
             if let Some(dialog) = window_of(thread, title) {
-                let cancel = WPARAM(IDCANCEL.0 as usize);
+                let cancel = WPARAM(answer.0 as usize);
                 // SAFETY: no pointers.
                 let _ = unsafe { PostMessageW(Some(dialog), WM_COMMAND, cancel, LPARAM(0)) };
                 dismissed = true;
@@ -209,7 +214,12 @@ fn window_of(thread: u32, title: &str) -> Option<HWND> {
         let length = unsafe { InternalGetWindowText(window, &mut text) };
         let text = String::from_utf16_lossy(&text[..length.max(0) as usize]);
         // SAFETY: no pointers.
-        if text == *title && unsafe { IsWindowVisible(window) }.as_bool() {
+        let shown = text == *title && unsafe { IsWindowVisible(window) }.as_bool();
+        // The main window has the same title as its questions.
+        let mut class = [0; 16];
+        // SAFETY: the length goes with the slice.
+        let length = unsafe { GetClassNameW(window, &mut class) };
+        if shown && String::from_utf16_lossy(&class[..length.max(0) as usize]) != "FastNotes" {
             *found = Some(window);
         }
         found.is_none().into()
@@ -1273,4 +1283,276 @@ fn a_restore_that_was_cut_short_is_told_of_once_it_is_done() {
     drop(frame);
     let _frame = Frame::new(&root);
     assert!(!says("上次的還原"), "{:?}", told());
+}
+
+impl Frame {
+    /// A key that is held down long enough to repeat.
+    fn held(&self, key: VIRTUAL_KEY) {
+        // SAFETY: the message goes by the way of the message loop.
+        unsafe {
+            let focus = GetFocus();
+            let hwnd = if focus.is_invalid() { self.0 } else { focus };
+            dispatch(&MSG {
+                hwnd,
+                message: WM_KEYDOWN,
+                wParam: WPARAM(usize::from(key.0)),
+                lParam: LPARAM(1 << 30),
+                ..Default::default()
+            });
+        }
+        self.run();
+    }
+
+    fn send(&self, message: u32, w: usize, l: isize) {
+        // SAFETY: a window of this thread, and none of these messages takes a pointer.
+        unsafe { SendMessageW(self.0, message, Some(WPARAM(w)), Some(LPARAM(l))) };
+        self.run();
+    }
+
+    fn lock(&self) {
+        self.key(VK_L, true);
+        assert_eq!(showing(), "password");
+    }
+
+    /// From the locked screen to the line where something is jotted down.
+    fn to_jot(&self) {
+        for _ in 0..4 {
+            self.key(VK_TAB, false);
+        }
+        self.key(VK_RETURN, false);
+        assert_eq!(showing(), "jot");
+    }
+
+    fn note(&self, text: &str) {
+        self.key(VK_N, true);
+        self.type_note(text);
+        self.key(VK_S, true);
+    }
+}
+
+fn shown_text() -> String {
+    with_view(|v| v.editor.text().to_string()).unwrap()
+}
+
+#[test]
+fn a_key_that_is_held_down_does_nothing_outside_text() {
+    let root = folder("frame-held");
+    let frame = begun(&root);
+    frame.note("甲");
+    frame.note("乙");
+    frame.key(VK_2, true);
+    frame.held(VK_DELETE);
+    assert_eq!(stored(), Some(2));
+    frame.key(VK_DELETE, false);
+    assert_eq!(stored(), Some(1));
+}
+
+#[test]
+fn ctrl_i_does_not_put_a_tab_in_place_of_the_selection() {
+    let root = folder("frame-tab");
+    let frame = begun(&root);
+    frame.note("內容");
+    frame.focus(frame.control(4));
+    frame.key(VK_A, true);
+    let mut keys = [0u8; 256];
+    keys[usize::from(VK_CONTROL.0)] = 0x80;
+    // SAFETY: the array outlives the call; the message takes no pointer.
+    unsafe {
+        SetKeyboardState(&keys).unwrap();
+        SendMessageW(frame.control(4), WM_CHAR, Some(WPARAM(9)), Some(LPARAM(0)));
+        SetKeyboardState(&[0; 256]).unwrap();
+    }
+    frame.run();
+    assert_eq!(shown_text(), "內容");
+}
+
+#[test]
+fn delete_in_the_list_only_takes_the_note_that_is_open() {
+    let root = folder("frame-delete-other");
+    let frame = begun(&root);
+    frame.note("alpha");
+    frame.note("beta");
+    frame.key(VK_F, true);
+    frame.write(2, "alpha");
+    frame.key(VK_DOWN, false);
+    frame.key(VK_DELETE, false);
+    assert_eq!(stored(), Some(2));
+}
+
+#[test]
+fn a_note_with_changes_that_cannot_be_stored_is_deleted_only_when_asked_twice() {
+    let root = folder("frame-delete-unsaved");
+    let frame = begun(&root);
+    frame.note("abc");
+    frame.write(3, &"長".repeat(400));
+    frame.key(VK_2, true);
+    frame.key(VK_DELETE, false);
+    assert_eq!(stored(), Some(1));
+    // What a second press does is read next to why it was not stored, on more than the
+    // one line a toast has.
+    assert!(told().is_some());
+    let (words, at, line, high) = noticed().unwrap();
+    assert!(words.ends_with("找不回來"), "{words}");
+    let apart = at[0] + at[2] <= line[0] || at[1] >= line[1] + line[3];
+    assert!(apart, "{at:?} {line:?}");
+    assert!(at[1] >= 0.0 && at[1] + at[3] <= high, "{at:?} {high}");
+    assert!(at[3] > 40.0, "{at:?}");
+    // At once is by accident.
+    frame.key(VK_DELETE, false);
+    assert_eq!(stored(), Some(1));
+    std::thread::sleep(Duration::from_millis(800));
+    frame.held(VK_DELETE);
+    assert_eq!(stored(), Some(1));
+    frame.key(VK_DELETE, false);
+    assert_eq!(stored(), Some(0));
+}
+
+#[test]
+fn a_new_note_is_stored_before_it_is_exported() {
+    let root = folder("frame-export-new");
+    let frame = begun(&root);
+    frame.key(VK_N, true);
+    frame.type_note("還沒存過");
+    let asked = close_dialog("匯出（匯出的檔案不加密）");
+    frame.key(VK_E, true);
+    frame.run();
+    assert_eq!(stored(), Some(1));
+    assert!(asked.join().unwrap());
+}
+
+#[test]
+fn what_is_jotted_down_is_kept_when_the_window_closes() {
+    let root = folder("frame-jot-close");
+    let frame = begun(&root);
+    frame.lock();
+    frame.to_jot();
+    frame.write(11, "記一下");
+    frame.send(WM_CLOSE, 0, 0);
+    drop(frame);
+    let _frame = unlocked(&root);
+    assert_eq!(stored(), Some(1));
+}
+
+#[test]
+fn what_is_jotted_down_is_kept_when_the_session_ends() {
+    let root = folder("frame-jot-end");
+    let frame = begun(&root);
+    frame.lock();
+    frame.to_jot();
+    frame.write(11, "記一下");
+    // Locking and sleeping leave it where it is.
+    frame.send(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);
+    frame.send(WM_POWERBROADCAST, PBT_APMSUSPEND as usize, 0);
+    assert_eq!((showing(), frame.read(11)), ("jot", "記一下".into()));
+    assert_eq!(settled(), Some(false));
+    frame.send(WM_ENDSESSION, 1, 0);
+    assert_eq!((showing(), frame.read(11)), ("password", String::new()));
+    assert_eq!(settled(), Some(true));
+}
+
+#[test]
+fn what_cannot_be_jotted_down_is_asked_about() {
+    let root = folder("frame-jot-long");
+    let frame = begun(&root);
+    frame.lock();
+    frame.to_jot();
+    frame.write(11, &"長".repeat(MAX_FILE));
+    frame.send(WM_ENDSESSION, 1, 0);
+    assert_eq!((showing(), settled()), ("jot", Some(false)));
+    let asked = answer_dialog("FastNotes", IDNO);
+    frame.send(WM_CLOSE, 0, 0);
+    assert!(asked.join().unwrap());
+    assert_eq!(showing(), "jot");
+}
+
+#[test]
+fn sleeping_empties_the_fields_for_passwords() {
+    let root = folder("frame-sleep-fields");
+    let frame = begun(&root);
+    frame.lock();
+    frame.write(0, "half a pass");
+    frame.write(1, "short1");
+    frame.send(WM_POWERBROADCAST, PBT_APMSUSPEND as usize, 0);
+    assert_eq!(
+        (frame.read(0), frame.read(1)),
+        (String::new(), String::new())
+    );
+}
+
+fn copy_all(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        match entry.file_type().unwrap().is_dir() {
+            true => copy_all(&entry.path(), &to),
+            false => drop(std::fs::copy(entry.path(), to).unwrap()),
+        }
+    }
+}
+
+#[test]
+fn a_lock_while_unlocking_an_older_vault_does_not_leave_it_open() {
+    let root = folder("frame-late");
+    let frame = begun(&root);
+    frame.note("一");
+    frame.lock();
+    drop(frame);
+    let kept = root.with_extension("old");
+    let _ = std::fs::remove_dir_all(&kept);
+    copy_all(&root.join("vault"), &kept);
+    let frame = unlocked(&root);
+    frame.note("二");
+    frame.lock();
+    drop(frame);
+    std::fs::remove_dir_all(root.join("vault")).unwrap();
+    copy_all(&kept, &root.join("vault"));
+
+    let frame = Frame::new(&root);
+    frame.write(0, PASSWORD);
+    frame.focus(frame.control(0));
+    frame.press(VK_RETURN, false);
+    assert_eq!(showing(), "busy");
+    // SAFETY: a window of this thread, and no pointers.
+    unsafe {
+        let locked = Some(WPARAM(WTS_SESSION_LOCK as usize));
+        SendMessageW(frame.0, WM_WTSSESSION_CHANGE, locked, Some(LPARAM(0)));
+    }
+    frame.until("unlocked", || showing() != "busy");
+    assert_eq!(showing(), "password");
+    // It is asked about the next time.
+    answer_password(&frame);
+    frame.until_shown("older");
+}
+
+#[test]
+fn a_short_password_does_not_outlast_a_change_that_did_not_open() {
+    let root = folder("frame-changed");
+    let frame = begun(&root);
+    frame.lock();
+    frame.write(0, PASSWORD);
+    frame.write(1, "short1");
+    frame.focus(frame.control(1));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    frame.key(VK_L, true);
+    assert_eq!(showing(), "quick");
+    let tab = |times| (0..times).for_each(|_| frame.key(VK_TAB, false));
+    tab(2);
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "password");
+    tab(5);
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "change");
+    frame.write(0, PASSWORD);
+    frame.write(1, "another long password");
+    frame.write(10, "another long password");
+    frame.focus(frame.control(10));
+    refuse_next_opening();
+    frame.key(VK_RETURN, false);
+    frame.until_shown("password");
+    frame.to_jot();
+    tab(2);
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "password");
 }

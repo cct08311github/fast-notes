@@ -234,7 +234,11 @@ impl Paragraph {
         );
         self.runs = runs;
         for chip in &mut self.chips {
-            if chip.range.start >= at {
+            // The name of a file is shown as written, so text can be composed in it.
+            let file = chip.kind == ChipKind::Attachment;
+            if file && chip.range.start <= at && at <= chip.range.end {
+                chip.range.end += added;
+            } else if chip.range.start >= at {
                 chip.range = chip.range.start + added..chip.range.end + added;
             }
         }
@@ -298,16 +302,21 @@ impl Paragraph {
     }
 }
 
-/// Characters that are not seen, or that reorder their neighbours. The joiners
-/// that emoji and some scripts need are not among them.
+/// Characters that are not seen, or that reorder their neighbours: those Unicode lists
+/// as `Default_Ignorable_Code_Point` (DerivedCoreProperties.txt, which has all of
+/// `Bidi_Control` of PropList.txt), and the separators and annotation marks. Left out are
+/// the joiners and variation selectors, which emoji, some scripts and names need.
 pub(crate) fn hostile(c: char) -> bool {
     (c.is_control() && c != '\t')
         || matches!(
             c,
-            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
         )
+        || matches!(c, '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{3164}')
         || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-        || matches!(c, '\u{fff9}'..='\u{fffb}')
+        || matches!(c, '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}')
+        || matches!(c, '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e00ff}')
+        || matches!(c, '\u{e01f0}'..='\u{e0fff}')
 }
 
 fn visible_mark(c: char) -> String {
@@ -519,10 +528,7 @@ impl Builder<'_> {
         let (key, value) = written.split_once(':').unwrap_or(("", written));
         let value = match key {
             "due" | "limit" if value == "tbd" => "未定".to_string(),
-            "to" => value
-                .trim_matches('"')
-                .replace("\\\"", "\"")
-                .replace("\\\\", "\\"),
+            "to" => unquote(value),
             _ => self.referred(value),
         };
         let text = match key {
@@ -544,6 +550,21 @@ impl Builder<'_> {
         };
         (text, ChipKind::Field)
     }
+}
+
+/// A quoted value without the quotes around it and the backslashes that keep quotes and
+/// backslashes inside it.
+fn unquote(value: &str) -> String {
+    let inner = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+    let mut chars = inner.unwrap_or(value).chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn repeat_word(every: Repeat) -> &'static str {

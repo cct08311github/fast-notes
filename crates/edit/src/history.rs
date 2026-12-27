@@ -145,6 +145,11 @@ impl History {
         self.close();
     }
 
+    /// Drops the step last taken back, so that it cannot be done again.
+    pub fn forget_undone(&mut self) {
+        self.size -= self.undone.pop().map_or(0, |step| step.size());
+    }
+
     /// Moves it back.
     pub fn redone(&mut self) {
         self.done.extend(self.undone.pop());

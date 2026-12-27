@@ -13,7 +13,7 @@ use fast_ui::d2d::{wheel_step, Renderer};
 use fast_ui::icons::Icon;
 use fast_ui::input::{Event, Key};
 use fast_ui::paint::{Font, Measure, Painter, Rect, Text};
-use fast_ui::theme::{CONTROL, GAP};
+use fast_ui::theme::{CONTROL, CORNER, GAP};
 use fast_ui::widgets::{
     next_focus, Button, ButtonKind, Field, FieldAction, Focus, Items, List, ListAction, Row, Toast,
 };
@@ -47,6 +47,7 @@ use super::Dialog;
 use crate::backup::{explain_folder, explain_restore, FolderError, Report, Task};
 use crate::board::Part;
 use crate::day::{explain_day, DayError, Deed};
+use crate::decide::{after_trip, After, Sure, STILL};
 use crate::desk::{explain, explain_store, note, title_of, Desk};
 use crate::draft::Draft;
 use crate::export::{
@@ -84,6 +85,14 @@ type Notes = Desk<RealDisk, SystemClock, SystemRng>;
 
 /// Height of the strip with the title.
 const STRIP: f32 = 56.0;
+const UNSTORED: &str = "這則有修改還沒存，再按一次會連同沒存的修改一起刪除，找不回來";
+
+/// Words too long for the one line of a toast, which are read before the next step.
+struct Notice {
+    words: String,
+    until: Instant,
+    rect: Rect,
+}
 
 /// The windows the notes are shown with.
 #[derive(Clone, Copy)]
@@ -339,6 +348,9 @@ pub struct Work {
     lock: Button,
     export: Button,
     delete: Button,
+    /// Asked before a note is deleted with what is not stored.
+    sure: Sure,
+    notice: Option<Notice>,
     kind: Kind,
     relate: Relate,
     /// The file of the open note that is to be written somewhere.
@@ -407,6 +419,7 @@ impl Work {
             lock: Button::new("鎖定", ButtonKind::Normal),
             export: Button::new("匯出", ButtonKind::Normal),
             delete: Button::icon_only(Icon::Trash, "刪除筆記"),
+            sure: Sure::default(),
             kind: Kind::new(panes.kind),
             relate: Relate::new(panes.relate),
             wanted: None,
@@ -427,6 +440,7 @@ impl Work {
             page: Rect::default(),
             shown_on: None,
             toast: Toast::default(),
+            notice: None,
         }
     }
 
@@ -1015,22 +1029,32 @@ impl Work {
         };
         let (troubles, asking) = (self.desk.troubles(), self.asking());
         let undecided = self.desk.undecided();
-        let had = self.desk.open_note().is_some();
-        let arrival = match self.desk.arrive(&self.place, brought) {
-            Ok(arrival) => arrival,
-            Err(error) => return self.toast.show(explain(&error), None, now),
+        let open = self.desk.open_note();
+        let had = open.is_some();
+        let stored = open.filter(|&id| self.desk.vaults().note(id).is_some());
+        // A part of it may have been taken in before something failed, so the screen
+        // follows the vault either way: saving an old text would undo what came.
+        let (arrival, failed) = match self.desk.arrive(&self.place, brought) {
+            Ok(arrival) => (arrival, None),
+            Err(error) => {
+                self.desk.look_for(&self.words);
+                (Default::default(), Some(explain(&error)))
+            }
         };
         self.hurry |= arrival.again;
         self.left_page(had);
         let mut news = None;
         if let Some(id) = self.desk.open_note() {
             let there = self.desk.vaults().note(id).is_some();
-            if arrival.changed.contains(&id) && !there {
-                self.desk.abandon();
-                self.close_page();
-                news = Some("這則筆記剛被同事刪除".to_string());
-            } else if there {
-                self.follow();
+            let taken = arrival.changed.contains(&id) || failed.is_some() && stored == Some(id);
+            match after_trip(taken, there) {
+                After::Gone => {
+                    self.desk.abandon();
+                    self.close_page();
+                    news = Some("這則筆記剛被同事刪除".to_string());
+                }
+                After::Follow => self.follow(),
+                After::Keep => {}
             }
         }
         let new = self.desk.troubles();
@@ -1042,7 +1066,9 @@ impl Work {
         let both = both.map(|(_, name)| format!("「{name}」兩人同時改到同一處，請選擇版本"));
         let news = news.or(both.take(1).next());
         let joined = arrival.joined.then(|| "已加入團隊空間".to_string());
-        if let Some(words) = joined.or(asks).or(new).or(news) {
+        if let Some(words) = failed {
+            self.toast.show(words, None, now);
+        } else if let Some(words) = joined.or(asks).or(new).or(news) {
             self.toast.show_sensitive(&words, None, now);
         }
         self.listed();
@@ -1497,8 +1523,13 @@ impl Work {
             Ok(at) => {
                 self.panes.task[0].set("");
                 self.changed(at);
-                self.day.select(at);
+                let listed = self.day.select(at);
                 self.toast.show("已新增工作", Some("復原"), now);
+                if !listed {
+                    // The toast keeps the way back; this is too long for it.
+                    let words = "這一頁目前沒有列出它：可能日期還沒到，或收合在某個標題下";
+                    self.tell(words, now);
+                }
             }
             Err(error) => self.day.hint(explain_day(&error), true),
         }
@@ -1681,6 +1712,7 @@ impl Work {
     /// Does what is due, and tells when to come back.
     pub fn tick(&mut self, now: Instant) {
         self.toast.tick(now);
+        self.notice = self.notice.take().filter(|notice| now < notice.until);
         if self.shown_on != self.desk.today() {
             self.listed();
         }
@@ -1703,6 +1735,7 @@ impl Work {
         let held = self.brought.is_some().then(|| now + HELD);
         let times = [
             self.toast.wake(now),
+            self.notice.as_ref().map(|notice| notice.until),
             self.desk.due(),
             self.desk.mark_due(),
             held,
@@ -1740,6 +1773,7 @@ impl Work {
     /// Shows the open note, or closes it if that fails: what is on the screen would be
     /// stored in its place.
     fn show(&mut self, title: String, text: String) {
+        self.notice = None;
         let names = self.desk.names().clone();
         if !window::replace(text, names, self.locked()) {
             fast_log::error("Show", "Replace");
@@ -1766,6 +1800,7 @@ impl Work {
 
     /// Shows no note. The page about sharing stays.
     fn empty_page(&mut self) {
+        self.notice = None;
         window::replace(String::new(), Names::default(), true);
         self.panes.title.set("");
         self.past.close();
@@ -1820,10 +1855,36 @@ impl Work {
         self.toast.show(words, None, now);
     }
 
+    /// Shows words above the toast, on as many rows as they take.
+    fn tell(&mut self, words: &str, now: Instant) {
+        self.notice = Some(Notice {
+            words: words.to_string(),
+            until: now + STILL,
+            rect: Rect::default(),
+        });
+    }
+
+    /// The words that are told and where, and where the line under the title is, for tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn noticed(&self) -> Option<(String, Rect, Rect)> {
+        let notice = self.notice.as_ref()?;
+        Some((notice.words.clone(), notice.rect, self.said_at()))
+    }
+
     /// Stores the open note and has the window ask where to put it as a file.
     pub fn ask_export(&mut self, now: Instant) {
-        if self.to_export().is_some() && self.leave(now) {
+        if self.desk.open_note().is_none() {
+            return;
+        }
+        // A new note is stored first, as it is the stored one that is written.
+        if !self.leave(now) {
+            let why = self.trouble.unwrap_or_default();
+            let words = format!("沒有匯出，這則筆記還沒存檔。{why}");
+            self.tell(&words, now);
+        } else if self.to_export().is_some() {
             self.ask_place(Dialog::Note);
+        } else {
+            self.tell("這則筆記還是空的，寫一點內容再匯出", now);
         }
     }
 
@@ -1971,8 +2032,9 @@ impl Work {
         }
         let team = self.desk.home() == Some(Home::Team);
         let words = match self.desk.read_file(id) {
-            Ok(mut bytes) => {
-                self.put(path, Some(std::mem::take(&mut *bytes)), now);
+            // Wiped from memory when dropped.
+            Ok(bytes) => {
+                self.put(path, Some(&bytes), now);
                 return;
             }
             Err(error) if team => {
@@ -2007,7 +2069,7 @@ impl Work {
             format == TableFormat::Csv && cells.any(risky)
         });
         let content = table.map(|table| write_table(table, format));
-        if self.put(path, content, now) && marked {
+        if self.put(path, content.as_deref(), now) && marked {
             let words = "已匯出，沒有加密。像公式的文字前面加了單引號";
             self.toast.show(words, None, now);
         }
@@ -2024,7 +2086,7 @@ impl Work {
             sensitive,
             lost,
         } = archive;
-        if self.put(path, Some(content), now) && sensitive + lost > 0 {
+        if self.put(path, Some(&content), now) && sensitive + lost > 0 {
             let mut words = String::from("已匯出，沒有加密。");
             if sensitive > 0 {
                 words.push_str(&format!("{sensitive} 則敏感筆記沒有匯出。"));
@@ -2037,7 +2099,7 @@ impl Work {
     }
 
     /// Puts what is to be written where the user said, and tells how that went.
-    fn put(&mut self, path: &Path, content: Option<Vec<u8>>, now: Instant) -> bool {
+    fn put(&mut self, path: &Path, content: Option<&[u8]>, now: Instant) -> bool {
         let name = new_id(&mut SystemRng);
         if let Err(error) = &name {
             note("Export", error.kind);
@@ -2045,9 +2107,7 @@ impl Work {
         if content.is_none() {
             fast_log::error("Export", "NoContent");
         }
-        let stored = content
-            .zip(name.ok())
-            .map(|(c, name)| store(path, &c, name));
+        let stored = content.zip(name.ok()).map(|(c, name)| store(path, c, name));
         let done = matches!(stored, Some(Ok(())));
         let words = match done {
             true => "已匯出，檔案沒有加密",
@@ -2098,7 +2158,7 @@ impl Work {
             }
             None => note.and_then(|note| export(note, names, manner)),
         };
-        self.put(path, content, now);
+        self.put(path, content.as_deref(), now);
     }
 
     fn remove(&mut self, now: Instant) {
@@ -2110,8 +2170,12 @@ impl Work {
             return self.toast.show(words, None, now);
         }
         // Stored first, so that bringing it back brings back all of it. A note that
-        // cannot be stored can still be deleted.
-        let _ = self.leave(now);
+        // cannot be stored can still be deleted, but what would be lost is told first.
+        let asked = self.notice.as_ref();
+        let asked = asked.is_some_and(|n| n.words == UNSTORED && now < n.until);
+        if !self.leave(now) && !self.sure.again(id, now, asked) {
+            return self.tell(UNSTORED, now);
+        }
         let at = self.rows().place(id).unwrap_or(0);
         let stored = self.desk.vaults().object(id).is_some();
         match self.desk.delete(id) {
@@ -2501,6 +2565,17 @@ impl Work {
             Side::Notes => list,
         };
         self.toast.place(list, m);
+        if let Some(notice) = &mut self.notice {
+            let w = (list.w - 4.0 * GAP).max(1.0);
+            let inside = (w - 4.0 * GAP).max(1.0);
+            let high = m.measure(&notice.words, Font::Body, Some(inside)).1.ceil() + 4.0 * GAP;
+            let foot = match self.toast.is_open() {
+                true => self.toast.rect().y - GAP,
+                false => list.bottom() - 4.0 * GAP,
+            };
+            let y = (foot - high).max(list.y);
+            notice.rect = Rect::new(list.x + 2.0 * GAP, y, w, high);
+        }
         self.panes.title.place(open.then_some(title), scale);
         let px = |v: f32| (v * scale).round() as i32;
         let r = self.page;
@@ -2537,6 +2612,17 @@ impl Work {
             }
         }
         (!words.is_empty()).then_some((words, false))
+    }
+
+    /// Where that line is when a note is open.
+    fn said_at(&self) -> Rect {
+        let left = self.strip.x + 6.0 * GAP;
+        let mut right = self.strip.right() - 2.0 * GAP;
+        let mut y = self.strip.bottom() + 1.0 + self.kind_high;
+        if self.usable(Stop::Choose) {
+            (right, y) = (self.choose.rect.x - 2.0 * GAP, self.choose.rect.y);
+        }
+        Rect::new(left, y, (right - left).max(1.0), CONTROL)
     }
 
     /// Draws all but the note.
@@ -2608,15 +2694,10 @@ impl Work {
             self.kind.paint(p);
             self.relate.paint(p);
             if let Some((words, bad)) = self.said() {
-                let left = self.strip.x + 6.0 * GAP;
-                let mut right = self.strip.right() - 2.0 * GAP;
-                let mut y = self.strip.bottom() + 1.0 + self.kind_high;
                 if self.usable(Stop::Choose) {
                     self.choose.paint(p);
-                    (right, y) = (self.choose.rect.x - 2.0 * GAP, self.choose.rect.y);
                 }
-                let w = (right - left).max(1.0);
-                let place = Rect::new(left, y, w, CONTROL);
+                let place = self.said_at();
                 let color = if bad { t.error } else { t.text_dim };
                 p.text(Text::new(place, &words, Font::Body, color));
             }
@@ -2637,6 +2718,14 @@ impl Work {
             p.text(Text::new(place, &words, Font::Body, t.text_dim).centered());
         }
         self.toast.paint(p);
+        if let Some(Notice { words, rect, .. }) = &self.notice {
+            p.fill(*rect, CORNER, t.surface);
+            p.frame(*rect, CORNER, 1.0, t.border);
+            let w = (rect.w - 4.0 * GAP).max(1.0);
+            let h = (rect.h - 4.0 * GAP).max(1.0);
+            let place = Rect::new(rect.x + 2.0 * GAP, rect.y + 2.0 * GAP, w, h);
+            p.text(Text::wrapped(place, words, Font::Body, t.text));
+        }
     }
 
     fn acted(&mut self, action: Option<ListAction>, now: Instant) {
@@ -2664,7 +2753,10 @@ impl Work {
             return false;
         }
         if let Event::Down(x, y) = *event {
-            if self.toast.is_open() && self.toast.rect().contains(x, y) {
+            let noticed = self.notice.as_ref();
+            if self.toast.is_open() && self.toast.rect().contains(x, y)
+                || noticed.is_some_and(|notice| notice.rect.contains(x, y))
+            {
                 return false;
             }
             match self.side {
@@ -2832,7 +2924,13 @@ impl Work {
     pub fn delete_key(&mut self, now: Instant) -> bool {
         let here = self.stop() == Some(Stop::List);
         if here {
-            self.remove(now);
+            let row = self.list.selected().and_then(|at| self.rows().at(at));
+            // Another row may be marked than the note that is shown.
+            if row == self.desk.open_note() {
+                self.remove(now);
+            } else {
+                self.tell("要刪除哪一則，請先按 Enter 打開它，再按 Delete", now);
+            }
         }
         here
     }

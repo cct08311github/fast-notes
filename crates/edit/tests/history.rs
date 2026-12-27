@@ -169,3 +169,19 @@ fn writing_the_same_over_a_selection_keeps_redo() {
         assert_eq!(editor.text(), "甲乙 due:2026-12-31");
     }
 }
+
+#[test]
+fn what_is_taken_back_cannot_be_done_again() {
+    let mut note = fastnotes_edit::Editor::new("甲".to_string()).unwrap();
+    note.insert("乙").unwrap();
+    let kept = note.text().to_string();
+    note.select(0, 0).unwrap();
+    note.insert("丙").unwrap();
+    note.take_back().unwrap();
+    assert_eq!(note.text(), kept);
+    note.redo().unwrap();
+    assert_eq!(note.text(), kept);
+    // The step before is still there to be undone.
+    note.undo().unwrap();
+    assert_eq!(note.text(), "甲");
+}

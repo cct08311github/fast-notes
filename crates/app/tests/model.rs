@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use fastnotes_app::flow::Flow;
-use fastnotes_app::paragraph::{paragraph, ChipKind, Kind, Names};
+use fastnotes_app::paragraph::{clean, paragraph, ChipKind, Kind, Names};
 use fastnotes_app::text::{moved, word_at};
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::Document;
@@ -225,4 +225,38 @@ fn ids_are_never_shown() {
             assert!(!p.text.contains(id), "{}", p.text);
         }
     }
+}
+
+#[test]
+fn quotes_in_who_it_goes_to_are_kept() {
+    let text = shown(r#"- [!log] 轉交 to:"甲 \"乙\"" ^abcd"#, false).text;
+    assert!(text.trim_end().ends_with(r#"→ 甲 "乙""#), "{text}");
+}
+
+#[test]
+fn what_is_composed_in_the_name_of_a_file_is_part_of_it() {
+    let source = format!("[名](a:{})", "0".repeat(32));
+    for at in ["[", "[名"] {
+        let mut p = shown(&source, true);
+        p.compose(at.len(), "字", 3, &[]);
+        let [chip] = &p.chips[..] else {
+            panic!("{:?}", p.chips)
+        };
+        let label = &p.text[chip.range.clone()];
+        assert!(label.contains('字') && label.contains('名'), "{label}");
+    }
+}
+
+#[test]
+fn characters_that_are_not_seen_are_marked_and_those_of_words_are_not() {
+    for hidden in [
+        '\u{34f}', '\u{115f}', '\u{17b4}', '\u{2066}', '\u{3164}', '\u{ffa0}',
+    ] {
+        let marked = format!("‹{:04X}›", u32::from(hidden));
+        assert_eq!(clean(&hidden.to_string()), marked);
+    }
+    assert_eq!(clean("\u{e0041}\u{1d173}"), "‹E0041›‹1D173›");
+    // Joiners and selectors are part of emoji, of scripts and of names.
+    let kept = "👨\u{200d}👩 ❤\u{fe0f} 葛\u{e0100} a\u{200c}b";
+    assert_eq!(clean(kept), kept);
 }

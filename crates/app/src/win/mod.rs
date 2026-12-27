@@ -13,8 +13,9 @@ pub mod window;
 
 use fast_ui::d2d::system_theme;
 use fast_ui::theme::{SystemColors, Theme, DARK, LIGHT};
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 /// The colours the system asks for: its high contrast scheme, or light or dark.
 pub fn current_theme() -> Theme {
@@ -41,6 +42,23 @@ pub fn current_theme() -> Theme {
     }
 }
 
+/// Says that the program could not start, which without a console would go unnoticed.
+fn tell_failure(error: &str) {
+    let words = format!(
+        "FastNotes 開不起來。請重新啟動電腦後再開一次；還是不行時，請把下面這行告訴維護的人。\n\n{error}"
+    );
+    let words: Vec<u16> = words.encode_utf16().chain([0]).collect();
+    // SAFETY: the text ends with a zero and outlives the call, and the title is static.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(words.as_ptr()),
+            w!("FastNotes"),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+}
+
 /// Opens the notes. With `--trial yes` it opens the sample instead, and with
 /// `--png FILE` it draws the sample to a file.
 ///
@@ -51,7 +69,7 @@ pub fn current_theme() -> Theme {
 pub fn run(args: Vec<String>) -> Result<(), String> {
     crash::leave_no_copy();
     if args.is_empty() {
-        return frame::open();
+        return frame::open().inspect_err(|error| tell_failure(error));
     }
     let mut args = args.into_iter();
     let (mut file, mut theme, mut scale, mut caret) = (None, None, 1.0f32, None);

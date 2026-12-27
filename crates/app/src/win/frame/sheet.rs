@@ -88,6 +88,8 @@ pub struct SheetPane {
     /// Who is in, and the invitations.
     pub list: List,
     page: Page,
+    /// The row the buttons under the list were named for.
+    offered: Option<Of>,
     open: bool,
     typed: String,
     hint: (String, bool),
@@ -112,6 +114,7 @@ impl SheetPane {
             take_back: Button::new("", ButtonKind::Normal),
             list,
             page: Page::default(),
+            offered: None,
             open: false,
             typed: String::new(),
             hint: Default::default(),
@@ -193,6 +196,13 @@ impl SheetPane {
         self.page.rows.get(self.list.selected()?)
     }
 
+    /// The chosen row, if it is still the one the buttons were named for: the rows may
+    /// have changed since.
+    fn named(&self) -> Option<Of> {
+        let chosen = self.chosen()?.of;
+        (self.offered == Some(chosen)).then_some(chosen)
+    }
+
     /// Whether there are any rows.
     pub fn has_rows(&self) -> bool {
         self.open && !self.page.rows.is_empty()
@@ -272,6 +282,7 @@ impl SheetPane {
         self.list.set_rect(Rect::new(left, y, wide, rows));
         let y = if rows > 0.0 { y + rows + pad } else { y };
         let row = self.chosen().cloned();
+        self.offered = row.as_ref().map(|row| row.of);
         let agree = row.as_ref().and_then(|row| row.agree);
         let back = row.and_then(|row| row.take_back);
         let back = if self.page.asks {
@@ -334,12 +345,12 @@ impl SheetPane {
             return Some(Ask::Pick);
         }
         if self.agrees() && self.agree.event(event) {
-            return Some(Ask::Agree(self.chosen()?.of));
+            return Some(Ask::Agree(self.named()?));
         }
         if self.takes_back() && self.take_back.event(event) {
             return Some(match self.page.asks {
                 true => Ask::Stop,
-                false => Ask::TakeBack(self.chosen()?.of),
+                false => Ask::TakeBack(self.named()?),
             });
         }
         self.rows(event)

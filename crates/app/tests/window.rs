@@ -310,3 +310,139 @@ fn random_actions_leave_view_and_editor_in_step() {
         w.checked(&format!("step {step} {what}"));
     }
 }
+
+/// The top of the caret in the whole page.
+fn caret_in_page(w: &Window) -> f64 {
+    w.view(|v| {
+        let area = v.caret_area().unwrap();
+        v.bar.offset() + f64::from(area.y)
+    })
+}
+
+/// The first line that is seen and its top.
+fn top_line(w: &Window) -> (usize, f32) {
+    let seen = w.view(|v| v.visible().unwrap());
+    (seen[0].0, seen[0].1)
+}
+
+#[test]
+fn a_page_down_skips_nothing_of_a_long_paragraph() {
+    let w = Window::new(&"word ".repeat(2_000));
+    w.view(|v| v.set_caret(0));
+    w.key(VK_HOME, true, false);
+    let height = f64::from(w.view(|v| v.size().1));
+    for _ in 0..3 {
+        let before = caret_in_page(&w);
+        w.key(VK_NEXT, false, false);
+        let moved = caret_in_page(&w) - before;
+        assert!(moved > 0.0 && moved <= height, "{moved} {height}");
+    }
+}
+
+#[test]
+fn the_line_above_the_top_one_is_drawn_where_it_is_seen() {
+    let w = Window::new(&"行\n".repeat(200));
+    // A little into a line, so that the end of the one before is in the room above.
+    w.view(|v| {
+        let height = v.line(0).unwrap().height;
+        v.scroll_by(height * 17.0 + 4.0);
+    });
+    let (_, top) = top_line(&w);
+    assert!(top <= 0.0, "{top}");
+}
+
+#[test]
+fn a_refresh_keeps_what_is_seen() {
+    // Narrow letters, so that lines are lower than guessed from their length.
+    let words = "i ".repeat(150);
+    let text: String = (0..80).map(|n| format!("{n} {words}\n")).collect();
+    let w = Window::new(&text);
+    for _ in 0..8 {
+        w.view(|v| v.scroll_by(300.0));
+        w.view(|v| v.visible().unwrap());
+    }
+    let before = top_line(&w);
+    w.view(|v| v.refresh(format!("{text}x\n"), sample::names()).unwrap());
+    let after = top_line(&w);
+    assert_eq!(before.0, after.0);
+    assert!((before.1 - after.1).abs() < 1.0, "{before:?} {after:?}");
+}
+
+#[test]
+fn a_hidden_character_does_not_take_the_sign_of_a_list_item() {
+    let w = Window::new("- \u{200b}甲\n\n乙\n");
+    w.view(|v| v.set_caret(2));
+    assert!(w.view(|v| v.draws_sign(0)));
+    w.view(|v| v.set_caret(0));
+    assert!(!w.view(|v| v.draws_sign(0)));
+}
+
+#[test]
+fn marks_that_would_not_be_marks_take_nothing_else_back() {
+    let w = Window::new("");
+    w.write("abc");
+    assert!(!w.view(|v| v.files("", 1)));
+    assert_eq!(w.text(), "abc");
+    // What is written and then turned down is not there to be done again.
+    assert!(!w.view(|v| v.files("xyz", 1)));
+    assert_eq!(w.text(), "abc");
+    w.key(VK_Y, true, false);
+    assert_eq!(w.text(), "abc");
+}
+
+#[test]
+fn a_deep_item_stays_within_the_page() {
+    let w = Window::new(&format!("{}- 很深\n", "  ".repeat(30)));
+    w.view(|v| v.resize(300.0, 400.0));
+    let (indent, width) = w.view(|v| {
+        let line = v.line(0).unwrap();
+        (line.indent, line.width)
+    });
+    assert!(indent <= width / 2.0, "{indent} {width}");
+}
+
+#[test]
+fn a_long_line_is_laid_out_in_pieces_and_a_wide_table_as_text() {
+    let long = "記".repeat(5_000);
+    let wide = format!("{}|", "| a ".repeat(100));
+    let narrow = "| a | b |";
+    let w = Window::new(&format!("{long}\n\n{wide}\n\n{narrow}\n"));
+    let (parts, rows) = w.view(|v| {
+        let line = v.line(0).unwrap();
+        let rows: Vec<f32> = line.parts.iter().map(|part| part.y).collect();
+        (line.parts.len(), rows)
+    });
+    assert!(parts > 1);
+    assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "{rows:?}");
+    let (cells, text) = w.view(|v| {
+        let line = v.line(2).unwrap();
+        (line.paragraph.cells.len(), line.paragraph.text.clone())
+    });
+    assert_eq!((cells, text), (0, wide));
+    assert_eq!(w.view(|v| v.line(4).unwrap().paragraph.cells.len()), 2);
+}
+
+#[test]
+fn the_caret_goes_through_the_pieces_of_a_long_line() {
+    let long = "記".repeat(5_000);
+    let w = Window::new(&format!("{long}\n\n"));
+    let end = w.view(|v| {
+        let line = v.line(0).unwrap();
+        let last = line.caret(long.len(), true);
+        line.hit(1.0e5, last.y + 1.0)
+    });
+    assert_eq!(end.0, long.len());
+    // Up and down go through the pieces, and nothing is lost between them.
+    w.view(|v| v.set_caret(0));
+    w.key(VK_HOME, true, false);
+    let mut last = 0;
+    loop {
+        w.key(VK_DOWN, false, false);
+        if w.head() >= long.len() || w.head() <= last {
+            break;
+        }
+        last = w.head();
+    }
+    assert!(w.head() > long.len(), "{} {last}", w.head());
+    w.checked("after going down");
+}

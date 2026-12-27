@@ -1,0 +1,206 @@
+//! What the window decides, kept apart from it so that it can be tested without Windows.
+
+use std::time::{Duration, Instant};
+
+use fastnotes_core::id::Id;
+
+/// Where the keyboard is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Typing {
+    /// The text of a note.
+    Note,
+    /// A line to type in.
+    Line,
+    /// Anything else: a list, a button.
+    Elsewhere,
+}
+
+const ENTER: u16 = 0x0d;
+const SPACE: u16 = 0x20;
+const DELETE: u16 = 0x2e;
+
+/// Whether a key that repeats because it is held down is to do nothing: outside of text
+/// Enter, Space and Delete press something, which holding must not do again and again.
+/// In a line Enter does that as well.
+pub fn ignores_repeat(key: u16, at: Typing) -> bool {
+    match key {
+        ENTER => at != Typing::Note,
+        SPACE | DELETE => at == Typing::Elsewhere,
+        _ => false,
+    }
+}
+
+/// Whether a typed unit is not text: Ctrl+I types a tab.
+pub fn drops_char(unit: u16, ctrl_without_alt: bool) -> bool {
+    unit == 9 && ctrl_without_alt
+}
+
+/// The text that a UTF-16 unit completes. The first half of a pair is kept in `high` until
+/// the second comes; if something else comes, only the half is lost.
+pub fn typed_text(high: &mut Option<u16>, unit: u16) -> Option<String> {
+    if (0xd800..0xdc00).contains(&unit) {
+        *high = Some(unit);
+        return None;
+    }
+    let first = high.take().filter(|_| (0xdc00..0xe000).contains(&unit));
+    let units: Vec<u16> = first.into_iter().chain([unit]).collect();
+    String::from_utf16(&units).ok()
+}
+
+/// A text as it goes to the clipboard: with both bytes of a line break, which other
+/// programs of Windows expect, and ended by the only zero in it, as the text would be cut
+/// at any other.
+pub fn clipboard_units(text: &str) -> Vec<u16> {
+    let text = text.replace('\0', "").replace('\n', "\r\n");
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// Two presses closer than this are one, made by accident.
+const TWICE: Duration = Duration::from_millis(700);
+/// The second press has to come within this time, which is also how long it is asked.
+pub const STILL: Duration = Duration::from_secs(10);
+
+/// What has to be asked for twice before it is done.
+#[derive(Debug, Default)]
+pub struct Sure(Option<(Id, Instant)>);
+
+impl Sure {
+    /// Asks for it with this note; true if that was the second time.
+    /// What is no longer shown was not read, so it is asked anew.
+    pub fn again(&mut self, id: Id, now: Instant, shown: bool) -> bool {
+        if let Some((asked, at)) = self.0.filter(|_| shown) {
+            let since = now.saturating_duration_since(at);
+            if asked == id && since < TWICE {
+                return false;
+            }
+            if asked == id && since <= STILL {
+                self.0 = None;
+                return true;
+            }
+        }
+        self.0 = Some((id, now));
+        false
+    }
+}
+
+/// What becomes of the open note once something was taken in from the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum After {
+    /// It was removed.
+    Gone,
+    /// It is to be shown as it is stored now.
+    Follow,
+    /// It is new and not stored yet.
+    Keep,
+}
+
+/// `there` says that the note is stored now, and `taken` that its absence means it was
+/// removed: it is among what was changed or, if taking in failed and not all of that is
+/// known, it was stored before.
+pub fn after_trip(taken: bool, there: bool) -> After {
+    match (there, taken) {
+        (true, _) => After::Follow,
+        (false, true) => After::Gone,
+        (false, false) => After::Keep,
+    }
+}
+
+/// How often in a row drawing is asked for again after it failed.
+const REDRAWS: u8 = 3;
+
+/// Keeps a device that fails every time from having the window drawn without end.
+#[derive(Debug, Default)]
+pub struct Redraws(u8);
+
+impl Redraws {
+    /// Drawing failed; whether to ask for it again at once.
+    pub fn failed(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 <= REDRAWS
+    }
+
+    /// Drawing worked.
+    pub fn worked(&mut self) {
+        self.0 = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_keys_press_nothing_and_still_move_and_type() {
+        use Typing::{Elsewhere, Line, Note};
+        for key in [ENTER, SPACE, DELETE] {
+            assert!(ignores_repeat(key, Elsewhere), "{key}");
+            assert!(!ignores_repeat(key, Note), "{key}");
+        }
+        assert!(ignores_repeat(ENTER, Line));
+        assert!(!ignores_repeat(SPACE, Line));
+        assert!(!ignores_repeat(DELETE, Line));
+        // Arrows, paging, Tab and Backspace.
+        for key in [0x25, 0x26, 0x27, 0x28, 0x21, 0x22, 0x09, 0x08] {
+            assert!(!ignores_repeat(key, Elsewhere), "{key}");
+        }
+    }
+
+    #[test]
+    fn only_a_tab_with_ctrl_is_not_text() {
+        assert!(drops_char(9, true));
+        assert!(!drops_char(9, false));
+        assert!(!drops_char(u16::from(b'i'), true));
+    }
+
+    #[test]
+    fn half_a_pair_takes_nothing_with_it() {
+        let mut high = None;
+        assert_eq!(typed_text(&mut high, 0xd840), None);
+        assert_eq!(typed_text(&mut high, 0xdc00), Some("\u{20000}".into()));
+        assert_eq!(typed_text(&mut high, 0xd840), None);
+        assert_eq!(typed_text(&mut high, u16::from(b'a')), Some("a".into()));
+        assert_eq!(typed_text(&mut high, 0xdc00), None);
+    }
+
+    #[test]
+    fn a_zero_does_not_cut_what_is_copied() {
+        let units = clipboard_units("a\0b\nc");
+        assert_eq!(units, "a\u{62}\r\nc\0".encode_utf16().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn twice_is_two_presses_a_moment_apart() {
+        let (one, two) = (Id([1; 16]), Id([2; 16]));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut sure = Sure::default();
+        assert!(!sure.again(one, at(0), true));
+        assert!(!sure.again(one, at(100), true));
+        assert!(sure.again(one, at(800), true));
+        assert!(!sure.again(one, at(900), true));
+        assert!(!sure.again(two, at(2_000), true));
+        assert!(!sure.again(one, at(3_000), true));
+        assert!(!sure.again(one, at(60_000), true));
+        assert!(sure.again(one, at(61_000), true));
+        // Not shown any more, so it is asked again.
+        assert!(!sure.again(one, at(70_000), true));
+        assert!(!sure.again(one, at(71_000), false));
+        assert!(sure.again(one, at(72_000), true));
+    }
+
+    #[test]
+    fn a_removed_note_is_told_from_a_new_one() {
+        assert_eq!(after_trip(true, true), After::Follow);
+        assert_eq!(after_trip(false, true), After::Follow);
+        assert_eq!(after_trip(true, false), After::Gone);
+        assert_eq!(after_trip(false, false), After::Keep);
+    }
+
+    #[test]
+    fn drawing_that_keeps_failing_is_not_asked_for_without_end() {
+        let mut redraws = Redraws::default();
+        assert_eq!((0..9).filter(|_| redraws.failed()).count(), 3);
+        redraws.worked();
+        assert!(redraws.failed());
+    }
+}

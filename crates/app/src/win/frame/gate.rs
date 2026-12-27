@@ -390,6 +390,13 @@ impl Gate {
         })
     }
 
+    /// Empties the fields and leaves them where they are.
+    pub fn empty(&self) {
+        for (_, edit) in &self.fields {
+            edit.set("");
+        }
+    }
+
     /// Takes the secrets out of the fields.
     pub fn clear(&self) {
         for (_, edit) in &self.fields {

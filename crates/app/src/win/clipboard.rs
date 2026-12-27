@@ -7,6 +7,8 @@ use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 
+use crate::decide::clipboard_units;
+
 /// `CF_UNICODETEXT`.
 const TEXT: u32 = 13;
 
@@ -109,13 +111,8 @@ pub fn write_secret(owner: HWND, text: &str) -> Result<(), Fault> {
 
 /// Puts text there, with a zero in each of these formats.
 fn put(owner: HWND, text: &str, formats: &[PCWSTR]) -> Result<(), Fault> {
-    // Other programs of Windows expect both bytes of a line break.
-    let bytes: Vec<u8> = text
-        .replace('\n', "\r\n")
-        .encode_utf16()
-        .chain([0])
-        .flat_map(u16::to_ne_bytes)
-        .collect();
+    let units = clipboard_units(text);
+    let bytes: Vec<u8> = units.into_iter().flat_map(u16::to_ne_bytes).collect();
     let _open = Open::new(owner)?;
     // SAFETY: it is open.
     unsafe { EmptyClipboard() }.map_err(|_| Fault::Busy)?;

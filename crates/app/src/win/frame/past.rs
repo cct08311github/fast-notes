@@ -180,7 +180,8 @@ impl PastPane {
     /// Draws all of it but the text.
     pub fn paint(&mut self, p: &mut Painter) {
         let t = p.theme;
-        p.text(Text::new(self.title_at, &self.title, Font::Title, t.text));
+        // It names the note.
+        p.text(Text::new(self.title_at, &self.title, Font::Title, t.text).sensitive());
         self.take.paint(p);
         self.back.paint(p);
         if self.may_wipe() {

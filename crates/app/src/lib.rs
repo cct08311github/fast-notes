@@ -11,6 +11,7 @@ pub mod backup;
 pub mod board;
 pub mod choice;
 pub mod day;
+pub mod decide;
 pub mod desk;
 pub mod draft;
 pub mod export;

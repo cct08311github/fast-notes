@@ -9,7 +9,7 @@ use fast_ui::paint::{Painter, Rect};
 use fast_ui::theme::{Theme, DARK, LIGHT};
 use fast_ui::widgets::{Axis, Scrollbar, Toast};
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{Line, LineKind, SyntaxError};
+use fastnotes_core::syntax::{Inline, InlineKind, Line, LineKind, SyntaxError};
 use fastnotes_edit::{Change, Editor};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
@@ -35,6 +35,8 @@ fn quiet(kind: ChipKind) -> bool {
 const PAD: f32 = 16.0;
 /// Most lines kept laid out.
 const CACHE: usize = 512;
+/// Most cells of a row that are laid out side by side; a row with more is shown as written.
+const CELLS: usize = 32;
 
 fn color(c: u32) -> D2D1_COLOR_F {
     let part = |shift: u32| ((c >> shift) & 0xff) as f32 / 255.0;
@@ -267,6 +269,12 @@ impl View {
     pub fn shape(&self, number: usize, marks: bool) -> Result<LineLayout> {
         let _span = times::Span::new(times::LAYOUT);
         let document = self.editor.document();
+        let bars = document.lines().get(number).map_or(0, |line| {
+            let bar = |i: &&Inline| i.kind == InlineKind::CellSeparator;
+            line.inlines.iter().filter(bar).count()
+        });
+        // As in the line with the caret, which is never shown as a table.
+        let marks = marks || bars > CELLS + 1;
         let mut shown = paragraph(document, number, marks, &self.names);
         self.add_composed(number, &mut shown);
         let kind = |n: usize| document.lines().get(n).map(|line| line.kind);
@@ -278,6 +286,16 @@ impl View {
     /// out corrects their heights and keeps what is at the top in place.
     pub fn visible(&mut self) -> Result<Vec<(usize, f32, Rc<LineLayout>)>> {
         let anchor = self.flow.anchor(self.bar.offset());
+        // The room above the first line shows the end of what is before the line at the
+        // top, which therefore has to be measured too.
+        let mut number = anchor.line;
+        let mut above = anchor.into;
+        while number > 0 && above < f64::from(PAD) {
+            number -= 1;
+            let line = self.line(number)?;
+            self.flow.set(number, line.height);
+            above += f64::from(line.height);
+        }
         let mut number = anchor.line;
         let mut y = -anchor.into;
         while number < self.lines() && y < f64::from(self.size.1) {
@@ -288,7 +306,7 @@ impl View {
         }
         self.range(self.flow.scroll_of(anchor));
         let offset = self.bar.offset();
-        let mut number = self.flow.line_at(offset);
+        let mut number = self.flow.line_at(offset - f64::from(PAD));
         let mut y = (self.flow.top(number) - offset) as f32 + PAD;
         let mut seen = Vec::new();
         while number < self.lines() && y < self.size.1 {
@@ -349,7 +367,7 @@ impl View {
                             frame(left + each * i as f32, upper, each, tall);
                         }
                     }
-                    Kind::Item { sign, .. } if self.caret_free(&line) => {
+                    Kind::Item { sign, .. } if self.draws_sign(number) => {
                         let x = left + line.indent;
                         let part = line.parts.first().map_or(0.0, |part| part.y);
                         let middle = line.middle(top + part);
@@ -393,8 +411,8 @@ impl View {
                 }
                 if let Kind::Item { sign, .. } = &p.kind {
                     let word = match sign {
-                        Sign::Number(n) if self.caret_free(&line) => Some((n.as_str(), 22.0)),
-                        Sign::Word(w) if self.caret_free(&line) => Some((*w, 48.0)),
+                        Sign::Number(n) if self.draws_sign(number) => Some((n.as_str(), 22.0)),
+                        Sign::Word(w) if self.draws_sign(number) => Some((*w, 48.0)),
                         _ => None,
                     };
                     if let Some((word, back)) = word {
@@ -423,10 +441,12 @@ impl View {
                 }
                 for part in &line.parts {
                     part.reset_colors()?;
-                    for run in &p.runs {
-                        let chip = p.chips.iter().find(|c| {
-                            c.range.start <= run.range.start && run.range.end <= c.range.end
-                        });
+                    let first = p.runs.partition_point(|r| r.range.end <= part.range.start);
+                    let runs = p.runs.get(first..).unwrap_or_default().iter();
+                    for run in runs.take_while(|r| r.range.start < part.range.end) {
+                        let chip = p.chips.partition_point(|c| c.range.end < run.range.end);
+                        let chip = p.chips.get(chip);
+                        let chip = chip.filter(|c| c.range.start <= run.range.start);
                         let linked = chip.is_some_and(|c| {
                             matches!(c.kind, ChipKind::Note | ChipKind::Attachment)
                         });
@@ -436,10 +456,10 @@ impl View {
                             (_, true) => &link,
                             _ => continue,
                         };
-                        part.set_color(&p.text, &run.range, effect)?;
+                        part.set_color(&run.range, effect)?;
                     }
                     if let Some(range) = selected.1.as_ref().filter(|_| recolor) {
-                        part.set_color(&p.text, range, &chosen_ink)?;
+                        part.set_color(range, &chosen_ink)?;
                     }
                     target.DrawTextLayout(
                         Vector2 {
@@ -478,7 +498,7 @@ impl View {
     }
 
     /// Whether the signs of a line are drawn, not written out for the caret.
-    fn caret_free(&self, line: &LineLayout) -> bool {
-        !line.paragraph.runs.first().is_some_and(|run| run.dim)
+    pub fn draws_sign(&self, number: usize) -> bool {
+        self.marks != Some(number)
     }
 }

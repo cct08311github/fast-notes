@@ -1,6 +1,7 @@
 //! Keys, the mouse, the caret and the selection of a [`View`].
 
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use fast_ui::input::Event;
@@ -12,6 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use super::super::layout::{Area, LineLayout, MARGIN};
 use super::{View, PAD};
+use crate::flow::Anchor;
 use crate::paragraph::{ChipKind, Kind, Names, Sign};
 use crate::text::{follows, word_at};
 
@@ -193,7 +195,12 @@ impl View {
     /// Up or down by one row, which may be in the next line.
     fn step(&mut self, down: bool, extend: bool) -> bool {
         let (number, at) = self.head();
-        let Ok(line) = self.shape(number, true) else {
+        // Most often it is laid out already, which matters for a long line.
+        let line = match self.marks == Some(number) {
+            true => self.line(number),
+            false => self.shape(number, true).map(Rc::new),
+        };
+        let Ok(line) = line else {
             return false;
         };
         let here = line.caret(line.paragraph.map.to_shown(at), self.upstream);
@@ -269,9 +276,15 @@ impl View {
 
     fn page(&mut self, down: bool, extend: bool) {
         let distance = f64::from(self.size.1 - 48.0).max(24.0);
-        let place = |view: &View| {
-            let (number, _) = view.head();
-            view.flow.top(number)
+        // The row of the caret, not only its line, which may be many pages long.
+        let place = |view: &mut View| {
+            let (number, at) = view.head();
+            let upstream = view.upstream;
+            let row = view.line(number).map_or(0.0, |line| {
+                let (shown, upstream) = shown_caret(&line, at, upstream);
+                line.caret(shown, upstream).y
+            });
+            view.flow.top(number) + f64::from(row)
         };
         let from = place(self);
         let offset = self.bar.offset();
@@ -417,8 +430,13 @@ impl View {
         };
         let before = marked(self);
         let result = self.editor.apply(head - over..head, marks);
+        // Only what was just applied may be taken back: if it changed nothing, the last
+        // step is the user's own.
+        let applied = matches!(&result, Ok(change) if *change != Change::default());
         if result.is_ok() && marked(self) != before + count {
-            let _ = self.editor.undo();
+            if applied {
+                let _ = self.editor.take_back();
+            }
             return false;
         }
         let done = result.is_ok();
@@ -645,12 +663,28 @@ impl View {
     pub fn refresh(&mut self, text: String, names: Names) -> Result<(), SyntaxError> {
         let (old, before) = (self.editor.text(), self.editor.selection());
         let [anchor, head] = [before.anchor, before.head].map(|at| follows(old, &text, at));
-        let offset = self.bar.offset();
+        // The line at the top and how far into it, as the heights are guessed anew.
+        let top = self.flow.anchor(self.bar.offset());
+        let start = follows(old, &text, self.start_of(top.line));
         self.replace(text, names)?;
         // Nothing is being composed in a new text.
         let _ = self.editor.select(anchor, head);
         self.show_marks(self.head().0);
-        self.bar.scroll_to(offset);
+        let lines = self.editor.document().lines();
+        let line = lines.partition_point(|line| line.start <= start).max(1) - 1;
+        // All that will be seen, so that guesses do not hold the view back.
+        let mut number = line;
+        let mut y = -top.into;
+        while number < self.lines() && y < f64::from(self.size.1) {
+            self.measure(number);
+            y += self.flow.height(number);
+            number += 1;
+        }
+        let anchor = Anchor {
+            line,
+            into: top.into,
+        };
+        self.range(self.flow.scroll_of(anchor));
         Ok(())
     }
 
