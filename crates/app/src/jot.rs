@@ -15,8 +15,34 @@ use crate::vaults::Home;
 pub struct Collected {
     /// How many became notes.
     pub taken: usize,
-    /// How many could not be stored; they are tried again the next time.
+    /// How many could not be read or stored; they are tried again the next time.
     pub left: usize,
+    /// How many could not be opened and were put aside.
+    pub aside: usize,
+}
+
+impl Collected {
+    /// What to tell for a moment, if anything became a note.
+    pub fn words(&self) -> Option<String> {
+        let taken = self.taken;
+        (taken > 0).then(|| format!("鎖定時記下的 {taken} 則已放進筆記"))
+    }
+
+    /// What has to stay in sight, if something did not.
+    pub fn trouble(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.left > 0 {
+            let left = self.left;
+            parts.push(format!("有 {left} 則還收不進來，檔案留著，下次解鎖會再試"));
+        }
+        if self.aside > 0 {
+            let aside = self.aside;
+            parts.push(format!(
+                "有 {aside} 則解不開，移到筆記庫資料夾的 inbox\\bad"
+            ));
+        }
+        (!parts.is_empty()).then(|| format!("鎖定時記下的{}", parts.join("；")))
+    }
 }
 
 impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
@@ -27,23 +53,24 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if !self.library().writes() {
             return Ok(collected);
         }
-        for jot in self.personal().jots()? {
+        let (jots, aside, stuck) = self.personal().jots()?;
+        collected.aside = aside;
+        collected.left = stuck;
+        for jot in jots {
             let id = jot.id;
-            if !self.library().knows(id) {
-                let (_, clock, _) = self.parts();
-                // Whoever wrote the file could give it any time.
-                let time_ms = jot.time_ms.min(clock.now_ms());
-                let mut note = Note::new(time_ms);
-                note.title = format!("鎖定時收到　{}", self.full_time(time_ms));
-                note.text = escape("", &jot.text);
-                note.origin = Origin::Locked;
-                let change = Change::Put(id, Object::Note(Box::new(note)));
-                if self.change(Home::Mine, vec![change]).is_err() {
-                    collected.left += 1;
-                    continue;
-                }
-                collected.taken += 1;
+            let (_, clock, _) = self.parts();
+            // Whoever wrote the file could give it any time.
+            let time_ms = jot.time_ms.min(clock.now_ms());
+            let mut note = Note::new(time_ms);
+            note.title = format!("鎖定時收到　{}", self.full_time(time_ms));
+            note.text = escape("", &jot.text);
+            note.origin = Origin::Locked;
+            let change = Change::Put(id, Object::Note(Box::new(note)));
+            if self.change(Home::Mine, vec![change]).is_err() {
+                collected.left += 1;
+                continue;
             }
+            collected.taken += 1;
             // It is known by now, so it may stay if it has to.
             let _ = self.personal().drop_jot(id);
         }

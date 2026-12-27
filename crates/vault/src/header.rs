@@ -478,7 +478,8 @@ pub(crate) fn claimed_inbox_key<D: Disk>(disk: &mut D, paths: &HeaderPaths) -> O
 
 /// Tries the secret on the copies in the vault folder, newest first, and on the
 /// outside one only when neither works; the header is then the newest copy in
-/// the folder that holds under the key.
+/// the folder that holds under the key, unless none of those is newer than the
+/// outside one that was opened.
 fn choose<D: Disk>(
     disk: &mut D,
     paths: &HeaderPaths,
@@ -549,6 +550,19 @@ fn choose<D: Disk>(
     }
     let header = outside.ok_or(failure)?;
     let key = open(&header).and_then(|key| header.verify(&key).map(|()| key))?;
+    // A change of the password that stopped before the outside copy: the old one opens
+    // that alone, while the vault folder has the new header.
+    let newer = |h: &&Header| h.generation > header.generation && h.verify(&key).is_ok();
+    if let Some(newest) = inside.iter().find(newer) {
+        copies.damaged |= inside.iter().any(|h| h.verify(&key).is_err());
+        copies.old_password = true;
+        copies.behind = true;
+        return Ok(Unlocked {
+            header: newest.clone(),
+            key,
+            copies,
+        });
+    }
     copies.only_outside = true;
     Ok(Unlocked {
         header,

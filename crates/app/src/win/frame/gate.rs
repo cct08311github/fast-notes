@@ -117,10 +117,11 @@ pub struct Gate {
 
 impl Gate {
     /// The form, with what went wrong the last time. `about` tells which backup it is
-    /// for, or what was done just now.
+    /// for, or what was done just now. The fields are secrets but the one for `jot`.
     pub fn new(
         ask: Ask,
-        edits: [Edit; 3],
+        mut edits: [Edit; 3],
+        jot: Edit,
         about: &str,
         offers: Offers,
         error: Option<&str>,
@@ -141,6 +142,11 @@ impl Gate {
             Ask::ChangeByKey => &[KEY, NEW, "再輸入一次新的"],
             Ask::Jot => &["要記的事"],
         };
+        jot.set("");
+        jot.place(None, 1.0);
+        if ask == Ask::Jot {
+            edits[0] = jot;
+        }
         let fields = labels
             .iter()
             .zip(edits)
@@ -151,7 +157,9 @@ impl Gate {
                 field.label = (*label).into();
                 field.masked = masked;
                 edit.set("");
-                edit.hide_text(masked);
+                if ask != Ask::Jot {
+                    edit.hide_text(masked);
+                }
                 (field, edit)
             });
         let mut fields: Vec<_> = fields.collect();

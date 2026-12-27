@@ -565,13 +565,24 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     let jot = |words: &str| {
         press(3);
         assert_eq!(showing(), "jot");
-        answer(0, words);
+        answer(11, words);
     };
     jot("");
     assert_eq!(showing(), "jot");
     frame.picture("5-jot");
-    answer(0, "回電 [[甲]]");
-    assert_eq!((showing(), frame.read(0)), ("quick", String::new()));
+    // Only the fields for secrets keep input methods out.
+    for (control, secret) in [(11, false), (0, true), (1, true), (10, true)] {
+        // SAFETY: no pointers.
+        let style = unsafe { GetWindowLongPtrW(frame.control(control), GWL_STYLE) };
+        assert_eq!(
+            style & ES_PASSWORD as isize != 0,
+            secret,
+            "control {control}"
+        );
+    }
+    answer(11, "回電 [[甲]]");
+    let fields = (frame.read(0), frame.read(11));
+    assert_eq!((showing(), fields), ("quick", Default::default()));
     frame.picture("5-jotted");
     // SAFETY: a message without pointers to a window of this thread.
     unsafe {
@@ -583,11 +594,15 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
         )
     };
     assert_eq!(showing(), "password");
+    // Something that is no jotting, which the line under the title tells of.
+    let inbox = root.join("vault").join("inbox");
+    std::fs::write(inbox.join("00.fni"), "no jotting").unwrap();
     frame.write(0, PASSWORD);
     frame.focus(frame.control(0));
     frame.key(VK_RETURN, false);
     frame.until_shown("notes");
-    frame.picture("5-collected");
+    assert!(inbox.join("bad").join("00.fni").exists());
+    frame.picture("5-aside");
     assert!(frame.read(3).starts_with("鎖定時收到"), "{}", frame.read(3));
     assert_eq!(
         with_view(|v| v.editor.text().to_string()).unwrap(),

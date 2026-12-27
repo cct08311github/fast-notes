@@ -19,6 +19,10 @@ pub trait Disk {
     fn create_new(&mut self, path: &Path) -> Result<Self::File>;
     /// Opens an existing file.
     fn open(&mut self, path: &Path) -> Result<Self::File>;
+    /// Opens an existing file that is only to be read, which may be all that is allowed.
+    fn open_to_read(&mut self, path: &Path) -> Result<Self::File> {
+        self.open(path)
+    }
     /// Reads from an offset; returns fewer bytes only at the end of the file.
     fn read_at(&mut self, file: &Self::File, offset: u64, out: &mut [u8]) -> Result<usize>;
     /// Writes all of `data` at an offset, extending the file if needed.
@@ -71,6 +75,10 @@ impl<D: Disk> Disk for Until<D> {
 
     fn open(&mut self, path: &Path) -> Result<D::File> {
         self.go()?.open(path)
+    }
+
+    fn open_to_read(&mut self, path: &Path) -> Result<D::File> {
+        self.go()?.open_to_read(path)
     }
 
     fn read_at(&mut self, file: &D::File, offset: u64, out: &mut [u8]) -> Result<usize> {

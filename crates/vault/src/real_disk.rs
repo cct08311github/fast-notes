@@ -96,6 +96,10 @@ impl Disk for RealDisk {
             .map_err(failed)
     }
 
+    fn open_to_read(&mut self, path: &Path) -> Result<File> {
+        File::open(path).map_err(failed)
+    }
+
     fn read_at(&mut self, file: &File, offset: u64, out: &mut [u8]) -> Result<usize> {
         let mut done = 0usize;
         while let Some(rest) = out.get_mut(done..).filter(|r| !r.is_empty()) {

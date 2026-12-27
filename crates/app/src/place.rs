@@ -1,7 +1,8 @@
 //! Where the vault is on this computer, and making and unlocking it. These take
 //! about a second, so call them off the window's thread.
 
-use std::io::Write as _;
+use std::fs::File;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use fastnotes_core::id::Id;
@@ -14,7 +15,7 @@ use fastnotes_vault::header::{
     open_team, open_with_password, open_with_quick, open_with_recovery, Header, HeaderPaths,
     Unlocked,
 };
-use fastnotes_vault::inbox::{Inbox, MOST};
+use fastnotes_vault::inbox::{Inbox, MAX_FILE, MOST};
 use fastnotes_vault::keys::{Argon2Params, MasterKey};
 use fastnotes_vault::open::{self, create, Layout};
 use fastnotes_vault::quick::Quick;
@@ -71,6 +72,15 @@ pub struct Place {
     memory: u64,
 }
 
+/// What came of [`Place::restore`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct Restored {
+    /// The folder with what was here, if there was anything.
+    pub old: Option<PathBuf>,
+    /// How many jottings that are in no note yet are only there.
+    pub jots_left: usize,
+}
+
 /// The notes of this computer, held for this program alone.
 pub type Notes = Vaults<RealDisk>;
 
@@ -86,6 +96,23 @@ pub enum Secret {
 
 fn io(_: std::io::Error) -> Error {
     Error::new(ErrorKind::Io)
+}
+
+/// Copies one jotting. It is not taken along as it is on the disk, as it could be read-only.
+fn bring(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut bytes = Vec::new();
+    let most = MAX_FILE as u64 + 1;
+    File::open(from)?.take(most).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_FILE {
+        return Err(std::io::ErrorKind::FileTooLarge.into());
+    }
+    let mut file = File::create_new(to)?;
+    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+    if written.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(to);
+    }
+    written
 }
 
 /// Removes a folder of this program that may not be there.
@@ -150,8 +177,8 @@ impl Place {
     }
 
     /// Puts what is in a backup in the place of what is here. Until all of it is copied and
-    /// checked, nothing changes. Gives the folder with what was here, if there was anything.
-    pub fn restore(&self, found: &Found, secret: &Secret) -> Result<Option<PathBuf>, Error> {
+    /// checked, nothing changes.
+    pub fn restore(&self, found: &Found, secret: &Secret) -> Result<Restored, Error> {
         let (backup, from) = found.backup();
         let own = match secret {
             Secret::Password(password) => backup.unlock(password, self.memory)?,
@@ -182,32 +209,55 @@ impl Place {
             let (from, to) = ((&mut RealDisk, from), &mut RealDisk);
             backup.restore(from.0, from.1, index, &own, to, &layout, true)?;
         }
-        self.keep_jots(&there);
+        let jots_left = self.keep_jots(&there);
         // Nothing can be moved while it is open.
         drop((mine, lock));
         let old = format!("before-restore-{}", SystemClock.now_ms());
-        let mut whole = std::fs::File::create(there.root.join(WHOLE)).map_err(io)?;
+        let mut whole = File::create(there.root.join(WHOLE)).map_err(io)?;
         whole.write_all(old.as_bytes()).map_err(io)?;
         whole.sync_all().map_err(io)?;
         drop(whole);
         self.swap()?;
-        Ok(had.then(|| self.root.join(old)))
+        let old = had.then(|| self.root.join(old));
+        Ok(Restored { old, jots_left })
     }
 
     /// What was jotted down and is in no note yet goes along with what is restored. If it is
     /// for another vault, that puts it aside. What cannot be copied stays in the folder with
-    /// what was here before.
-    fn keep_jots(&self, there: &Place) {
+    /// what was here before; gives how many that is.
+    fn keep_jots(&self, there: &Place) -> usize {
         let to = there.vault.join("inbox");
-        let files = std::fs::read_dir(self.vault.join("inbox"));
-        let files = files.into_iter().flatten().flatten();
-        for file in files
-            .filter(|file| file.file_type().is_ok_and(|kind| kind.is_file()))
-            .take(MOST)
-        {
-            let _ = std::fs::create_dir_all(&to);
-            let _ = std::fs::copy(file.path(), to.join(file.file_name()));
+        let files = match std::fs::read_dir(self.vault.join("inbox")) {
+            Ok(files) => files,
+            Err(error) => return usize::from(error.kind() != std::io::ErrorKind::NotFound),
+        };
+        let (mut brought, mut left) = (0, 0);
+        for file in files {
+            // One that cannot even be looked at may be one of them.
+            let Ok((file, kind)) = file.and_then(|file| file.file_type().map(|kind| (file, kind)))
+            else {
+                left += 1;
+                continue;
+            };
+            let path = file.path();
+            if !kind.is_file() || path.extension().is_none_or(|end| end != "fni") {
+                continue;
+            }
+            let kept = brought < MOST
+                && std::fs::create_dir_all(&to)
+                    .and_then(|()| bring(&path, &to.join(file.file_name())))
+                    .is_ok();
+            match kept {
+                true => brought += 1,
+                false => left += 1,
+            }
         }
+        if brought > 0 {
+            // They are still where they were if this does not last.
+            let _ = RealDisk.sync_dir(&to);
+            let _ = RealDisk.sync_dir(&there.vault);
+        }
+        left
     }
 
     /// Ends what [`Place::restore`] could not, as the computer went off: the notes from the

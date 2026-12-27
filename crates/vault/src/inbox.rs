@@ -15,12 +15,18 @@ use crate::{ErrorKind, Id, Result};
 
 /// How many bytes of text one may have.
 pub const MAX_TEXT: usize = 256 * 1024;
+/// How many line breaks it may have, which a note has room for.
+pub const MAX_LINES: usize = 10_000;
 /// How many there may be before the vault has to be unlocked.
 pub const MOST: usize = 500;
+/// The length of the longest file that one is kept in.
+pub const MAX_FILE: usize = SEAL + HEAD + MAX_TEXT;
 /// The version and the time before the text.
 const HEAD: usize = 9;
 const VERSION: u8 = 1;
 const ENDING: &str = "fni";
+/// Of one that is being written.
+const UNFINISHED: &str = "tmp";
 
 /// Takes jottings of a locked vault. It has nothing secret.
 #[derive(Clone, Debug)]
@@ -40,12 +46,32 @@ pub struct Jot {
     pub text: Zeroizing<String>,
 }
 
+/// What [`read`] found.
+#[derive(Default)]
+pub struct Read {
+    /// What can be taken into the vault.
+    pub jots: Vec<Jot>,
+    /// How many could not be opened and were put aside.
+    pub aside: usize,
+    /// How many could neither be read nor put aside, and stay as they are.
+    pub stuck: usize,
+}
+
 fn folder(root: &Path) -> PathBuf {
     root.join("inbox")
 }
 
 fn place(folder: &Path, id: &Id) -> PathBuf {
     folder.join(file_name(id)).with_extension(ENDING)
+}
+
+fn is_one(path: &Path) -> bool {
+    path.extension().is_some_and(|end| end == ENDING)
+}
+
+fn too_many_lines(text: &str) -> bool {
+    let breaks = text.bytes().filter(|byte| matches!(byte, b'\n' | b'\r'));
+    breaks.count() > MAX_LINES
 }
 
 fn id_of(sealed: &[u8]) -> Id {
@@ -84,7 +110,9 @@ impl Inbox {
         now_ms: u64,
         rng: &mut impl Rng,
     ) -> Result<Id> {
-        if text.len() > MAX_TEXT || disk.list(&self.folder)?.len() >= MOST {
+        let kept = disk.list(&self.folder)?;
+        let kept = kept.iter().filter(|path| is_one(path)).count();
+        if text.len() > MAX_TEXT || too_many_lines(text) || kept >= MOST {
             return Err(ErrorKind::TooLarge.into());
         }
         let mut plain = Zeroizing::new(Vec::with_capacity(HEAD + text.len()));
@@ -95,47 +123,81 @@ impl Inbox {
         let id = id_of(&sealed);
         disk.create_dir(&self.folder)?;
         let path = place(&self.folder, &id);
-        let file = disk.create_new(&path)?;
-        let written = disk
-            .write_at(&file, 0, &sealed)
-            .and_then(|()| disk.sync_file(&file))
-            .and_then(|()| disk.sync_dir(&self.folder))
-            .and_then(|()| disk.sync_dir(self.folder.parent().unwrap_or(&self.folder)));
-        drop(file);
+        let unfinished = path.with_extension(UNFINISHED);
+        let written = self.write(disk, &unfinished, &path, &sealed);
         if written.is_err() {
             // The user is told that it was not kept, so it must not turn up later.
+            let _ = disk.remove(&unfinished);
             let _ = disk.remove(&path);
         }
         written.map(|()| id)
     }
+
+    /// Writes under another name first, so that there is never half a file to be read.
+    fn write<D: Disk>(
+        &self,
+        disk: &mut D,
+        unfinished: &Path,
+        path: &Path,
+        sealed: &[u8],
+    ) -> Result<()> {
+        let file = disk.create_new(unfinished)?;
+        let written = disk
+            .write_at(&file, 0, sealed)
+            .and_then(|()| disk.sync_file(&file));
+        drop(file);
+        written?;
+        disk.rename(unfinished, path)?;
+        disk.sync_dir(&self.folder)?;
+        disk.sync_dir(self.folder.parent().unwrap_or(&self.folder))
+    }
 }
 
-/// What was jotted down, at most [`MOST`]. What cannot be opened is put aside.
-pub fn read<D: Disk>(disk: &mut D, layout: &Layout, unlocked: &Unlocked) -> Result<Vec<Jot>> {
+/// What was jotted down, at most [`MOST`] that can be read. What cannot be opened is put
+/// aside, and no file keeps the others from being read. The file of one that `known` says
+/// is in the vault already is removed, and takes no place if that does not work.
+pub fn read<D: Disk>(
+    disk: &mut D,
+    layout: &Layout,
+    unlocked: &Unlocked,
+    known: impl Fn(&Id) -> bool,
+) -> Result<Read> {
     let folder = folder(&layout.root);
     let secret = unlocked.header.inbox_secret(&unlocked.key)?;
-    let mut jots = Vec::new();
-    let files = disk.list(&folder)?.into_iter();
-    let files = files.filter(|path| path.extension().is_some_and(|end| end == ENDING));
-    for path in files.take(MOST) {
+    let mut read = Read::default();
+    for path in disk.list(&folder)? {
+        if path.extension().is_some_and(|end| end == UNFINISHED) {
+            // Nobody was told that it was kept.
+            let _ = disk.remove(&path);
+        }
+        if !is_one(&path) || read.jots.len() >= MOST {
+            continue;
+        }
         // One that another program has open is there the next time.
         let Ok(sealed) = bytes(disk, &path) else {
+            read.stuck += 1;
             continue;
         };
         match sealed.and_then(|sealed| opened(&secret, &sealed, &path)) {
-            Some(jot) => jots.push(jot),
-            None => put_aside(disk, &folder, &path)?,
+            Some(jot) if known(&jot.id) => {
+                let _ = disk.remove(&path);
+            }
+            Some(jot) => read.jots.push(jot),
+            None => match put_aside(disk, &folder, &path) {
+                Ok(()) => read.aside += 1,
+                Err(_) => read.stuck += 1,
+            },
         }
     }
-    jots.sort_by_key(|jot| (jot.time_ms, jot.id));
-    Ok(jots)
+    read.jots.sort_by_key(|jot| (jot.time_ms, jot.id));
+    Ok(read)
 }
 
 /// All of a file, or none if it is longer than any that was written here.
 fn bytes<D: Disk>(disk: &mut D, path: &Path) -> Result<Option<Vec<u8>>> {
-    let file = disk.open(path)?;
+    let file = disk.open_to_read(path)?;
     let len = usize::try_from(disk.len(&file)?).unwrap_or(usize::MAX);
-    if len > SEAL + HEAD + MAX_TEXT {
+    if len > MAX_FILE {
         return Ok(None);
     }
     let mut bytes = vec![0; len];
@@ -152,10 +214,14 @@ fn opened(secret: &[u8; 32], sealed: &[u8], path: &Path) -> Option<Jot> {
     let ([VERSION, time @ ..], text) = plain.split_first_chunk::<HEAD>()? else {
         return None;
     };
+    let text = std::str::from_utf8(text).ok()?;
+    if too_many_lines(text) {
+        return None;
+    }
     Some(Jot {
         id,
         time_ms: u64::from_le_bytes(*time),
-        text: Zeroizing::new(std::str::from_utf8(text).ok()?.into()),
+        text: Zeroizing::new(text.into()),
     })
 }
 

@@ -65,7 +65,7 @@ use crate::export::{ArchiveFormat, TableFormat};
 use crate::files::{self, Picked};
 use crate::import;
 use crate::paragraph::Names;
-use crate::place::{Notes, Place, Secret};
+use crate::place::{Notes, Place, Restored, Secret};
 use crate::share::Brought;
 use crate::vaults::Home;
 #[cfg(feature = "test-hooks")]
@@ -150,8 +150,8 @@ enum Done {
     Unlocked(Notes, Option<std::result::Result<Quick, Error>>),
     /// Found backups.
     Found(Found),
-    /// Restored one. What was here before was moved to this folder.
-    Restored(Notes, Option<PathBuf>),
+    /// Restored one.
+    Restored(Notes, Restored),
     /// Changed the master password, and then opened the notes or not.
     Changed(std::result::Result<Notes, Error>),
     /// Tried to change it, and it may be the old one or the new one.
@@ -174,6 +174,8 @@ struct App {
     scale: f32,
     place: Place,
     secrets: [Edit; 3],
+    /// Where what is jotted down is typed: unlike those, it lets input methods in.
+    jot: Edit,
     panes: Panes,
     screen: Screen,
     /// Notes that were locked with something that could not be stored. They stay in
@@ -304,7 +306,8 @@ impl App {
             title: style(Font::Title),
             title_edit: self.panes.title,
         };
-        for edit in self.secrets.into_iter().chain(self.panes.task) {
+        let edits = self.secrets.into_iter().chain([self.jot]);
+        for edit in edits.chain(self.panes.task) {
             styles.body.apply(edit.0, "");
         }
         styles.body.apply(self.panes.kind.0, "");
@@ -388,7 +391,7 @@ impl App {
             jots: self.inbox().is_some(),
         };
         let about = about.as_deref().unwrap_or(done);
-        let gate = Gate::new(ask, self.secrets, about, offers, error);
+        let gate = Gate::new(ask, self.secrets, self.jot, about, offers, error);
         gate.start();
         self.screen = Screen::Ask(gate);
     }
@@ -497,8 +500,8 @@ impl App {
             };
             let restore = |secret| {
                 let found = found.ok_or(Error::new(ErrorKind::NotFound))?;
-                let old = place.restore(&found, &secret)?;
-                Ok(Done::Restored(place.unlock(&secret)?, old))
+                let restored = place.restore(&found, &secret)?;
+                Ok(Done::Restored(place.unlock(&secret)?, restored))
             };
             let change = |secret, new: Option<Zeroizing<String>>| {
                 let mut vault = place.open(&secret)?;
@@ -685,13 +688,18 @@ impl App {
                 // The way to unlock it stays as it was chosen.
                 self.ask(self.asked, None);
             }
-            Ok(Done::Restored(library, old)) => {
+            Ok(Done::Restored(library, Restored { old, jots_left })) => {
                 self.quick = None;
                 self.found = None;
                 self.work(new(library), true, false);
                 if let (Screen::Work(work), Some(old)) = (&mut self.screen, old) {
                     let name = old.file_name().unwrap_or_default().to_string_lossy();
-                    let words = format!("已還原。原來的檔案留在 FastNotes 資料夾的 {name}");
+                    let mut words = format!("已還原。原來的檔案留在 FastNotes 資料夾的 {name}");
+                    if jots_left > 0 {
+                        words += &format!(
+                            "。有 {jots_left} 則鎖定時記下的內容沒有帶過來，還在原來的資料夾裡。"
+                        );
+                    }
                     work.say(&words, Instant::now());
                 }
             }
@@ -1574,6 +1582,7 @@ pub fn create(root: &Path) -> Result<HWND> {
     };
     let edit = |secret| Edit::new(hwnd, instance, secret);
     let secrets = [edit(true)?, edit(true)?, edit(true)?];
+    let jot = edit(false)?.long();
     let panes = Panes {
         main: hwnd,
         search: edit(false)?,
@@ -1598,6 +1607,7 @@ pub fn create(root: &Path) -> Result<HWND> {
         scale,
         place: Place::new(root, memory()),
         secrets,
+        jot,
         panes,
         screen: Screen::Busy(""),
         kept: None,
@@ -1692,9 +1702,10 @@ pub fn showing() -> &'static str {
 }
 
 /// The controls of the window for tests: two for secrets, search, title, note, a new
-/// task, words for one, what the note is, what it belongs with, sharing, and a third for secrets.
+/// task, words for one, what the note is, what it belongs with, sharing, a third for secrets
+/// and what is jotted down.
 #[cfg(feature = "test-hooks")]
-pub fn controls() -> Option<[HWND; 11]> {
+pub fn controls() -> Option<[HWND; 12]> {
     with(|app| {
         let [first, again, third] = app.secrets;
         let Panes {
@@ -1709,7 +1720,7 @@ pub fn controls() -> Option<[HWND; 11]> {
         } = app.panes;
         [
             first.0, again.0, search.0, title.0, note, add.0, say.0, kind.0, relate.0, share.0,
-            third.0,
+            third.0, app.jot.0,
         ]
     })
 }

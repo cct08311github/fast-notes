@@ -23,7 +23,10 @@ fn desk(notes: Notes) -> Desk<RealDisk, SystemClock, SystemRng> {
 }
 
 fn taken(taken: usize) -> Collected {
-    Collected { taken, left: 0 }
+    Collected {
+        taken,
+        ..Collected::default()
+    }
 }
 
 #[test]
@@ -106,4 +109,45 @@ fn it_becomes_a_note_once() {
     open.wipe(&gone.rows[0]).unwrap();
     assert_eq!(files().len(), 1);
     assert_eq!(open.collect_jots().unwrap(), taken(0));
+}
+
+#[test]
+fn what_could_not_be_taken_is_counted() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("jot-counted");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let place = Place::new(&root, 256 << 20);
+    let (made, _) = place.create(PASSWORD).unwrap();
+    let mut open = desk(made);
+    let folder = root.join("vault").join("inbox");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("00.fni"), "no jotting").unwrap();
+    // A file where the folder for such would be.
+    std::fs::write(folder.join("bad"), "in the way").unwrap();
+    let counted = |left, aside| Collected {
+        taken: 0,
+        left,
+        aside,
+    };
+    assert_eq!(open.collect_jots().unwrap(), counted(1, 0));
+    std::fs::remove_file(folder.join("bad")).unwrap();
+    assert_eq!(open.collect_jots().unwrap(), counted(0, 1));
+    assert_eq!(open.collect_jots().unwrap(), taken(0));
+}
+
+#[test]
+fn it_is_told_what_came_of_it() {
+    let told = |taken, left, aside| {
+        let collected = Collected { taken, left, aside };
+        (collected.words(), collected.trouble())
+    };
+    let taken = Some("鎖定時記下的 1 則已放進筆記".to_string());
+    let left = "有 2 則還收不進來，檔案留著，下次解鎖會再試";
+    let aside = "有 3 則解不開，移到筆記庫資料夾的 inbox\\bad";
+    let trouble = |words: &str| Some(format!("鎖定時記下的{words}"));
+    assert_eq!(told(0, 0, 0), (None, None));
+    assert_eq!(told(1, 0, 0), (taken.clone(), None));
+    assert_eq!(told(0, 2, 0), (None, trouble(left)));
+    assert_eq!(told(0, 0, 3), (None, trouble(aside)));
+    assert_eq!(told(1, 2, 3), (taken, trouble(&format!("{left}；{aside}"))));
 }

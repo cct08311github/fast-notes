@@ -362,6 +362,17 @@ fn password_change_interrupted_anywhere() {
                 disk.heal();
                 open_with_recovery(&mut disk, &paths(), &recovery).unwrap();
                 let new = open(&mut disk, OTHER);
+                // Before anything is caught up: the old password says what it is, once
+                // the change took hold anywhere.
+                match open_with_password(&mut disk, &paths(), PASSWORD, RAM) {
+                    Ok(old) if new.is_ok() => {
+                        let copies = old.copies;
+                        assert!(copies.old_password && copies.behind, "{fault:?} {n}");
+                        assert!(!copies.only_outside, "{fault:?} {n}");
+                    }
+                    Ok(old) => assert!(!old.copies.old_password, "{fault:?} {n}"),
+                    Err(_) => assert!(new.is_ok(), "{fault:?} {n}"),
+                }
                 if done.is_ok() {
                     assert!(new.is_ok(), "{fault:?} {n}");
                 }
@@ -383,6 +394,82 @@ fn password_change_interrupted_anywhere() {
             assert!(n > 10);
         }
     }
+}
+
+/// The change was written to the vault folder, but not to the copy outside it.
+#[test]
+fn the_old_password_on_the_outside_copy_alone_is_told_apart() {
+    let (mut disk, mut unlocked, _) = created();
+    let p = paths();
+    let old = unlocked.header.to_bytes();
+    change_password(
+        &mut disk,
+        &p,
+        &mut unlocked,
+        OTHER,
+        PARAMS,
+        RAM,
+        &mut CountingRng(50),
+    )
+    .unwrap();
+    disk.put(&p.outside, old.clone());
+    let new = unlocked.header.to_bytes();
+
+    let mut by_old = open(&mut disk, PASSWORD).unwrap();
+    let wanted = Copies {
+        old_password: true,
+        behind: true,
+        ..Copies::default()
+    };
+    assert_eq!(by_old.copies, wanted);
+    assert_eq!(by_old.header.generation(), 2);
+    catch_up(&mut disk, &p, &mut by_old).unwrap();
+    for (path, bytes) in [(&p.first, &new), (&p.second, &new), (&p.outside, &old)] {
+        assert_eq!(disk.bytes(path), Some(&bytes[..]));
+    }
+    // With one of them spoiled, the other does as well.
+    disk.put(&p.first, vec![7; 10]);
+    let spoiled = open(&mut disk, PASSWORD).unwrap();
+    assert!(spoiled.copies.damaged && spoiled.copies.old_password);
+
+    let third = "a third invented one 03";
+    change_password(
+        &mut disk,
+        &p,
+        &mut by_old,
+        third,
+        PARAMS,
+        RAM,
+        &mut CountingRng(60),
+    )
+    .unwrap();
+    assert!(open(&mut disk, PASSWORD).is_err());
+    assert!(open(&mut disk, third).is_ok());
+}
+
+/// Newer headers in the vault folder that do not hold under the key count for nothing.
+#[test]
+fn another_vaults_headers_do_not_stand_in_for_the_outside_copy() {
+    let (mut disk, unlocked, _) = created();
+    let p = paths();
+    let (mut other, _) = new_personal(OTHER, PARAMS, RAM, &mut CountingRng(100)).unwrap();
+    let mut elsewhere = MemDisk::default();
+    write_new(&mut elsewhere, &p, &other).unwrap();
+    change_password(
+        &mut elsewhere,
+        &p,
+        &mut other,
+        OTHER,
+        PARAMS,
+        RAM,
+        &mut CountingRng(50),
+    )
+    .unwrap();
+    disk.put(&p.first, other.header.to_bytes());
+    disk.put(&p.second, other.header.to_bytes());
+    let opened = open(&mut disk, PASSWORD).unwrap();
+    assert!(opened.copies.only_outside && !opened.copies.old_password);
+    assert_eq!(opened.header.to_bytes(), unlocked.header.to_bytes());
 }
 
 #[test]

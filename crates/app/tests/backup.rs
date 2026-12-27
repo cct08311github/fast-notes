@@ -13,6 +13,7 @@ use fastnotes_app::place::{Place, Secret};
 use fastnotes_app::vaults::Home;
 use fastnotes_core::id::Id;
 use fastnotes_vault::env::{SystemClock, SystemRng};
+use fastnotes_vault::inbox::MAX_FILE;
 use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::ErrorKind;
 use zeroize::Zeroizing;
@@ -259,7 +260,8 @@ fn all_of_it_comes_back_on_another_computer() {
     assert_eq!(refused.kind, ErrorKind::WrongSecretOrDamaged);
     assert!(new.is_empty().unwrap());
 
-    assert_eq!(new.restore(&found, &secret()).unwrap(), None);
+    let restored = new.restore(&found, &secret()).unwrap();
+    assert_eq!((restored.old, restored.jots_left), (None, 0));
     let mut desk = unlock(&new);
     assert_eq!(
         (text(&desk, mine), text(&desk, team)),
@@ -276,7 +278,9 @@ fn all_of_it_comes_back_on_another_computer() {
     let inbox = new.inbox(None).unwrap();
     inbox.put(&mut RealDisk, "五", 0, &mut SystemRng).unwrap();
     let key = Secret::Recovery(Zeroizing::new(key));
-    let old = new.restore(&found, &key).unwrap().unwrap();
+    let restored = new.restore(&found, &key).unwrap();
+    assert_eq!(restored.jots_left, 0);
+    let old = restored.old.unwrap();
     assert_eq!(unlock(&new).collect_jots().unwrap().taken, 1);
     assert_eq!(text(&unlock(&new), since), None);
     let aside = Place::new(&old, 256 << 20);
@@ -288,6 +292,32 @@ fn all_of_it_comes_back_on_another_computer() {
     Found::look(&inner).unwrap();
     // On the same day only the last one stays.
     assert_eq!(found.earlier().unwrap_err().kind, ErrorKind::NotFound);
+}
+
+#[test]
+fn a_jotting_that_is_too_long_stays_behind_and_is_told_of() {
+    let root = folder("backup-jots");
+    let backups = root.join("backups");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    let header = desk.library().header().clone();
+    drop(desk);
+    let inbox = place.inbox(Some(&header)).unwrap();
+    inbox.put(&mut RealDisk, "好的", 0, &mut SystemRng).unwrap();
+    let folder = root.join("notes/vault/inbox");
+    std::fs::write(folder.join("00.fni"), vec![0; MAX_FILE + 1]).unwrap();
+    // Neither of them is a jotting.
+    std::fs::write(folder.join("desktop.ini"), "x").unwrap();
+    std::fs::write(folder.join("01.tmp"), "x").unwrap();
+
+    let found = Found::look(&backups).unwrap();
+    let restored = place.restore(&found, &secret()).unwrap();
+    assert_eq!(restored.jots_left, 1);
+    assert_eq!(files(&folder).len(), 1);
+    let old = restored.old.unwrap().join("vault/inbox");
+    assert!(old.join("00.fni").exists());
+    assert_eq!(unlock(&place).collect_jots().unwrap().taken, 1);
 }
 
 #[test]

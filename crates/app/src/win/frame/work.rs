@@ -431,7 +431,6 @@ impl Work {
             }
         }
         let jots = self.jots();
-        self.warning = self.desk.warning();
         let fixed = self.fixed.is_some();
         self.panes.search.set("");
         self.new.disabled = fixed;
@@ -451,27 +450,30 @@ impl Work {
         if let Some(words) = jots {
             self.toast.show(&words, None, now);
         }
-        let lost = self.desk.vaults().unreadable();
-        if lost > 0 {
-            let words = format!("有 {lost} 筆內容無法讀取，檔案保留著沒有更動");
-            self.toast.show(&words, None, now);
-        }
         self.focus(match self.side {
             Side::Day | Side::Team => Stop::Tasks,
             Side::Notes => Stop::List,
         });
     }
 
-    /// Makes notes of what was jotted down while they were locked, and tells of it.
+    /// Makes notes of what was jotted down while they were locked, and gives what to tell
+    /// of that for a moment. What is wrong, with them or with the vaults, stays in the line
+    /// under the title.
     fn jots(&mut self) -> Option<String> {
-        let Ok(jots) = self.desk.collect_jots() else {
-            return Some("鎖定時記下的內容讀不出來，下次解鎖會再試".into());
+        let (told, trouble) = match self.desk.collect_jots() {
+            Ok(jots) => (jots.words(), jots.trouble()),
+            Err(_) => (
+                None,
+                Some("鎖定時記下的內容讀不出來，下次解鎖會再試".into()),
+            ),
         };
-        match (jots.taken, jots.left) {
-            (0, 0) => None,
-            (taken, 0) => Some(format!("鎖定時記下的 {taken} 則已放進筆記")),
-            (_, left) => Some(format!("鎖定時記下的有 {left} 則放不進筆記，檔案還留著")),
-        }
+        let lost = self.desk.vaults().unreadable();
+        let lost = (lost > 0).then(|| format!("有 {lost} 筆內容無法讀取，檔案保留著沒有更動"));
+        let said = self.desk.warning();
+        let said = said.map(|words| words.trim_end_matches('。').to_string());
+        let parts: Vec<_> = [said, trouble, lost].into_iter().flatten().collect();
+        self.warning = (!parts.is_empty()).then(|| parts.join("；") + "。");
+        told
     }
 
     /// Says why the list is empty, if it is.

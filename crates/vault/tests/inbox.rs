@@ -1,16 +1,17 @@
 //! Quick notes taken while the vault is locked.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use fastnotes_vault::disk::{Disk, Fault, MemDisk};
 use fastnotes_vault::env::{CountingRng, SystemRng};
 use fastnotes_vault::header::{new_personal, new_team, write_new, Unlocked};
-use fastnotes_vault::inbox::{read, remove, Inbox, MAX_TEXT, MOST};
+use fastnotes_vault::inbox::{read, remove, Inbox, MAX_LINES, MAX_TEXT, MOST};
 use fastnotes_vault::keys::Argon2Params;
 use fastnotes_vault::open::Layout;
 use fastnotes_vault::seal::seal;
-use fastnotes_vault::ErrorKind;
+use fastnotes_vault::{ErrorKind, Id, Result};
 
 const ROOT: &str = "vault";
 const ANCHORS: &str = "anchors";
@@ -52,7 +53,7 @@ fn what_is_jotted_down_is_read_by_the_unlocked_vault_alone() {
         let word = "甲".as_bytes();
         assert!(!bytes.windows(word.len()).any(|part| part == word));
     }
-    let jots = read(&mut disk, &layout, &unlocked).unwrap();
+    let jots = read(&mut disk, &layout, &unlocked, |_| false).unwrap().jots;
     let told: Vec<_> = jots
         .iter()
         .map(|jot| (jot.id, jot.time_ms, jot.text.as_str()))
@@ -61,7 +62,7 @@ fn what_is_jotted_down_is_read_by_the_unlocked_vault_alone() {
 
     remove(&mut disk, &layout, &first).unwrap();
     remove(&mut disk, &layout, &first).unwrap();
-    let left = read(&mut disk, &layout, &unlocked).unwrap();
+    let left = read(&mut disk, &layout, &unlocked, |_| false).unwrap().jots;
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].id, second);
 }
@@ -87,7 +88,9 @@ fn what_cannot_be_opened_is_put_aside() {
     // Not one of them.
     disk.put(&place("desktop.ini"), vec![1]);
 
-    let jots = read(&mut disk, &layout, &unlocked).unwrap();
+    let found = read(&mut disk, &layout, &unlocked, |_| false).unwrap();
+    assert_eq!((found.aside, found.stuck), (5, 0));
+    let jots = found.jots;
     assert_eq!(jots.len(), 1);
     assert_eq!(jots[0].text.as_str(), "好的");
     assert_eq!(files(&mut disk, "inbox/bad").len(), 5);
@@ -109,7 +112,13 @@ fn there_is_a_limit_to_how_many_and_how_long() {
         put("a").unwrap();
     }
     assert_eq!(put("a"), Err(ErrorKind::TooLarge));
-    assert_eq!(read(&mut disk, &layout, &unlocked).unwrap().len(), MOST);
+    assert_eq!(
+        read(&mut disk, &layout, &unlocked, |_| false)
+            .unwrap()
+            .jots
+            .len(),
+        MOST
+    );
 }
 
 #[test]
@@ -129,13 +138,216 @@ fn copies_that_do_not_agree_give_no_key() {
 
 #[test]
 fn nothing_is_left_of_one_that_could_not_be_written() {
-    for step in 0..8 {
+    for step in 0.. {
         let (mut disk, layout, unlocked) = vault(1);
         let inbox = Inbox::of(&layout.root, &unlocked.header).unwrap();
         disk.fail_at(step, Fault::Once);
         let put = inbox.put(&mut disk, "甲", 1, &mut SystemRng);
+        let reached = disk.operations() > step;
         disk.heal();
-        let jots = read(&mut disk, &layout, &unlocked).unwrap();
+        assert_eq!(put.is_ok(), !reached, "{step}");
+        let left = files(&mut disk, "inbox");
+        assert_eq!(left.len(), usize::from(put.is_ok()), "{step}");
+        assert!(left.iter().all(|path| path.extension().unwrap() == "fni"));
+        let jots = read(&mut disk, &layout, &unlocked, |_| false).unwrap().jots;
         assert_eq!(jots.len(), usize::from(put.is_ok()), "{step}");
+        if !reached {
+            assert!(step > 6);
+            break;
+        }
     }
+}
+
+/// A disk on which some files cannot be opened, and where a file is in the way of a folder
+/// of the same name.
+struct Stubborn {
+    disk: MemDisk,
+    shut: BTreeSet<PathBuf>,
+    /// These cannot be removed.
+    kept: BTreeSet<PathBuf>,
+}
+
+impl Disk for Stubborn {
+    type File = usize;
+    type Lock = ();
+
+    fn lock(&mut self, path: &Path) -> Result<()> {
+        self.disk.lock(path)
+    }
+
+    fn create_new(&mut self, path: &Path) -> Result<usize> {
+        self.disk.create_new(path)
+    }
+
+    fn open(&mut self, path: &Path) -> Result<usize> {
+        self.disk.open(path)
+    }
+
+    fn open_to_read(&mut self, path: &Path) -> Result<usize> {
+        match self.shut.contains(path) {
+            true => Err(ErrorKind::Io.into()),
+            false => self.disk.open_to_read(path),
+        }
+    }
+
+    fn read_at(&mut self, file: &usize, offset: u64, out: &mut [u8]) -> Result<usize> {
+        self.disk.read_at(file, offset, out)
+    }
+
+    fn write_at(&mut self, file: &usize, offset: u64, data: &[u8]) -> Result<()> {
+        self.disk.write_at(file, offset, data)
+    }
+
+    fn len(&mut self, file: &usize) -> Result<u64> {
+        self.disk.len(file)
+    }
+
+    fn sync_file(&mut self, file: &usize) -> Result<()> {
+        self.disk.sync_file(file)
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> Result<()> {
+        self.disk.sync_dir(dir)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        self.disk.rename(from, to)
+    }
+
+    fn remove(&mut self, path: &Path) -> Result<()> {
+        match self.kept.contains(path) {
+            true => Err(ErrorKind::Io.into()),
+            false => self.disk.remove(path),
+        }
+    }
+
+    fn create_dir(&mut self, dir: &Path) -> Result<()> {
+        match self.disk.bytes(dir) {
+            Some(_) => Err(ErrorKind::Exists.into()),
+            None => self.disk.create_dir(dir),
+        }
+    }
+
+    fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>> {
+        self.disk.list(dir)
+    }
+}
+
+#[test]
+fn files_that_cannot_be_opened_hide_no_other() {
+    let (mut disk, layout, unlocked) = vault(1);
+    let inbox = claimed(&mut disk).unwrap();
+    inbox.put(&mut disk, "真的", 1, &mut SystemRng).unwrap();
+    // Before it by name.
+    let folder = Path::new(ROOT).join("inbox");
+    let shut: BTreeSet<_> = (0..MOST)
+        .map(|at| folder.join(format!("{at:032x}.fni")))
+        .collect();
+    for path in &shut {
+        disk.put(path, vec![1]);
+    }
+    let mut disk = Stubborn {
+        disk,
+        shut,
+        kept: BTreeSet::new(),
+    };
+    let found = read(&mut disk, &layout, &unlocked, |_| false).unwrap();
+    assert_eq!((found.jots.len(), found.aside, found.stuck), (1, 0, MOST));
+    assert_eq!(found.jots[0].text.as_str(), "真的");
+    assert_eq!(files(&mut disk.disk, "inbox").len(), MOST + 1);
+}
+
+#[test]
+fn what_cannot_be_put_aside_hides_no_other() {
+    let (mut disk, layout, unlocked) = vault(1);
+    let inbox = claimed(&mut disk).unwrap();
+    inbox.put(&mut disk, "真的", 1, &mut SystemRng).unwrap();
+    let folder = Path::new(ROOT).join("inbox");
+    disk.put(&folder.join("00.fni"), vec![1]);
+    disk.put(&folder.join("bad"), vec![1]);
+    let mut disk = Stubborn {
+        disk,
+        shut: BTreeSet::new(),
+        kept: BTreeSet::new(),
+    };
+    let found = read(&mut disk, &layout, &unlocked, |_| false).unwrap();
+    assert_eq!((found.jots.len(), found.aside, found.stuck), (1, 0, 1));
+    assert!(disk.disk.bytes(&folder.join("00.fni")).is_some());
+}
+
+/// The file of a text, written past [`Inbox::put`].
+fn forge(disk: &mut MemDisk, unlocked: &Unlocked, text: &str) {
+    let mut plain = vec![1];
+    plain.extend_from_slice(&1u64.to_le_bytes());
+    plain.extend_from_slice(text.as_bytes());
+    let key = unlocked.header.inbox_key().unwrap();
+    let sealed = seal(&key, &plain, &mut SystemRng).unwrap();
+    let hex: String = blake3::hash(&sealed).as_bytes()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let folder = Path::new(ROOT).join("inbox");
+    disk.put(&folder.join(format!("{hex}.fni")), sealed);
+}
+
+#[test]
+fn there_is_a_limit_to_how_many_lines() {
+    let (mut disk, layout, unlocked) = vault(1);
+    let inbox = claimed(&mut disk).unwrap();
+    let most = "\r\n".repeat(MAX_LINES / 2);
+    let more = format!("{most}\n");
+    let refused = inbox.put(&mut disk, &more, 1, &mut SystemRng).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::TooLarge);
+    inbox.put(&mut disk, &most, 1, &mut SystemRng).unwrap();
+    forge(&mut disk, &unlocked, &more);
+    let found = read(&mut disk, &layout, &unlocked, |_| false).unwrap();
+    assert_eq!((found.jots.len(), found.aside, found.stuck), (1, 1, 0));
+    assert_eq!(files(&mut disk, "inbox/bad").len(), 1);
+}
+
+#[test]
+fn what_was_never_finished_is_cleared_away() {
+    let (mut disk, layout, unlocked) = vault(1);
+    let inbox = claimed(&mut disk).unwrap();
+    let unfinished = Path::new(ROOT).join("inbox").join("00.tmp");
+    disk.put(&unfinished, vec![1]);
+    for _ in 0..MOST {
+        inbox.put(&mut disk, "a", 1, &mut SystemRng).unwrap();
+    }
+    let found = read(&mut disk, &layout, &unlocked, |_| false).unwrap();
+    assert_eq!((found.jots.len(), found.aside, found.stuck), (MOST, 0, 0));
+    assert!(disk.bytes(&unfinished).is_none());
+}
+
+/// Whether this file is the one of that id.
+fn is_of(path: &Path, id: &Id) -> bool {
+    let hex: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+    path.file_stem().unwrap() == hex.as_str()
+}
+
+#[test]
+fn what_is_in_the_vault_already_takes_no_place() {
+    let (mut disk, layout, unlocked) = vault(1);
+    for _ in 0..=MOST {
+        forge(&mut disk, &unlocked, "a");
+    }
+    // The new one is the last by name, after all that cannot be removed.
+    let mut all = files(&mut disk, "inbox");
+    let new = all.pop().unwrap();
+    let mut disk = Stubborn {
+        disk,
+        shut: BTreeSet::new(),
+        kept: all.into_iter().collect(),
+    };
+    let known = |id: &Id| !is_of(&new, id);
+    let found = read(&mut disk, &layout, &unlocked, known).unwrap();
+    assert_eq!((found.jots.len(), found.aside, found.stuck), (1, 0, 0));
+    assert!(is_of(&new, &found.jots[0].id));
+    assert_eq!(files(&mut disk.disk, "inbox").len(), MOST + 1);
+
+    // Those that can be removed are.
+    disk.kept.clear();
+    let found = read(&mut disk, &layout, &unlocked, known).unwrap();
+    assert_eq!(found.jots.len(), 1);
+    assert_eq!(files(&mut disk.disk, "inbox"), std::slice::from_ref(&new));
 }

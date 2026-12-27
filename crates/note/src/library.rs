@@ -239,20 +239,19 @@ impl<D: Disk> Library<D> {
     }
 
     /// What was jotted down while the vault was locked. Anyone who can write to its folder
-    /// may have written it.
-    pub fn jots(&mut self) -> Result<Vec<Jot>, Error> {
-        let jots = inbox::read(&mut self.disk, &self.layout, &self.unlocked)?;
-        let jots = jots.into_iter().map(|jot| Jot {
+    /// may have written it. Then how many files could not be opened and were put aside, and
+    /// how many could not even be that and stay as they are. What has the id of an object
+    /// that is here, or was one that is deleted, is left out and its file removed.
+    pub fn jots(&mut self) -> Result<(Vec<Jot>, usize, usize), Error> {
+        let places = &self.places;
+        let known = |id: &_| places.contains_key(&Id(*id));
+        let read = inbox::read(&mut self.disk, &self.layout, &self.unlocked, known)?;
+        let jots = read.jots.into_iter().map(|jot| Jot {
             id: Id(jot.id),
             time_ms: jot.time_ms,
             text: jot.text,
         });
-        Ok(jots.collect())
-    }
-
-    /// Whether there is an object with this id, or was one that is deleted.
-    pub fn knows(&self, id: Id) -> bool {
-        self.places.contains_key(&id)
+        Ok((jots.collect(), read.aside, read.stuck))
     }
 
     /// Removes one of [`Library::jots`] that was stored as a note.
