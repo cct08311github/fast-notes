@@ -9,6 +9,7 @@ use sha2::Sha256;
 use crate::disk::Disk;
 use crate::env::Rng;
 use crate::keys::{self, Argon2Params, MasterKey, Password, Purpose, Secret};
+use crate::quick::Quick;
 use crate::recovery::RecoveryKey;
 use crate::{Error, ErrorKind, Id, Result, FORMAT_VERSION};
 
@@ -566,6 +567,18 @@ pub fn open_with_recovery<D: Disk>(
     })
 }
 
+/// Opens with the short password that `quick` was made with.
+pub fn open_with_quick<D: Disk>(
+    disk: &mut D,
+    paths: &HeaderPaths,
+    quick: &Quick,
+    short: &str,
+    physical_memory: u64,
+) -> Result<Unlocked> {
+    let kek = quick.kek(short, physical_memory)?;
+    choose(disk, paths, |header| quick.open(&kek, &header.vault))
+}
+
 /// Whether the master password opens this header, for a vault that is already open.
 /// The header has to come from there and not from the disk, where anybody could have
 /// put one with a password of theirs.
@@ -574,6 +587,17 @@ pub fn check_password(header: &Header, password: &str, physical_memory: u64) -> 
     let password = Password::new(password);
     let kek = keys::password_kek(&password, &slot.salt, slot.params, physical_memory)?;
     header.verify(&slot.open(&kek, &header.vault)?)
+}
+
+/// The same for a short password.
+pub fn check_quick(
+    header: &Header,
+    quick: &Quick,
+    short: &str,
+    physical_memory: u64,
+) -> Result<()> {
+    let kek = quick.kek(short, physical_memory)?;
+    header.verify(&quick.open(&kek, &header.vault)?)
 }
 
 /// The same for the recovery key.

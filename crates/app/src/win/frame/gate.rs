@@ -6,6 +6,7 @@ use fast_ui::input::{Event, Key};
 use fast_ui::paint::{Font, Painter, Rect, Text};
 use fast_ui::theme::GAP;
 use fast_ui::widgets::{next_focus, Button, ButtonKind, Card, CardKind, Field, FieldAction, Focus};
+use fastnotes_vault::quick::MIN_SHORT_CHARS;
 use zeroize::Zeroizing;
 
 use super::edits::Edit;
@@ -27,6 +28,8 @@ pub enum Ask {
     Restore,
     /// The recovery key of a backup.
     RestoreKey,
+    /// The short password that was chosen when the notes were last unlocked in full.
+    Quick,
     /// The master password and a new one, twice.
     Change,
     /// The recovery key and a new master password, twice.
@@ -48,12 +51,17 @@ impl Ask {
         matches!(self, Ask::Recovery | Ask::RestoreKey | Ask::ChangeByKey)
     }
 
+    /// Whether a short password can be chosen with it.
+    pub fn shortens(self) -> bool {
+        matches!(self, Ask::Password | Ask::Recovery)
+    }
+
     /// The other way to unlock the same.
     pub fn other(self) -> Ask {
         match self {
             Ask::New => Ask::New,
             Ask::Password => Ask::Recovery,
-            Ask::Recovery => Ask::Password,
+            Ask::Recovery | Ask::Quick => Ask::Password,
             Ask::Restore => Ask::RestoreKey,
             Ask::RestoreKey => Ask::Restore,
             Ask::Change => Ask::ChangeByKey,
@@ -99,9 +107,13 @@ impl Gate {
     pub fn new(ask: Ask, edits: [Edit; 3], about: &str, closed: bool, error: Option<&str>) -> Gate {
         const KEY: &str = "復原金鑰（九組，每組四個字）";
         const NEW: &str = "新的主密碼（至少 12 個字）";
+        const SHORT: &str = "短密碼（可不填，至少 6 個字）";
         let labels: &[&str] = match ask {
             Ask::New => &["主密碼（至少 12 個字）", "再輸入一次"],
+            Ask::Password if closed => &["主密碼", SHORT],
+            Ask::Recovery if closed => &[KEY, SHORT],
             Ask::Password => &["主密碼"],
+            Ask::Quick => &["短密碼"],
             Ask::Restore => &["備份當時的主密碼"],
             Ask::Recovery | Ask::RestoreKey => &[KEY],
             Ask::Change => &["目前的主密碼", NEW, "再輸入一次新的"],
@@ -126,11 +138,11 @@ impl Gate {
         }
         let first = match ask {
             Ask::New => "建立筆記庫",
-            Ask::Password | Ask::Recovery => "解鎖",
+            Ask::Password | Ask::Recovery | Ask::Quick => "解鎖",
             Ask::Restore | Ask::RestoreKey => "還原",
             Ask::Change | Ask::ChangeByKey => "更改主密碼",
         };
-        let other = match ask.by_key() {
+        let other = match ask.by_key() || ask == Ask::Quick {
             true => "改用主密碼",
             false => "改用復原金鑰",
         };
@@ -138,7 +150,7 @@ impl Gate {
             Ask::Recovery => "設定新的主密碼",
             _ => "更改主密碼",
         };
-        let unlocks = matches!(ask, Ask::Password | Ask::Recovery);
+        let unlocks = ask.shortens();
         let more = [
             (ask != Ask::New, Answer::Other, other),
             (unlocks && closed, Answer::Change, change),
@@ -269,7 +281,8 @@ impl Gate {
                 None
             }
             Key::Enter => match field {
-                Some(at) if at + 1 < fields => {
+                // The short password can be left out, so nobody is led to it.
+                Some(at) if at + 1 < fields && !self.ask.shortens() => {
                     self.fields[at + 1].1.focus();
                     None
                 }
@@ -287,14 +300,18 @@ impl Gate {
             .then(|| self.answers.get(at).copied())?
     }
 
-    /// The secret typed and the new master password, if they can be right; otherwise the
-    /// form says why not.
+    /// The secret typed, and the new master password or the short one that was chosen, if
+    /// they can be right; otherwise the form says why not.
     pub fn secrets(&mut self) -> Option<(Zeroizing<String>, Option<Zeroizing<String>>)> {
         let typed: Vec<_> = self.fields.iter().map(|(_, edit)| edit.text()).collect();
         // Where the new password is; it is typed once more in the next field.
-        let new = typed.len().checked_sub(2);
-        let wrong = if let Some(at) = typed.iter().position(|typed| typed.is_empty()) {
+        let new = typed.len().checked_sub(2).filter(|_| !self.ask.shortens());
+        let empty = typed.iter().position(|typed| typed.is_empty());
+        let short = typed.get(1).filter(|_| self.ask.shortens());
+        let wrong = if let Some(at) = empty.filter(|at| *at == 0 || short.is_none()) {
             Some((at, "請先輸入。"))
+        } else if short.is_some_and(|short| (1..MIN_SHORT_CHARS).contains(&short.chars().count())) {
+            Some((1, "短密碼至少要 6 個字；不用的話請留空。"))
         } else if new.is_some_and(|at| typed[at].chars().count() < 12) {
             Some((new?, "主密碼至少要 12 個字。"))
         } else if new.is_some_and(|at| typed[at] != typed[at + 1]) {
@@ -314,7 +331,9 @@ impl Gate {
         }
         let mut typed = typed.into_iter();
         let secret = typed.next()?;
-        let new = typed.next().filter(|_| self.ask.changes());
+        let new = typed
+            .next()
+            .filter(|new| self.ask != Ask::New && !new.is_empty());
         Some(match self.ask {
             ask if ask.by_key() => (tidy(&secret), new),
             _ => (secret, new),
@@ -351,7 +370,14 @@ fn says(ask: Ask, about: &str) -> (&'static str, String) {
             "建立你的筆記庫",
             "筆記全部加密存在這台電腦，不會連上網路。主密碼忘記時只能用復原金鑰開啟，沒有其他辦法。".into(),
         ),
-        Ask::Password => ("解鎖筆記", "輸入主密碼以開啟筆記庫。".into()),
+        Ask::Password => (
+            "解鎖筆記",
+            "輸入主密碼以開啟筆記庫。也填短密碼的話，之後鎖定時用它就能解鎖，直到電腦睡眠或程式關閉。短密碼不存檔，只能防止旁人順手打開。".into(),
+        ),
+        Ask::Quick => (
+            "解鎖筆記",
+            "輸入剛才設定的短密碼。".into(),
+        ),
         Ask::Recovery => (
             "用復原金鑰解鎖",
             "輸入建立筆記庫時抄下的復原金鑰，包含中間的橫線。忘記主密碼時，請按「設定新的主密碼」。".into(),

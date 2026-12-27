@@ -10,6 +10,7 @@ use fastnotes_vault::disk::{Disk, Fault, MemDisk};
 use fastnotes_vault::env::CountingRng;
 use fastnotes_vault::header::*;
 use fastnotes_vault::keys::*;
+use fastnotes_vault::quick::Quick;
 use fastnotes_vault::recovery::RecoveryKey;
 use fastnotes_vault::ErrorKind;
 
@@ -438,4 +439,39 @@ fn debug_and_errors_hold_no_secrets() {
         "Error { kind: WrongSecretOrDamaged, position: None }"
     );
     let _ = Disk::open(&mut disk, Path::new("vault/vault.hdr")).unwrap();
+}
+
+#[test]
+fn a_short_password_opens_only_the_vault_it_was_made_for() {
+    let mut disk = MemDisk::default();
+    let paths = paths();
+    let mut rng = CountingRng(5);
+    let make = |rng: &mut CountingRng| {
+        new_personal(PASSWORD, Argon2Params::MINIMUM, RAM, rng)
+            .unwrap()
+            .0
+    };
+    let (mine, other) = (make(&mut rng), make(&mut rng));
+    write_new(&mut disk, &paths, &mine).unwrap();
+    let short = Quick::new(&mine, "12345", RAM, &mut rng).err().unwrap();
+    assert_eq!(short.kind, ErrorKind::PasswordTooShort);
+    let mut quick = Quick::new(&mine, "123456", RAM, &mut rng).unwrap();
+    let opened = open_with_quick(&mut disk, &paths, &quick, "123456", RAM).unwrap();
+    assert_eq!(opened.key.bytes_for_test(), mine.key.bytes_for_test());
+    check_quick(&mine.header, &quick, "123456", RAM).unwrap();
+    for (header, typed) in [(&mine.header, "123457"), (&other.header, "123456")] {
+        let wrong = check_quick(header, &quick, typed, RAM).unwrap_err();
+        assert_eq!(wrong.kind, ErrorKind::WrongSecretOrDamaged);
+    }
+    // Any changed byte is noticed; those in front are the settings of Argon2.
+    for at in [8, 30, 60, 95] {
+        quick.bytes()[at] ^= 1;
+        assert!(open_with_quick(&mut disk, &paths, &quick, "123456", RAM).is_err());
+        quick.bytes()[at] ^= 1;
+    }
+    quick.bytes()[3] ^= 0x80;
+    let wrong = open_with_quick(&mut disk, &paths, &quick, "123456", RAM)
+        .err()
+        .unwrap();
+    assert_eq!(wrong.kind, ErrorKind::ParamsOutOfRange);
 }

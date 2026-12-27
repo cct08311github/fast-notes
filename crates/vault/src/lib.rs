@@ -25,6 +25,7 @@ pub mod header;
 pub mod keys;
 pub mod mark;
 pub mod open;
+pub mod quick;
 pub mod real_disk;
 pub mod recovery;
 pub mod segment;

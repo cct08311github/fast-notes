@@ -142,10 +142,14 @@ impl Password {
     /// For a new password: at least [`MIN_PASSWORD_CHARS`] characters after NFC.
     pub fn new_master(typed: &str) -> Result<Self> {
         let password = Password::new(typed);
-        if password.0.chars().count() < MIN_PASSWORD_CHARS {
+        if password.chars() < MIN_PASSWORD_CHARS {
             return Err(ErrorKind::PasswordTooShort.into());
         }
         Ok(password)
+    }
+
+    pub(crate) fn chars(&self) -> usize {
+        self.0.chars().count()
     }
 
     /// The bytes that are hashed, for tests only.

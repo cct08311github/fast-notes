@@ -45,6 +45,7 @@
   - 筆記清單的那一行現在把連結顯示成對方的名稱。
   - 2026-12-25 的 Windows 檢查（d0ece55）通過，圖看過；未審。
 - **更改主密碼**：在解鎖畫面按「更改主密碼」，或在復原金鑰畫面按「設定新的主密碼」（`gate.rs` 的 `Ask::Change`、`ChangeByKey`）。有沒存檔的筆記留在記憶體時不提供。Linux 與 Wine 測過，未在 Windows 驗證，未審。
+- **短密碼**：解鎖時多填一欄，之後鎖定就用它解鎖（`crates/vault/src/quick.rs`、`win/frame/quick.rs`；規則在 `format.md` 第 3 節）。Linux 與 Wine 測過，Wine 的記憶體加密可能只是空殼；未在 Windows 驗證，未審。
 - **整理與永久刪除**：閒置 60 秒時整理兩個庫、把沒有引用的附件移到回收區（`crates/app/src/tidy.rs` → `Library::compact`、`put_files_aside`、`drop_files`；規則在 `format.md` 第 4、7、15.6、15.7 節）。在視窗執行緒執行，使用者一有動作就取消；寫入 Checkpoint 後的重讀不能取消，大庫的耗時還沒量。「已刪除」清單可以永久刪除個人筆記，要按兩次（`Desk::wipe` → `Library::purge`）；團隊筆記要重建空間才會真的消失。Linux 與 Wine 測過，未在 Windows 驗證，未審。
 - **舊版本與已刪除的筆記**：Ctrl+H 或「關聯」裡的「舊版本」；左下角「已刪除」列出刪掉的筆記（核心在 `crates/app/src/past.rs`，畫面在 `win/frame/past.rs`，讀取在 `vault::compact::read_older` 與 `Library::older`、`deleted`）。
   - 選一個版本就在下方顯示內容（不能修改）並說明和現在差幾行；「還原」把它存成新的版本，可復原，所以不會弄丟現在的內容。
@@ -230,7 +231,7 @@ Fable 另外建議的整併還沒做：位元組讀取器有 4 份、`hex` 3 份
 
 1. 團隊共用的主要流程都已寫好（含重建空間）。先看 Windows 檢查與圖，再送審；`team.md` 第 9 節的協助重新加入、由另一台接手名單、名單不齊時不核准已寫好；該節最後列出還沒做的。
 2. 送審：第十輪的修正、附件、匯入與匯出附件、同步與共用的全部程式。
-3. 內文直接顯示圖片；接 `fast-protocol`；鎖定時的快速記事、短密碼、救援。
+3. 內文直接顯示圖片；接 `fast-protocol`；鎖定時的快速記事、救援。
 4. 還沒做的安全項目：未同步資料遺失的假磁碟測試（`docs/storage-tests.md` 第 2 節）、偵測網路磁碟與同步資料夾、從損壞檔案救援。
 5. 完整 1.0 並經 Fable 與 Gemini 審完，才請使用者測試。
 
