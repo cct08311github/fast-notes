@@ -167,7 +167,7 @@ fn the_fixture_week_gives_the_expected_report() {
         .map(|p| (p.from.unwrap().get(), p.to.get()))
         .collect();
     percentages.sort_unstable();
-    assert_eq!(percentages, [(30, 100), (40, 45)]);
+    assert_eq!(percentages, [(25, 100), (60, 70)]);
 
     let secret = &vault.notes().next().unwrap().tasks[0].at.text;
     let mut all = Section::ALL.iter().flat_map(|&s| report.entries(s));

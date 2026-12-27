@@ -2,9 +2,11 @@
 
 Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只改這裡，不要在 `CLAUDE.md` 另外寫規則。
 
-> 這是私人儲存庫，內容不可轉貼到公開的 fast-pdf、fast-common、fast-files、fast-edit。
+> **這是公開儲存庫。** 程式、提交、PR、測試輸出與文件任何人都看得到。不可出現公司名稱、個人資料、使用者電腦的細節或內部路徑，也不可寫出未修正的安全問題。
 
 離線筆記與部門工作管理，Windows 專用。Rust：`crates/core`（文字語法）、`crates/edit`（編輯模型，不含畫面）、`crates/work`（工作管理）、`crates/vault`（加密筆記庫）、`crates/note`（存進筆記庫的物件內容，以及畫面使用的個人庫 `Library`）、`crates/team`（團隊同步的檔案與接收判斷，不碰磁碟）、`crates/app`（Windows 畫面）。核心禁用 `unsafe`。
+
+**主責：** Claude
 
 **工作分支：** claude/project-thread-rg87sw（草稿 PR 1，目標 main）
 
@@ -13,7 +15,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 ## 建置與測試
 
 - `cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`（Linux 與 Windows 都可）。
-- `scripts/wine-test.sh`：在 Linux 用 Wine 測主視窗，不花 GitHub 檢查額度。
+- `scripts/wine-test.sh`：在 Linux 用 Wine 測主視窗。
 - 隨機測試用環境變數 `FASTNOTES_ROUNDS` 加大次數，搭配 `--release`。
 - 量測：`cargo run --release -p fastnotes-core --example syntax_speed`、`-p fastnotes-edit --example edit_speed`、`-p fastnotes-work --example query_speed`；筆記庫另需 `cargo run --release --config profile.release.debug-assertions=true -p fastnotes-note --example library_speed`。
 - `cargo deny check` 在 2026-12-25 用 0.19.4 跑過並通過；只能經代理連線時，要在 `deny.toml` 的副本加 `git-fetch-with-cli = true`。CI 還沒有這一項。
@@ -22,7 +24,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 
 ## 這個儲存庫要注意的事
 
-- GitHub 檢查要付費（上限由四個私人儲存庫共用），推送不會觸發，只在 PR 貼標籤時執行：`check` 只在 Windows 跑測試並留下畫面圖；`check-release` 跑全部。同一個標籤要再跑一次時，先移除再貼上。
+- GitHub 的 Windows 檢查推送不會觸發，只在 PR 貼標籤時執行：`check` 只在 Windows 跑測試並留下畫面圖；`check-release` 跑全部。同一個標籤要再跑一次時，先移除再貼上。
   - 一段功能做完，而且 Linux 測試、兩個目標的 clippy（`--target x86_64-pc-windows-gnu`）與 Wine 都通過，才貼一次 `check`。連續兩次失敗就先在本機查原因。
   - 出版的那個提交一定要通過 `check-release`。
   - 提交訊息不要寫 `[skip ci]`：最新提交有這幾個字時，貼標籤也不會執行。
@@ -35,7 +37,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 - 行尾欄位是保護區，只能用專用動作修改。
 - `TeamSnapshot` 的作者必須由呼叫端先驗過簽章。
 - 個人庫與團隊快照刻意用不同型別，不可為了方便合併。
-- 使用者的週報原文含公司資訊，不可放進儲存庫。`docs/fixtures/week-report.json` 是代稱版。
+- 真實的工作內容不可放進儲存庫，換成代稱也不行。`docs/fixtures/week-report.json` 是完全自造的。
 
 ## 接力規則（八個儲存庫相同）
 
@@ -45,18 +47,22 @@ Claude 與 Codex 輪流開發，只靠儲存庫內容交接。對話、記憶與
 
 **接手**
 
-1. `git fetch origin`，切到上面寫的工作分支。分支裡還沒有 `AGENTS.md` 時，先合併 `origin/main`。
-2. 讀工作分支上的 `docs/HANDOFF.md`。它和 `main` 上的不同時，以工作分支為準。
-3. 看最上面的「接力棒」：
+1. 先執行一次 `git config core.hooksPath .githooks`，推送前會檢查有沒有私人內容；被擋下時改掉那個提交，不可用 `--no-verify` 跳過。
+2. `git fetch origin`，切到上面寫的工作分支。分支裡還沒有 `AGENTS.md` 時，先合併 `origin/main`。
+3. 讀工作分支上的 `docs/HANDOFF.md`。它和 `main` 上的不同時，以工作分支為準。
+4. 看最上面的「接力棒」：
    - 「可接手」：把它改成「進行中」，寫上自己（Claude 或 Codex）與日期時間，單獨提交並立刻推送。推送被拒絕，代表對方先接了，停下來重讀。
    - 「進行中」而且不是自己：不要在這個分支提交。請使用者確認對方已停下，才可以接手。
-4. 跑一次測試，確認起點和交接文件寫的一樣；不一樣就先查原因，並寫進文件。
+5. 跑一次測試，確認起點和交接文件寫的一樣；不一樣就先查原因，並寫進文件。
 
 **進行中**
 
 - 小步提交，每完成一段就推送。用量用完時，已推送的部分才接得下去。
 - 沿用工作分支與它的 PR。工具只能推自己的分支時，從工作分支開 `codex/<主題>` 或 `claude/<主題>`，PR 的目標設為工作分支，不是 `main`，並把分支名稱寫進接力棒。GitHub 上只有 PR 與 `main` 會跑檢查。
 - 不強制推送，不改寫已推送的歷史，不刪對方的分支。
+- 每個儲存庫有一個主責方，寫在本檔開頭。另一方不主動開工；主責方額度用完並交棒後，才可以接手。
+- 需要改 `fast-common` 時，Codex 把需求寫進自己儲存庫 `docs/HANDOFF.md` 的「未解決與待確認」，由 Claude 統一改。
+- 功能完成後，Claude 與 Codex 先互看對方的程式，再送 Fable 與 Gemini 審查。任何一方都不可自行發佈。
 - 不同儲存庫可以同時由不同工具進行；同一個儲存庫一次只有一方。
 
 **交棒**
@@ -74,6 +80,12 @@ Claude 與 Codex 輪流開發，只靠儲存庫內容交接。對話、記憶與
 - 功能完整、介面精緻，而且審查完成後，才請使用者測試一次，並附一份短清單。
 - 架構保持簡潔：每件功能只有一個負責的工具，共用的放 `fast-common`，不重複做，也不預先做用不到的抽象。
 - 速度要用實測數字，並附上環境；沒有同機比較前，不說比某軟體快幾倍。
+- 回報完成前要實際驗證：照本檔「建置與測試」跑過，回報寫出跑了哪些指令與各自的結果。只能在 Windows 檢查的項目還沒跑時，寫「未在 Windows 驗證」，不可寫成完成。
+- 現況要實際去查（儲存庫、PR、檢查結果、交接文件），不憑記憶。判斷失準時，先確認缺了什麼資訊，並寫出來。
+- 有量化目標時，自己量測、修改、再量測，直到達標；達不到時寫明差多少、卡在哪裡。
+- 不因為困難就縮小範圍。先做完整的版本；確實做不到時，說明卡在哪裡、缺什麼，不可默默交付縮小後的版本。
+- 發現重複出現的維護工作（不穩定的測試、沒用到的程式、過期的文件、變慢的檢查），主動向使用者提出改成定期執行。
+- 使用者的任務通常只有一句：目標、依據、徹底程度、頻率（例行工作才有）。收到後照本節的規則直接進行，不回頭問步驟。
 - PR 說明與提交訊息不寫使用者的名字或電子郵件。提交用 GitHub 的 noreply 信箱。
 - 公司名稱、個人資料、主機位址、帳號、密碼、使用者貼過的工作內容，任何儲存庫都不可放。測試資料一律自造。
 - 所有操作都在專案目錄內，不用系統的暫存目錄。工具鏈與暫存放在不提交的 `.work/` 或 `artifacts/`。
@@ -87,9 +99,9 @@ Claude 與 Codex 輪流開發，只靠儲存庫內容交接。對話、記憶與
 | fast-files | 檔案管理 | C# | 是 |
 | fast-edit | 文字編輯，含大型表格檢視 | Rust | 是 |
 | fast-common | 溝通格式、外觀、隔離讀取程式、共用畫面元件 | Rust、C# | 是 |
-| fast-remote | 遠端桌面管理 | C# | 否 |
-| fast-notes | 離線筆記與部門工作管理 | Rust | 否 |
-| fast-hub | 啟動中心與安裝程式 FastSetup | Rust | 否 |
-| fast-vault | 離線密碼保險箱 | Rust | 否 |
+| fast-remote | 遠端桌面管理 | C# | 是 |
+| fast-notes | 離線筆記與部門工作管理 | Rust | 是 |
+| fast-hub | 啟動中心與安裝程式 FastSetup | Rust | 是 |
+| fast-vault | 離線密碼保險箱 | Rust | 是 |
 
-整體設計與各工具的完整計畫在私人儲存庫 fast-hub 的 `docs/suite.md` 與 `docs/plans/`。看不到時，依本儲存庫的文件進行。溝通格式只以 fast-common 的 `protocol/SPEC.md` 為準。
+整體設計與各工具的完整計畫在 fast-hub 的 `docs/suite.md` 與 `docs/plans/`。溝通格式只以 fast-common 的 `protocol/SPEC.md` 為準。
