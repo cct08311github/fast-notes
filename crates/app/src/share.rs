@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 
 use crate::desk::{explain, Desk};
 use crate::files::size;
+use crate::paragraph::hostile;
 use crate::place::Place;
 use crate::vaults::{Home, Vaults};
 
@@ -65,7 +66,33 @@ pub struct Sharing {
     /// Who is to stay when the space is made anew, while the user says so.
     plan: Option<rebuild::Plan>,
     /// The answers to invitations, those that cannot be read, too.
-    requests: BTreeMap<Id, Option<Request>>,
+    requests: BTreeMap<Id, Answered>,
+}
+
+/// What has come in answer to an invitation since the program was started.
+#[derive(Debug)]
+enum Answered {
+    /// Nothing that can be read.
+    Unreadable,
+    /// The request of one computer.
+    Someone(Request),
+    /// After such a request came another, or what cannot be read. It stays so.
+    Changed,
+}
+
+impl Answered {
+    /// What is known after `next` has come, or nothing that can be read.
+    fn then(before: Option<&Answered>, next: Option<Request>) -> Answered {
+        match (before, next) {
+            (Some(Answered::Changed), _) => Answered::Changed,
+            (Some(Answered::Someone(first)), Some(next)) if first.keys == next.keys => {
+                Answered::Someone(next)
+            }
+            (Some(Answered::Someone(_)), _) => Answered::Changed,
+            (_, Some(next)) => Answered::Someone(next),
+            (_, None) => Answered::Unreadable,
+        }
+    }
 }
 
 /// Why something about sharing was not done.
@@ -264,6 +291,8 @@ pub enum Asks {
     Unreadable,
     /// Someone who calls themselves this, with the letters both sides compare.
     Someone(String, String),
+    /// Another request has taken the place of the one that came first.
+    Changed,
 }
 
 /// An invitation as it is handed over.
@@ -305,7 +334,7 @@ fn whole_path(path: &str) -> Option<String> {
     let good = Path::new(path).is_absolute()
         && path.len() <= MAX_FOLDER
         && !path.contains(BAR)
-        && !path.contains(char::is_control)
+        && !path.contains(|c: char| c.is_control() || hostile(c))
         && !device.iter().any(|start| path.starts_with(start));
     good.then(|| path.into())
 }
@@ -588,8 +617,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             let id = invited.code.invite;
             let request = match self.vaults().sharing.requests.get(&id) {
                 None => Asks::Nothing,
-                Some(None) => Asks::Unreadable,
-                Some(Some(request)) => {
+                Some(Answered::Unreadable) => Asks::Unreadable,
+                Some(Answered::Changed) => Asks::Changed,
+                Some(Answered::Someone(request)) => {
                     let words = code(shared.space, &invited.code).words(&owner, &request.keys);
                     Asks::Someone(request.name.clone(), words)
                 }
@@ -616,7 +646,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let owner = owner.ok_or(ShareError::NotOwner)?;
         self.may_admit()?;
         let sharing = &self.vaults().sharing;
-        let request = sharing.requests.get(&invite).cloned().flatten();
+        let request = match sharing.requests.get(&invite) {
+            Some(Answered::Someone(request)) => Some(request.clone()),
+            _ => None,
+        };
         let shared = self.vaults().shared();
         let mut invites = shared.iter().flat_map(|shared| &shared.invites);
         let invited = invites.find(|open| open.code.invite == invite).cloned();
@@ -832,7 +865,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             Some((*id, request.ok()))
         });
         let read: Vec<_> = read.collect();
-        self.vaults_mut().sharing.requests.extend(read);
+        let requests = &mut self.vaults_mut().sharing.requests;
+        for (id, next) in read {
+            let now = Answered::then(requests.get(&id), next);
+            requests.insert(id, now);
+        }
     }
 
     /// All that the user should know about the exchange, in words.
@@ -1057,12 +1094,25 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             name: &name,
             invite: None,
         };
+        let list = match self.admit_own(&owner, &who) {
+            Ok(list) => list,
+            Err(error) => {
+                let _ = self.stop_asking(place);
+                return Err(error);
+            }
+        };
+        // If this fails, the seat is let in already, and the next trip finishes it as for
+        // anyone who has asked, so the request stays.
+        Ok(self.come_in(place, &list, None)?)
+    }
+
+    /// Lets another seat of this computer in. Gives the list with it.
+    fn admit_own(&mut self, owner: &Signing, who: &Admission) -> Result<Vec<Vec<u8>>, ShareError> {
         let (vaults, clock, rng) = self.parts();
         let both = vaults.team.as_mut().zip(vaults.sharing.exchange.as_mut());
         let (team, exchange) = both.ok_or(ShareError::NotOwner)?;
-        exchange.admit(team, &owner, &who, clock, rng)?;
-        let list = exchange.list(team)?;
-        Ok(self.come_in(place, &list, None)?)
+        exchange.admit(team, owner, who, clock, rng)?;
+        Ok(exchange.list(team)?)
     }
 
     /// Brings over what was not sent from the vault whose place this one has taken, once

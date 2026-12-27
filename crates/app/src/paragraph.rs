@@ -300,7 +300,7 @@ impl Paragraph {
 
 /// Characters that are not seen, or that reorder their neighbours. The joiners
 /// that emoji and some scripts need are not among them.
-fn hostile(c: char) -> bool {
+pub(crate) fn hostile(c: char) -> bool {
     (c.is_control() && c != '\t')
         || matches!(
             c,

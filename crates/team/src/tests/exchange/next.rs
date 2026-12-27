@@ -546,3 +546,30 @@ fn a_space_without_anything_is_not_made_anew() {
         .build(&mut bare.library, by, &[], &mut SystemRng);
     assert_eq!(built.unwrap_err().kind, ErrorKind::NotFound);
 }
+
+#[test]
+fn many_attachments_go_into_several_files_of_the_copy() {
+    let (_, mut all) = team(1);
+    for id in [Id([40; 16]), Id([41; 16])] {
+        attach_many(&mut all[0], id, MAX_PARTS / 2 + 1);
+        all[0].sync();
+    }
+    let mut old = all.remove(0);
+    let mut team = vec![build(&mut old, &seats(&all))];
+    team[0].sync();
+    team.push(follow(&mut all[0]));
+    everyone(&mut team);
+    // They come a few hundred at a time.
+    for _ in 0..30 {
+        team[1].sync();
+    }
+    assert_eq!(team[1].exchange.lacking(), 0);
+    for one in &mut team {
+        for id in [Id([40; 16]), Id([41; 16])] {
+            let files = &one.library.note(id).unwrap().files;
+            assert_eq!(files.len(), MAX_PARTS / 2 + 1);
+            assert!(files.iter().all(|file| one.exchange.has_file(file.id)));
+        }
+        assert_eq!(one.exchange.troubles(), []);
+    }
+}

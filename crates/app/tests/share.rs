@@ -1141,3 +1141,114 @@ fn someone_goes_on_without_the_manager() {
     assert_eq!(one.text(id).as_deref(), Some("一\n二\n"));
     assert_eq!(one.desk().vaults().members().len(), 3);
 }
+
+/// A manager with one invitation, someone who has answered it, and where the answer is.
+fn answered(name: &str) -> (PathBuf, Computer, Zeroizing<String>, Id, PathBuf) {
+    let (root, mut manager) = shared(name);
+    manager.sync();
+    let handed = manager.desk().invite("李美玲", false).unwrap();
+    let invite = manager.desk().invites()[0].invite;
+    let mut other = Computer::new(&root.join("first"));
+    let place = other.place.clone();
+    other.desk().ask_in(&place, &handed).unwrap();
+    other.trip();
+    manager.sync();
+    let spaces = root.join("share/spaces");
+    let space = std::fs::read_dir(spaces).unwrap().next().unwrap().unwrap();
+    let file = space.path().join("join").join(invite.to_string());
+    (root, manager, handed, invite, file)
+}
+
+fn request(manager: &mut Computer) -> Asks {
+    manager.desk().invites().pop().unwrap().request
+}
+
+#[test]
+fn a_request_that_came_again_can_still_be_let_in() {
+    let (_, mut manager, _, invite, _) = answered("share-same-request");
+    let first = request(&mut manager);
+    assert!(matches!(first, Asks::Someone(..)));
+    manager.sync();
+    manager.sync();
+    assert_eq!(request(&mut manager), first);
+    manager.desk().admit(invite).unwrap();
+}
+
+#[test]
+fn a_request_that_was_replaced_is_not_let_in() {
+    let (root, mut manager, handed, invite, file) = answered("share-changed-request");
+    let first = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let mut second = Computer::new(&root.join("second"));
+    let place = second.place.clone();
+    second.desk().ask_in(&place, &handed).unwrap();
+    second.trip();
+    manager.sync();
+    assert_eq!(request(&mut manager), Asks::Changed);
+    assert_eq!(manager.desk().admit(invite), Err(ShareError::NoRequest));
+    // The first one put back does not undo it.
+    std::fs::write(&file, first).unwrap();
+    manager.sync();
+    assert_eq!(request(&mut manager), Asks::Changed);
+    assert_eq!(manager.desk().admit(invite), Err(ShareError::NoRequest));
+    manager.desk().withdraw(invite).unwrap();
+    assert!(manager.desk().invites().is_empty());
+}
+
+#[test]
+fn a_request_that_became_unreadable_is_not_let_in() {
+    let (_, mut manager, _, invite, file) = answered("share-spoiled-request");
+    let first = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "x").unwrap();
+    manager.sync();
+    assert_eq!(request(&mut manager), Asks::Changed);
+    std::fs::write(&file, first).unwrap();
+    manager.sync();
+    assert_eq!(manager.desk().admit(invite), Err(ShareError::NoRequest));
+}
+
+#[test]
+fn a_manager_who_cannot_be_let_in_again_is_not_left_waiting() {
+    let (root, mut first) = shared("share-back-fails");
+    first.desk = None;
+    copy_all(&root.join("manager"), &root.join("new"));
+    first.again();
+    first.write("週會", "一\n");
+    first.sync();
+    // A copy of the vault, which is out as the other one has gone on.
+    let place = Place::new(&root.join("new"), 256 << 20);
+    let mut second = Computer { place, desk: None };
+    second.again();
+    second.sync();
+    assert!(second.desk().is_out());
+    // Both let someone in without knowing of each other, so that there are two lists,
+    // and nothing more can go into either.
+    join(&root, &mut first, "陳", false);
+    let spaces = root.join("share/spaces");
+    let space = std::fs::read_dir(spaces).unwrap().next().unwrap().unwrap();
+    let members = std::fs::read_dir(space.path().join("members")).unwrap();
+    let last = members.map(|entry| entry.unwrap().path()).max().unwrap();
+    let entry = std::fs::read(&last).unwrap();
+    std::fs::remove_file(&last).unwrap();
+    join(&root, &mut second, "林", false);
+    std::fs::write(&last, entry).unwrap();
+    second.sync();
+    assert!(second.desk().may_come_back());
+    let place = second.place.clone();
+    assert!(second.desk().come_back(&place).is_err());
+    assert_eq!(
+        second.desk().stop_asking(&place),
+        Err(ShareError::NoRequest)
+    );
+}
+
+#[test]
+fn a_path_with_characters_that_reorder_is_no_folder() {
+    let (root, mut manager) = shared("share-hostile-path");
+    let moved = root.join("share\u{202e}");
+    std::fs::create_dir_all(&moved).unwrap();
+    assert_eq!(
+        manager.desk().move_folder(moved.to_str().unwrap()),
+        Err(ShareError::NoFolder)
+    );
+}

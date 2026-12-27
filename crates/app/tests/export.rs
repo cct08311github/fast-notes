@@ -9,14 +9,14 @@ use common::{team_desk, write_in};
 use fastnotes_app::day::Deed;
 use fastnotes_app::draft::Draft;
 use fastnotes_app::export::{
-    export, file_name, store, template_day, unpack, write_table, Cell, Format, Manner, Table,
-    TableFormat,
+    export, file_name, store, template_day, unpack, write_archive, write_table, ArchiveFormat,
+    Attached, Cell, Format, Kept, Manner, Table, TableFormat,
 };
 use fastnotes_app::paragraph::Names;
 use fastnotes_app::vaults::Home;
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
-use fastnotes_note::Note;
+use fastnotes_note::{File, Note};
 
 const TEXT: &str = "# 一\n\n段落 **粗** *斜* ~~刪~~ `a<b`\n- 甲 & 乙\n  - 內層\n\
 1. 第一\n- [x] 完成 due:2026-01-05 ^abc\n- [!decision] 用甲案\n> 引用\n\
@@ -295,4 +295,46 @@ fn a_template_is_not_exchanged_for_none_without_a_day() {
         Ok(Some((template, day)))
     );
     assert_eq!(template_day(None, None), Ok(None));
+}
+
+#[test]
+fn more_entries_than_a_packed_file_can_count_are_too_much() {
+    let note = Note::new(1);
+    let mut full = Note::new(1);
+    let written = |full: &Note, attached: &Attached| {
+        let kept = |id, note| Kept {
+            id: Id([id; 16]),
+            home: Home::Mine,
+            note,
+            title: "t".into(),
+            kind: String::new(),
+            changed_ms: 1,
+        };
+        let kept = [kept(1, full), kept(2, &note)];
+        write_archive(&kept, &Names::new(), attached, ArchiveFormat::Markdown)
+    };
+    let mut attached = Attached::new();
+    // With the two notes, one below what two bytes can count.
+    for n in 0..u32::from(u16::MAX) - 3 {
+        let mut id = [3; 16];
+        id[..4].copy_from_slice(&n.to_le_bytes());
+        attached.insert(Id(id), Vec::new().into());
+        full.files.push(File {
+            id: Id(id),
+            len: 0,
+            name: format!("{n}"),
+        });
+    }
+    let packed = written(&full, &attached).unwrap();
+    let end = &packed[packed.len() - 22..];
+    assert_eq!(end[10..12], (u16::MAX - 1).to_le_bytes());
+
+    let last = Id([4; 16]);
+    attached.insert(last, Vec::new().into());
+    full.files.push(File {
+        id: last,
+        len: 0,
+        name: "last".into(),
+    });
+    assert!(written(&full, &attached).is_none());
 }

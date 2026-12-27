@@ -23,7 +23,7 @@ use fastnotes_note::Note;
 use fastnotes_work::{Block, NoteKind, NoteWork, Target};
 
 use crate::day::day_words;
-use crate::paragraph::{paragraph, Kind, Names, Paragraph, Run};
+use crate::paragraph::{hostile, paragraph, Kind, Names, Paragraph, Run};
 
 /// A kind of file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +223,8 @@ pub fn file_name(title: &str) -> String {
     let clean = |c: char| match c {
         '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
         c if c.is_control() => ' ',
+        // It could make a name read as another kind of file.
+        c if hostile(c) => '-',
         c => c,
     };
     let name: String = title.trim().chars().map(clean).take(80).collect();

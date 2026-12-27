@@ -10,6 +10,7 @@ use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_work::query::TaskView;
 use fastnotes_work::Waiting;
+use zeroize::Zeroizing;
 
 use crate::day::day_words;
 use crate::desk::{title_of, Desk};
@@ -25,6 +26,33 @@ pub struct Archive {
     pub sensitive: usize,
     /// How many files of the notes there was no room for, or could not be read.
     pub lost: usize,
+}
+
+/// Reads files up to `room` bytes together. Gives them, and how many are missing.
+fn gather(
+    files: Vec<(Home, File)>,
+    mut room: u64,
+    mut get: impl FnMut(Home, &File) -> Option<Zeroizing<Vec<u8>>>,
+) -> (Attached, usize) {
+    let mut read = Attached::new();
+    let mut lost = HashSet::new();
+    for (home, file) in files {
+        if read.contains_key(&file.id) {
+            continue;
+        }
+        // What it says of its length spares reading what cannot fit. What counts is
+        // the length of what came.
+        let bytes = (file.len <= room).then(|| get(home, &file)).flatten();
+        let fits = bytes.and_then(|bytes| {
+            room = room.checked_sub(bytes.len() as u64)?;
+            Some(bytes)
+        });
+        match fits {
+            Some(bytes) => drop(read.insert(file.id, bytes)),
+            None => drop(lost.insert(file.id)),
+        }
+    }
+    (read, lost.len())
 }
 
 impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
@@ -66,24 +94,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let notes = notes.filter(|(_, note)| !note.sensitive);
         let files = notes.flat_map(|(home, note)| note.files.iter().map(move |f| (home, f)));
         let files: Vec<(Home, File)> = files.map(|(home, file)| (home, file.clone())).collect();
-        let mut room = LARGEST as u64;
-        let mut read = Attached::new();
-        let mut lost = HashSet::new();
-        for (home, file) in files {
-            if read.contains_key(&file.id) {
-                continue;
-            }
-            let bytes = room.checked_sub(file.len).and_then(|left| {
-                let bytes = self.vaults_mut().read_file(home, &file).ok()?;
-                room = left;
-                Some(bytes)
-            });
-            match bytes {
-                Some(bytes) => drop(read.insert(file.id, bytes)),
-                None => drop(lost.insert(file.id)),
-            }
-        }
-        (read, lost.len())
+        gather(files, LARGEST as u64, |home, file| {
+            self.vaults_mut().read_file(home, file).ok()
+        })
     }
 
     /// The table of the tasks in one vault, the open ones first and the earliest
@@ -143,5 +156,36 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             ],
             rows: rows.collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_longer_than_it_says_does_not_go_over_the_room() {
+        let file = |id, len| File {
+            id: Id([id; 16]),
+            len,
+            name: String::new(),
+        };
+        let files = [file(1, 0), file(2, 0), file(3, 3), file(4, 9)];
+        let files = files.map(|file| (Home::Mine, file)).to_vec();
+        let mut asked = Vec::new();
+        let (read, lost) = gather(files, 8, |_, file| {
+            asked.push(file.id.0[0]);
+            let len = match file.id.0[0] {
+                1 => 5,
+                2 => 4,
+                _ => 3,
+            };
+            Some(Zeroizing::new(vec![0; len]))
+        });
+        let mut ids: Vec<u8> = read.keys().map(|id| id.0[0]).collect();
+        ids.sort_unstable();
+        assert_eq!((ids, lost), (vec![1, 3], 2));
+        // What says that it cannot fit is not read at all.
+        assert_eq!(asked, [1, 2, 3]);
     }
 }

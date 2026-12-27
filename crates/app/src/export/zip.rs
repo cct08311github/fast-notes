@@ -98,7 +98,7 @@ fn long(bytes: &[u8], at: usize) -> Option<usize> {
 }
 
 /// Packs files with their names. There have to be fewer than 65,536 of them, with
-/// less than 4 GiB together.
+/// less than 4 GiB together. It is for the caller to see to these limits.
 pub fn pack(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut list = Vec::new();

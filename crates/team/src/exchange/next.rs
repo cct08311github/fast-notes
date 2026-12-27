@@ -265,9 +265,15 @@ impl Exchange {
                 copied: Some(Copied { from, vouched }),
             };
             let len = room(&version).map_err(|_| ErrorKind::TooLarge)?;
+            // Those that are not in any file of the copy yet.
+            let ids = content.map(Object::attachments).unwrap_or_default();
+            let ids = ids.into_iter();
+            let new = ids.filter(|id| self.files.contains_key(id) && !named.contains(id));
+            let new: BTreeSet<Id> = new.collect();
             let full = |change: &Change| {
                 let count = change.versions.len();
-                count == MAX_PARTS || count > 0 && size + len > CONTENT
+                let much = size + len > CONTENT || change.files.len() + new.len() > MAX_PARTS;
+                count == MAX_PARTS || count > 0 && much
             };
             if changes.last().is_some_and(full) {
                 changes.push(Change::default());
@@ -277,8 +283,9 @@ impl Exchange {
             let Some(change) = changes.last_mut() else {
                 continue;
             };
-            for id in content.map(Object::attachments).unwrap_or_default() {
-                if let Some(file) = self.files.get(&id).filter(|_| named.insert(id)) {
+            for id in new {
+                if let Some(file) = self.files.get(&id) {
+                    named.insert(id);
                     change.files.push(file.attached.clone());
                 }
             }

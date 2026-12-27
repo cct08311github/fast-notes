@@ -223,6 +223,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 "收到不正確的申請，可能有人動過檔案。請取消後重新邀請".into(),
                 None,
             ),
+            Asks::Changed => (
+                "申請被換過了：可能是對方重新申請，也可能有人動過檔案。請取消後重新邀請".into(),
+                None,
+            ),
             Asks::Someone(name, letters) => (
                 format!("「{name}」申請加入{kind}。核對字：{letters}"),
                 Some("核對相同，核准"),

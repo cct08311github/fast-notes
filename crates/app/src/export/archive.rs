@@ -22,6 +22,9 @@ const LARGEST: usize = 1 << 30;
 pub(crate) const FILES: &str = "附件";
 /// How many notes do.
 const MANY: usize = 60_000;
+/// The most entries of a packed file: it has two bytes for their number, of which the
+/// last value stands for another format.
+const ENTRIES: usize = u16::MAX as usize - 1;
 
 /// A kind of file for many notes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +173,9 @@ fn markdown(notes: &[Kept], names: &Names, attached: &Attached) -> Option<Vec<u8
     let places = places.iter();
     let places = places.filter_map(|(id, name)| Some((&**name, attached.get(id)?.as_slice())));
     let mut files: Vec<(&str, &[u8])> = files.chain(places).collect();
+    if files.len() > ENTRIES {
+        return None;
+    }
     // The order of a map is any.
     files.sort_by_key(|(name, _)| *name);
     Some(zip::pack(&files))

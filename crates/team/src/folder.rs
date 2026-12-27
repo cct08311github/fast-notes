@@ -294,7 +294,14 @@ impl Errand {
             if found.copied {
                 return Ok(());
             }
-            if let Spot::File(_) = &spot {
+            if let Spot::File(attached) = &spot {
+                // What is damaged here must not become that of all. It counts as
+                // carried nevertheless: else one that fills a whole trip would hold up
+                // what comes after it for good.
+                if self.genuine(&spot, &bytes).is_none() {
+                    found.carried.push(attached.id());
+                    continue;
+                }
                 self.tidy(share, &spot)?;
             }
             let there = self.put(share, rng, &spot, &bytes, found)?;

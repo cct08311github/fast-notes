@@ -6,6 +6,7 @@ mod common;
 use std::time::Instant;
 
 use common::{desk, team_desk, write, write_in, TeamDesk};
+use fastnotes_app::export::{unpack_any, ArchiveFormat, Room};
 use fastnotes_app::files::{disk_name, mark, read};
 use fastnotes_app::relate::Related;
 use fastnotes_app::vaults::Home;
@@ -108,4 +109,29 @@ fn files_are_read_whole_or_not_at_all() {
     assert_eq!(read[0].name, "a.bin");
     assert_eq!(**read[0].bytes.as_ref().unwrap(), b"abc");
     assert!(read[1].bytes.is_err() && read[2].bytes.is_err());
+}
+
+#[test]
+fn a_name_that_reorders_letters_is_shown_and_saved_without_that() {
+    let (mut desk, _) = desk();
+    desk.begin(Home::Mine).unwrap();
+    let name = "報告\u{202E}fdp.exe";
+    let files = desk.attach(&[picked(name, b"a")]).unwrap();
+    assert_eq!(files[0].name, name);
+    assert_eq!(disk_name(&files[0]), "報告-fdp.exe");
+    let told = desk.tell(&Related::File(files[0].id)).0;
+    assert!(!told.contains('\u{202E}') && told.contains("fdp.exe"));
+    save(&mut desk, "附件", &format!("見 {}\n", mark(&files[0])));
+    let packed = desk.archive(ArchiveFormat::Markdown).unwrap().content;
+    let room = Room {
+        files: 10,
+        bytes: 1 << 20,
+    };
+    for (path, content) in unpack_any(&packed, &room).unwrap() {
+        assert!(!path.contains('\u{202E}'), "{path}");
+        if path.ends_with(".md") {
+            let text = String::from_utf8(content).unwrap();
+            assert!(!text.contains('\u{202E}') && text.contains("報告-fdp.exe"));
+        }
+    }
 }

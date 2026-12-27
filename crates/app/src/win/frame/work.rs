@@ -60,6 +60,7 @@ use crate::kind::explain_kind;
 #[cfg(feature = "test-hooks")]
 use crate::page::Page;
 use crate::page::{Line, Of};
+use crate::paragraph::clean;
 use crate::paragraph::Names;
 use crate::past::{explain_wipe, Pasts};
 use crate::place::{self, Place};
@@ -1895,7 +1896,7 @@ impl Work {
         for Picked { name, bytes } in read {
             match bytes {
                 Ok(bytes) => files.push((name, bytes)),
-                Err(why) => failed.push(format!("「{name}」{why}")),
+                Err(why) => failed.push(format!("「{}」{why}", clean(&name))),
             }
         }
         let new = match self.desk.attach(&files) {

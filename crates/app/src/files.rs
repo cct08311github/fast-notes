@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::desk::Desk;
 use crate::export::file_name;
+use crate::paragraph::clean;
 use crate::vaults::Home;
 
 /// The most bytes of the files that are taken in at once. They are in memory meanwhile.
@@ -183,7 +184,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// How a file reads in a list.
     pub(crate) fn tell_file(&self, id: Id) -> (String, &'static str) {
         let words = self.file(id);
-        let words = words.map(|file| format!("{}　{}", file.name, size(file.len)));
+        let words = words.map(|file| format!("{}　{}", clean(&file.name), size(file.len)));
         let does = match self.names_file(id) {
             _ if self.awaits_file(id) => "附件，還在等共用資料夾送來",
             true => "附件，Enter 另存成檔案",

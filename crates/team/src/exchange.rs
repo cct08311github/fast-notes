@@ -120,8 +120,8 @@ pub struct Exchange {
     /// Whether a file that should go there cannot be read.
     broken: bool,
     /// How much of attachments came since the last time that nothing was wanted, and
-    /// whether the user agreed to more.
-    pub(crate) brought: (u64, bool),
+    /// up to how much the user agreed.
+    pub(crate) brought: (u64, u64),
     /// Whether something was missing the last time.
     gone: bool,
     repair: Option<Repair>,
@@ -220,7 +220,7 @@ impl Exchange {
             spoiled: HashSet::new(),
             absent: HashSet::new(),
             broken: false,
-            brought: (0, false),
+            brought: (0, 0),
             gone: false,
             repair: None,
             next: Vec::new(),
@@ -359,6 +359,10 @@ impl Exchange {
     /// Looks through the folder from now on, and puts back what is missing of what this
     /// vault has. Nothing that is there is touched.
     pub fn repair(&mut self) {
+        // One that is under way goes on. A quiet one only fills, and gives way to this.
+        if self.repaired().is_some_and(|repair| repair.left() > 0) {
+            return;
+        }
         let members = (1..=self.listed()).map(Spot::Member);
         let mut places: Vec<_> = self.originals.keys().copied().collect();
         places.sort_unstable();
@@ -472,14 +476,17 @@ impl Exchange {
     }
 
     fn is_much_files(&self) -> bool {
-        let (len, allowed) = self.brought;
+        let (len, agreed) = self.brought;
+        let most = MOST_BYTES.max(agreed);
         let next = self.wanted().next().map(|file| file.len);
-        next.is_some_and(|next| len.saturating_add(next) > MOST_BYTES) && !allowed
+        next.is_some_and(|next| len.saturating_add(next) > most)
     }
 
-    /// Brings all attachments, however much they are.
+    /// Brings all attachments that are wanted now, however much they are.
     pub fn allow_files(&mut self) {
-        self.brought.1 = true;
+        let wanted = self.wanted().map(|file| file.len);
+        let coming = wanted.fold(0, u64::saturating_add);
+        self.brought.1 = self.brought.0.saturating_add(coming);
     }
 
     /// How many attachments are not in this vault.
@@ -748,7 +755,7 @@ impl Exchange {
         self.asked = found.asked.or(self.asked);
         let changed = self.take_changes(library, clock, rng)?;
         if self.wanted().next().is_none() {
-            self.brought = (0, false);
+            self.brought = (0, 0);
         }
         if found.failed.is_none() && !found.more {
             // Everybody was asked for all they have.
@@ -956,6 +963,7 @@ impl Exchange {
             .retain(|id, was| library.pending().any(|(other, p)| other == *id && p == was));
         let mut versions = Vec::new();
         let mut size = 0;
+        let mut named = BTreeSet::new();
         for (object, pending) in pending {
             let version = Version {
                 object,
@@ -968,10 +976,16 @@ impl Exchange {
                 copied: None,
             };
             let len = room(&version)?;
-            if versions.len() == MAX_PARTS || !versions.is_empty() && size + len > CONTENT {
+            let ids = version.content.as_ref().map(Object::attachments);
+            let ids = ids.unwrap_or_default().into_iter();
+            let new = ids.filter(|id| self.files.get(id).is_some_and(|file| file.new));
+            let new: BTreeSet<Id> = new.filter(|id| !named.contains(id)).collect();
+            let much = size + len > CONTENT || named.len() + new.len() > MAX_PARTS;
+            if versions.len() == MAX_PARTS || !versions.is_empty() && much {
                 break;
             }
             size += len;
+            named.extend(new);
             versions.push(version);
         }
         if versions.is_empty() {
@@ -993,9 +1007,15 @@ impl Exchange {
                         self.unsent.insert(object, pending.clone());
                     }
                 }
-                match self.file(good, rng)? {
-                    Some(file) => file,
-                    None => return Ok(false),
+                // Together they can still be too much, so that fewer go this time.
+                loop {
+                    if good.is_empty() {
+                        return Ok(false);
+                    }
+                    if let Some(file) = self.file(good.clone(), rng)? {
+                        break file;
+                    }
+                    good.truncate(good.len() / 2);
                 }
             }
         };

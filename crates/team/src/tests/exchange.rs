@@ -20,6 +20,7 @@ use fastnotes_work::NoteKind;
 use zeroize::Zeroizing;
 
 use super::{admission, keys, OTHER, OWNER};
+use crate::change::MAX_PARTS;
 use crate::exchange::{Exchange, Over, Trouble};
 use crate::folder::{list, Share, Spot};
 use crate::receive::{Stop, Wait};
@@ -891,7 +892,7 @@ fn who_sends_very_much_in_attachments_is_not_followed_without_asking() {
     all[1].exchange.allow_files();
     everyone(&mut all);
     assert!(all[1].has_all_files());
-    assert_eq!(all[1].exchange.brought, (0, false));
+    assert_eq!(all[1].exchange.brought, (0, 0));
 }
 
 #[test]
@@ -1183,4 +1184,111 @@ fn a_file_that_is_damaged_here_stops_neither_opening_nor_the_others() {
     }
     assert_eq!(all[1].text(NOTE), Some("new\n"));
     assert_eq!(all[1].exchange.troubles(), [Trouble::Broken]);
+}
+
+/// Gives a note this many new attachments of one byte each.
+fn attach_many(one: &mut Computer, id: Id, count: usize) {
+    let files: Vec<_> = (0..count)
+        .map(|n| (n.to_string(), Zeroizing::new(vec![0])))
+        .collect();
+    let env = (&SystemClock, &mut SystemRng);
+    let added = one
+        .exchange
+        .add_files(&mut one.library, &files, env.0, env.1);
+    let mut note = Note::new(0);
+    note.title = "t".into();
+    note.files = added.unwrap();
+    one.save(Change::Put(id, Object::Note(Box::new(note))));
+}
+
+#[test]
+fn versions_with_too_many_attachments_together_go_one_after_another() {
+    let (_, mut all) = team(1);
+    let notes = [Id([40; 16]), Id([41; 16]), Id([42; 16])];
+    attach_many(&mut all[1], notes[0], MAX_PARTS / 2 + 1);
+    attach_many(&mut all[1], notes[1], MAX_PARTS / 2 + 1);
+    all[1].write(notes[2], "small\n");
+    // And one that nobody would take from this seat.
+    all[1].save(Change::Put(OWNER, person("me")));
+    for _ in 0..3 {
+        all[1].sync();
+    }
+    assert_eq!(all[1].library.pending().count(), 1);
+    assert_eq!(all[1].exchange.troubles(), [Trouble::Unsent(OWNER)]);
+    all[0].sync();
+    for id in notes {
+        assert!(all[0].library.note(id).is_some());
+    }
+}
+
+/// Changes one byte of the own copy of an attachment.
+fn damage(one: &mut Computer, id: Id) {
+    let path = fastnotes_vault::attachment::path(&one.layout, &id.0);
+    let file = one.disk.open(&path).unwrap();
+    let at = one.disk.len(&file).unwrap() - 1;
+    let mut byte = [0];
+    one.disk.read_at(&file, at, &mut byte).unwrap();
+    one.disk.write_at(&file, at, &[byte[0] ^ 1]).unwrap();
+}
+
+#[test]
+fn an_attachment_that_is_damaged_here_does_not_go_to_the_folder() {
+    // Also one that fills a whole trip.
+    for len in [10, (32 << 20) + 1] {
+        let (folder, mut all) = team(1);
+        let file = ("a".to_string(), Zeroizing::new(vec![1; len]));
+        let env = (&SystemClock, &mut SystemRng);
+        let one = &mut all[0];
+        let added = one
+            .exchange
+            .add_files(&mut one.library, &[file], env.0, env.1);
+        let mut note = Note::new(0);
+        note.title = "t".into();
+        note.files = added.unwrap();
+        let id = note.files[0].id;
+        one.save(Change::Put(NOTE, Object::Note(Box::new(note))));
+        damage(one, id);
+        one.sync();
+        assert!(one.exchange.is_uploaded() && one.library.pending().count() == 0);
+        assert!(!folder.names().iter().any(|name| name.contains("/att/")));
+        all[1].sync();
+        assert!(all[1].library.note(NOTE).is_some());
+    }
+}
+
+#[test]
+fn an_agreement_to_much_is_only_for_what_was_wanted_then() {
+    let (folder, mut all) = team(1);
+    all[0].attach(NOTE, "plan");
+    let gone = all[0].attach(Id([2; 16]), "gone");
+    all[0].sync();
+    let attached = all[0].exchange.files[&gone].attached.clone();
+    folder.take(all[0].space, Spot::File(attached));
+    all[1].exchange.brought.0 = (1 << 30) - 1;
+    all[1].sync();
+    assert!(all[1].exchange.troubles().contains(&Trouble::MuchFiles(8)));
+    all[1].exchange.allow_files();
+    all[1].sync();
+    let troubles = all[1].exchange.troubles();
+    assert_eq!(troubles, [Trouble::Absent(1)]);
+    // Much more than was agreed to.
+    all[0].attach(Id([3; 16]), "a much longer file than the one that is gone");
+    all[0].sync();
+    all[1].sync();
+    all[1].sync();
+    let asked = |t: &Trouble| matches!(t, Trouble::MuchFiles(_));
+    assert!(all[1].exchange.troubles().iter().any(asked));
+}
+
+#[test]
+fn a_check_that_is_under_way_is_not_begun_again() {
+    let (_, mut all) = team(0);
+    attach_many(&mut all[0], NOTE, 600);
+    all[0].sync();
+    all[0].exchange.repair();
+    all[0].trip();
+    let under_way = all[0].exchange.repaired().cloned().unwrap();
+    assert!(under_way.left() > 0);
+    all[0].exchange.repair();
+    assert_eq!(all[0].exchange.repaired(), Some(&under_way));
 }
