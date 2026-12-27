@@ -34,6 +34,8 @@ pub enum Ask {
     Change,
     /// The recovery key and a new master password, twice.
     ChangeByKey,
+    /// Something to be kept while the notes are locked.
+    Jot,
 }
 
 impl Ask {
@@ -66,6 +68,7 @@ impl Ask {
             Ask::RestoreKey => Ask::Restore,
             Ask::Change => Ask::ChangeByKey,
             Ask::ChangeByKey => Ask::Change,
+            Ask::Jot => Ask::Jot,
         }
     }
 }
@@ -81,10 +84,22 @@ pub enum Answer {
     Restore,
     /// Another master password is wanted.
     Change,
+    /// Something is to be jotted down, without unlocking.
+    Jot,
     /// An older backup is wanted.
     Earlier,
     /// Nothing is to be restored or changed.
     Leave,
+}
+
+/// What a form offers besides what it asks for.
+#[derive(Clone, Copy, Debug)]
+pub struct Offers {
+    /// No notes are kept in memory, so that others can be restored in their place or the
+    /// password changed.
+    pub closed: bool,
+    /// Something can be jotted down while the notes are locked.
+    pub jots: bool,
 }
 
 /// A form with up to three fields for secrets.
@@ -102,9 +117,15 @@ pub struct Gate {
 
 impl Gate {
     /// The form, with what went wrong the last time. `about` tells which backup it is
-    /// for, and `closed` says that no notes are kept in memory, so that others can be
-    /// restored in their place or the password changed.
-    pub fn new(ask: Ask, edits: [Edit; 3], about: &str, closed: bool, error: Option<&str>) -> Gate {
+    /// for, or what was done just now.
+    pub fn new(
+        ask: Ask,
+        edits: [Edit; 3],
+        about: &str,
+        offers: Offers,
+        error: Option<&str>,
+    ) -> Gate {
+        let closed = offers.closed;
         const KEY: &str = "復原金鑰（九組，每組四個字）";
         const NEW: &str = "新的主密碼（至少 12 個字）";
         const SHORT: &str = "短密碼（可不填，至少 6 個字）";
@@ -118,13 +139,14 @@ impl Gate {
             Ask::Recovery | Ask::RestoreKey => &[KEY],
             Ask::Change => &["目前的主密碼", NEW, "再輸入一次新的"],
             Ask::ChangeByKey => &[KEY, NEW, "再輸入一次新的"],
+            Ask::Jot => &["要記的事"],
         };
         let fields = labels
             .iter()
             .zip(edits)
             .enumerate()
             .map(|(i, (label, edit))| {
-                let masked = i > 0 || !ask.by_key();
+                let masked = ask != Ask::Jot && (i > 0 || !ask.by_key());
                 let mut field = Field::new("");
                 field.label = (*label).into();
                 field.masked = masked;
@@ -141,6 +163,7 @@ impl Gate {
             Ask::Password | Ask::Recovery | Ask::Quick => "解鎖",
             Ask::Restore | Ask::RestoreKey => "還原",
             Ask::Change | Ask::ChangeByKey => "更改主密碼",
+            Ask::Jot => "記下",
         };
         let other = match ask.by_key() || ask == Ask::Quick {
             true => "改用主密碼",
@@ -152,7 +175,12 @@ impl Gate {
         };
         let unlocks = ask.shortens();
         let more = [
-            (ask != Ask::New, Answer::Other, other),
+            (!matches!(ask, Ask::New | Ask::Jot), Answer::Other, other),
+            (
+                (unlocks || ask == Ask::Quick) && offers.jots,
+                Answer::Jot,
+                "先記一筆",
+            ),
             (unlocks && closed, Answer::Change, change),
             (
                 (unlocks || ask == Ask::New) && closed,
@@ -160,7 +188,11 @@ impl Gate {
                 "從備份還原",
             ),
             (ask.restores(), Answer::Earlier, "更早的一份"),
-            (ask.restores() || ask.changes(), Answer::Leave, "取消"),
+            (
+                ask.restores() || ask.changes() || ask == Ask::Jot,
+                Answer::Leave,
+                "取消",
+            ),
         ];
         let mut buttons = vec![Button::new(first, ButtonKind::Primary)];
         let mut answers = vec![Answer::Done];
@@ -366,6 +398,11 @@ fn tidy(typed: &str) -> Zeroizing<String> {
 /// The title and what is under it.
 fn says(ask: Ask, about: &str) -> (&'static str, String) {
     match ask {
+        Ask::Password | Ask::Quick if !about.is_empty() => ("解鎖筆記", about.into()),
+        Ask::Jot => (
+            "先記一筆",
+            "不用解鎖就能寫。內容會加密存放，寫下後在這裡看不到，下次解鎖時自動成為一則筆記。".into(),
+        ),
         Ask::New => (
             "建立你的筆記庫",
             "筆記全部加密存在這台電腦，不會連上網路。主密碼忘記時只能用復原金鑰開啟，沒有其他辦法。".into(),

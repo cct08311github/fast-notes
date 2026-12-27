@@ -1,9 +1,9 @@
-# Writes format_v1.txt from docs/format.md alone (sections 3, 4, 12, 13), with
+# Writes format_v1.txt from docs/format.md alone (sections 3, 4, 8, 12, 13), with
 # the primitives of independent.py. Nothing here comes from the Rust code.
 # Run from this folder; Argon2 in pure Python takes a few minutes.
 import base64, hashlib, hmac, struct, sys, unicodedata
 sys.path.insert(0, ".")
-from independent import argon2id, blake3, hkdf, self_check, xchacha_seal
+from independent import argon2id, blake3, hkdf, self_check, x25519, xchacha_seal
 
 self_check()
 out = []
@@ -33,7 +33,7 @@ put("mk", mk)
 put("vault", vault)
 put("segment", segment)
 put("password.typed", password.encode())
-for purpose, ident in (("header", vault), ("segment-header", segment), ("segment", segment)):
+for purpose, ident in (("header", vault), ("segment-header", segment), ("segment", segment), ("inbox", vault)):
     put(f"{purpose}.info", info(purpose, ident))
     put(f"{purpose}.key", hkdf(mk, vault, info(purpose, ident)))
 
@@ -65,7 +65,9 @@ put("recovery.aad", aad)
 put("recovery.wrapped", ct + tag)
 rc_slot = b"\x02" + le64(1) + params + nonce + ct + tag
 
-body = b"FNVH" + le16(1) + b"\x01\x02" + vault + le64(1) + bytes(32) + pw_slot + rc_slot
+inbox_key = x25519(hkdf(mk, vault, info("inbox", vault)))
+put("inbox.public", inbox_key)
+body = b"FNVH" + le16(1) + b"\x01\x02" + vault + le64(1) + inbox_key + pw_slot + rc_slot
 mac = hmac.new(hkdf(mk, vault, info("header", vault)), body, hashlib.sha256).digest()
 put("header.covered", len(body))
 put("header", body + mac)

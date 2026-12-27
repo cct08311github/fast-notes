@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fastnotes_app::win::crash::leave_no_copy;
-use windows::Win32::System::Diagnostics::Debug::RaiseException;
+use windows::Win32::System::Diagnostics::Debug::{RaiseException, SetErrorMode, THREAD_ERROR_MODE};
 
 const HOW: &str = "FASTNOTES_BREAK";
 
@@ -23,8 +23,11 @@ fn breaks() {
         Some(how) => (how, true),
         None => (&*how, false),
     };
-    if !open {
-        leave_no_copy();
+    match open {
+        // What started this may have forbidden it, which is handed down.
+        // SAFETY: a number only.
+        true => drop(unsafe { SetErrorMode(THREAD_ERROR_MODE(0)) }),
+        false => leave_no_copy(),
     }
     match how {
         "panic" => panic!("on purpose"),

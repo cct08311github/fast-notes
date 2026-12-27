@@ -69,6 +69,7 @@ fn format_vectors() {
         ("header", Purpose::Header, vault),
         ("segment-header", Purpose::SegmentHeader, segment),
         ("segment", Purpose::Segment, segment),
+        ("inbox", Purpose::Inbox, vault),
     ] {
         assert_eq!(purpose.info(&id), hex(v[format!("{name}.info").as_str()]));
         assert_eq!(
@@ -84,6 +85,8 @@ fn format_vectors() {
     assert_eq!(recovery.text().as_str(), v["recovery.text"]);
     let bytes = unlocked.header.to_bytes();
     assert_eq!(bytes, hex(v["header"]));
+    let inbox = unlocked.header.inbox_key().map(Vec::from);
+    assert_eq!(inbox, Some(hex(v["inbox.public"])));
     assert_eq!(v["header.covered"], (bytes.len() - 32).to_string());
 
     // And the other way: the stored bytes open with both secrets.
@@ -307,10 +310,20 @@ fn the_newest_valid_copy_is_chosen() {
     for (first, second) in [(&old, &new), (&new, &old)] {
         disk.put(&paths().first, first.clone());
         disk.put(&paths().second, second.clone());
-        assert_eq!(open(&mut disk, OTHER).unwrap().header.generation(), 2);
         // The older copy still opens with the older password, but the header in
-        // use is the newest one under that key.
-        assert_eq!(open(&mut disk, PASSWORD).unwrap().header.generation(), 2);
+        // use is the newest one under that key, and nothing is made of it.
+        let mut by_old = open(&mut disk, PASSWORD).unwrap();
+        assert_eq!(by_old.header.generation(), 2);
+        assert!(by_old.copies.behind && by_old.copies.old_password);
+        catch_up(&mut disk, &paths(), &mut by_old).unwrap();
+        assert!(by_old.copies.behind);
+        // With the newer one that ends.
+        let mut by_new = open(&mut disk, OTHER).unwrap();
+        assert_eq!(by_new.header.generation(), 2);
+        assert!(by_new.copies.behind && !by_new.copies.old_password);
+        catch_up(&mut disk, &paths(), &mut by_new).unwrap();
+        assert!(!by_new.copies.behind);
+        assert!(open(&mut disk, PASSWORD).is_err());
     }
     // A newer copy that does not verify loses to an older one that does.
     let mut forged = new.clone();
@@ -351,8 +364,16 @@ fn password_change_interrupted_anywhere() {
                 let new = open(&mut disk, OTHER);
                 if done.is_ok() {
                     assert!(new.is_ok(), "{fault:?} {n}");
-                } else {
-                    assert!(new.is_ok() || open(&mut disk, PASSWORD).is_ok());
+                }
+                match new {
+                    // Once the new one was used, the old one is good for nothing.
+                    Ok(mut new) => {
+                        catch_up(&mut disk, &paths(), &mut new).unwrap();
+                        let old = open(&mut disk, PASSWORD);
+                        assert!(old.is_err(), "{fault:?} {n}");
+                        assert!(open(&mut disk, OTHER).is_ok());
+                    }
+                    Err(_) => assert!(open(&mut disk, PASSWORD).is_ok()),
                 }
                 if !reached {
                     break;
@@ -430,7 +451,8 @@ fn debug_and_errors_hold_no_secrets() {
     assert_eq!(
         format!("{unlocked:?}"),
         "Unlocked { header: Header, key: MasterKey, copies: Copies { newer_version: false, \
-         only_outside: false, outside_ahead: false, damaged: false } }"
+         only_outside: false, outside_ahead: false, damaged: false, \
+         behind: false, old_password: false } }"
     );
     let error = open_with_password(&mut disk, &paths(), OTHER, RAM).unwrap_err();
     assert_eq!(error.to_string(), "WrongSecretOrDamaged");

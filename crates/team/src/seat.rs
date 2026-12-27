@@ -2,14 +2,13 @@
 
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use crypto_box::aead::rand_core::{CryptoRng, Error as RandError, RngCore};
-use crypto_box::{PublicKey, SecretKey};
 use curve25519_dalek::MontgomeryPoint;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use fastnotes_core::id::Id;
 use fastnotes_note::Damaged;
 use fastnotes_vault::env::Rng;
-use fastnotes_vault::{Error, ErrorKind};
+use fastnotes_vault::seal::{public, seal, unseal};
+use fastnotes_vault::Error;
 use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -20,8 +19,7 @@ use crate::{derived, Hash, Use};
 pub(crate) const SIGNATURE: usize = 64;
 /// The nonce of a cipher.
 pub(crate) const NONCE: usize = 24;
-/// What sealing adds: a public key and a tag.
-pub(crate) const SEAL: usize = 48;
+pub(crate) use fastnotes_vault::seal::SEAL;
 
 /// Signs files. A seat has one, and the owner another for the list of members.
 #[derive(Clone)]
@@ -118,8 +116,7 @@ impl Opening {
     }
 
     fn open(&self, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, Damaged> {
-        let opened = SecretKey::from_bytes(*self.0).unseal(sealed);
-        opened.map(Zeroizing::new).map_err(|_| Damaged)
+        unseal(&self.0, sealed).map_err(|_| Damaged)
     }
 }
 
@@ -139,9 +136,7 @@ impl SeatKeys {
     pub fn public(&self) -> SeatPublic {
         SeatPublic {
             signing: self.signing.public(),
-            sealing: SecretKey::from_bytes(*self.opening.0)
-                .public_key()
-                .to_bytes(),
+            sealing: public(&self.opening.0),
         }
     }
 }
@@ -216,11 +211,7 @@ impl SpaceKey {
         let mut plain = Zeroizing::new(Vec::with_capacity(48));
         plain.extend_from_slice(&self.space.0);
         plain.extend_from_slice(&*self.key);
-        // The library cannot be told that there are no random bytes, so they come first.
-        let mut random = Given(Zeroizing::new([0; 32]));
-        rng.fill(&mut *random.0)?;
-        let sealed = PublicKey::from_bytes(to.sealing).seal(&mut random, &plain);
-        sealed.map_err(|_| ErrorKind::TooLarge.into())
+        seal(&to.sealing, &plain, rng)
     }
 
     /// What was sealed for this seat.
@@ -231,40 +222,6 @@ impl SpaceKey {
             space: Id(*space),
             key: Zeroizing::new(key.try_into().map_err(|_| Damaged)?),
         })
-    }
-}
-
-/// Gives the 32 bytes that sealing needs, once.
-struct Given(Zeroizing<[u8; 32]>);
-
-impl CryptoRng for Given {}
-
-impl RngCore for Given {
-    fn next_u32(&mut self) -> u32 {
-        let mut bytes = [0; 4];
-        self.fill_bytes(&mut bytes);
-        u32::from_le_bytes(bytes)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut bytes = [0; 8];
-        self.fill_bytes(&mut bytes);
-        u64::from_le_bytes(bytes)
-    }
-
-    fn fill_bytes(&mut self, out: &mut [u8]) {
-        debug_assert_eq!(out.len(), 32, "the library asks for one key");
-        // More than there are would repeat, so they are drawn out by hashing.
-        let mut hash = blake3::Hasher::new();
-        hash.update(&*self.0);
-        let mut stream = hash.finalize_xof();
-        stream.fill(out);
-        stream.fill(&mut *self.0);
-    }
-
-    fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), RandError> {
-        self.fill_bytes(out);
-        Ok(())
     }
 }
 

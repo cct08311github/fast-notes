@@ -22,12 +22,14 @@ pub mod disk;
 pub mod env;
 mod error;
 pub mod header;
+pub mod inbox;
 pub mod keys;
 pub mod mark;
 pub mod open;
 pub mod quick;
 pub mod real_disk;
 pub mod recovery;
+pub mod seal;
 pub mod segment;
 pub mod writer;
 

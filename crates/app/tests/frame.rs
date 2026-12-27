@@ -493,7 +493,7 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
         }
         frame.key(VK_RETURN, false);
     };
-    press(4);
+    press(5);
     assert_eq!(showing(), "change");
     frame.picture("5-change");
     let other = "another long password";
@@ -515,7 +515,7 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     frame.until_shown("notes");
     frame.picture("5-changed");
     frame.key(VK_L, true);
-    press(4);
+    press(5);
     for (control, typed) in [(0, other), (1, PASSWORD), (10, PASSWORD)] {
         frame.write(control, typed);
     }
@@ -560,6 +560,19 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
         });
     }
     choose();
+
+    // Something to keep without unlocking, by its button.
+    let jot = |words: &str| {
+        press(3);
+        assert_eq!(showing(), "jot");
+        answer(0, words);
+    };
+    jot("");
+    assert_eq!(showing(), "jot");
+    frame.picture("5-jot");
+    answer(0, "回電 [[甲]]");
+    assert_eq!((showing(), frame.read(0)), ("quick", String::new()));
+    frame.picture("5-jotted");
     // SAFETY: a message without pointers to a window of this thread.
     unsafe {
         SendMessageW(
@@ -574,6 +587,13 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     frame.focus(frame.control(0));
     frame.key(VK_RETURN, false);
     frame.until_shown("notes");
+    frame.picture("5-collected");
+    assert!(frame.read(3).starts_with("鎖定時收到"), "{}", frame.read(3));
+    assert_eq!(
+        with_view(|v| v.editor.text().to_string()).unwrap(),
+        "回電 \\[\\[甲\\]\\]"
+    );
+    frame.key(VK_DELETE, false);
     assert_eq!(frame.read(3), "採購清單");
     assert_eq!(
         with_view(|v| v.editor.text().to_string()).unwrap(),

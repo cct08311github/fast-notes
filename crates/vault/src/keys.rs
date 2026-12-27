@@ -78,6 +78,8 @@ pub enum Purpose {
     Backup,
     /// The HMAC of the anti-rollback mark; the id is the vault's.
     Mark,
+    /// The secret key of the quick notes taken while locked; the id is the vault's.
+    Inbox,
 }
 
 impl Purpose {
@@ -89,6 +91,7 @@ impl Purpose {
             Purpose::Attachment => "attachment",
             Purpose::Backup => "backup",
             Purpose::Mark => "anchor",
+            Purpose::Inbox => "inbox",
         }
     }
 

@@ -53,6 +53,10 @@ jobs:
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\dumps" | Out-Null
           New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value "$env:RUNNER_TEMP\dumps" -Force | Out-Null
           New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 2 -Force | Out-Null
+          # A debugger that is called instead would keep it from being written.
+          foreach ($base in "HKLM:\SOFTWARE\Microsoft", "HKLM:\SOFTWARE\WOW6432Node\Microsoft") {
+            Remove-ItemProperty -Path "$base\Windows NT\CurrentVersion\AeDebug" -Name Debugger, Auto -ErrorAction SilentlyContinue
+          }
           New-ItemProperty -Path $key -Name DumpCount -PropertyType DWord -Value 50 -Force | Out-Null
       - name: Test
         run: cargo test --locked --workspace --no-fail-fast
