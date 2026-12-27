@@ -781,9 +781,16 @@ impl Work {
                 self.left_page(had);
                 done.map(|()| "已換過去，正在接收團隊的內容")
             }
-            Ask::Agree(Of::Seat(id)) => {
+            Ask::Agree(Of::Seat(id)) if self.desk.much().contains(&id) => {
                 self.desk.allow(id);
                 Ok("好，開始接收")
+            }
+            Ask::Agree(Of::Seat(id)) => {
+                let handed = self.desk.invite_again(id);
+                handed.map(|handed| match self.hand_over(&handed) {
+                    true => "新邀請已複製，請只貼給本人。電腦遺失或被偷時，請改用重建移出",
+                    false => "剪貼簿被占用，請再按一次",
+                })
             }
             Ask::TakeBack(Of::Invite(id)) => self.desk.withdraw(id).map(|()| "已取消邀請"),
             Ask::Agree(Of::Files) => {
@@ -833,6 +840,11 @@ impl Work {
         }
     }
 
+    /// Copies an invitation. Gives whether it is there.
+    fn hand_over(&self, handed: &str) -> bool {
+        clipboard::write_secret(self.panes.main, handed).is_ok()
+    }
+
     /// Does what the line about sharing says.
     fn share_line(&mut self, line: Line, text: &str, now: Instant) -> Result<(), ShareError> {
         let text = match line {
@@ -843,9 +855,9 @@ impl Work {
             Did::Shared if folder::is_local(&text) => "這是本機資料夾，同事連不到",
             Did::Shared => "已開始共用，接著輸入姓名邀請同事",
             Did::Asked => "已送出申請，請和主管核對畫面上的字",
-            Did::Invited(handed) => match clipboard::write_secret(self.panes.main, &handed) {
-                Ok(()) => "邀請已複製，請只貼給本人",
-                Err(_) => "剪貼簿被占用，請再邀請一次",
+            Did::Invited(handed) => match self.hand_over(&handed) {
+                true => "邀請已複製，請只貼給本人",
+                false => "剪貼簿被占用，請再邀請一次",
             },
         };
         self.sheet.clear();

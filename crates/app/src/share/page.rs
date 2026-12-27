@@ -91,12 +91,24 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                         page.letters = Some(letters);
                     }
                 }
-                if self.is_out() && self.lets_in() {
+                if self.may_come_back() {
+                    let (title, detail, agree) = match self.is_out() {
+                        true => (
+                            "這台電腦要重新加入",
+                            "換一個新的身分，還沒送出的修改會一起帶過去",
+                            "重新加入",
+                        ),
+                        false => (
+                            "成員名單由別台電腦管理",
+                            "原來那台不再使用時才接手，之後由這台邀請與重建",
+                            "由這台接手",
+                        ),
+                    };
                     page.rows.push(Row {
                         of: Of::Again,
-                        title: "這台電腦要重新加入".into(),
-                        detail: "換一個新的身分，還沒送出的修改會一起帶過去".into(),
-                        agree: Some("重新加入"),
+                        title: title.into(),
+                        detail: detail.into(),
+                        agree: Some(agree),
                         take_back: None,
                     });
                 }
@@ -289,7 +301,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             of: Of::Seat(seated.seat),
             title: seated.name.clone(),
             detail,
-            agree: much.then_some("接收"),
+            agree: match much {
+                true => Some("接收"),
+                false => (self.lets_in() && !seated.here).then_some("協助重新加入"),
+            },
             take_back: None,
         };
         match self.is_planning() {

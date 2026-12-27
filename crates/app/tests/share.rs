@@ -847,6 +847,79 @@ fn a_manager_who_was_put_back_needs_nobody() {
 }
 
 #[test]
+fn only_one_computer_at_a_time_looks_after_the_list() {
+    let (root, mut first) = shared("share-passed");
+    let at = root.join("manager");
+    let mut other = join(&root, &mut first, "李美玲", false);
+    // The computer broke, and the vault went to a new one.
+    first.desk = None;
+    copy_all(&at, &root.join("new"));
+    first.again();
+    join(&root, &mut first, "陳", false);
+    let place = Place::new(&root.join("new"), 256 << 20);
+    let mut second = Computer { place, desk: None };
+    second.again();
+    second.sync();
+    assert!(!second.desk().lets_in());
+    assert!(second
+        .desk()
+        .troubles()
+        .iter()
+        .any(|t| t.contains("由這台接手")));
+    assert_eq!(second.desk().invite("林", false), Err(ShareError::NotOwner));
+    second.again();
+    let row = row_of(&mut second, Of::Again).unwrap();
+    assert!(row.agree.is_some());
+    second.sync();
+    let place = second.place.clone();
+    second.desk().come_back(&place).unwrap();
+    second.sync();
+    assert!(second.desk().lets_in());
+    assert_eq!(second.desk().troubles(), [""; 0]);
+    let mut third = join(&root, &mut second, "林", false);
+
+    // The old one was repaired after all, and must not go on with the list.
+    first.sync();
+    assert!(!first.desk().lets_in() && first.desk().may_come_back());
+    let row = row_of(&mut first, Of::Again).unwrap();
+    assert_eq!(row.agree, Some("由這台接手"));
+    let id = first.write("週會", "一\n");
+    first.sync();
+    for computer in [&mut other, &mut third, &mut second] {
+        computer.sync();
+        assert_eq!(computer.text(id).as_deref(), Some("一\n"));
+        assert_eq!(computer.desk().troubles(), [""; 0]);
+    }
+}
+
+#[test]
+fn who_lost_everything_comes_back_as_who_they_are() {
+    let (root, mut manager) = shared("share-again");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    let me = other.desk().vaults().me(Home::Team);
+    let id = other.write("週會", "一\n");
+    other.sync();
+    manager.sync();
+    drop(other);
+    let seat = seat_of(&mut manager, "李美玲");
+    let row = row_of(&mut manager, Of::Seat(seat)).unwrap();
+    assert_eq!(row.agree, Some("協助重新加入"));
+    let handed = manager.desk().invite_again(seat).unwrap();
+    let mut other = Computer::new(&root.join("anew"));
+    let place = other.place.clone();
+    other.desk().ask_in(&place, &handed).unwrap();
+    other.sync();
+    manager.sync();
+    let invite = manager.desk().invites()[0].invite;
+    manager.desk().admit(invite).unwrap();
+    manager.sync();
+    other.sync();
+    assert_eq!(other.desk().vaults().me(Home::Team), me);
+    assert_eq!(other.text(id).as_deref(), Some("一\n"));
+    assert_eq!(manager.desk().vaults().members().len(), 2);
+}
+
+#[test]
 fn who_has_a_seat_does_not_ask_again() {
     let (root, mut manager) = shared("share-seated");
     let mut other = join(&root, &mut manager, "李美玲", false);

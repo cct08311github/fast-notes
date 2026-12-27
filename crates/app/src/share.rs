@@ -24,6 +24,7 @@ use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng, SystemRng};
 use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::{Error, ErrorKind};
+use fastnotes_work::input::Member;
 use zeroize::Zeroizing;
 
 use crate::desk::{explain, Desk};
@@ -90,6 +91,8 @@ pub enum ShareError {
     Seated,
     /// It is not done with going from one space to another.
     Busy,
+    /// Part of the list of members is missing.
+    ShortList,
 }
 
 impl From<SaveError> for ShareError {
@@ -119,6 +122,7 @@ pub fn explain_share(error: &ShareError) -> &'static str {
         ShareError::NotYet => "要先連上共用資料夾，才能這樣做。",
         ShareError::NoRequest => "這份邀請已經過期，或對方還沒有送出申請。",
         ShareError::Seated => "這台電腦已經在這個團隊空間裡，不用重新加入。",
+        ShareError::ShortList => "有同事看過比較新的成員名單，這裡還缺一部分，先不能核准。請對方選「檢查共用資料夾」補回。",
         ShareError::Busy => "上一次的內容還在搬，請等一下再試。",
     }
 }
@@ -388,9 +392,19 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         exchange.is_some_and(|exchange| exchange.may_write() && !exchange.writes())
     }
 
-    /// Whether the user has the key of the list of members here.
+    /// Whether the user has the key of the list of members here, and this computer is the
+    /// one that uses it.
     pub fn lets_in(&self) -> bool {
-        self.vaults().owner().is_some() && self.vaults().sharing.exchange.is_some()
+        let exchange = self.vaults().sharing.exchange.as_ref();
+        exchange.is_some_and(|exchange| !exchange.is_passed()) && self.vaults().owner().is_some()
+    }
+
+    /// Whether this computer has to have another seat, or could get the list of members back
+    /// from another one, and the user can see to that alone.
+    pub fn may_come_back(&self) -> bool {
+        let exchange = self.vaults().sharing.exchange.as_ref();
+        let passed = exchange.is_some_and(Exchange::is_passed);
+        (passed || self.is_out()) && self.vaults().owner().is_some()
     }
 
     /// The shared folder.
@@ -478,6 +492,28 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 find(self).ok_or(Error::new(ErrorKind::NotFound))?
             }
         };
+        self.invite_member(&person, reads)
+    }
+
+    /// Makes an invitation for who has this seat, so that they come back as who they are
+    /// after they lost what was on their computer.
+    pub fn invite_again(&mut self, seat: Id) -> Result<Zeroizing<String>, ShareError> {
+        if !self.lets_in() {
+            return Err(ShareError::NotOwner);
+        }
+        let exchange = self.vaults().sharing.exchange.as_ref();
+        let seat = exchange.and_then(|exchange| exchange.received().roster().seat(seat));
+        let person = seat.map(|seat| seat.person);
+        let mut members = self.vaults().members().into_iter();
+        let member = members.find(|member| Some(member.id) == person);
+        self.invite_member(&member.ok_or(ShareError::NotYet)?, false)
+    }
+
+    fn invite_member(
+        &mut self,
+        person: &Member,
+        reads: bool,
+    ) -> Result<Zeroizing<String>, ShareError> {
         let now = self.now_ms();
         let shared = self.vaults().shared().ok_or(ShareError::NotOwner)?;
         let mut invites = shared.invites.clone();
@@ -501,7 +537,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         });
         let folder = shared.folder.clone();
         self.change_space(|shared| shared.invites = invites)?;
-        let name = name.into();
+        let name = person.name.clone();
         let handed = Handed {
             name,
             folder,
@@ -576,12 +612,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// Lets in who answered an invitation, after both sides compared the letters.
     pub fn admit(&mut self, invite: Id) -> Result<(), ShareError> {
-        let owner = self.vaults().owner().ok_or(ShareError::NotOwner)?;
+        let owner = self.vaults().owner().filter(|_| self.lets_in());
+        let owner = owner.ok_or(ShareError::NotOwner)?;
+        self.may_admit()?;
         let sharing = &self.vaults().sharing;
-        // Otherwise the list may have gone on in the folder.
-        if sharing.reached_ms.is_none() || sharing.failed.is_some() {
-            return Err(ShareError::NotYet);
-        }
         let request = sharing.requests.get(&invite).cloned().flatten();
         let shared = self.vaults().shared();
         let mut invites = shared.iter().flat_map(|shared| &shared.invites);
@@ -615,6 +649,16 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         // If this fails, it is done after the next trip.
         let _ = self.tidy();
         Ok(())
+    }
+
+    /// Whether the list of members ends here for certain, so that it can go on.
+    fn may_admit(&self) -> Result<(), ShareError> {
+        let sharing = &self.vaults().sharing;
+        if sharing.reached_ms.is_none() || sharing.failed.is_some() {
+            return Err(ShareError::NotYet);
+        }
+        let short = sharing.exchange.as_ref().is_some_and(Exchange::is_short);
+        (!short).then_some(()).ok_or(ShareError::ShortList)
     }
 
     /// Takes back an invitation.
@@ -860,6 +904,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             Trouble::Absent(n) => {
                 format!("有 {n} 個附件不在共用資料夾裡。等有的人同步後會自動補上，也可以請對方選「檢查共用資料夾」。")
             }
+            Trouble::Passed => {
+                "成員名單在別台電腦改過，這台先不能邀請或重建。要改由這台管理，請按「共用」裡的「由這台接手」。".into()
+            }
+            Trouble::ShortList => {
+                "有同事看過比較新的成員名單，這裡還缺一部分。請對方選「檢查共用資料夾」補回。".into()
+            }
             Trouble::Broken => {
                 "這台電腦有還沒送出的檔案損壞，之後的修改送不出去。請從每日備份還原，再重新加入。"
                     .into()
@@ -976,12 +1026,8 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             return Err(Error::new(ErrorKind::Cancelled).into());
         }
         let owner = self.vaults().owner().ok_or(ShareError::NotOwner)?;
-        let sharing = &self.vaults().sharing;
-        // Otherwise the list may have gone on in the folder.
-        if sharing.reached_ms.is_none() || sharing.failed.is_some() {
-            return Err(ShareError::NotYet);
-        }
-        if !self.is_out() {
+        self.may_admit()?;
+        if !self.may_come_back() {
             return Err(ShareError::Seated);
         }
         let old = self.vaults().space().cloned();

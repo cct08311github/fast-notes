@@ -78,6 +78,10 @@ pub enum Trouble {
     Absent(usize),
     /// A file of this seat that was not sent yet is damaged here.
     Broken,
+    /// Another computer with the key of the list has let someone in.
+    Passed,
+    /// Someone has seen more of the list than is in the folder.
+    ShortList,
 }
 
 /// What is known of the exchange. It lives next to the open vault.
@@ -261,6 +265,19 @@ impl Exchange {
         self.may_write() && !self.state.retired
     }
 
+    /// Whether another computer with the key of the list has written in it, so that this one
+    /// may not before the user says so.
+    pub fn is_passed(&self) -> bool {
+        self.state.passed
+    }
+
+    /// Whether someone has seen more of the list than is here. If it went on from here, there
+    /// would be two.
+    pub fn is_short(&self) -> bool {
+        let mut waits = self.waits.values();
+        waits.any(|wait| matches!(wait, Wait::Roster(_)))
+    }
+
     /// Whether everything that this seat sent is in the folder.
     pub fn is_uploaded(&self) -> bool {
         self.state.uploaded == self.last()
@@ -306,6 +323,12 @@ impl Exchange {
         }
         if self.broken {
             troubles.push(Trouble::Broken);
+        }
+        if self.state.passed {
+            troubles.push(Trouble::Passed);
+        }
+        if self.is_short() {
+            troubles.push(Trouble::ShortList);
         }
         troubles.extend(self.next_trouble());
         if self.is_building() && self.repair.as_ref().is_some_and(|r| r.lost() > 0) {
@@ -685,6 +708,8 @@ impl Exchange {
                 Ok(()) => {
                     let number = self.received.roster().len();
                     writes.push(write(Entry::Member(number, entry)));
+                    // Whoever writes in it has what they wrote before it goes there.
+                    self.state.passed |= found.owner;
                 }
                 Err(refused) => {
                     self.list = Some(refused);
@@ -1105,7 +1130,7 @@ impl Exchange {
         clock: &impl Clock,
         rng: &mut impl Rng,
     ) -> Result<(), SaveError> {
-        if self.state.halted || self.is_building() {
+        if self.state.halted || self.is_building() || self.is_short() {
             return Err(Error::new(ErrorKind::ReadOnly).into());
         }
         let roster = self.received.roster();

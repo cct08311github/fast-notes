@@ -742,6 +742,38 @@ fn what_others_would_refuse_is_not_sent() {
 }
 
 #[test]
+fn nobody_is_let_in_while_part_of_the_list_is_missing() {
+    let (folder, mut all) = team(1);
+    let mut old = all[0].copied();
+    let one = join(&folder, &mut all[0], Role::Editor, Id([6; 16]));
+    all[1].sync();
+    all[1].write(NOTE, "one\n");
+    all[1].sync();
+    // The owner has gone back, and so has the folder.
+    let space = all[0].space;
+    let last = all[0].exchange.received().roster().len();
+    folder.take(space, Spot::Member(last));
+    old.owner = all[0].owner.take();
+    old.sync();
+    assert!(old.exchange.is_short());
+    let owner = old.owner.take().unwrap();
+    let new = keys();
+    let who = admission(&new, Role::Editor, Id([7; 16]), "Eve");
+    let (library, env) = (&mut old.library, (&SystemClock, &mut SystemRng));
+    let done = old.exchange.admit(library, &owner, &who, env.0, env.1);
+    assert!(done.is_err());
+    old.owner = Some(owner);
+    // Someone who has it puts it back, and it was not written here.
+    let mut one = one;
+    one.exchange.repair();
+    one.sync();
+    old.sync();
+    assert!(!old.exchange.is_short() && old.exchange.is_passed());
+    old.again();
+    assert!(old.exchange.is_passed());
+}
+
+#[test]
 fn two_lists_stop_everything() {
     let (folder, mut all) = team(1);
     let owner = all[0].owner.take().unwrap();

@@ -31,6 +31,8 @@ pub(crate) struct State {
     pub stage: Option<Stage>,
     /// Whether all that was in the vault before this one is here.
     pub moved: Option<Moved>,
+    /// Another computer with the key of the list has written in it since.
+    pub passed: bool,
 }
 
 /// What is still to be done before others may go on in the copy of another space.
@@ -110,6 +112,7 @@ impl Entry {
                     state.retired,
                     state.stage.is_some(),
                     state.moved.is_some(),
+                    state.passed,
                 ];
                 out.map(1 + there.into_iter().filter(|there| *there).count());
                 out.uint(0);
@@ -140,6 +143,10 @@ impl Entry {
                 if let Some(moved) = state.moved {
                     out.uint(6);
                     out.uint(moved as u64);
+                }
+                if state.passed {
+                    out.uint(7);
+                    out.uint(1);
                 }
             }
             Entry::Change(kept, original) => {
@@ -277,6 +284,7 @@ fn state(input: &mut In, pairs: usize) -> Result<State, Damaged> {
                     _ => return Err(Damaged),
                 }
             }
+            7 => state.passed = input.uint()? == 1,
             _ => return Err(Damaged),
         }
     }
