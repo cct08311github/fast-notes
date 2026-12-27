@@ -44,6 +44,11 @@ impl Items for Told<'_> {
             Of::Folder => 2,
             Of::Wrong => 3,
             Of::Again => 4,
+            Of::Rebuild => 5,
+            // The choice stays on it when the user begins to say who stays.
+            Of::Plan => 5,
+            Of::Apart => 7,
+            Of::Next => 8,
         })
     }
 
@@ -52,10 +57,9 @@ impl Items for Told<'_> {
             return widgets::Row::new("");
         };
         let icon = match (row.agree, row.of) {
-            (Some(_), _) => Icon::Info,
-            (None, Of::Seat(_)) => Icon::Person,
-            (None, Of::Folder | Of::Files | Of::Wrong | Of::Again) => Icon::Info,
+            (_, Of::Seat(_)) => Icon::Person,
             (None, Of::Invite(_)) => Icon::Plus,
+            _ => Icon::Info,
         };
         widgets::Row::new(row.title.as_str())
             .detail(row.detail.as_str())

@@ -243,6 +243,13 @@ impl<D: Disk> Library<D, Team> {
         self.shelf.pending()
     }
 
+    /// What a copy of the space needs: the versions of each object that were sent and that
+    /// no other took the place of, with what is vouched for in each by those who wrote it.
+    #[allow(clippy::type_complexity)]
+    pub fn sent(&self) -> Vec<(Id, VersionId, Option<&Object>, Vec<Vouch>)> {
+        self.shelf.sent()
+    }
+
     /// The objects of which someone has to choose between versions.
     pub fn open_choices(&self) -> &BTreeSet<Id> {
         self.shelf.open()

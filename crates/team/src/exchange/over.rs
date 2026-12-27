@@ -1,0 +1,319 @@
+//! Taking over what is in another vault: that of a seat that this computer had before, or
+//! that of the space whose place this one takes (`docs/team-format.md` §7, §8).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use fastnotes_core::id::Id;
+use fastnotes_note::library::{Library, SaveError};
+use fastnotes_note::{Object, Pending, Team, VersionId, MAX_PARENTS};
+use fastnotes_vault::disk::Disk;
+use fastnotes_vault::env::{Clock, Rng};
+use fastnotes_vault::{Error, ErrorKind};
+
+use super::{write, write_file, Exchange, LOAD};
+use crate::record::{Attachment, Entry, Stage};
+use crate::Hash;
+
+/// How far [`Exchange::take_over`] came.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Over {
+    /// More is there to be taken over after the next errand.
+    Again,
+    /// Something has to be sent from here first, or has to come.
+    Later,
+    /// All of it is here. These objects changed.
+    Done(BTreeSet<Id>),
+}
+
+/// What the others have of what the seat before this one wrote.
+struct Known {
+    /// Its files with their hashes, or only the number of the last if the space is another.
+    files: Result<HashMap<u64, Hash>, u64>,
+    /// What the versions that it may have written from are called here.
+    versions: HashMap<VersionId, VersionId>,
+}
+
+impl Known {
+    fn has(&self, number: u64, hash: Option<Hash>) -> bool {
+        match &self.files {
+            Ok(files) => hash.is_some() && files.get(&number).copied() == hash,
+            Err(last) => number <= *last,
+        }
+    }
+
+    /// These versions as they are called here, or what those that nobody has were made from.
+    fn from(
+        &self,
+        lost: &HashMap<VersionId, Vec<VersionId>>,
+        parents: &[VersionId],
+    ) -> Vec<VersionId> {
+        let mut found = BTreeSet::new();
+        for parent in parents {
+            match lost.get(parent) {
+                Some(before) => found.extend(before),
+                None => found.extend(self.versions.get(parent)),
+            }
+        }
+        found.into_iter().take(MAX_PARENTS).collect()
+    }
+}
+
+impl Exchange {
+    /// Takes over what another vault has: files that are gone from the folder, attachments,
+    /// and what it did not send, as what this seat did not send. That vault wrote for
+    /// another seat of the user, or is that of the space whose place this one takes. It can
+    /// be done again and again.
+    pub fn take_over<D: Disk>(
+        &mut self,
+        library: &mut Library<D, Team>,
+        (from, there): (&Exchange, &mut Library<D, Team>),
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<Over, SaveError> {
+        let same = from.key.space == self.key.space;
+        if same && self.bring_files(from, there)?
+            || self.bring_attachments(library, from, there, clock, rng)?
+        {
+            return Ok(Over::Again);
+        }
+        if self.state.stage == Some(Stage::Gather) {
+            let mut state = self.state.clone();
+            state.stage = Some(Stage::Check);
+            let record = write(Entry::State(state.clone()));
+            library.receive(Vec::new(), vec![record], clock, rng)?;
+            self.state = state;
+            return Ok(Over::Again);
+        }
+        if self.is_building() || !self.received.is_whole() {
+            return Ok(Over::Later);
+        }
+        let known = self.known_of(library, from)?;
+        let mut left = from.left(there, &known)?;
+        // It may have stopped here before, with all of this done. In another space, what
+        // is there already does not have to be said again either.
+        left.retain(|(id, pending)| {
+            let own = |(version, content): (Option<VersionId>, Option<&Object>)| {
+                let here = version.is_none_or(|version| version.seat == self.seat());
+                (here || !same) && content == pending.object.as_ref()
+            };
+            !library.states(*id).into_iter().any(own)
+        });
+        if !left.is_empty() && !self.may_write() {
+            return Err(Error::new(ErrorKind::ReadOnly).into());
+        }
+        if library
+            .pending()
+            .any(|(id, _)| left.iter().any(|(other, _)| *other == id))
+        {
+            return Ok(Over::Later);
+        }
+        let objects = left
+            .iter()
+            .filter_map(|(_, pending)| pending.object.as_ref());
+        let named: BTreeSet<Id> = objects.flat_map(Object::attachments).collect();
+        let (mut writes, mut new) = (Vec::new(), Vec::new());
+        for id in named {
+            let file = from
+                .files
+                .get(&id)
+                .filter(|_| !self.files.contains_key(&id));
+            let Some(file) = file else {
+                continue;
+            };
+            // Without it the note is of use all the same, but then it stays there, too.
+            library.put_sealed(id, &self.carry(from, there, file, rng)?)?;
+            let file = Attachment {
+                attached: file.attached.clone(),
+                here: true,
+                new: true,
+            };
+            writes.push(write_file(&file));
+            new.push((id, file));
+        }
+        let changed = library.take_over(left, writes, clock, rng)?;
+        self.files.extend(new);
+        self.merge(library)?;
+        Ok(Over::Done(changed))
+    }
+
+    /// The file of an attachment for this space, from that vault.
+    fn carry<D: Disk>(
+        &self,
+        from: &Exchange,
+        there: &mut Library<D, Team>,
+        file: &Attachment,
+        rng: &mut impl Rng,
+    ) -> Result<Vec<u8>, Error> {
+        let sealed = there.sealed(file.attached.id(), file.attached.len)?;
+        let bytes = file.attached.open(&from.key, &sealed)?;
+        match from.key.space == self.key.space {
+            true => Ok(sealed),
+            false => file.attached.seal(&self.key, &bytes, rng),
+        }
+    }
+
+    /// Has files taken in from there that did not come from the folder. Gives whether
+    /// there are any.
+    fn bring_files<D: Disk>(
+        &mut self,
+        from: &Exchange,
+        there: &mut Library<D, Team>,
+    ) -> Result<bool, Error> {
+        let mut load = 0;
+        for seat in from.received.roster().seats.iter().map(|seat| seat.id) {
+            let last = match seat == from.seat() {
+                // The others never had the rest.
+                true => from.state.uploaded,
+                false => from.received.next(seat).saturating_sub(1),
+            };
+            if self.received.stopped(seat).is_some() {
+                continue;
+            }
+            for number in self.received.next(seat)..=last {
+                if load >= LOAD {
+                    return Ok(true);
+                }
+                let file = from.original(there, (seat, number))?;
+                load += file.len() as u64;
+                self.here.insert((seat, number), file);
+            }
+        }
+        Ok(load > 0)
+    }
+
+    /// Takes attachments from there that did not come from the folder yet. Gives whether
+    /// there were any.
+    fn bring_attachments<D: Disk>(
+        &mut self,
+        library: &mut Library<D, Team>,
+        from: &Exchange,
+        there: &mut Library<D, Team>,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<bool, SaveError> {
+        let mut load = 0;
+        let mut brought = Vec::new();
+        for (id, file) in self.files.iter().filter(|(_, file)| !file.here) {
+            if load >= LOAD {
+                break;
+            }
+            if !from.has_file(*id) {
+                continue;
+            }
+            // One that is damaged there may still come from the folder.
+            if let Ok(sealed) = self.carry(from, there, file, rng) {
+                load += sealed.len() as u64;
+                brought.push((*id, sealed));
+            }
+        }
+        let some = !brought.is_empty();
+        self.take_files(library, brought, clock, rng)?;
+        Ok(some)
+    }
+
+    /// What is here of what the seat of that vault wrote.
+    fn known_of<D: Disk>(
+        &self,
+        library: &mut Library<D, Team>,
+        from: &Exchange,
+    ) -> Result<Known, Error> {
+        let seat = from.seat();
+        let roster = self.received.roster();
+        if from.key.space == self.key.space {
+            let files = (1..=from.last()).filter_map(|number| {
+                let kept = self.received.file(seat, number)?;
+                Some((number, kept.hash))
+            });
+            let known = |id: &VersionId| self.received.version(*id).is_some();
+            let versions = from.versions().filter(known);
+            return Ok(Known {
+                files: Ok(files.collect()),
+                versions: versions.map(|id| (id, id)).collect(),
+            });
+        }
+        let done = roster.done.as_ref();
+        let direct = roster
+            .origin
+            .is_some_and(|origin| origin.space == from.key.space);
+        let Some((done, builder)) = done.zip(roster.builder()).filter(|_| direct) else {
+            // There was another space between them, which had what the others had.
+            return Ok(Known {
+                files: Err(from.state.uploaded),
+                versions: HashMap::new(),
+            });
+        };
+        let mut versions = HashMap::new();
+        for number in 1..=done.last {
+            let change = self.change(library, (builder.id, number))?;
+            for (index, version) in (0..).zip(change.versions) {
+                let here = VersionId {
+                    seat: builder.id,
+                    number,
+                    index,
+                };
+                versions.extend(version.copied.map(|copied| (copied.from, here)));
+            }
+        }
+        let taken = done.taken.iter().find(|seen| seen.seat == seat);
+        Ok(Known {
+            files: Err(taken.map_or(0, |seen| seen.number)),
+            versions,
+        })
+    }
+
+    /// Every version that was taken in.
+    fn versions(&self) -> impl Iterator<Item = VersionId> + '_ {
+        self.originals.keys().flat_map(|(seat, number)| {
+            let kept = self.received.file(*seat, *number);
+            let count = kept.map_or(0, |kept| kept.versions.len());
+            (0..).take(count).map(|index| VersionId {
+                seat: *seat,
+                number: *number,
+                index,
+            })
+        })
+    }
+
+    /// What this seat wrote and others do not have, by what they have.
+    fn left<D: Disk>(
+        &self,
+        library: &mut Library<D, Team>,
+        others: &Known,
+    ) -> Result<Vec<(Id, Pending)>, Error> {
+        let seat = self.seat();
+        // Versions that nobody has, with what they were made from.
+        let mut lost: HashMap<VersionId, Vec<VersionId>> = HashMap::new();
+        let mut left: BTreeMap<Id, Pending> = BTreeMap::new();
+        for number in 1..=self.last() {
+            let ours = self.received.file(seat, number).map(|kept| kept.hash);
+            if others.has(number, ours) {
+                continue;
+            }
+            for (index, version) in (0..).zip(self.change(library, (seat, number))?.versions) {
+                let parents = others.from(&lost, &version.parents);
+                let id = VersionId {
+                    seat,
+                    number,
+                    index,
+                };
+                lost.insert(id, parents.clone());
+                let pending = Pending {
+                    parents,
+                    vouched: version.vouched,
+                    object: version.content,
+                };
+                left.insert(version.object, pending);
+            }
+        }
+        for (id, pending) in library.pending() {
+            let pending = Pending {
+                parents: others.from(&lost, &pending.parents),
+                ..pending.clone()
+            };
+            left.insert(id, pending);
+        }
+        // Who deleted what nobody else has leaves nothing to say.
+        left.retain(|_, pending| pending.object.is_some() || !pending.parents.is_empty());
+        Ok(left.into_iter().collect())
+    }
+}

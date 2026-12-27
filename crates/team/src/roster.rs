@@ -226,6 +226,15 @@ impl Roster {
             })
     }
 
+    /// Whether this space takes the place of that one, by the same owner.
+    pub fn goes_on_from(&self, other: &Roster) -> bool {
+        let count = |roster: &Roster| roster.origin.and_then(|origin| origin.rebuilt);
+        self.origin
+            .is_some_and(|origin| origin.space == other.space)
+            && self.owner == other.owner
+            && count(self) > count(other)
+    }
+
     fn may_be_done(&self, done: &Done) -> bool {
         self.origin.is_some() && self.done.is_none() && !self.seats.is_empty() && done.last > 0
     }

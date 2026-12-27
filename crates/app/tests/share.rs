@@ -278,7 +278,7 @@ fn the_page_leads_from_one_step_to_the_next() {
     manager.sync();
     other.sync();
     let page = other.desk().share_page();
-    assert!(page.line.is_none() && page.rows.len() == 3 && !page.asks);
+    assert!(page.line == Some(Line::Another) && page.rows.len() == 3 && !page.asks);
     assert!(!other.desk().writes_team() && manager.desk().writes_team());
 }
 
@@ -784,7 +784,7 @@ fn a_computer_that_was_put_back_joins_again_and_loses_nothing() {
         let place = other.place.clone();
         assert_eq!(
             other.desk().share_page().line,
-            Some(Line::Invitation),
+            Some(Line::Another),
             "it can ask again"
         );
         let handed = manager.desk().invite("李美玲", false).unwrap();
@@ -853,4 +853,149 @@ fn who_has_a_seat_does_not_ask_again() {
     let place = other.place.clone();
     let asked = other.desk().ask_in(&place, &handed);
     assert_eq!(asked, Err(ShareError::Seated));
+}
+
+fn row_of(computer: &mut Computer, of: Of) -> Option<fastnotes_app::share::page::Row> {
+    let mut rows = computer.desk().share_page().rows.into_iter();
+    rows.find(|row| row.of == of)
+}
+
+fn seat_of(computer: &mut Computer, name: &str) -> Id {
+    let seated = computer.desk().seated();
+    seated.iter().find(|seat| seat.name == name).unwrap().seat
+}
+
+fn go_on(computer: &mut Computer) {
+    computer.sync();
+    let row = row_of(computer, Of::Next).unwrap();
+    assert_eq!(row.agree, Some("換過去"), "{row:?}");
+    let place = computer.place.clone();
+    computer.desk().go_on(&place).unwrap();
+    computer.sync();
+}
+
+#[test]
+fn who_has_left_sees_nothing_more_and_the_others_go_on() {
+    let (root, mut manager) = shared("share-rebuild");
+    let mut stays = join(&root, &mut manager, "李美玲", false);
+    let mut leaves = join(&root, &mut manager, "陳大文", false);
+    let id = stays.write("週會", "一\n");
+    let bytes = Zeroizing::new("附件".as_bytes().to_vec());
+    stays.desk().attach(&[("a.txt".into(), bytes)]).unwrap();
+    for _ in 0..2 {
+        stays.sync();
+        manager.sync();
+        leaves.sync();
+    }
+    let place = manager.place.clone();
+    assert_eq!(manager.desk().rebuild(&place), Err(ShareError::NotYet));
+    assert!(row_of(&mut manager, Of::Rebuild).is_some());
+    manager.desk().plan(false).unwrap();
+    let [out, reads] = ["陳大文", "李美玲"].map(|name| seat_of(&mut manager, name));
+    manager.desk().plan_seat(out);
+    manager.desk().plan_role(reads);
+    let row = row_of(&mut manager, Of::Seat(out)).unwrap();
+    assert_eq!(row.take_back, Some("留下"));
+    // Changing one's mind changes nothing.
+    manager.desk().drop_plan();
+    manager.desk().plan(false).unwrap();
+    manager.desk().plan_seat(out);
+    let row = &manager.desk().share_page().rows[0];
+    assert!(row.of == Of::Plan && row.detail.contains("移出 1 台"));
+    manager.desk().rebuild(&place).unwrap();
+    // It goes on after locking, wherever it was.
+    manager.trip();
+    manager.again();
+    let page = manager.desk().share_page();
+    assert!(page.said[0].0.contains("重建的團隊空間"), "{page:?}");
+    stays.sync();
+    assert!(row_of(&mut stays, Of::Next).is_none());
+    manager.sync();
+    assert_eq!(manager.desk().troubles(), [""; 0]);
+    assert_eq!(spaces(&root.join("manager")), 1);
+    let members = manager.desk().vaults().members();
+    assert_eq!(members.len(), 2);
+
+    // What was written before anyone looked goes along, but not to the old space.
+    stays.desk().open(id).unwrap();
+    let text = stays.text(id).unwrap();
+    stays.type_in("週會", &format!("{text}二\n")).unwrap();
+    go_on(&mut stays);
+    manager.sync();
+    leaves.sync();
+    assert!(manager.text(id).unwrap().ends_with("二\n"));
+    assert!(!leaves.text(id).unwrap().contains("二"));
+    assert!(leaves.desk().troubles()[0].contains("重新邀請"));
+    assert!(row_of(&mut leaves, Of::Next).is_none());
+    for computer in [&mut manager, &mut stays] {
+        assert_eq!(computer.desk().troubles(), [""; 0]);
+        computer.desk().open(id).unwrap();
+        let file = computer.desk().vaults().note(id).unwrap().files[0].id;
+        assert_eq!(*computer.desk().read_file(file).unwrap(), "附件".as_bytes());
+    }
+
+    // Whoever comes back is who they were, with what they did not send.
+    let me = leaves.desk().vaults().me(Home::Team);
+    let new = leaves.write("我的", "還沒送出\n");
+    leaves.sync();
+    let handed = manager.desk().invite("陳大文", false).unwrap();
+    let place = leaves.place.clone();
+    leaves.desk().ask_in(&place, &handed).unwrap();
+    leaves.sync();
+    manager.sync();
+    let invite = manager.desk().invites()[0].invite;
+    manager.desk().admit(invite).unwrap();
+    manager.sync();
+    leaves.sync();
+    manager.sync();
+    assert_eq!(manager.text(new).as_deref(), Some("還沒送出\n"));
+    assert_eq!(leaves.desk().vaults().me(Home::Team), me);
+    assert_eq!(manager.desk().vaults().members().len(), 3);
+    assert_eq!(leaves.desk().troubles(), [""; 0]);
+}
+
+#[test]
+fn someone_goes_on_without_the_manager() {
+    let (root, mut manager) = shared("share-apart");
+    let mut one = join(&root, &mut manager, "李美玲", false);
+    let mut two = join(&root, &mut manager, "陳大文", false);
+    let id = one.write("週會", "一\n");
+    one.sync();
+    two.sync();
+    drop(manager);
+    let place = one.place.clone();
+    assert!(!one.desk().lets_in());
+    one.desk().plan(false).unwrap();
+    one.desk().rebuild(&place).unwrap();
+    one.sync();
+    assert!(one.desk().lets_in());
+    assert_eq!(one.desk().troubles(), [""; 0]);
+    let me = one.desk().vaults().me(Home::Team);
+    let members = one.desk().vaults().members();
+    assert!(members.len() == 3 && members.iter().all(|m| m.manager == (m.id == me)));
+
+    // Nobody else goes there without an invitation, and to no other space at all.
+    two.desk().open(id).unwrap();
+    two.type_in("週會", "一\n二\n").unwrap();
+    two.sync();
+    assert!(row_of(&mut two, Of::Next).is_none());
+    let (_, mut stranger) = shared("share-stranger");
+    let place = two.place.clone();
+    for (host, strange) in [(&mut stranger, true), (&mut one, false)] {
+        let handed = host.desk().invite("陳大文", false).unwrap();
+        host.sync();
+        two.desk().ask_in(&place, &handed).unwrap();
+        two.sync();
+        host.sync();
+        let invite = host.desk().invites()[0].invite;
+        host.desk().admit(invite).unwrap();
+        host.sync();
+        two.sync();
+        let said = two.desk().troubles();
+        assert_eq!(said.iter().any(|s| s.contains("另一個團隊")), strange);
+        assert!(two.text(id).unwrap().ends_with("二\n"));
+    }
+    one.sync();
+    assert_eq!(one.text(id).as_deref(), Some("一\n二\n"));
+    assert_eq!(one.desk().vaults().members().len(), 3);
 }

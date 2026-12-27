@@ -57,7 +57,8 @@ pub struct Copied {
 pub struct Attached {
     /// How long it is.
     pub len: u64,
-    /// Its key, which it alone has.
+    /// A secret that it alone has. Its file is encrypted with what follows from this and
+    /// the key of the space, so that the same attachment is another file in another space.
     pub key: Zeroizing<[u8; 32]>,
     /// The hash of what is in it.
     pub content: Hash,
@@ -81,7 +82,11 @@ impl Attached {
     }
 
     /// A new one that holds these bytes, and its file.
-    pub fn new(space: Id, bytes: &[u8], rng: &mut impl Rng) -> Result<(Self, Vec<u8>), Error> {
+    pub fn new(
+        space: &SpaceKey,
+        bytes: &[u8],
+        rng: &mut impl Rng,
+    ) -> Result<(Self, Vec<u8>), Error> {
         let len = bytes.len() as u64;
         if len > MAX_ATTACHMENT {
             return Err(ErrorKind::TooLarge.into());
@@ -90,22 +95,36 @@ impl Attached {
         rng.fill(&mut *key)?;
         let content = *blake3::hash(bytes).as_bytes();
         let attached = Attached { len, key, content };
-        let id = attached.id();
-        let file = attached.shared(&space, &id).seal(bytes, rng)?;
+        let file = attached.seal(space, bytes, rng)?;
         Ok((attached, file))
     }
 
-    fn shared<'a>(&'a self, space: &'a Id, id: &'a Id) -> Shared<'a> {
-        Shared {
-            space: &space.0,
-            id: &id.0,
-            key: &self.key,
-        }
+    /// Its file in this space.
+    pub fn seal(
+        &self,
+        space: &SpaceKey,
+        bytes: &[u8],
+        rng: &mut impl Rng,
+    ) -> Result<Vec<u8>, Error> {
+        self.with(space, |shared| shared.seal(bytes, rng))
+    }
+
+    fn with<T>(
+        &self,
+        space: &SpaceKey,
+        act: impl FnOnce(&Shared) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let key = space.sub_key(b"fastnotes/v1/file-key/", &[&*self.key]);
+        act(&Shared {
+            space: &space.space.0,
+            id: &self.id().0,
+            key: &*key.map_err(|_| ErrorKind::Damaged)?,
+        })
     }
 
     /// What is in its file, if that is the right one.
-    pub fn open(&self, space: Id, file: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let bytes = self.shared(&space, &self.id()).open(file, self.len)?;
+    pub fn open(&self, space: &SpaceKey, file: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let bytes = self.with(space, |shared| shared.open(file, self.len))?;
         let right = *blake3::hash(&bytes).as_bytes() == self.content;
         right.then_some(bytes).ok_or(ErrorKind::Damaged.into())
     }

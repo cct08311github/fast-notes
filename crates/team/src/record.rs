@@ -27,6 +27,17 @@ pub(crate) struct State {
     pub halted: bool,
     /// This vault is a copy of one that went on.
     pub retired: bool,
+    /// How far this seat is with the copy of another space that it makes.
+    pub stage: Option<Stage>,
+}
+
+/// What is still to be done before others may go on in the copy of another space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// The attachments come from the vault of the other space.
+    Gather = 1,
+    /// All of it goes to the folder and is looked at there.
+    Check,
 }
 
 /// Where in the vault the bytes of a file are.
@@ -86,6 +97,7 @@ impl Entry {
                     !state.stops.is_empty(),
                     state.halted,
                     state.retired,
+                    state.stage.is_some(),
                 ];
                 out.map(1 + there.into_iter().filter(|there| *there).count());
                 out.uint(0);
@@ -108,6 +120,10 @@ impl Entry {
                         out.uint(key);
                         out.uint(1);
                     }
+                }
+                if let Some(stage) = state.stage {
+                    out.uint(5);
+                    out.uint(stage as u64);
                 }
             }
             Entry::Change(kept, original) => {
@@ -231,6 +247,13 @@ fn state(input: &mut In, pairs: usize) -> Result<State, Damaged> {
             }
             3 => state.halted = input.uint()? == 1,
             4 => state.retired = input.uint()? == 1,
+            5 => {
+                state.stage = match input.uint()? {
+                    1 => Some(Stage::Gather),
+                    2 => Some(Stage::Check),
+                    _ => return Err(Damaged),
+                }
+            }
             _ => return Err(Damaged),
         }
     }

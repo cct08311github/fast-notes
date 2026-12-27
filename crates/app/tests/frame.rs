@@ -8,6 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use fastnotes_app::export::{ArchiveFormat, Format, TableFormat};
+use fastnotes_app::share::page::Row;
 use fastnotes_app::share::Standing;
 use fastnotes_app::win::clipboard;
 use fastnotes_app::win::frame::{
@@ -336,7 +337,7 @@ fn a_team_space_is_shared_from_an_invitation_on() {
     frame.picture("56-letters");
     frame.key(VK_RETURN, false);
     frame.key(VK_RETURN, false);
-    frame.until("let in", || page().rows.len() == 3);
+    frame.until("let in", || page().rows.len() == 4);
     frame.until("the list is sent", || said("都已送出"));
     frame.picture("57-let-in");
     drop(frame);
@@ -410,6 +411,49 @@ fn a_team_space_is_shared_from_an_invitation_on() {
     assert_eq!((text(), undecided()), (mine, 0));
     frame.until("the choice is sent", || said("都已送出"));
     frame.picture("64-chosen");
+    drop(frame);
+
+    // The manager makes the space anew, and the other goes there.
+    let rows = |frame: &Frame, last: bool| {
+        frame.key(VK_TAB, false);
+        frame.key(VK_TAB, false);
+        frame.key(if last { VK_END } else { VK_HOME }, false);
+    };
+    let frame = unlocked(&ours);
+    frame.until("the choice is here", || said("都已送出"));
+    frame.key(VK_4, true);
+    rows(&frame, true);
+    frame.picture("65-may-rebuild");
+    frame.key(VK_RETURN, false);
+    frame.key(VK_RETURN, false);
+    assert!(page().rows[0].agree.is_some() && page().rows[1].agree.is_some());
+    frame.picture("66-who-stays");
+    // The plan is what the keys are on now.
+    frame.key(VK_RETURN, false);
+    frame.key(VK_RETURN, false);
+    frame.until("made anew", || {
+        let unheard = page().rows[1].detail.contains("還沒有收到過修改");
+        unheard && said("都已送出")
+    });
+    frame.picture("67-rebuilt");
+    drop(frame);
+    let frame = unlocked(&theirs);
+    let next = |row: &Row| row.title.contains("重建");
+    frame.until("there is another space", || page().rows.iter().any(next));
+    frame.key(VK_4, true);
+    rows(&frame, false);
+    frame.picture("68-next");
+    frame.key(VK_RETURN, false);
+    frame.key(VK_RETURN, false);
+    frame.until("all of it came", || {
+        let done = !said("正在接收") && !said("換過來");
+        said("都已送出") && done && !page().rows.iter().any(next)
+    });
+    frame.key(VK_F, true);
+    frame.write(2, "週會");
+    frame.key(VK_RETURN, false);
+    assert!(text().contains("明天"));
+    frame.picture("69-went-on");
 }
 
 #[test]

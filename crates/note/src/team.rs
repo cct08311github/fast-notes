@@ -239,6 +239,52 @@ impl Team {
         signed.collect()
     }
 
+    /// See [`crate::library::Library::sent`].
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn sent(&self) -> Vec<(Id, VersionId, Option<&Object>, Vec<Vouch>)> {
+        let mut sent = Vec::new();
+        for (id, versions) in &self.versions {
+            let heads = versions.heads.iter();
+            let heads = heads.filter(|(head, _)| self.counts(*id, head));
+            let heads = heads.map(|(head, (object, _))| (*head, object.as_ref()));
+            let heads: Vec<_> = heads.collect();
+            // What is deleted for all is not in it.
+            if heads.iter().any(|(_, object)| object.is_some()) {
+                let one = |(head, object)| (*id, head, object, self.proven(*id, object));
+                sent.extend(heads.into_iter().map(one));
+            }
+        }
+        sent
+    }
+
+    /// What is vouched for in this version by who wrote it, as far as it was sent.
+    fn proven(&self, id: Id, object: Option<&Object>) -> Vec<Vouch> {
+        let Some(Object::Note(note)) = object else {
+            return Vec::new();
+        };
+        let Ok(document) = Document::parse(note.text.clone()) else {
+            return Vec::new();
+        };
+        let lists: Vec<_> = self.signed.get(&id).into_iter().flatten().collect();
+        let by = |seat: &Id| self.members.get(seat).map(|member| member.person);
+        let logs = written(id, &note.title, &document);
+        let mut proven: Vec<Vouch> = logs
+            .iter()
+            .filter_map(|log| {
+                let of = lists
+                    .iter()
+                    .filter(|(seat, _)| **seat == EVERYONE || by(seat) == Some(log.by));
+                let found: Vec<_> = of.filter_map(|(_, list)| find(list, &log.vouch)).collect();
+                // Other words than now only if there is nothing better.
+                let same = found.iter().find(|vouch| **vouch == &log.vouch);
+                same.or(found.first()).map(|vouch| **vouch)
+            })
+            .collect();
+        proven.sort_unstable();
+        proven.dedup_by_key(|vouch| vouch.log);
+        proven
+    }
+
     /// Whether a version counts: what someone wrote under the id of a person does not,
     /// unless the owner did.
     fn counts(&self, object: Id, version: &VersionId) -> bool {

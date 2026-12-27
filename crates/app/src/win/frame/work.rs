@@ -653,6 +653,41 @@ impl Work {
             Ask::Agree(Of::Invite(id)) => {
                 self.desk.admit(id).map(|()| "已核准，正在通知對方的電腦")
             }
+            Ask::Agree(Of::Seat(id)) if self.desk.is_planning() => {
+                self.desk.plan_role(id);
+                Ok("記下了，開始重建時才會改")
+            }
+            Ask::TakeBack(Of::Seat(id)) => {
+                self.desk.plan_seat(id);
+                Ok("記下了，開始重建時才會改")
+            }
+            Ask::Agree(Of::Rebuild) => {
+                let done = self.desk.plan(false);
+                // The same key again must not begin it.
+                self.focus(Stop::ShareRows);
+                done.map(|()| "請選出要移出的人，再按「開始重建」")
+            }
+            Ask::Agree(Of::Apart) => {
+                let done = self.desk.plan(true);
+                self.focus(Stop::ShareRows);
+                done.map(|()| "確定的話，請按「開始另建」")
+            }
+            Ask::Agree(Of::Plan) => {
+                let had = self.desk.open_note().is_some();
+                let done = self.desk.rebuild(&self.place);
+                self.left_page(had);
+                done.map(|()| "已重建，正在放到共用資料夾")
+            }
+            Ask::TakeBack(Of::Plan) => {
+                self.desk.drop_plan();
+                Ok("沒有重建，什麼都沒改")
+            }
+            Ask::Agree(Of::Next) => {
+                let had = self.desk.open_note().is_some();
+                let done = self.desk.go_on(&self.place);
+                self.left_page(had);
+                done.map(|()| "已換過去，正在接收團隊的內容")
+            }
             Ask::Agree(Of::Seat(id)) => {
                 self.desk.allow(id);
                 Ok("好，開始接收")

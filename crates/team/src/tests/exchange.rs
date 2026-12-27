@@ -1,5 +1,7 @@
 //! Several computers with a vault each, and a folder in memory between them.
 
+mod next;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io;
@@ -22,7 +24,7 @@ use crate::exchange::{Exchange, Over, Trouble};
 use crate::folder::{list, Share, Spot};
 use crate::receive::{Stop, Wait};
 use crate::roster::{Admission, Role, Roster};
-use crate::seat::{Opening, SeatKeys, Signing};
+use crate::seat::{Opening, SeatKeys, Signing, SpaceKey};
 
 const NOTE: Id = Id([1; 16]);
 
