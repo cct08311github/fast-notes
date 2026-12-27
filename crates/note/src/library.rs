@@ -290,6 +290,26 @@ impl<D: Disk> Library<D, Team> {
         Ok(changed)
     }
 
+    /// Takes over what was not sent from another vault, together with these records about
+    /// the exchange. There must be nothing here yet that was not sent of these objects.
+    pub fn take_over(
+        &mut self,
+        pending: Vec<(Id, Pending)>,
+        others: Vec<Write<Part>>,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeSet<Id>, SaveError> {
+        let pending = pending.into_iter();
+        let writes = pending.map(|(id, pending)| Part::Pending(id, pending).write());
+        let mut writes: Vec<_> = writes
+            .collect::<Result<_, _>>()
+            .map_err(|_| SaveError::TooLong)?;
+        writes.extend(others);
+        let changed = self.store(writes, clock.now_ms(), clock, rng)?;
+        changed.iter().for_each(|id| self.refresh(*id));
+        Ok(changed)
+    }
+
     /// Who the user is in the team.
     pub fn me(&self) -> Id {
         self.shelf.me

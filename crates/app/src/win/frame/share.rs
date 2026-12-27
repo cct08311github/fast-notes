@@ -43,6 +43,7 @@ impl Items for Told<'_> {
             Of::Files => 1,
             Of::Folder => 2,
             Of::Wrong => 3,
+            Of::Again => 4,
         })
     }
 
@@ -53,7 +54,7 @@ impl Items for Told<'_> {
         let icon = match (row.agree, row.of) {
             (Some(_), _) => Icon::Info,
             (None, Of::Seat(_)) => Icon::Person,
-            (None, Of::Folder | Of::Files | Of::Wrong) => Icon::Info,
+            (None, Of::Folder | Of::Files | Of::Wrong | Of::Again) => Icon::Info,
             (None, Of::Invite(_)) => Icon::Plus,
         };
         widgets::Row::new(row.title.as_str())

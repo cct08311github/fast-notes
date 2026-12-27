@@ -41,6 +41,8 @@ pub struct Shared {
     pub invites: Vec<Invited>,
     /// How this computer has asked to be let in, until it is.
     pub asking: Option<Asking>,
+    /// The vault whose place this one takes. What was not sent from there comes here.
+    pub instead: Option<[u8; 16]>,
 }
 
 /// Someone who waits to be let in.
@@ -114,6 +116,7 @@ impl Space {
                 shared.owner.is_some(),
                 !shared.invites.is_empty(),
                 shared.asking.is_some(),
+                shared.instead.is_some(),
             ];
             3 + optional.into_iter().filter(|there| *there).count()
         });
@@ -159,6 +162,10 @@ impl Space {
             out.bytes(&*asking.code.password);
             out.text(&asking.name);
         }
+        if let Some(vault) = &shared.instead {
+            out.uint(10);
+            out.bytes(vault);
+        }
     }
 
     /// Reads what is after the kind. That there is nothing else, and in no other order, is
@@ -186,6 +193,7 @@ impl Space {
             folder: String::new(),
             invites: Vec::new(),
             asking: None,
+            instead: None,
         };
         for _ in 6..pairs {
             match input.uint()? {
@@ -213,6 +221,7 @@ impl Space {
                         name: input.text(MAX_NAME)?.into(),
                     });
                 }
+                10 => shared.instead = Some(id(input)?.0),
                 _ => return Err(Damaged),
             }
         }

@@ -13,7 +13,7 @@ use std::time::Duration;
 use fastnotes_core::id::Id;
 use fastnotes_note::library::SaveError;
 use fastnotes_note::{Asked, Asking, Invited, Shared, Space, MAX_FOLDER, MAX_INVITES, MAX_NAME};
-use fastnotes_team::exchange::{Exchange, Trouble};
+use fastnotes_team::exchange::{Exchange, Over, Trouble};
 use fastnotes_team::folder::{enter, Answer, Errand, Found, RealShare, Share};
 use fastnotes_team::invite::{Invite, Request};
 use fastnotes_team::receive::{Stop, Wait};
@@ -56,6 +56,8 @@ pub struct Sharing {
     failed: Option<io::ErrorKind>,
     /// What became of asking to be let in.
     answer: Option<Answer>,
+    /// What was not sent from the vault before this one cannot be read.
+    stuck: bool,
     /// The answers to invitations, those that cannot be read, too.
     requests: BTreeMap<Id, Option<Request>>,
 }
@@ -79,6 +81,8 @@ pub enum ShareError {
     NotYet,
     /// The invitation has ended, or was not answered.
     NoRequest,
+    /// This computer still has its seat.
+    Seated,
 }
 
 impl From<SaveError> for ShareError {
@@ -107,14 +111,19 @@ pub fn explain_share(error: &ShareError) -> &'static str {
         ShareError::Many => "還沒有人使用的邀請太多，請先取消幾份。",
         ShareError::NotYet => "要先連上共用資料夾一次，才能核准。",
         ShareError::NoRequest => "這份邀請已經過期，或對方還沒有送出申請。",
+        ShareError::Seated => "這台電腦已經在這個團隊空間裡，不用重新加入。",
     }
 }
 
 /// What to do in the shared folder.
 #[derive(Debug)]
-pub struct Trip {
+pub struct Trip(Vec<Leg>);
+
+/// What to do for one space. There are two while the user asks to be let in again.
+#[derive(Debug)]
+struct Leg {
     folder: PathBuf,
-    /// Which exchange, or which invitation, it is for.
+    /// Which space of the personal vault it is for.
     of: Id,
     /// How many entries the list of members has here.
     entries: u32,
@@ -129,8 +138,11 @@ enum What {
 
 /// What a trip brought back.
 #[derive(Debug)]
-pub struct Brought {
-    /// That of [`Trip`].
+pub struct Brought(Vec<Part>);
+
+#[derive(Debug)]
+struct Part {
+    /// That of [`Leg`].
     of: Id,
     entries: u32,
     back: Back,
@@ -146,19 +158,24 @@ impl Trip {
     /// Goes to the folder. A slow server may take its time, so call it off the window's
     /// thread. `move_new` is that of [`RealShare::new`].
     pub fn run(self, move_new: fn(&Path, &Path) -> io::Result<()>) -> Brought {
-        let mut share = RealShare::new(self.folder.clone(), move_new);
-        self.go(&mut share)
+        let legs = self.0.into_iter();
+        let go = |leg: Leg| {
+            let mut share = RealShare::new(leg.folder.clone(), move_new);
+            leg.go(&mut share)
+        };
+        Brought(legs.map(go).collect())
     }
+}
 
-    /// The same with another kind of folder.
-    pub fn go(self, share: &mut impl Share) -> Brought {
+impl Leg {
+    fn go(self, share: &mut impl Share) -> Part {
         let back = match self.what {
             What::Round(errand) => Back::Round(Box::new(errand.run(share, &mut SystemRng))),
             What::Enter(invite, keys, name) => {
                 Back::Enter(enter(share, &invite, &keys, &name, &mut SystemRng))
             }
         };
-        Brought {
+        Part {
             of: self.of,
             entries: self.entries,
             back,
@@ -287,12 +304,6 @@ fn keys(shared: &Shared) -> SeatKeys {
     }
 }
 
-/// What a trip is for now.
-fn purpose(shared: &Shared) -> Id {
-    let asking = shared.asking.as_ref();
-    asking.map_or(shared.space, |asking| asking.code.invite)
-}
-
 fn code(space: Id, asked: &Asked) -> Invite {
     Invite::from_stored(space, asked.invite, asked.password.clone())
 }
@@ -306,6 +317,7 @@ fn share_with(space: Id, keys: &SeatKeys, folder: String) -> Shared {
         folder,
         invites: Vec::new(),
         asking: None,
+        instead: None,
     }
 }
 
@@ -325,6 +337,10 @@ impl<D: Disk> Vaults<D> {
     /// What is kept about the exchange.
     fn shared(&self) -> Option<&Shared> {
         self.space()?.shared.as_ref()
+    }
+
+    fn shared_id(&self) -> Option<Id> {
+        Some(self.shared()?.space)
     }
 
     /// The key of the list of members, on the one computer that has it.
@@ -353,6 +369,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             (Some(_), Some(_), Some(_)) => Standing::Shared,
             _ => Standing::Broken,
         }
+    }
+
+    /// Whether this computer can send no more until it is let in again, as its vault was
+    /// put back from a copy, or was copied.
+    pub fn is_out(&self) -> bool {
+        let exchange = self.vaults().sharing.exchange.as_ref();
+        exchange.is_some_and(|exchange| exchange.may_write() && !exchange.writes())
     }
 
     /// Whether the user has the key of the list of members here.
@@ -653,7 +676,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// `active` says whether the user does something here.
     pub fn pause(&self, active: bool) -> Option<Duration> {
         let vaults = self.vaults();
-        let asks = vaults.shared()?.asking.is_some();
+        let asks = vaults.waiting().is_some();
         if !asks && (vaults.sharing.exchange.is_none() || !vaults.team.as_ref()?.writes()) {
             return None;
         }
@@ -667,20 +690,33 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// What to do in the shared folder now, if anything is exchanged.
     pub fn trip(&mut self) -> Result<Option<Trip>, Error> {
+        let mut legs: Vec<Leg> = self.round()?.into_iter().collect();
+        let waiting = self.vaults().waiting();
+        let waiting = waiting.and_then(|space| Some((space.id(), space.shared.as_ref()?)));
+        if let Some((of, shared)) = waiting {
+            legs.extend(
+                shared
+                    .asking
+                    .as_ref()
+                    .map(|Asking { code: asked, name }| Leg {
+                        folder: PathBuf::from(&shared.folder),
+                        of,
+                        entries: 0,
+                        what: What::Enter(code(shared.space, asked), keys(shared), name.clone()),
+                    }),
+            );
+        }
+        Ok((!legs.is_empty()).then_some(Trip(legs)))
+    }
+
+    /// What to do there for the space that is open.
+    fn round(&mut self) -> Result<Option<Leg>, Error> {
         let now = self.now_ms();
-        let Some(shared) = self.vaults().shared().cloned() else {
+        let space = self.vaults().space();
+        let shared = space.and_then(|space| Some((space.id(), space.shared.clone()?)));
+        let Some((of, shared)) = shared else {
             return Ok(None);
         };
-        let (folder, of) = (PathBuf::from(&shared.folder), purpose(&shared));
-        if let Some(Asking { code: asked, name }) = &shared.asking {
-            let what = What::Enter(code(shared.space, asked), keys(&shared), name.clone());
-            return Ok(Some(Trip {
-                folder,
-                of,
-                entries: 0,
-                what,
-            }));
-        }
         let (vaults, ..) = self.parts();
         let both = vaults.team.as_mut().zip(vaults.sharing.exchange.as_ref());
         let Some((team, exchange)) = both.filter(|(team, _)| team.writes()) else {
@@ -690,8 +726,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let invites = invites.map(|open| open.code.invite).collect();
         let entries = exchange.received().roster().len();
         let errand = exchange.errand(team, shared.owner.is_some(), invites)?;
-        Ok(errand.map(|errand| Trip {
-            folder,
+        Ok(errand.map(|errand| Leg {
+            folder: PathBuf::from(&shared.folder),
             of,
             entries,
             what: What::Round(Box::new(errand)),
@@ -748,6 +784,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         }
         let troubles = sharing.exchange.iter().flat_map(Exchange::troubles);
         said.extend(troubles.map(|trouble| self.tell_trouble(&trouble)));
+        if sharing.stuck {
+            let words = "重新加入以前沒送出的修改有些讀不出來，舊的檔案都保留著，請不要刪除。";
+            said.push(words.into());
+        }
         said
     }
 
@@ -758,7 +798,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 "成員名單出現兩個不同版本，已停止同步。請主管重新建立團隊空間。".into()
             }
             Trouble::Copied => {
-                "這個筆記庫是還原或複製來的，不能再用原本的身分送出修改。請主管重新邀請。".into()
+                "這個筆記庫是還原或複製來的，要重新加入才能送出修改。請按「共用」。".into()
             }
             Trouble::List => "共用資料夾裡的成員名單有損壞，先用到正確的部分。".into(),
             Trouble::NewerList => "團隊有人使用較新的版本，請更新程式。".into(),
@@ -836,21 +876,41 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         if !self.vaults().mine.writes() {
             return Err(Error::new(ErrorKind::ReadOnly).into());
         }
+        let mut instead = None;
         match self.standing() {
-            Standing::None => {}
+            Standing::None | Standing::Waits(_) => {}
             Standing::Alone if self.is_bare()? => self.drop_space(place)?,
-            // Another code takes the place of the first.
-            Standing::Waits(_) => self.drop_space(place)?,
+            Standing::Shared if self.vaults().shared_id() == Some(handed.invite.space) => {
+                if !self.is_out() {
+                    return Err(ShareError::Seated);
+                }
+                instead = self.vaults().space().map(|space| space.vault);
+            }
             _ => return Err(ShareError::HasNotes),
         }
         let keys = SeatKeys::random(&mut SystemRng)?;
         let mut shared = share_with(handed.invite.space, &keys, handed.folder);
+        shared.instead = instead;
+        self.ask(place, shared, &handed.invite, handed.name)
+    }
+
+    /// Asks to be let into a space. Another code takes the place of the one before.
+    fn ask(
+        &mut self,
+        place: &Place,
+        mut shared: Shared,
+        invite: &Invite,
+        name: String,
+    ) -> Result<(), ShareError> {
+        if self.vaults().waiting().is_some() {
+            self.stop_asking(place)?;
+        }
         shared.asking = Some(Asking {
             code: Asked {
-                invite: handed.invite.id,
-                password: handed.invite.stored(),
+                invite: invite.id,
+                password: invite.stored(),
             },
-            name: handed.name,
+            name,
         });
         place.make_space(self.personal(), Id([0; 16]), Some(shared))?;
         Ok(())
@@ -858,9 +918,94 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
 
     /// No longer asks to be let in.
     pub fn stop_asking(&mut self, place: &Place) -> Result<(), ShareError> {
-        match self.standing() {
-            Standing::Waits(_) => self.drop_space(place),
-            _ => Err(ShareError::NoRequest),
+        let space = self.vaults().waiting().cloned();
+        let space = space.ok_or(ShareError::NoRequest)?;
+        self.vaults_mut().sharing.answer = None;
+        Ok(place.drop_space(self.personal(), &space)?)
+    }
+
+    /// Gives this computer another seat, as the user has the key of the list. For one
+    /// whose vault was put back from a copy.
+    pub fn come_back(&mut self, place: &Place) -> Result<(), ShareError> {
+        if self.unsaved() {
+            return Err(Error::new(ErrorKind::Cancelled).into());
+        }
+        let owner = self.vaults().owner().ok_or(ShareError::NotOwner)?;
+        let sharing = &self.vaults().sharing;
+        // Otherwise the list may have gone on in the folder.
+        if sharing.reached_ms.is_none() || sharing.failed.is_some() {
+            return Err(ShareError::NotYet);
+        }
+        if !self.is_out() {
+            return Err(ShareError::Seated);
+        }
+        let old = self.vaults().space().cloned();
+        let (space, old) = old
+            .and_then(|space| Some((space.vault, space.shared?)))
+            .ok_or(ShareError::NotOwner)?;
+        let person = self.vaults().me(Home::Team);
+        let name = self.names().get(&person).cloned();
+        let name = name.unwrap_or_else(|| "主管".into());
+        let keys = SeatKeys::random(&mut SystemRng)?;
+        let mut shared = share_with(old.space, &keys, old.folder);
+        (shared.owner, shared.invites) = (old.owner, old.invites);
+        shared.instead = Some(space);
+        // If it stops after this, it goes on as for everyone who has asked.
+        let invite = Invite::new(old.space, &mut SystemRng)?;
+        self.ask(place, shared, &invite, name.clone())?;
+        let who = Admission {
+            keys: keys.public(),
+            role: Role::Owner,
+            person,
+            name: &name,
+            invite: None,
+        };
+        let (vaults, clock, rng) = self.parts();
+        let both = vaults.team.as_mut().zip(vaults.sharing.exchange.as_mut());
+        let (team, exchange) = both.ok_or(ShareError::NotOwner)?;
+        exchange.admit(team, &owner, &who, clock, rng)?;
+        let list = exchange.list(team)?;
+        Ok(self.come_in(place, &list)?)
+    }
+
+    /// Brings over what was not sent from the vault whose place this one has taken, once
+    /// everything has come. Then nothing is left there that anyone could miss. Gives what
+    /// changed, and whether there is more to do at once.
+    fn take_over(&mut self, place: &Place) -> Result<(BTreeSet<Id>, bool), SaveError> {
+        let nothing = || (BTreeSet::new(), false);
+        let exchange = self.vaults().sharing.exchange.as_ref();
+        let ready = exchange.is_some_and(Exchange::is_settled) && !self.vaults().sharing.stuck;
+        let old = self.vaults().leaving().filter(|_| ready).cloned();
+        let Some((old, shared)) = old.and_then(|old| Some((old.clone(), old.shared?))) else {
+            return Ok(nothing());
+        };
+        let (vaults, clock, rng) = self.parts();
+        let both = vaults.team.as_mut().zip(vaults.sharing.exchange.as_mut());
+        let Some((team, exchange)) = both else {
+            return Ok(nothing());
+        };
+        let mut take = || {
+            let mut from = place.open_space(&old)?;
+            let there = Exchange::open(&mut from, keys(&shared), shared.space)?;
+            let whole = from.unreadable().is_empty();
+            let taken = exchange.take_over(team, (&there, &mut from), clock, rng)?;
+            Ok::<_, SaveError>((taken, whole))
+        };
+        match take() {
+            Ok((Over::Done(changed), true)) => {
+                place.drop_space(self.personal(), &old)?;
+                Ok((changed, true))
+            }
+            Ok((Over::Again, _)) => Ok((BTreeSet::new(), true)),
+            Ok((Over::Later, _)) => Ok(nothing()),
+            Ok((Over::Done(changed), false)) => {
+                self.vaults_mut().sharing.stuck = true;
+                Ok((changed, true))
+            }
+            Err(_) => {
+                self.vaults_mut().sharing.stuck = true;
+                Ok(nothing())
+            }
         }
     }
 
@@ -899,12 +1044,37 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         if self.unsaved() {
             return Err(Error::new(ErrorKind::Cancelled).into());
         }
+        let mut arrival = Arrival::default();
+        for part in brought.0 {
+            let part = self.arrive_part(place, part)?;
+            arrival.changed.extend(part.changed);
+            arrival.again |= part.again;
+            arrival.joined |= part.joined;
+        }
+        Ok(arrival)
+    }
+
+    fn arrive_part(&mut self, place: &Place, part: Part) -> Result<Arrival, SaveError> {
         // Meanwhile the user may have turned to another space.
-        if self.vaults().shared().map(purpose) != Some(brought.of) {
+        let space = match part.back {
+            Back::Round(_) => self.vaults().space(),
+            Back::Enter(_) => self.vaults().waiting(),
+        };
+        if space.map(Space::id) != Some(part.of) {
             return Ok(Arrival::default());
         }
-        match brought.back {
-            Back::Round(found) => self.come_round(*found, brought.entries),
+        match part.back {
+            Back::Round(found) => {
+                let mut arrival = self.come_round(*found, part.entries)?;
+                let sharing = &self.vaults().sharing;
+                if !arrival.again && sharing.failed.is_none() {
+                    let (changed, again) = self.take_over(place)?;
+                    arrival.again = again;
+                    self.renamed(changed.iter().copied());
+                    arrival.changed.extend(changed);
+                }
+                Ok(arrival)
+            }
             Back::Enter(Err(error)) => {
                 self.vaults_mut().sharing.failed = Some(error.kind());
                 Ok(Arrival::default())
@@ -931,8 +1101,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
 
     /// The owner has let this computer in. It may have stopped here before.
     fn come_in(&mut self, place: &Place, list: &[Vec<u8>]) -> Result<(), SaveError> {
-        let waiting = self.vaults().space().filter(|space| space.waits());
-        let Some((space, shared)) = waiting.and_then(|space| {
+        let Some((space, shared)) = self.vaults().waiting().and_then(|space| {
             let shared = space.shared.clone()?;
             Some((space.clone(), shared))
         }) else {
@@ -953,9 +1122,11 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         team.start_writing(false, clock)?;
         let exchange = Exchange::begin(&mut team, keys, shared.space, list, (clock, rng))?;
         self.keep_space(space)?;
+        let reached_ms = self.vaults().sharing.reached_ms;
+        self.leave_team();
         self.vaults_mut().sharing = Sharing {
             exchange: Some(exchange),
-            reached_ms: self.vaults().sharing.reached_ms,
+            reached_ms,
             ..Sharing::default()
         };
         self.join(team);

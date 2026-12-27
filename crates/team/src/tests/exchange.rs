@@ -18,7 +18,7 @@ use fastnotes_work::NoteKind;
 use zeroize::Zeroizing;
 
 use super::{admission, keys, OTHER, OWNER};
-use crate::exchange::{Exchange, Trouble};
+use crate::exchange::{Exchange, Over, Trouble};
 use crate::folder::{list, Share, Spot};
 use crate::receive::{Stop, Wait};
 use crate::roster::{Admission, Role, Roster};
@@ -976,5 +976,80 @@ fn a_repair_goes_on_whatever_fails() {
                 break;
             }
         }
+    }
+}
+
+/// Another vault for another seat of the same person.
+fn anew(folder: &Folder, manager: &mut Computer, me: Id) -> Computer {
+    let new = keys();
+    let who = Admission {
+        invite: Some(Id(rand())),
+        ..admission(&new, Role::Editor, me, "陳")
+    };
+    let owner = manager.owner.take().unwrap();
+    let (library, exchange) = (&mut manager.library, &mut manager.exchange);
+    let done = exchange.admit(library, &owner, &who, &SystemClock, &mut SystemRng);
+    done.unwrap();
+    manager.owner = Some(owner);
+    manager.sync();
+    let files = list(&mut folder.clone(), manager.space).unwrap();
+    Computer::new(folder, me, new, manager.space, &files)
+}
+
+impl Computer {
+    fn take_over(&mut self, from: &mut Computer) -> Over {
+        let there = (&from.exchange, &mut from.library);
+        let (library, env) = (&mut self.library, (&SystemClock, &mut SystemRng));
+        let taken = self.exchange.take_over(library, there, env.0, env.1);
+        taken.unwrap()
+    }
+}
+
+#[test]
+fn what_was_made_but_never_sent_goes_to_another_seat() {
+    let (folder, mut all) = team(1);
+    all[1].write(NOTE, "one\n");
+    everyone(&mut all);
+    let mut old = all.pop().unwrap();
+    // A file that only this vault has, and more that was written after it.
+    old.write(NOTE, "one\ntwo\n");
+    let made = Id([3; 16]);
+    old.write(made, "made\n");
+    let file = old.attach(made, "plan");
+    let errand = old.exchange.errand(&mut old.library, false, Vec::new());
+    let found = errand
+        .unwrap()
+        .unwrap()
+        .run(&mut old.folder, &mut SystemRng);
+    let env = (&SystemClock, &mut SystemRng);
+    let taken = old.exchange.take(&mut old.library, found, env.0, env.1);
+    taken.unwrap();
+    assert!(old.exchange.send(&mut old.library, env.0, env.1).unwrap());
+    assert_eq!(old.library.pending().count(), 0);
+    old.write(NOTE, "one\ntwo\nthree\n");
+    old.again();
+    // Meanwhile someone else has changed it, too.
+    all[0].write(NOTE, "zero\none\n");
+    all[0].sync();
+
+    let mut new = anew(&folder, &mut all[0], old.me);
+    new.sync();
+    assert_eq!(new.text(made), None);
+    assert!(matches!(new.take_over(&mut old), Over::Done(_)));
+    // As if it had stopped before anyone knew that it was done.
+    new.again();
+    assert!(matches!(new.take_over(&mut old), Over::Done(changed) if changed.is_empty()));
+    assert_eq!(new.library.pending().count(), 2);
+    new.sync();
+    assert!(matches!(new.take_over(&mut old), Over::Done(changed) if changed.is_empty()));
+    all.push(new);
+    everyone(&mut all);
+    same(&all);
+    for one in &mut all {
+        assert_eq!(one.text(NOTE), Some("zero\none\ntwo\nthree\n"));
+        assert_eq!(one.text(made), Some("made\n"));
+        assert!(one.exchange.has_file(file) && one.has_all_files());
+        assert_eq!(one.exchange.troubles(), []);
+        assert_eq!(one.library.pending().count(), 0);
     }
 }

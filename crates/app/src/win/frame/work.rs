@@ -672,6 +672,12 @@ impl Work {
                 let done = self.desk.replace_wrong();
                 done.map(|()| "好，正在換成正確的內容")
             }
+            Ask::Agree(Of::Again) => {
+                let had = self.desk.open_note().is_some();
+                let done = self.desk.come_back(&self.place);
+                self.left_page(had);
+                done.map(|()| "已重新加入，正在接收團隊的內容")
+            }
             Ask::TakeBack(_) => return,
             Ask::Stop => {
                 let done = self.desk.stop_asking(&self.place);
@@ -782,11 +788,13 @@ impl Work {
         };
         let (troubles, asking) = (self.desk.troubles(), self.asking());
         let undecided = self.desk.undecided();
+        let had = self.desk.open_note().is_some();
         let arrival = match self.desk.arrive(&self.place, brought) {
             Ok(arrival) => arrival,
             Err(error) => return self.toast.show(explain(&error), None, now),
         };
         self.hurry |= arrival.again;
+        self.left_page(had);
         let mut news = None;
         if let Some(id) = self.desk.open_note() {
             let there = self.desk.vaults().note(id).is_some();
@@ -811,6 +819,13 @@ impl Work {
             self.toast.show_sensitive(&words, None, now);
         }
         self.listed();
+    }
+
+    /// Shows no note if there was one and it went with the space it was in.
+    fn left_page(&mut self, had: bool) {
+        if had && self.desk.open_note().is_none() {
+            self.empty_page();
+        }
     }
 
     /// Who asks to be let in.
@@ -1487,9 +1502,14 @@ impl Work {
     }
 
     fn close_page(&mut self) {
+        self.share.close();
+        self.empty_page();
+    }
+
+    /// Shows no note. The page about sharing stays.
+    fn empty_page(&mut self) {
         window::replace(String::new(), Names::default(), true);
         self.panes.title.set("");
-        self.share.close();
         self.past.close();
         self.kind.close();
         self.relate.close();

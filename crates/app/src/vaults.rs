@@ -56,8 +56,24 @@ impl<D: Disk> Vaults<D> {
     /// What is kept about the team space that is shown, or that could not be opened.
     pub fn space(&self) -> Option<&Space> {
         let open = self.team.as_ref().map(|team| team.header().vault());
-        let mut spaces = self.mine.spaces();
-        spaces.find(|space| open.is_none_or(|vault| space.vault == vault))
+        let spaces = self.mine.spaces();
+        let mut spaces = spaces.filter(|space| open.is_none_or(|vault| space.vault == vault));
+        let first = spaces.next()?;
+        // One that cannot be opened comes before one that takes its place later.
+        let rest = spaces.find(|space| first.waits() && !space.waits());
+        Some(rest.unwrap_or(first))
+    }
+
+    /// The space that the user has asked to be let into.
+    pub(crate) fn waiting(&self) -> Option<&Space> {
+        self.mine.spaces().find(|space| space.waits())
+    }
+
+    /// The space whose place the one that is open takes.
+    pub(crate) fn leaving(&self) -> Option<&Space> {
+        let instead = self.space().filter(|_| self.team.is_some())?;
+        let instead = instead.shared.as_ref()?.instead?;
+        self.mine.spaces().find(|space| space.vault == instead)
     }
 
     /// Whether the user may change this object, or make it, as this kind of note.

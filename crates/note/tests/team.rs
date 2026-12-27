@@ -273,6 +273,7 @@ fn shared(space: &Space) -> Space {
             code: code(8),
             name: "陳".into(),
         }),
+        instead: Some([9; 16]),
     };
     Space {
         shared: Some(shared),
@@ -292,6 +293,7 @@ fn a_space_has_one_form() {
         part(|shared| shared.owner = None),
         part(|shared| shared.invites.clear()),
         part(|shared| shared.asking = None),
+        part(|shared| shared.instead = None),
         full.clone(),
     ];
     for space in less {

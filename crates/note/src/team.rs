@@ -562,7 +562,7 @@ impl Stored {
         }
     }
 
-    fn write(self) -> Result<Write<Stored>, TooLong> {
+    pub(crate) fn write(self) -> Result<Write<Stored>, TooLong> {
         Ok(Write {
             record: self.record(),
             content: self.content()?,

@@ -710,3 +710,147 @@ fn what_someone_took_out_of_the_folder_is_put_back() {
     assert!(row(&mut manager, Of::Wrong).is_none());
     assert_eq!(manager.desk().troubles(), [""; 0]);
 }
+
+/// Puts the files of a computer back as they were.
+fn restore(computer: &mut Computer, root: &Path, copy: &Path) {
+    computer.desk = None;
+    std::fs::remove_dir_all(root).unwrap();
+    copy_all(copy, root);
+    computer.again();
+}
+
+/// How many spaces a computer has a vault of.
+fn spaces(root: &Path) -> usize {
+    std::fs::read_dir(root.join("spaces")).unwrap().count()
+}
+
+/// A computer whose vault was put back from a copy, and that wrote something after it.
+/// Gives its folder and the two notes.
+fn put_back(name: &str, manages: bool) -> (Computer, Computer, PathBuf, [Id; 2]) {
+    let (root, mut manager) = shared(name);
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    let [one, two] = match manages {
+        true => [&mut manager, &mut other],
+        false => [&mut other, &mut manager],
+    };
+    let id = one.write("週會", "一\n");
+    one.sync();
+    two.sync();
+    let at = one.place.clone();
+    let dirs = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path());
+    let at = dirs.filter(|dir| format!("{at:?}").contains(&format!("{:?}", dir.join("vault"))));
+    let at = at.last().unwrap();
+    one.desk = None;
+    copy_all(&at, &root.join("copy"));
+    one.again();
+    one.desk().open(id).unwrap();
+    one.type_in("週會", "一\n二\n").unwrap();
+    one.sync();
+    restore(one, &at, &root.join("copy"));
+    // Nobody has noticed yet.
+    let bytes = Zeroizing::new("附件".as_bytes().to_vec());
+    let new = one.write("新的", "還沒送出\n");
+    one.desk().attach(&[("a.txt".into(), bytes)]).unwrap();
+    one.desk().open(id).unwrap();
+    one.type_in("週會", "零\n一\n").unwrap();
+    one.sync();
+    assert!(one.desk().is_out());
+    assert!(one.desk().troubles()[0].contains("重新加入"));
+    two.sync();
+    assert_eq!(two.text(new), None);
+    (manager, other, at, [id, new])
+}
+
+fn all_there(computers: [&mut Computer; 2], [id, new]: [Id; 2]) {
+    for computer in computers {
+        computer.sync();
+        assert_eq!(computer.desk().troubles(), [""; 0]);
+        assert_eq!(computer.text(id).as_deref(), Some("零\n一\n二\n"));
+        assert!(computer.text(new).unwrap().starts_with("還沒送出"));
+        computer.desk().open(new).unwrap();
+        let file = computer.desk().vaults().note(new).unwrap().files[0].id;
+        assert_eq!(*computer.desk().read_file(file).unwrap(), "附件".as_bytes());
+        computer.again();
+        assert_eq!(computer.desk().standing(), Standing::Shared);
+        assert_eq!(computer.text(id).as_deref(), Some("零\n一\n二\n"));
+    }
+}
+
+#[test]
+fn a_computer_that_was_put_back_joins_again_and_loses_nothing() {
+    for wiped in [false, true] {
+        let name = format!("share-back-{wiped}");
+        let (mut manager, mut other, at, notes) = put_back(&name, false);
+        let place = other.place.clone();
+        assert_eq!(
+            other.desk().share_page().line,
+            Some(Line::Invitation),
+            "it can ask again"
+        );
+        let handed = manager.desk().invite("李美玲", false).unwrap();
+        other.desk().ask_in(&place, &handed).unwrap();
+        assert_eq!(spaces(&at), 2);
+        // What there was can still be read meanwhile.
+        other.again();
+        other.sync();
+        assert!(other.text(notes[0]).is_some());
+        assert!(other.desk().share_page().letters.is_some());
+        manager.sync();
+        let invite = manager.desk().invites()[0].invite;
+        manager.desk().admit(invite).unwrap();
+        manager.sync();
+        if wiped {
+            // Only the list is left, so the rest comes from what it had before.
+            let shared = at.parent().unwrap().join("share/spaces");
+            let space = std::fs::read_dir(shared).unwrap().next().unwrap().unwrap();
+            std::fs::remove_dir_all(space.path().join("new")).unwrap();
+        }
+        assert!(other.trip().joined);
+        other.again();
+        other.sync();
+        assert_eq!(spaces(&at), 1);
+        assert!(!other.desk().is_out());
+        if wiped {
+            assert!(!other.desk().troubles().is_empty());
+            other.desk().repair();
+            other.sync();
+            manager.desk().repair();
+            manager.sync();
+        }
+        other.sync();
+        manager.sync();
+        other.sync();
+        all_there([&mut manager, &mut other], notes);
+        assert_eq!(manager.desk().vaults().members().len(), 2);
+    }
+}
+
+#[test]
+fn a_manager_who_was_put_back_needs_nobody() {
+    let (mut manager, mut other, at, notes) = put_back("share-back-own", true);
+    let rows = manager.desk().share_page().rows;
+    assert_eq!(rows[0].of, Of::Again);
+    let place = manager.place.clone();
+    manager.desk().come_back(&place).unwrap();
+    manager.sync();
+    assert_eq!(spaces(&at), 1);
+    assert!(manager.desk().lets_in() && !manager.desk().is_out());
+    assert_eq!(
+        manager.desk().come_back(&place),
+        Err(ShareError::Seated),
+        "once is enough"
+    );
+    other.sync();
+    all_there([&mut manager, &mut other], notes);
+    assert!(manager.desk().invite("陳", false).is_ok());
+}
+
+#[test]
+fn who_has_a_seat_does_not_ask_again() {
+    let (root, mut manager) = shared("share-seated");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    let handed = manager.desk().invite("李美玲", false).unwrap();
+    let place = other.place.clone();
+    let asked = other.desk().ask_in(&place, &handed);
+    assert_eq!(asked, Err(ShareError::Seated));
+}

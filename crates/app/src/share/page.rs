@@ -49,6 +49,8 @@ pub enum Of {
     Folder,
     /// Files there that are not what they should be.
     Wrong,
+    /// This computer, which needs another seat.
+    Again,
 }
 
 /// A row of the page.
@@ -108,6 +110,19 @@ fn person(line: &str) -> (&str, bool) {
     }
 }
 
+/// What someone who asked to be let in waits for.
+fn waits_for(answer: Option<&Answer>) -> &'static str {
+    match answer {
+        None => "正在把申請送到共用資料夾…",
+        Some(Answer::NoSpace) => {
+            "在共用資料夾裡還找不到團隊空間。請主管先開著程式連上一次，這裡會自動再試。"
+        }
+        Some(Answer::Waits(_)) => "申請已送出。請和主管當面或打電話核對這組字，相同才讓主管核准：",
+        Some(Answer::Taken) => "這份邀請已經被別人用掉了。請立刻告訴主管，並請主管重新邀請。",
+        Some(Answer::In(_)) => "主管已核准，正在接收團隊的內容…",
+    }
+}
+
 impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// What the page shows now.
     pub fn share_page(&self) -> Page {
@@ -129,14 +144,35 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 }
             }
             Standing::Shared => {
-                page.line = self.lets_in().then_some(Line::Person);
+                let vaults = self.vaults();
+                let waits = vaults.waiting().is_some();
+                page.line = match self.lets_in() {
+                    true => Some(Line::Person),
+                    false => (self.is_out() && !waits).then_some(Line::Invitation),
+                };
                 page.folder = Some("換資料夾");
+                if waits {
+                    page.asks = true;
+                    let answer = vaults.sharing.answer.clone();
+                    page.said
+                        .insert(0, (waits_for(answer.as_ref()).into(), false));
+                    if let Some(Answer::Waits(letters)) = answer {
+                        page.letters = Some(letters);
+                    }
+                }
+                if self.is_out() && self.lets_in() {
+                    page.rows.push(Row {
+                        of: Of::Again,
+                        title: "這台電腦要重新加入".into(),
+                        detail: "換一個新的身分，還沒送出的修改會一起帶過去".into(),
+                        agree: Some("重新加入"),
+                        take_back: None,
+                    });
+                }
                 // What someone has to do comes first.
-                page.rows = self
-                    .invites()
-                    .iter()
-                    .map(|open| self.invite_row(open))
-                    .collect();
+                let invites = self.invites();
+                let invites = invites.iter().map(|open| self.invite_row(open));
+                page.rows.extend(invites);
                 page.rows.extend(self.much_files().map(|len| Row {
                     of: Of::Files,
                     title: "很多附件等著下載".into(),
@@ -168,19 +204,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 said("團隊空間目前只在這台電腦上，同事還看不到。"),
                 said("指定一個大家都能寫入的共用資料夾，就能開始邀請。放進去的內容都有加密。"),
             ],
-            Standing::Waits(answer) => vec![said(match answer {
-                None => "正在把申請送到共用資料夾…",
-                Some(Answer::NoSpace) => {
-                    "在共用資料夾裡還找不到團隊空間。請主管先開著程式連上一次，這裡會自動再試。"
-                }
-                Some(Answer::Waits(_)) => {
-                    "申請已送出。請和主管當面或打電話核對這組字，相同才讓主管核准："
-                }
-                Some(Answer::Taken) => {
-                    "這份邀請已經被別人用掉了。請立刻告訴主管，並請主管重新邀請。"
-                }
-                Some(Answer::In(_)) => "主管已核准，正在接收團隊的內容…",
-            })],
+            Standing::Waits(answer) => vec![said(waits_for(answer.as_ref()))],
             Standing::Shared if !self.in_team() => vec![said("正在接收團隊的內容…")],
             Standing::Shared => Vec::new(),
             Standing::Broken => vec![("團隊空間沒有開啟成功，目前不會同步。".to_string(), true)],
@@ -191,6 +215,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if matches!(standing, Standing::Shared) {
             all.push((
                 match self.reached_ms() {
+                    Some(ms) if self.is_out() => {
+                        format!("上次連上：{}，重新加入後才能送出修改", self.time(ms))
+                    }
                     Some(ms) if self.unsent() => {
                         format!("上次連上：{}，還有修改等著送出", self.time(ms))
                     }
@@ -198,6 +225,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                     None => "開啟程式後還沒有連上過".into(),
                 },
                 false,
+            ));
+        }
+        if self.vaults().leaving().is_some() {
+            all.push(said(
+                "重新加入以前還沒送出的修改，收完團隊的內容後會自動帶過來。",
             ));
         }
         all.extend(self.troubles().into_iter().map(|words| (words, true)));
