@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{escape, Anchor, Document, MAX_BYTES};
+use fastnotes_core::syntax::{escape, Anchor, Document, MAX_BYTES, MAX_LINES};
 use fastnotes_note::library::{folded, Change, SaveError};
 use fastnotes_note::{File, Note, Object, Origin, MAX_ITEMS, MAX_NAME};
 use fastnotes_vault::disk::Disk;
@@ -34,6 +34,13 @@ use shown::Shown;
 const MANY: usize = 60_000;
 /// And how large those with notes are together.
 const LARGEST: usize = 128 << 20;
+
+/// How many tags one import may make.
+const MOST_TAGS: usize = 5_000;
+/// How many characters of the name of a file the report tells.
+const NAMED: usize = 200;
+/// How long the list of files in the report may be.
+const LISTED: usize = 1 << 20;
 
 /// Why a file is not read.
 const TOO_MANY: &str = "一次匯入太多，請分幾次";
@@ -59,6 +66,8 @@ pub struct Report {
     pub failed: Vec<(String, &'static str)>,
     /// Pictures and other files that notes show and that stay where they are.
     pub left: usize,
+    /// Tags that were not made, as there were too many.
+    pub untagged: usize,
     /// The note that tells of the last two, if there is something to tell.
     pub note: Option<Id>,
 }
@@ -95,6 +104,10 @@ struct Names {
     blocks: HashMap<String, (Id, Anchor)>,
     /// Tags that have to be made.
     new_tags: Vec<(Id, String)>,
+    /// Names of tags there was no room for, in the order they came.
+    refused: Vec<Vec<u16>>,
+    /// The same, to find them by.
+    refused_names: HashSet<Vec<u16>>,
     /// Files that notes may show.
     shown: Shown,
     /// How many files are shown that are not brought in.
@@ -129,15 +142,32 @@ impl Names {
         whole.or_else(|| self.notes.get(&folded(last()?))).copied()
     }
 
-    /// The tag of this name, made if there is none.
-    fn tag(&mut self, name: &str, make: &mut dyn Maker) -> Result<Id, Error> {
-        if let Some(tag) = self.tags.get(&folded(name)) {
-            return Ok(*tag);
+    /// The tag of this name, made if there is none and there is room for one more.
+    fn tag(&mut self, name: &str, make: &mut dyn Maker) -> Result<Option<Id>, Error> {
+        let key = folded(name);
+        if let Some(tag) = self.tags.get(&key) {
+            return Ok(Some(*tag));
+        }
+        if self.new_tags.len() >= MOST_TAGS {
+            if self.refused_names.insert(key.clone()) {
+                self.refused.push(key);
+            }
+            return Ok(None);
         }
         let tag = make.id()?;
-        self.tags.insert(folded(name), tag);
+        self.tags.insert(key, tag);
         self.new_tags.push((tag, name.into()));
-        Ok(tag)
+        Ok(Some(tag))
+    }
+
+    /// Takes back the tags of a note that is not taken, which are those after these.
+    fn forget(&mut self, made: usize, refused: usize) {
+        for (_, name) in self.new_tags.drain(made..) {
+            self.tags.remove(&folded(&name));
+        }
+        for name in self.refused.drain(refused..) {
+            self.refused_names.remove(&name);
+        }
     }
 }
 
@@ -176,6 +206,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 "json" => json::read(&file, bytes, now),
                 end => match text(bytes, decode) {
                     Some(text) if text.len() > MAX_BYTES => Err("內容超過 4 MiB"),
+                    Some(text) if too_many_lines(&text) => Err("行數太多"),
                     Some(text) if end == "txt" => Ok(vec![plain(&file, &text, now)]),
                     Some(text) => Ok(vec![markdown::read(&file, &text, now)]),
                     None => Err("看不懂檔案的編碼，請另存為 UTF-8"),
@@ -198,6 +229,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             tags: HashMap::new(),
             blocks: HashMap::new(),
             new_tags: Vec::new(),
+            refused: Vec::new(),
+            refused_names: HashSet::new(),
             shown,
             left: 0,
         };
@@ -267,6 +300,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let mut changes = Vec::with_capacity(notes.len());
         for (id, one) in notes {
             let (file, mut note) = (one.file, one.note);
+            let (made, refused) = (names.new_tags.len(), names.refused.len());
             match one.body {
                 Body::Page(page) => {
                     (note.text, note.files) = page.write(&file, &mut names, self)?;
@@ -280,30 +314,38 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 *goal = goal.and_then(|old| names.ids.get(&old).copied());
             }
             for tag in one.tags {
-                let tag = names.tag(&tag, self)?;
+                let Some(tag) = names.tag(&tag, self)? else {
+                    continue;
+                };
                 if !note.tags.contains(&tag) {
                     note.tags.push(tag);
                 }
             }
             if Document::parse(note.text.clone()).is_err() {
                 report.failed.push((file, "內容太長或清單太多層"));
+                names.forget(made, refused);
                 continue;
             }
             let object = Object::Note(Box::new(note));
             if object.to_bytes().is_err() {
                 report.failed.push((file, "標題、標籤或內容太長"));
+                names.forget(made, refused);
                 continue;
             }
             report.added += 1;
             changes.push(Change::Put(id, object));
         }
         report.left += names.left;
+        // One may have found room after a note that was not taken.
+        let without = |name: &&Vec<u16>| !names.tags.contains_key(*name);
+        report.untagged = names.refused.iter().filter(without).count();
         names.shown.tell(&mut report);
         if report.added > 0 {
             let tags = names.new_tags.into_iter();
             changes.extend(tags.map(|(id, name)| Change::Put(id, Object::Tag { name })));
         }
-        if !report.failed.is_empty() || (report.left > 0 && report.added > 0) {
+        let lacking = report.left > 0 || report.untagged > 0;
+        if !report.failed.is_empty() || (lacking && report.added > 0) {
             let id = self.note_id()?;
             let mut note = Note::new(now);
             note.title = match self.today() {
@@ -335,17 +377,38 @@ fn told(report: &Report) -> String {
             "{left} 個圖片或附件沒有匯入（找不到、太大，或沒有筆記用到），請保留原來的資料夾。\n"
         ));
     }
+    if report.untagged > 0 {
+        let untagged = report.untagged;
+        out.push_str(&format!("標籤太多，有 {untagged} 個沒有建立。\n"));
+    }
     if !report.failed.is_empty() {
         out.push_str("\n## 沒有匯入的檔案\n");
+        let most = out.len() + LISTED;
+        let mut named = 0;
         for (name, why) in report.failed.iter().take(TOLD) {
-            let name = escape("- ", &name.replace(['\n', '\r'], " "));
-            out.push_str(&format!("- {name}：{why}\n"));
+            let mut short: String = name.chars().take(NAMED).collect();
+            if short.len() < name.len() {
+                short.push('…');
+            }
+            let name = escape("- ", &short.replace(['\n', '\r'], " "));
+            let line = format!("- {name}：{why}\n");
+            if out.len() + line.len() > most {
+                break;
+            }
+            out.push_str(&line);
+            named += 1;
         }
-        if let Some(more @ 1..) = report.failed.len().checked_sub(TOLD) {
+        if let Some(more @ 1..) = report.failed.len().checked_sub(named) {
             out.push_str(&format!("- 還有 {more} 個\n"));
         }
     }
     out
+}
+
+/// Whether a text has far more lines than a note may, so that it is not worth reading.
+fn too_many_lines(text: &str) -> bool {
+    let ends = text.bytes().filter(|b| matches!(b, b'\n' | b'\r')).count();
+    ends - text.matches("\r\n").count() > 2 * MAX_LINES
 }
 
 /// The files that may be notes, and the others.

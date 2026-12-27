@@ -409,6 +409,8 @@ fn types(root: &mut Element) -> Result<bool, TemplateError> {
         let named = named.to_lowercase();
         let odd = ["macro", "vba", "oleobject", "activex"];
         refused |= odd.iter().any(|word| named.contains(word));
+        // A drawing in XML, whatever the name of its part ends with.
+        refused |= named.trim_start().starts_with("image/") && named.contains("xml");
         // Pictures and fonts are not looked into, so Word must not read them as more.
         let picture = named.starts_with("image/") && !named.contains("xml");
         let font = end == "odttf" && named.ends_with(".obfuscatedfont");

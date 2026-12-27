@@ -589,3 +589,15 @@ fn whole(template: &[u8]) -> String {
         .map(|(name, content)| name + &String::from_utf8(content).unwrap())
         .collect()
 }
+
+#[test]
+fn a_drawing_in_a_part_that_is_named_as_words_is_refused() {
+    for types in [
+        "<Types><Override PartName=\"/word/a.xml\" ContentType=\"image/svg+xml\"/></Types>",
+        "<Types><Default Extension=\"xml\" ContentType=\"IMAGE/SVG+XML\"/></Types>",
+    ] {
+        let more = [("[Content_Types].xml", types), ("word/a.xml", "<svg/>")];
+        let result = filled(&template(&p("{{標題}}"), &more), &note());
+        assert_eq!(result.unwrap_err(), TemplateError::Refused, "{types}");
+    }
+}

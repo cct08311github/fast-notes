@@ -26,6 +26,8 @@ const PARTS: &str = "<Relationships xmlns=\"http://schemas.openxmlformats.org/pa
 const MONO: &str = "<w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\"/><w:sz w:val=\"20\"/>";
 /// Levels of a list in Word.
 const LEVELS: u8 = 9;
+/// Columns of a table in Word.
+const COLUMNS: usize = 63;
 /// One level in, in twentieths of a point.
 const INDENT: u32 = 420;
 
@@ -161,7 +163,7 @@ fn lines(page: &Page, manner: Manner, look: &Look, out: &mut String) {
 fn table(rows: &[&Paragraph], manner: Manner, look: &Look, out: &mut String) {
     let columns = rows.iter().map(|row| row.cells.len()).max().unwrap_or(0);
     // Word takes no more, and refuses a table without any.
-    let columns = columns.min(63);
+    let columns = columns.min(COLUMNS);
     if columns == 0 {
         return;
     }
@@ -182,8 +184,11 @@ fn table(rows: &[&Paragraph], manner: Manner, look: &Look, out: &mut String) {
     for row in rows {
         out.push_str("<w:tr>");
         for column in 0..columns {
-            let cell = row.cells.get(column);
-            let text = cell.map_or_else(String::new, |c| words(row, c.start, c.end, manner));
+            // The last column of a table that is too wide holds all that is left.
+            let most = if column + 1 == COLUMNS { usize::MAX } else { 1 };
+            let cells = row.cells.iter().skip(column).take(most);
+            let cells: Vec<_> = cells.map(|c| words(row, c.start, c.end, manner)).collect();
+            let text = cells.join(&run(" / ", ""));
             let width = format!("<w:tcPr><w:tcW w:w=\"{wide}\" w:type=\"dxa\"/></w:tcPr>");
             out.push_str(&format!("<w:tc>{width}{}</w:tc>", paragraph("", &text)));
         }

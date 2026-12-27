@@ -8,7 +8,10 @@ use std::path::Path;
 use common::{team_desk, write_in};
 use fastnotes_app::day::Deed;
 use fastnotes_app::draft::Draft;
-use fastnotes_app::export::{export, file_name, store, unpack, Format, Manner};
+use fastnotes_app::export::{
+    export, file_name, store, template_day, unpack, write_table, Cell, Format, Manner, Table,
+    TableFormat,
+};
 use fastnotes_app::paragraph::Names;
 use fastnotes_app::vaults::Home;
 use fastnotes_core::date::Date;
@@ -233,4 +236,63 @@ fn the_days_of_a_draft() {
     ] {
         assert_eq!(Draft::parse(task, today), None, "{task}");
     }
+}
+
+/// The part of this name in a file of Word or Excel.
+fn part(file: &[u8], wanted: &str) -> String {
+    let parts = unpack(file).unwrap();
+    let found = parts.into_iter().find(|(name, _)| name == wanted);
+    String::from_utf8(found.unwrap().1).unwrap()
+}
+
+#[test]
+fn a_cell_with_too_many_words_says_that_it_was_cut() {
+    const CUT: &str = "…（太長，未完整匯出）";
+    for (length, cut) in [(32_767, false), (32_768, true)] {
+        let table = Table {
+            columns: vec![("內容", 20)],
+            rows: vec![vec![Cell::Text("字".repeat(length))]],
+        };
+        let sheet = part(
+            &write_table(table, TableFormat::Excel),
+            "xl/worksheets/sheet1.xml",
+        );
+        let words = sheet.matches('字').count() + if cut { CUT.chars().count() } else { 0 };
+        assert_eq!((sheet.contains(CUT), words), (cut, 32_767));
+    }
+}
+
+#[test]
+fn a_table_wider_than_word_takes_keeps_all_its_cells() {
+    let mut note = Note::new(1);
+    let row: String = (1..=70).map(|at| format!("| 格{at} ")).collect();
+    note.text = format!("{row}|\n");
+    let manner = Manner {
+        format: Format::Word,
+        words: &str::to_string,
+        simplified: false,
+    };
+    let file = export(&note, &Names::new(), manner).unwrap();
+    let main = part(&file, "word/document.xml");
+    assert_eq!(main.matches("<w:tc>").count(), 63);
+    let last = main.rsplit("<w:tc>").next().unwrap();
+    for at in 63..=70 {
+        assert!(last.contains(&format!("格{at}")), "{at}");
+    }
+    assert_eq!(last.matches("> / <").count(), 7);
+}
+
+#[test]
+fn a_template_is_not_exchanged_for_none_without_a_day() {
+    let template = Path::new("t.docx");
+    let day = Date::new(2026, 1, 5).unwrap();
+    assert_eq!(
+        template_day(Some(template), None),
+        Err("電腦的日期不正確，沒有匯出")
+    );
+    assert_eq!(
+        template_day(Some(template), Some(day)),
+        Ok(Some((template, day)))
+    );
+    assert_eq!(template_day(None, None), Ok(None));
 }

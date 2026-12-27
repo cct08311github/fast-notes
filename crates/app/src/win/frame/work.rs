@@ -50,8 +50,8 @@ use crate::day::{explain_day, DayError, Deed};
 use crate::desk::{explain, explain_store, title_of, Desk};
 use crate::draft::Draft;
 use crate::export::{
-    explain_template, export, file_name, fill, read_template, risky, store, write_table,
-    ArchiveFormat, Cell, Manner, TableFormat,
+    explain_template, export, file_name, fill, read_template, risky, store, template_day,
+    write_table, ArchiveFormat, Cell, Manner, TableFormat,
 };
 use crate::files::{self, Picked};
 use crate::import;
@@ -2035,9 +2035,13 @@ impl Work {
         };
         let note = self.desk.vaults().note(id);
         let names = self.desk.names();
-        let filled = note.zip(self.desk.today()).zip(choice.template.as_deref());
-        let content = match filled {
-            Some(((note, day), template)) => {
+        let day = template_day(choice.template.as_deref(), self.desk.today());
+        let template = match day {
+            Ok(template) => template,
+            Err(words) => return self.toast.show(words, None, now),
+        };
+        let content = match note.zip(template) {
+            Some((note, (template, day))) => {
                 let content = read_template(template);
                 match content.and_then(|content| fill(note, names, manner, &content, day)) {
                     Ok(content) => Some(content),

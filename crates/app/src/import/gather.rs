@@ -46,6 +46,15 @@ pub fn gather(chosen: &[PathBuf]) -> Vec<Source> {
 
 /// The same files with those in packed ones in their place.
 pub fn unpacked(files: Vec<Source>) -> Vec<Source> {
+    let room = Room {
+        files: MANY,
+        bytes: LARGEST + shown::LARGEST,
+    };
+    unpacked_within(files, room)
+}
+
+/// [`unpacked`] with the room that all packed files have together.
+fn unpacked_within(files: Vec<Source>, mut room: Room) -> Vec<Source> {
     let mut out = Vec::with_capacity(files.len());
     for file in files {
         let bytes = match &file.bytes {
@@ -55,10 +64,6 @@ pub fn unpacked(files: Vec<Source>) -> Vec<Source> {
                 continue;
             }
         };
-        let room = Room {
-            files: MANY,
-            bytes: LARGEST + shown::LARGEST,
-        };
         let Some(packed) = unpack_any(bytes, &room) else {
             out.push(Source {
                 bytes: Err("這個 ZIP 讀不出來，或內容太多"),
@@ -66,6 +71,9 @@ pub fn unpacked(files: Vec<Source>) -> Vec<Source> {
             });
             continue;
         };
+        room.files = room.files.saturating_sub(packed.len());
+        let bytes: usize = packed.iter().map(|(_, bytes)| bytes.len()).sum();
+        room.bytes = room.bytes.saturating_sub(bytes);
         let packed = packed.into_iter().filter(|(name, _)| !name.ends_with('/'));
         out.extend(packed.map(|(name, bytes)| Source {
             name: format!("{}/{name}", file.name),
@@ -152,4 +160,37 @@ fn read(path: &Path, room: &mut usize) -> Result<Vec<u8>, &'static str> {
     file.map_err(|_| "無法讀取檔案")?;
     *room = room.checked_sub(bytes.len()).ok_or(TOO_MANY)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::export::pack;
+
+    #[test]
+    fn packed_files_share_their_room() {
+        let packed = |name: &str| Source {
+            name: format!("{name}.zip"),
+            changed_ms: None,
+            bytes: Ok(pack(&[("a.md", b"123"), ("b.md", b"456")])),
+        };
+        // Each fits, and both do not, for their number or for their size.
+        for (files, bytes) in [(3, 100), (100, 11)] {
+            for one in ["一", "二"] {
+                let read = unpacked_within(vec![packed(one)], Room { files, bytes });
+                assert!(read.len() == 2 && read.iter().all(|file| file.bytes.is_ok()));
+            }
+            let both = vec![packed("一"), packed("二")];
+            let read = unpacked_within(both, Room { files, bytes });
+            let read: Vec<_> = read.iter().map(|f| (&*f.name, f.bytes.is_ok())).collect();
+            let expected = [
+                ("一.zip/a.md", true),
+                ("一.zip/b.md", true),
+                ("二.zip", false),
+            ];
+            assert_eq!(read, expected);
+        }
+    }
 }

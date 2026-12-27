@@ -5,13 +5,13 @@ use std::collections::{HashMap, HashSet};
 
 use fastnotes_core::date::{Date, Month};
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{Document, Mark};
+use fastnotes_core::syntax::{Document, Mark, MAX_BYTES};
 use fastnotes_note::Origin;
 use fastnotes_work::{Light, NoteKind};
 use serde_json::Value;
 
 use super::markdown::Page;
-use super::{blank, several, Body, Found, Source};
+use super::{blank, several, too_many_lines, Body, Found, Source};
 use crate::export::{plain, source};
 
 /// How many values a file may have, as each takes far more room than its characters.
@@ -52,12 +52,11 @@ fn one(
     now: u64,
 ) -> Option<Found> {
     let mut note = blank(file, read["title"].as_str()?, now);
-    note.created_ms = read["created_ms"].as_u64()?;
+    note.created_ms = read["created_ms"].as_u64()?.min(now);
     note.kind = kind(&read["kind"])?;
     note.origin = match read["origin"].as_str()? {
         "recognised" => Origin::Recognised,
         "generated" => Origin::Generated,
-        "locked" => Origin::Locked,
         _ => Origin::Imported,
     };
     note.sensitive = read["sensitive"].as_bool().unwrap_or(false);
@@ -69,13 +68,23 @@ fn one(
     note.aliases = several(words(&read["aliases"])?);
     let tags = words(&read["tags"])?.into_iter();
     let tags = tags.filter_map(|id| named.get(&Id::parse(&id)?).cloned());
+    let tags = several(tags);
+    let written = read["text"].as_str()?;
+    let body = if written.len() > MAX_BYTES || too_many_lines(written) {
+        // Left as it is, to be refused where all texts are looked at, which counts only
+        // one kind of line end.
+        note.text = written.replace('\r', "\n");
+        Body::Ready
+    } else {
+        Body::Page(Page::own(&text(written, ids, named)))
+    };
     Some(Found {
         file: file.name.clone(),
         name: note.title.clone(),
         id: Some(Id::parse(read["id"].as_str()?)?),
         note,
-        tags: several(tags),
-        body: Body::Page(Page::own(&text(read["text"].as_str()?, ids, named))),
+        tags,
+        body,
     })
 }
 

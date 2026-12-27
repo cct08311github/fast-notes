@@ -129,10 +129,9 @@ fn named(text: &str) -> Lines {
         for rest in line.split('^').skip(1) {
             let end = rest.find(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit());
             let name = rest.get(..end.unwrap_or(rest.len())).unwrap_or_default();
-            if !name.is_empty() {
-                let lines = found.entry(name.into()).or_default();
-                *lines.entry(print).or_default() += 1;
-            }
+            // Also with no name after the sign: the rest of it may be on another line.
+            let lines = found.entry(name.into()).or_default();
+            *lines.entry(print).or_default() += 1;
         }
     }
     found
@@ -161,10 +160,8 @@ pub(crate) struct Mine {
     /// Everything vouched for since the vault was opened, so that a line taken out and
     /// put back again by the user is still theirs, about the words it was written for.
     known: BTreeMap<Print, Print>,
-    /// The lines with a name in the note as it was last shown, but for the logs that count.
-    lines: Lines,
-    /// Names in it that others put there, or put into another line. A log of this name
-    /// may be hidden, such as in code, and come out by whatever the user does next.
+    /// Names that others have in lines of it other than logs that count. A log of such a
+    /// name may be hidden, such as in code, and come out by whatever the user does next.
     foreign: BTreeSet<String>,
 }
 
@@ -190,18 +187,12 @@ impl Mine {
                 *count = count.saturating_sub(1);
             }
         }
+        // What the user made adds no name, and takes one away only with its last line.
         let foreign = lines.iter().filter(|(name, lines)| {
-            let before = self.lines.get(*name);
-            let new = |(line, count): (&Print, &usize)| {
-                count > before.and_then(|lines| lines.get(line)).unwrap_or(&0)
-            };
-            match self.foreign.contains(*name) {
-                true => lines.values().any(|count| *count > 0),
-                false => !own && lines.iter().any(new),
-            }
+            let there = lines.values().any(|count| *count > 0);
+            there && (!own || self.foreign.contains(*name))
         });
         self.foreign = foreign.map(|(name, _)| name.clone()).collect();
-        self.lines = lines;
         let vouches = vouched.iter().map(|vouch| (vouch.log, vouch.words));
         self.known.extend(vouches);
         self.vouched = vouched.to_vec();
@@ -240,11 +231,14 @@ impl Mine {
         next.map(|(log, words)| Vouch { log, words }).collect()
     }
 
-    /// Whether others put this name into what is shown, maybe with more after it.
+    /// Whether others have this name in what is shown, maybe with more after it, or only
+    /// its beginning.
     fn brought(&self, name: Anchor) -> bool {
         let name = name.as_str();
         let mut after = self.foreign.range(name.to_string()..);
-        after.next().is_some_and(|other| other.starts_with(name))
+        let longer = after.next().is_some_and(|other| other.starts_with(name));
+        let mut starts = (0..name.len()).filter_map(|end| name.get(..end));
+        longer || starts.any(|start| self.foreign.contains(start))
     }
 }
 
@@ -469,5 +463,58 @@ mod tests {
         assert_eq!(valid(&to, &next), []);
         let alone = to.replace("- 別的 ^t\n", "");
         assert_eq!(valid(&alone, &next), [("a".into(), false)]);
+    }
+
+    /// Lets me take my log out, shows me what others made of the note, and then lets me
+    /// make the first text of it again. What counts then.
+    fn put_back(mine: &mut Mine, text: &str, without: &str, others: &str) -> Vec<(String, bool)> {
+        let next = edit(mine, text, without, Cause::Written);
+        assert_eq!(valid(without, &next), []);
+        let next = edit(mine, others, text, Cause::Written);
+        valid(text, &next)
+    }
+
+    #[test]
+    fn a_log_moved_and_then_hidden_by_others_stays_unverified() {
+        let (mut mine, text) = said();
+        let log = text.replace("- [ ] 選廠商 ^t\n", "");
+        let moved = format!("- [ ] 乙 ^u\n{log}");
+        let next = edit(&mut mine, &text, &moved, Cause::Written);
+        assert_eq!(valid(&moved, &next), []);
+        let hidden = format!("- [ ] 選廠商 ^t\n```\n{log}```\n");
+        let next = edit(&mut mine, &hidden, &text, Cause::Written);
+        assert_eq!(valid(&text, &next), []);
+    }
+
+    #[test]
+    fn a_log_whose_task_i_took_out_stays_unverified() {
+        let (mut mine, text) = said();
+        let log = text.replace("- [ ] 選廠商 ^t\n", "");
+        let others = format!("- [ ] 選廠商 ^t\n\n{log}");
+        assert_eq!(put_back(&mut mine, &text, &log, &others), []);
+    }
+
+    #[test]
+    fn a_log_whose_name_others_split_stays_unverified() {
+        for split in ["^ab\ncd", "^\nabcd"] {
+            let mut mine = Mine::default();
+            let without = "- [ ] 選廠商 ^t\n";
+            let text = format!("{without}  - [!log] 可以 k:note by:[n:{ME}] ^abcd\n");
+            let name = Cause::Said(Anchor::parse("abcd").unwrap());
+            let next = edit(&mut mine, without, &text, name);
+            assert_eq!(valid(&text, &next), [("abcd".into(), false)]);
+            let others = text.replace("^abcd", split);
+            assert_eq!(put_back(&mut mine, &text, without, &others), [], "{split}");
+        }
+    }
+
+    #[test]
+    fn a_log_that_i_cut_and_put_back_alone_stays_verified() {
+        let (mut mine, text) = said();
+        let next = mine.next(&logs("- [ ] 選廠商 ^t\n"), ME, Cause::Written);
+        show(&mut mine, "- [ ] 選廠商 ^t\n", &next, true);
+        assert_eq!(valid(&text, &next), []);
+        let next = mine.next(&logs(&text), ME, Cause::Written);
+        assert_eq!(valid(&text, &next), [("a".into(), false)]);
     }
 }

@@ -310,6 +310,8 @@ fn own_parts(text: &str) -> Vec<Part> {
 
 fn parts(text: &str, head: &mut Head) -> Vec<Part> {
     let mut parts: Vec<Part> = Vec::new();
+    // The last line in them with words, so that a property need not look for it.
+    let mut last: Option<usize> = None;
     let mut lines = text.trim_end().split('\n');
     // Until something else is said, properties are of the page.
     let mut begun = false;
@@ -345,11 +347,11 @@ fn parts(text: &str, head: &mut Head) -> Vec<Part> {
             continue;
         }
         if let Some((name, value)) = property(after) {
-            let last = parts.iter_mut().rev().find_map(|part| match part {
-                Part::Line(line) if !line.text.trim().is_empty() => Some(line),
+            let above = match last.and_then(|at| parts.get_mut(at)) {
+                Some(Part::Line(line)) => Some(line),
                 _ => None,
-            });
-            let known = match (name, last) {
+            };
+            let known = match (name, above) {
                 ("id", Some(line)) if item.is_empty() => {
                     line.block = Some(value.to_lowercase());
                     true
@@ -367,6 +369,7 @@ fn parts(text: &str, head: &mut Head) -> Vec<Part> {
             };
             if !known {
                 let text = line.replacen("::", "：", 1);
+                last = Some(parts.len());
                 parts.push(Part::Line(Line {
                     text,
                     ..Line::default()
@@ -394,6 +397,9 @@ fn parts(text: &str, head: &mut Head) -> Vec<Part> {
                     continue;
                 }
             }
+        }
+        if !bare.is_empty() {
+            last = Some(parts.len());
         }
         parts.push(Part::Line(Line {
             text: line.to_string(),
@@ -423,27 +429,23 @@ impl Page {
         }
     }
 
-    /// A first heading that only says the title again goes.
+    /// A first heading that only says the title again goes, and with it blank lines and
+    /// empty headings.
     fn drop_title(&mut self, title: &str) {
-        let first = self.parts.iter().position(|part| match part {
-            Part::Line(line) => !line.text.trim().is_empty(),
-            Part::Code(..) => true,
-        });
-        let Some(at) = first else {
-            self.parts.clear();
-            return;
-        };
-        self.parts.drain(..at);
-        if let Some(Part::Line(line)) = self.parts.first() {
-            let same = line
-                .text
-                .strip_prefix("# ")
-                .is_some_and(|h| h.trim() == title);
-            if same && line.block.is_none() {
-                self.parts.remove(0);
-                self.drop_title("");
+        let mut title = title;
+        // How many parts go, counted first so that they are taken out in one step.
+        let mut gone = 0;
+        while let Some(Part::Line(line)) = self.parts.get(gone) {
+            if !line.text.trim().is_empty() {
+                let heading = line.text.strip_prefix("# ");
+                if line.block.is_some() || heading.is_none_or(|h| h.trim() != title) {
+                    break;
+                }
+                title = "";
             }
+            gone += 1;
         }
+        self.parts.drain(..gone);
     }
 
     /// The lines that Logseq has a name for, with the name they get here.
@@ -603,6 +605,12 @@ impl Writer<'_, '_> {
         }
 
         let (words, mut fields) = self.fields(rest, state);
+        // An open task has no day on which it was finished; it stays as words.
+        if state == Some(State::Todo) {
+            if let Some(day) = fields.done.take() {
+                fields.lost.insert(0, format!("完成：{day}"));
+            }
+        }
         if matches!(state, Some(State::Todo | State::Done)) {
             fields.due = fields.due.or(line.due.map(Due::Day));
         }
@@ -791,7 +799,11 @@ impl Writer<'_, '_> {
             while !rest.is_char_boundary(far) {
                 far -= 1;
             }
-            let near = rest.get(..far).unwrap_or_default();
+            let mut near = rest.get(..far).unwrap_or_default();
+            // A run of backticks cut in two cannot end anything, as its length is unknown.
+            if rest.get(far..).is_some_and(|more| more.starts_with('`')) {
+                near = near.trim_end_matches('`');
+            }
             let piece = match c {
                 '\\' | '`' | '[' | '#' | '*' | '~' => piece(near, before),
                 // These are only words here.
@@ -858,10 +870,10 @@ impl Writer<'_, '_> {
                     }
                 }
                 Piece::Block(_) => self.link(known),
-                Piece::Tag(name) => {
-                    let tag = self.names.tag(name, self.make)?;
-                    self.out.push_str(&format!("#[t:{tag}]"));
-                }
+                Piece::Tag(name) => match self.names.tag(name, self.make)? {
+                    Some(tag) => self.out.push_str(&format!("#[t:{tag}]")),
+                    None => self.plain(text.get(at - len..at).unwrap_or_default()),
+                },
                 Piece::Raw(raw) => self.out.push_str(raw),
                 Piece::Format(mark, inner) => {
                     self.out.push_str(mark);
@@ -1150,4 +1162,43 @@ fn address(rest: &str) -> Option<(&str, &str, usize)> {
     let target = inner.get(..close)?.trim();
     let target = target.split([' ', '\t']).next()?;
     (!target.is_empty()).then_some((label, target, end + 1 + close + 2))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Reads a page that may be longer than an import takes, and tells what is left.
+    fn lines(text: &str) -> usize {
+        let file = Source {
+            name: "x.md".into(),
+            changed_ms: None,
+            bytes: Ok(Vec::new()),
+        };
+        let start = Instant::now();
+        let found = read(&file, text, 1);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        match found.body {
+            Body::Page(page) => page.parts.len(),
+            Body::Ready => 0,
+        }
+    }
+
+    #[test]
+    fn many_empty_headings_under_the_title_go_in_one_step() {
+        let text = format!("# x\n{}end", "# \n\n".repeat(200_000));
+        assert_eq!(lines(&text), 1);
+    }
+
+    #[test]
+    fn properties_after_many_blank_lines_take_no_time() {
+        let text = format!("{}{}x", "\n".repeat(80_000), "a::\n".repeat(80_000));
+        assert_eq!(lines(&text), 1);
+    }
 }

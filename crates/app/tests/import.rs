@@ -5,14 +5,14 @@ mod common;
 
 use std::collections::{BTreeMap, HashMap};
 
-use common::{desk, team_desk, write, TeamDesk};
+use common::{desk, team_desk, write, TeamDesk, NOW};
 use fastnotes_app::export::{pack, unpack_any, write_archive, ArchiveFormat, Attached, Kept, Room};
 use fastnotes_app::files::mark;
 use fastnotes_app::import::{gather, unpacked, Report, Source};
 use fastnotes_app::paragraph::Names;
 use fastnotes_app::vaults::Home;
 use fastnotes_core::id::Id;
-use fastnotes_core::syntax::{Document, InlineKind, LineKind, State};
+use fastnotes_core::syntax::{Document, Inline, InlineKind, LineKind, State};
 use fastnotes_note::{Note, Object, Origin};
 
 fn file(name: &str, text: impl AsRef<[u8]>) -> Source {
@@ -696,4 +696,204 @@ fn packed_files_do_not_share_their_bytes() {
     // All but the name.
     packed.copy_within(lists[0]..lists[0] + 46, lists[1]);
     assert!(unpack_any(&packed, &room).is_none());
+}
+
+/// A page with far more lines than a note may have is not read at all.
+#[test]
+fn a_file_with_far_too_many_lines_is_refused_at_once() {
+    let (mut desk, _) = desk();
+    let files = vec![
+        file("a.md", "a\n".repeat(40_002)),
+        file("b.txt", "a\r".repeat(40_002)),
+        file("c.md", "a"),
+    ];
+    let report = take(&mut desk, files);
+    let failed = [
+        ("a.md".to_string(), "行數太多"),
+        ("b.txt".into(), "行數太多"),
+    ];
+    assert_eq!((report.added, report.failed.as_slice()), (1, &failed[..]));
+}
+
+fn json(notes: &[(&str, &str, u64, &str)]) -> Source {
+    let notes: Vec<_> = notes
+        .iter()
+        .enumerate()
+        .map(|(at, (title, text, created, origin))| {
+            serde_json::json!({
+                "id": format!("{:032x}", at + 1), "title": title, "text": text,
+                "kind": {"is": "plain"}, "tags": [], "aliases": [], "origin": origin,
+                "created_ms": created,
+            })
+        })
+        .collect();
+    let whole =
+        serde_json::json!({"format": "fastnotes", "version": 1, "names": {}, "notes": notes});
+    file("a.json", whole.to_string())
+}
+
+#[test]
+fn a_text_in_json_that_is_too_long_is_not_taken_apart() {
+    let mark = "[x](a:0123456789abcdef0123456789abcdef)\n";
+    let person = "@[n:0123456789abcdef0123456789abcdef]\r";
+    for text in [
+        format!("{mark}{}", "a\n".repeat(40_002)),
+        format!("{mark}{}", "a".repeat(4 << 20)),
+        person.repeat(40_002),
+    ] {
+        let (mut desk, _) = desk();
+        let files = vec![json(&[
+            ("大", &text, 1, "written"),
+            ("小", "b", 1, "written"),
+        ])];
+        let report = take(&mut desk, files);
+        assert_eq!((report.added, report.failed.len(), report.left), (1, 1, 0));
+        assert!(notes(&desk).contains_key("小"));
+    }
+}
+
+#[test]
+fn json_cannot_claim_to_be_from_later_or_from_a_locked_screen() {
+    let (mut desk, _) = desk();
+    take(&mut desk, vec![json(&[("自", "x", u64::MAX, "locked")])]);
+    let note = notes(&desk).remove("自").unwrap().1;
+    assert_eq!((note.origin, note.created_ms), (Origin::Imported, NOW));
+}
+
+/// The end of code must not be taken from a longer run that was only seen in part.
+#[test]
+fn backticks_far_away_do_not_end_code_too_early() {
+    let id = "0123456789abcdef0123456789abcdef";
+    let mut start = format!("@[n:{id}] [[n:{id}]] ");
+    start.push_str(&"a".repeat(2046 - start.len()));
+    let marks = format!("@[n:{id}] who:@[n:{id}] by:@[n:{id}] [x](a:{id}) due:2026-01-05");
+    for head in [String::new(), format!("---\nid: {id}\n---\n\n")] {
+        for begin in ["- [ ] ", ""] {
+            let (mut desk, _) = desk();
+            let text = format!("{head}{begin}`{start}```x {marks}``\n");
+            assert_eq!(take(&mut desk, vec![file("頁.md", text)]).added, 1);
+            let note = notes(&desk).remove("頁").unwrap().1;
+            let document = Document::parse(note.text).unwrap();
+            for line in document.lines() {
+                let fields = line.fields();
+                assert!(
+                    fields.by.is_none() && fields.assignee.is_none(),
+                    "{head}{begin}"
+                );
+                for inline in &line.inlines {
+                    assert!(
+                        !matches!(
+                            inline.kind,
+                            InlineKind::Person(_)
+                                | InlineKind::Note { .. }
+                                | InlineKind::Attachment { .. }
+                        ),
+                        "{head}{begin}: {:?}",
+                        inline.kind
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_day_of_finishing_on_an_open_task_stays_as_words() {
+    for done in ["done:2026-01-05", "✅ 2026-01-05"] {
+        let text = one(&format!("- [ ] 甲 {done} due:2026-02-01"));
+        assert_eq!(text, "- [ ] 甲 完成：2026-01-05 due:2026-02-01");
+    }
+}
+
+#[test]
+fn tags_of_a_note_that_is_not_taken_are_not_made() {
+    let (mut desk, _) = desk();
+    let long = format!(
+        "---\ntags: [屬性]\n---\n#內文 #[[另一個]]\n{}",
+        "a\n".repeat(25_000)
+    );
+    let report = take(&mut desk, vec![file("長.md", long), file("好.md", "#留下")]);
+    assert_eq!((report.added, report.failed.len()), (1, 1));
+    let made: Vec<String> = tags(&desk).into_keys().collect();
+    assert_eq!(made, ["留下"]);
+}
+
+#[test]
+fn one_import_makes_only_so_many_tags() {
+    let (mut desk, _) = desk();
+    let mut text = String::new();
+    for at in 0..5_010 {
+        text.push_str(&format!("#t{at} "));
+        if at % 50 == 49 {
+            text.push('\n');
+        }
+    }
+    let last = "---\ntags: [t0, 多的]\n---\n#[[又 多]] #t1 #t5000";
+    let report = take(&mut desk, vec![file("甲.md", text), file("乙.md", last)]);
+    assert_eq!((report.added, tags(&desk).len()), (2, 5_000));
+    // Ten of the first, and two that only the second has.
+    assert_eq!(report.untagged, 12);
+    let all = notes(&desk);
+    assert!(all["甲"].1.text.contains("#t5009"));
+    let second = &all["乙"].1;
+    assert!(second.text.contains("又 多") && second.text.contains("#t5000"));
+    // Only the one that there was is a mark.
+    assert_eq!(second.text.matches("#[t:").count(), 1, "{}", second.text);
+    assert_eq!(second.tags.len(), 1);
+    let told = all.iter().find(|(title, _)| title.starts_with("匯入報告"));
+    assert!(told
+        .unwrap()
+        .1
+         .1
+        .text
+        .contains("標籤太多，有 12 個沒有建立"));
+}
+
+#[test]
+fn a_report_of_many_long_names_is_not_too_long_to_store() {
+    let (mut desk, _) = desk();
+    let mut files = vec![file("好.md", "a")];
+    files.extend((0..5_000).map(|at| file(&format!("{}{at}.md", "長".repeat(300)), [0])));
+    let report = take(&mut desk, files);
+    assert_eq!((report.added, report.failed.len()), (1, 5_000));
+    let all = notes(&desk);
+    assert!(all.contains_key("好"));
+    let told = all.iter().find(|(title, _)| title.starts_with("匯入報告"));
+    let text = &told.unwrap().1 .1.text;
+    assert!(text.len() < (1 << 20) + 1024, "{}", text.len());
+    assert!(text.contains(&format!("- {}…：", "長".repeat(200))));
+    assert!(!text.contains(&"長".repeat(201)));
+    let named = text.lines().filter(|line| line.ends_with("UTF-8")).count();
+    assert!(text.contains(&format!("- 還有 {} 個", 5_000 - named)));
+}
+
+/// Long lines with code in them, so that runs of backticks lie across where the end of one
+/// is looked for no further.
+#[test]
+fn any_long_line_of_code_is_taken_safely() {
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    for first in 1..4 {
+        for filler in 2_040..2_050 {
+            for second in 1..4 {
+                for end in 1..4 {
+                    let (open, run) = ("`".repeat(first), "`".repeat(second));
+                    let text = format!(
+                        "{open}{}{run}x @[n:{ID}] by:@[n:{ID}]{}",
+                        "a".repeat(filler),
+                        "`".repeat(end)
+                    );
+                    let (mut desk, _) = desk();
+                    take(&mut desk, vec![file("頁.md", text)]);
+                    let note = notes(&desk).remove("頁").unwrap().1;
+                    let document = Document::parse(note.text).unwrap();
+                    for line in document.lines() {
+                        assert!(line.fields().by.is_none());
+                        let person = |i: &Inline| matches!(i.kind, InlineKind::Person(_));
+                        let found = line.inlines.iter().any(person);
+                        assert!(!found, "{first} {filler} {second} {end}");
+                    }
+                }
+            }
+        }
+    }
 }

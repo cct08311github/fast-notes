@@ -158,6 +158,19 @@ fn visible(words: &str, names: &Names) -> String {
     line.map_or_else(String::new, |line| paragraph(&line, 0, false, names).text)
 }
 
+/// The template that was chosen with the day it is filled in with. Without the day nothing
+/// is written, as a file without the template would not be what was asked for.
+pub fn template_day(
+    template: Option<&Path>,
+    today: Option<Date>,
+) -> Result<Option<(&Path, Date)>, &'static str> {
+    match (template, today) {
+        (Some(template), Some(day)) => Ok(Some((template, day))),
+        (Some(_), None) => Err("電腦的日期不正確，沒有匯出"),
+        (None, _) => Ok(None),
+    }
+}
+
 /// Reads the file of a template.
 pub fn read_template(path: &Path) -> Result<Vec<u8>, TemplateError> {
     let mut content = Vec::new();

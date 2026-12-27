@@ -11,6 +11,8 @@ use super::zip;
 
 /// Characters that Excel takes in one cell.
 const LONGEST: usize = 32_767;
+/// What ends the words of a cell that had more than that.
+const CUT: &str = "…（太長，未完整匯出）";
 /// The first day whose number is the same for all, as Excel thinks that 1900 had a
 /// 29 February.
 const MARCH_1900: i64 = 61;
@@ -195,7 +197,13 @@ fn row(cells: &[Cell], number: usize, look: u8, out: &mut String) {
 }
 
 fn words_cell(words: &str, place: &str, look: u8) -> String {
-    let words: String = words.chars().take(LONGEST).collect();
+    let words: String = match words.chars().nth(LONGEST) {
+        None => words.into(),
+        Some(_) => {
+            let room = LONGEST - CUT.chars().count();
+            words.chars().take(room).chain(CUT.chars()).collect()
+        }
+    };
     // `_x000D_` would be read as the character of that number.
     let words = text(&words.replace("_x", "_x005F_x"));
     format!(
