@@ -763,3 +763,66 @@ fn the_folder_of_the_one_shown_is_looked_in_first() {
     let ours = shown.opened_by(&secret(), 256 << 20).unwrap();
     assert!(shown.tell_switched(&ours).starts_with("最新的一份不能用"));
 }
+
+#[test]
+fn a_backup_without_the_team_space_keeps_old_ones() {
+    let root = folder("backup-shut-space");
+    let backups = root.join("backups");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    desk.found(&place).unwrap();
+    write(&mut desk, Home::Team, "團隊的", "一\n");
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    assert_eq!((desk.tell_backup(), days(&desk, &place).len()), (None, 1));
+    drop(desk);
+
+    std::fs::rename(root.join("notes/spaces"), root.join("notes/away")).unwrap();
+    let opened = place.unlock(&secret()).unwrap();
+    assert!(opened.trouble.is_some());
+    let mut desk = Desk::new(opened, SystemClock, SystemRng, 0);
+    desk.start_writing(false).unwrap();
+    make(&mut desk);
+    assert_eq!(desk.tell_backup(), Some("備份缺團隊空間"));
+    let said = desk.backup_page(&place).said;
+    let words = "這次備份沒有包含團隊空間，舊備份都保留著。";
+    assert!(said.contains(&(words.into(), true)), "{said:?}");
+    // The day has its backup, and the earlier one is still there.
+    assert_eq!(desk.backup_at(Instant::now()), None);
+    assert_eq!(days(&desk, &place).len(), 2);
+}
+
+#[test]
+fn a_backup_tells_of_a_file_that_is_gone_or_damaged() {
+    let root = folder("backup-damaged-file");
+    let backups = root.join("backups");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    write(&mut desk, Home::Mine, "有附件", "一\n");
+    let bytes = Zeroizing::new("附件".as_bytes().to_vec());
+    desk.attach(&[("a.txt".into(), bytes)]).unwrap();
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    assert_eq!((desk.tell_backup(), days(&desk, &place).len()), (None, 1));
+
+    let mut held = files(&root.join("notes/vault/att"));
+    let file = held.pop().unwrap();
+    let whole = std::fs::read(&file).unwrap();
+    let mut damaged = whole.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    for bytes in [Some(damaged), None] {
+        match bytes {
+            Some(bytes) => std::fs::write(&file, bytes).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        }
+        let before = days(&desk, &place).len();
+        make(&mut desk);
+        assert_eq!(desk.tell_backup(), Some("有附件損壞或不見"));
+        assert_eq!(days(&desk, &place).len(), before + 1);
+        let said = desk.backup_page(&place).said;
+        let words = "有 1 個附件已損壞或不見，舊備份都保留著。";
+        assert!(said.contains(&(words.into(), true)), "{said:?}");
+    }
+
+    std::fs::write(&file, whole).unwrap();
+    make(&mut desk);
+    assert_eq!((desk.tell_backup(), days(&desk, &place).len()), (None, 1));
+}

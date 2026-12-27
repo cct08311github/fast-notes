@@ -12,6 +12,7 @@ mod shown;
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{escape, Anchor, Document, MAX_BYTES, MAX_LINES};
@@ -48,7 +49,7 @@ const TOO_MANY: &str = "一次匯入太多，請分幾次";
 /// A file as it was found.
 pub struct Source {
     /// Its name, with the folders it is in below the chosen one, divided by `/`.
-    pub name: String,
+    pub name: Arc<str>,
     /// When it was last changed, in UTC milliseconds.
     pub changed_ms: Option<u64>,
     /// What is in it, or why that is not known.
@@ -63,7 +64,7 @@ pub struct Report {
     /// How many were there already.
     pub known: usize,
     /// Files that were not taken, and why.
-    pub failed: Vec<(String, &'static str)>,
+    pub failed: Vec<(Arc<str>, &'static str)>,
     /// Pictures and other files that notes show and that stay where they are.
     pub left: usize,
     /// Tags that were not made, as there were too many.
@@ -75,7 +76,7 @@ pub struct Report {
 /// One note, before the names in it are looked up.
 struct Found {
     /// The file it is from.
-    file: String,
+    file: Arc<str>,
     /// What others call it: the name of the file.
     name: String,
     /// The id it had where this program wrote it. Here it gets one of its own, as a file
@@ -187,6 +188,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let now = self.now_ms();
         let (files, shown) = opened(files, &mut report);
         let mut read_before = HashSet::new();
+        let mut room = json::Room::default();
         for file in files {
             let bytes = match &file.bytes {
                 Ok(bytes) => bytes,
@@ -203,7 +205,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 continue;
             }
             let read = match ending(&file.name) {
-                "json" => json::read(&file, bytes, now),
+                "json" => json::read(&file, bytes, now, &mut room),
                 end => match text(bytes, decode) {
                     Some(text) if text.len() > MAX_BYTES => Err("內容超過 4 MiB"),
                     Some(text) if too_many_lines(&text) => Err("行數太多"),
@@ -261,7 +263,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             let known = match one.id {
                 Some(id) => names.ids.contains_key(&id) || !ids.insert(id),
                 None => {
-                    let (file, note) = (one.file.as_str(), &one.note);
+                    let (file, note) = (&*one.file, &one.note);
                     before.contains(&(file, note.title.as_str(), note.created_ms))
                 }
             };
@@ -508,7 +510,6 @@ fn blank(file: &Source, title: &str, now: u64) -> Note {
     let mut note = Note::new(file.changed_ms.unwrap_or(now));
     note.title = short(title);
     note.origin = Origin::Imported;
-    note.origin_note = file.name.clone();
     note
 }
 
@@ -534,6 +535,7 @@ fn several(names: impl IntoIterator<Item = String>) -> Vec<String> {
 
 fn plain(file: &Source, text: &str, now: u64) -> Found {
     let mut note = blank(file, stem(&file.name), now);
+    note.origin_note = file.name.to_string();
     note.text = escape("", text.trim_end());
     Found {
         file: file.name.clone(),

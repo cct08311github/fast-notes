@@ -514,8 +514,8 @@ fn folders_are_read_whole_and_lead_nowhere_else() {
     std::os::unix::fs::symlink(root.join("外"), root.join("圖/link")).unwrap();
     let files = gather(&[root.join("圖"), root.join("單.txt"), root.join("沒有.md")]);
     let read = |file: &Source| match &file.bytes {
-        Ok(bytes) => (file.name.clone(), bytes.len()),
-        Err(_) => (file.name.clone(), 999),
+        Ok(bytes) => (file.name.to_string(), bytes.len()),
+        Err(_) => (file.name.to_string(), 999),
     };
     let mut read: Vec<_> = files.iter().map(read).collect();
     read.retain(|(name, _)| name != "圖/link");
@@ -708,10 +708,7 @@ fn a_file_with_far_too_many_lines_is_refused_at_once() {
         file("c.md", "a"),
     ];
     let report = take(&mut desk, files);
-    let failed = [
-        ("a.md".to_string(), "行數太多"),
-        ("b.txt".into(), "行數太多"),
-    ];
+    let failed = [("a.md".into(), "行數太多"), ("b.txt".into(), "行數太多")];
     assert_eq!((report.added, report.failed.as_slice()), (1, &failed[..]));
 }
 
@@ -896,4 +893,29 @@ fn any_long_line_of_code_is_taken_safely() {
             }
         }
     }
+}
+
+#[test]
+fn names_that_would_make_a_small_file_huge_are_refused() {
+    let tag = "0123456789abcdef0123456789abcdef";
+    let marks = format!("#[t:{tag}]\n").repeat(1_000);
+    let notes: Vec<_> = (0..200)
+        .map(|at| {
+            serde_json::json!({
+                "id": format!("{:032x}", at + 1), "title": format!("{at}"), "text": marks,
+                "kind": {"is": "plain"}, "tags": [], "aliases": [], "origin": "written",
+                "created_ms": 1,
+            })
+        })
+        .collect();
+    let whole = serde_json::json!({
+        "format": "fastnotes", "version": 1, "names": {tag: "名".repeat(10_000)}, "notes": notes,
+    });
+    let (mut desk, _) = desk();
+    let report = take(
+        &mut desk,
+        vec![file("a.json", whole.to_string()), file("b.md", "b")],
+    );
+    let failed = [("a.json".into(), "檔案太大，請分幾次匯出")];
+    assert_eq!((report.added, report.failed.as_slice()), (1, &failed[..]));
 }

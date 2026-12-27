@@ -34,7 +34,7 @@ pub fn gather(chosen: &[PathBuf]) -> Vec<Source> {
     let mut others = all.others.into_iter();
     let mut other = others.next();
     for file in &mut files {
-        if let Some((_, path)) = other.take_if(|(name, _)| *name == file.name) {
+        if let Some((_, path)) = other.take_if(|(name, _)| **name == *file.name) {
             if mentioned.has(&file.name) {
                 file.bytes = read(&path, &mut room);
             }
@@ -73,7 +73,7 @@ fn unpacked_within(files: Vec<Source>, mut room: Room) -> Vec<Source> {
         };
         let packed = packed.into_iter().filter(|(name, _)| !name.ends_with('/'));
         out.extend(packed.map(|(name, bytes)| Source {
-            name: format!("{}/{name}", file.name),
+            name: format!("{}/{name}", file.name).into(),
             changed_ms: file.changed_ms,
             bytes: Ok(bytes),
         }));
@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn packed_files_share_their_room() {
         let packed = |name: &str| Source {
-            name: format!("{name}.zip"),
+            name: format!("{name}.zip").into(),
             changed_ms: None,
             bytes: Ok(pack(&[("a.md", b"123"), ("b.md", b"456")])),
         };
@@ -222,7 +222,7 @@ mod tests {
         let last = broken.windows(4).rposition(|bytes| bytes == b"PK\x01\x02");
         broken[last.unwrap() + 16] ^= 1;
         let packed = |name: &str, bytes: &[u8]| Source {
-            name: format!("{name}.zip"),
+            name: format!("{name}.zip").into(),
             changed_ms: None,
             bytes: Ok(bytes.to_vec()),
         };

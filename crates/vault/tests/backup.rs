@@ -43,6 +43,7 @@ impl Vault {
         Source {
             layout: &self.l,
             unlocked: &self.u,
+            attachments: fastnotes_vault::backup::Attachments::NONE,
         }
     }
 
@@ -70,8 +71,16 @@ impl Vault {
     }
 
     fn back_up(&self, disk: &mut MemDisk, day: u32, now: u64) -> Done {
-        fastnotes_vault::backup::back_up(disk, Path::new(PLACE), &self.source(), &[], day, now)
-            .unwrap()
+        fastnotes_vault::backup::back_up(
+            disk,
+            Path::new(PLACE),
+            &self.source(),
+            &[],
+            day,
+            now,
+            false,
+        )
+        .unwrap()
     }
 }
 
@@ -171,6 +180,7 @@ fn opened_by_the_password_of_that_day_and_with_its_team() {
         &[team.source()],
         20260101,
         NOW,
+        false,
     )
     .unwrap();
     assert!(done.cleared);
@@ -328,6 +338,7 @@ fn a_backup_interrupted_anywhere() {
                 &[],
                 20260101,
                 NOW + 2,
+                false,
             );
             let finished = disk.operations() <= n;
             disk.heal();
@@ -528,7 +539,7 @@ fn only_the_one_with_the_lock_writes_and_clears() {
     let folder = v.folder();
     let back_up = |disk: &mut Guarded, now: u64| {
         let place = Path::new(PLACE);
-        fastnotes_vault::backup::back_up(disk, place, &v.source(), &[], 20260101, now)
+        fastnotes_vault::backup::back_up(disk, place, &v.source(), &[], 20260101, now, false)
     };
     disk.lock = Some(ErrorKind::Locked);
     assert_eq!(back_up(&mut disk, NOW).unwrap_err().kind, ErrorKind::Locked);
@@ -614,4 +625,141 @@ fn a_list_that_does_not_verify_is_not_opened_and_the_next_one_needs_no_derivatio
     }
     tries.unlock(&lists_read[0], 20).unwrap();
     assert_eq!(tries.derived(), 1);
+}
+
+/// Backs up one vault whose records need these attachments.
+fn needing(disk: &mut MemDisk, v: &Vault, needed: &[Id], day: u32, now: u64) -> Done {
+    let known = Attachments {
+        needed: needed.iter().copied().collect(),
+        ..Attachments::default()
+    };
+    let source = Source {
+        attachments: &known,
+        ..v.source()
+    };
+    let place = Path::new(PLACE);
+    fastnotes_vault::backup::back_up(disk, place, &source, &[], day, now, false).unwrap()
+}
+
+fn flip(disk: &mut MemDisk, path: &Path, at: usize) {
+    let mut bytes = disk.bytes(path).unwrap().to_vec();
+    bytes[at] ^= 1;
+    disk.put(path, bytes);
+}
+
+#[test]
+fn a_damaged_or_missing_attachment_keeps_old_backups() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    // Several chunks, so that a piece read does not end where one does.
+    let clear = vec![7u8; 2 * attachment::CHUNK + 100];
+    let file = attachment::add(&mut disk, &v.l, &v.u, &mut &clear[..], &mut SystemRng).unwrap();
+    let empty = attachment::add(&mut disk, &v.l, &v.u, &mut &b""[..], &mut SystemRng).unwrap();
+    v.put(&mut disk, 1, b"note", vec![file.id, empty.id], NOW);
+    let needed = [file.id, empty.id];
+    let good = needing(&mut disk, &v, &needed, 20260101, NOW);
+    assert!(good.cleared && good.damaged == 0);
+
+    let path = attachment::path(&v.l, &file.id);
+    let whole = disk.bytes(&path).unwrap().to_vec();
+    let chunk = attachment::CHUNK + 16;
+    // The header, each chunk, and a file cut where a chunk ends or grown.
+    for at in [0, 6, 10, 30, 50, 70, 70 + chunk, whole.len() - 1] {
+        flip(&mut disk, &path, at);
+        let done = needing(&mut disk, &v, &needed, 20260101, NOW + 1);
+        assert_eq!((done.damaged, done.cleared), (1, false), "{at}");
+        disk.put(&path, whole.clone());
+    }
+    let header = whole.len() - clear.len() - 3 * 16;
+    for len in [0, header, header + chunk, header + 2 * chunk] {
+        disk.put(&path, whole[..len].to_vec());
+        let done = needing(&mut disk, &v, &needed, 20260101, NOW + 2);
+        assert_eq!((done.damaged, done.cleared), (1, false), "{len}");
+    }
+    disk.remove(&path).unwrap();
+    let done = needing(&mut disk, &v, &needed, 20260101, NOW + 3);
+    assert_eq!((done.damaged, done.cleared), (1, false));
+    // One that nothing needs is not missed.
+    assert!(needing(&mut disk, &v, &needed[1..], 20260101, NOW + 4).cleared);
+    disk.put(&path, whole);
+    let mended = needing(&mut disk, &v, &needed, 20260101, NOW + 5);
+    assert!(mended.cleared && mended.damaged == 0);
+}
+
+#[test]
+fn the_good_attachment_stays_in_the_old_backups() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let file = attachment::add(&mut disk, &v.l, &v.u, &mut &b"good"[..], &mut SystemRng).unwrap();
+    v.put(&mut disk, 1, b"note", vec![file.id], NOW);
+    needing(&mut disk, &v, &[file.id], 20260101, NOW);
+    let path = attachment::path(&v.l, &file.id);
+    let last = disk.bytes(&path).unwrap().len() - 1;
+    flip(&mut disk, &path, last);
+    for i in 1..=DAYS as u32 + 3 {
+        let now = NOW + u64::from(i) * DAY;
+        assert!(!needing(&mut disk, &v, &[file.id], 20260101 + i, now).cleared);
+    }
+    let first = lists(&mut disk, &v.folder()).unwrap().remove(0);
+    let backup = Backup::read(&mut disk, &first).unwrap();
+    disk.remove(&path).unwrap();
+    let mut from = disk.clone();
+    backup
+        .restore_attachment(&mut from, &v.folder(), 0, &file.id, &mut disk, &v.l)
+        .unwrap();
+    let back = attachment::Attachment::open(&mut disk, &v.l, &v.u, &file).unwrap();
+    assert_eq!(*back.chunk(&mut disk, 0).unwrap(), b"good");
+}
+
+#[test]
+fn attachments_with_their_own_keys_are_checked_where_the_key_is_known() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "t");
+    let (space, id, key) = ([3; 16], [4; 16], [5; 32]);
+    let shared = attachment::Shared {
+        space: &space,
+        id: &id,
+        key: &key,
+    };
+    let file = shared.seal(b"theirs", &mut SystemRng).unwrap();
+    attachment::put(&mut disk, &v.l, &id, &file).unwrap();
+    let key = attachment::OtherKey {
+        space,
+        key: Zeroizing::new(key),
+    };
+    let known = Attachments {
+        keys: [(id, key)].into(),
+        ..Attachments::default()
+    };
+    let back_up = |disk: &mut MemDisk, known: &Attachments, now| {
+        let source = Source {
+            attachments: known,
+            ..v.source()
+        };
+        let place = Path::new(PLACE);
+        fastnotes_vault::backup::back_up(disk, place, &source, &[], 20260101, now, false).unwrap()
+    };
+    assert!(back_up(&mut disk, &known, NOW).cleared);
+    let path = attachment::path(&v.l, &id);
+    flip(&mut disk, &path, file.len() - 1);
+    let done = back_up(&mut disk, &known, NOW + 1);
+    assert_eq!((done.damaged, done.cleared), (1, false));
+    // Without the key nothing can be said about it.
+    assert!(back_up(&mut disk, Attachments::NONE, NOW + 2).cleared);
+}
+
+#[test]
+fn a_backup_that_lacks_a_vault_clears_nothing() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let place = Path::new(PLACE);
+    for i in 0..=DAYS as u32 {
+        let now = NOW + u64::from(i) * DAY;
+        let day = 20260101 + i;
+        let done =
+            fastnotes_vault::backup::back_up(&mut disk, place, &v.source(), &[], day, now, true)
+                .unwrap();
+        assert!(done.incomplete && !done.cleared);
+    }
+    assert_eq!(lists(&mut disk, &v.folder()).unwrap().len(), DAYS + 1);
 }

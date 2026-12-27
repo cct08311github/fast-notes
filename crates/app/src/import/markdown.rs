@@ -72,6 +72,7 @@ pub fn read(file: &Source, text: &str, now: u64) -> Found {
     let name = journal.map_or(name, |day| day.to_string());
     let title = head.title.unwrap_or_else(|| name.clone());
     let mut note = blank(file, &title, now);
+    note.origin_note = file.name.to_string();
     let created = head.created.or_else(|| midnight(journal?));
     note.created_ms = created.unwrap_or(note.created_ms);
     if !own {

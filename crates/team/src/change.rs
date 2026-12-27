@@ -114,12 +114,18 @@ impl Attached {
         space: &SpaceKey,
         act: impl FnOnce(&Shared) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let key = space.sub_key(b"fastnotes/v1/file-key/", &[&*self.key]);
+        let key = self.file_key(space)?;
         act(&Shared {
             space: &space.space.0,
             id: &self.id().0,
-            key: &*key.map_err(|_| ErrorKind::Damaged)?,
+            key: &key,
         })
+    }
+
+    /// What its file in this space is encrypted with.
+    pub fn file_key(&self, space: &SpaceKey) -> Result<Zeroizing<[u8; 32]>, Error> {
+        let key = space.sub_key(b"fastnotes/v1/file-key/", &[&*self.key]);
+        key.map_err(|_| ErrorKind::Damaged.into())
     }
 
     /// What is in its file, if that is the right one.

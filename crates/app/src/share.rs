@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use fastnotes_core::id::Id;
 use fastnotes_note::library::SaveError;
-use fastnotes_note::{Asked, Asking, Invited, Shared, Space, MAX_FOLDER, MAX_INVITES, MAX_NAME};
+use fastnotes_note::{
+    Asked, Asking, Invited, Note, Object, Shared, Space, MAX_FOLDER, MAX_INVITES, MAX_NAME,
+};
 use fastnotes_team::exchange::{Built, Exchange, Over, Trouble};
 use fastnotes_team::folder::{enter, Answer, Errand, Found, RealShare, Share};
 use fastnotes_team::invite::{Invite, Request};
@@ -1017,6 +1019,14 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     }
 }
 
+/// Whether a note has nothing but its name.
+fn says_nothing(note: &Note) -> bool {
+    note.text.trim().is_empty()
+        && note.files.is_empty()
+        && note.tags.is_empty()
+        && note.aliases.is_empty()
+}
+
 /// Why the folder was not reached.
 fn unreached(kind: io::ErrorKind) -> &'static str {
     match kind {
@@ -1190,7 +1200,8 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         }
     }
 
-    /// Whether there never was anything in the space but the name of the user.
+    /// Whether there never was anything in the space but the name of the user: no other
+    /// object, and nothing in the note about them, now or before.
     fn is_bare(&mut self) -> Result<bool, Error> {
         let me = self.vaults().me(Home::Team);
         let Some(team) = &mut self.vaults_mut().team else {
@@ -1198,7 +1209,16 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         };
         let alone = team.objects().all(|(id, ..)| id == me) && team.unreadable().is_empty();
         let (gone, whole) = team.deleted()?;
-        Ok(alone && gone.is_empty() && whole)
+        if !(alone && gone.is_empty() && whole) {
+            return Ok(false);
+        }
+        let (older, whole) = team.older(me)?;
+        let older = older.iter().filter_map(|older| match &older.object {
+            Object::Note(note) => Some(&**note),
+            _ => None,
+        });
+        let mut states = team.note(me).into_iter().chain(older);
+        Ok(whole && states.all(says_nothing))
     }
 
     fn drop_space(&mut self, place: &Place) -> Result<(), ShareError> {
@@ -1397,5 +1417,31 @@ mod tests {
             panic!("{again:?}");
         };
         assert_eq!(request.name, "王一");
+    }
+}
+
+#[cfg(test)]
+mod bare_tests {
+    use fastnotes_note::File;
+
+    use super::*;
+
+    /// A space that is not shared takes no files through the screen, so this is asked here.
+    #[test]
+    fn a_note_with_only_a_file_a_tag_or_another_name_says_something() {
+        let mut note = Note::new(1);
+        note.title = "李美玲".into();
+        note.text = " \n\u{3000}".into();
+        assert!(says_nothing(&note));
+        let file = File {
+            id: Id([1; 16]),
+            len: 1,
+            name: "a.txt".into(),
+        };
+        let mut with = [note.clone(), note.clone(), note];
+        with[0].files.push(file);
+        with[1].tags.push(Id([1; 16]));
+        with[2].aliases.push("美玲".into());
+        assert!(with.iter().all(|note| !says_nothing(note)));
     }
 }

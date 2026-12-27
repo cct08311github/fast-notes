@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::attachment;
+use crate::attachment::{self, Check, OtherKey};
 use crate::disk::{Disk, MemDisk};
 use crate::error::disk_failed;
 use crate::header::{self, Header, HeaderPaths, Kind, Unlocked, HEADER_LEN};
@@ -88,6 +88,25 @@ pub struct Source<'a> {
     pub layout: &'a Layout,
     /// Its header and key.
     pub unlocked: &'a Unlocked,
+    /// What its records and others say of its attachments.
+    pub attachments: &'a Attachments,
+}
+
+/// What is known of the attachments of a vault besides what their files say.
+#[derive(Debug, Default)]
+pub struct Attachments {
+    /// Those that current records refer to and that therefore have to be there.
+    pub needed: BTreeSet<Id>,
+    /// The keys of those that are not encrypted with the key of the vault.
+    pub keys: BTreeMap<Id, OtherKey>,
+}
+
+impl Attachments {
+    /// Nothing is known.
+    pub const NONE: &'static Attachments = &Attachments {
+        needed: BTreeSet::new(),
+        keys: BTreeMap::new(),
+    };
 }
 
 /// What a backup did.
@@ -98,6 +117,11 @@ pub struct Done {
     /// Files in the pool found damaged and written anew. The day does not
     /// count as backed up without a word to the user.
     pub repaired: usize,
+    /// Attachments that are damaged, and were copied as they are, or that are needed
+    /// and not there. Nothing is cleared then.
+    pub damaged: usize,
+    /// Not all that should be in it was given, so nothing was cleared.
+    pub incomplete: bool,
     /// A vault has a problem and was copied as it is.
     pub raw: bool,
     /// Old backups were cleared as due. If not, all were left.
@@ -277,10 +301,16 @@ fn store<D: Disk>(
     folder: &Path,
     from: &Path,
     len: u64,
+    mut check: Option<&mut Check<'_>>,
     done: &mut Done,
 ) -> Result<Hash> {
     let file = disk.open(from)?;
-    let hash = pass(disk, &file, len, |_, _, _| Ok(()))?;
+    let hash = pass(disk, &file, len, |_, _, piece| {
+        if let Some(check) = &mut check {
+            check.feed(piece);
+        }
+        Ok(())
+    })?;
     let to = pool_file(folder, &hash);
     match holds(disk, &to, len, &hash)? {
         Some(true) => return Ok(hash),
@@ -369,8 +399,18 @@ fn part<D: Disk>(
         }
     }
     let mut entries = Vec::with_capacity(files.len());
+    let known = source.attachments;
+    if sound.is_some() {
+        let there = files.iter().filter(|file| file.0 == FileKind::Attachment);
+        let there: BTreeSet<Id> = there.map(|file| file.1).collect();
+        done.damaged += known.needed.difference(&there).count();
+    }
     for (kind, id, path, len) in files {
-        let hash = store(disk, folder, &path, len, done)?;
+        // A vault that is copied as it is keeps old backups anyway.
+        let mut check = (kind == FileKind::Attachment && sound.is_some())
+            .then(|| Check::new(source.unlocked, known.keys.get(&id), id, len));
+        let hash = store(disk, folder, &path, len, check.as_mut(), done)?;
+        done.damaged += usize::from(check.is_some_and(|check| !check.sound()));
         entries.push(Entry {
             kind,
             id,
@@ -398,7 +438,9 @@ fn part<D: Disk>(
 
 /// Makes a backup of the personal vault and the team vaults that belong to it.
 /// Committing may go on meanwhile; compacting and changing the password not.
-/// `day` is the local day as 20261225.
+/// `day` is the local day as 20261225. `incomplete` says that a vault which belongs to
+/// the backup is not among them; what is given is backed up, and nothing is cleared.
+#[allow(clippy::too_many_arguments)]
 pub fn back_up<D: Disk>(
     disk: &mut D,
     place: &Path,
@@ -406,6 +448,7 @@ pub fn back_up<D: Disk>(
     teams: &[Source<'_>],
     day: u32,
     now_ms: u64,
+    incomplete: bool,
 ) -> Result<Done> {
     let vault = personal.unlocked.header.vault();
     let folder = folder(place, &vault);
@@ -419,6 +462,7 @@ pub fn back_up<D: Disk>(
     };
     let mut done = Done {
         no_lock: lock.is_none(),
+        incomplete,
         ..Done::default()
     };
     let mut calm = true;
@@ -467,7 +511,8 @@ pub fn back_up<D: Disk>(
     place_new(disk, &list, body.len() as u64, &hash, |disk, out| {
         disk.write_at(out, 0, &body)
     })?;
-    if lock.is_some() && calm && done.repaired == 0 {
+    let whole = done.repaired == 0 && done.damaged == 0 && !incomplete;
+    if lock.is_some() && calm && whole {
         done.cleared = clear(disk, &folder, personal.unlocked)?;
     }
     Ok(done)

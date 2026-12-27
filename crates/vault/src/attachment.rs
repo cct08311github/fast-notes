@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use crate::disk::Disk;
 use crate::env::Rng;
 use crate::error::disk_failed;
-use crate::header::Unlocked;
+use crate::header::{Kind, Unlocked};
 use crate::keys::{sub_key, Purpose};
 use crate::open::Layout;
 use crate::{Error, ErrorKind, Id, Result, FORMAT_VERSION};
@@ -332,6 +332,139 @@ impl Shared<'_> {
             clear.extend_from_slice(&Zeroizing::new(part.map_err(|_| damaged())?));
         }
         Ok(clear)
+    }
+}
+
+/// The key of an attachment that is not encrypted with what follows from the key of the
+/// vault it is in (see [`Shared`]).
+pub struct OtherKey {
+    /// The space it belongs to.
+    pub space: Id,
+    /// Its key.
+    pub key: Zeroizing<[u8; 32]>,
+}
+
+/// Without the key.
+impl std::fmt::Debug for OtherKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OtherKey")
+    }
+}
+
+/// Authenticates a whole file as it is read for something else, piece by piece in its
+/// order.
+pub(crate) struct Check<'a> {
+    unlocked: &'a Unlocked,
+    other: Option<&'a OtherKey>,
+    id: Id,
+    /// How many bytes of the file are still to come.
+    left: u64,
+    /// The header, and then one chunk at a time.
+    part: Vec<u8>,
+    open: Option<(Stream, Vec<u8>)>,
+    position: u32,
+    found: Found,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// Nothing wrong so far.
+    Well,
+    Damaged,
+    /// Its key is not known here, so nothing can be said.
+    Unknown,
+}
+
+impl<'a> Check<'a> {
+    /// For the file of this attachment, which is this long.
+    pub(crate) fn new(
+        unlocked: &'a Unlocked,
+        other: Option<&'a OtherKey>,
+        id: Id,
+        len: u64,
+    ) -> Self {
+        Check {
+            unlocked,
+            other,
+            id,
+            left: len,
+            part: Vec::new(),
+            open: None,
+            position: 0,
+            found: Found::Well,
+        }
+    }
+
+    /// Takes the next piece of the file.
+    pub(crate) fn feed(&mut self, mut piece: &[u8]) {
+        while !piece.is_empty() && self.found == Found::Well {
+            let want = match self.open {
+                None => HEADER,
+                Some(_) => CHUNK + TAG,
+            };
+            let take = (want - self.part.len()).min(piece.len());
+            let (now, rest) = piece.split_at(take);
+            piece = rest;
+            self.part.extend_from_slice(now);
+            self.left = self.left.saturating_sub(take as u64);
+            if self.part.len() == want || self.left == 0 {
+                self.step();
+                self.part.clear();
+            }
+        }
+    }
+
+    /// Looks at the header or the chunk that is complete now.
+    fn step(&mut self) {
+        let Some((stream, aad)) = &self.open else {
+            return self.begin();
+        };
+        let payload = Payload {
+            msg: &self.part,
+            aad,
+        };
+        match stream.decrypt(self.position, self.left == 0, payload) {
+            Ok(clear) => drop(Zeroizing::new(clear)),
+            Err(_) => self.found = Found::Damaged,
+        }
+        self.position = self.position.saturating_add(1);
+    }
+
+    fn begin(&mut self) {
+        self.found = Found::Damaged;
+        let Some(prefix) = self.part.last_chunk::<PREFIX>() else {
+            return;
+        };
+        let vault = self.unlocked.header.vault();
+        let stream = match self.part.get(6) {
+            Some(&OWN) if self.part == header(&vault, &self.id, prefix) => {
+                stream(self.unlocked, &self.id, prefix).ok()
+            }
+            // Only a team vault has files with keys of their own.
+            Some(&SHARED) if self.unlocked.header.kind() == Kind::Team => {
+                let Some(other) = self.other else {
+                    self.found = Found::Unknown;
+                    return;
+                };
+                (self.part == header_of(SHARED, &other.space, &self.id, prefix))
+                    .then(|| stream_with(&other.key, prefix))
+            }
+            _ => None,
+        };
+        // A file has at least one chunk after its header.
+        if let Some(stream) = stream.filter(|_| self.part.len() == HEADER && self.left > 0) {
+            self.open = Some((stream, self.part.clone()));
+            self.found = Found::Well;
+        }
+    }
+
+    /// Whether what was fed is not damaged, as far as that can be told.
+    pub(crate) fn sound(&self) -> bool {
+        match self.found {
+            Found::Well => self.open.is_some() && self.left == 0 && self.position > 0,
+            Found::Damaged => false,
+            Found::Unknown => true,
+        }
     }
 }
 

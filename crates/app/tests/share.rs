@@ -1302,6 +1302,69 @@ fn unsent_file(name: &str) -> (PathBuf, Computer, Id, PathBuf, PathBuf) {
     (root, manager, id, here, there)
 }
 
+/// Backs up into this folder and gives what the user is told.
+fn told_of_backup(computer: &mut Computer) -> Option<&'static str> {
+    let report = computer.desk().back_up(true).unwrap().run();
+    assert!(computer.desk().backed_up(report).is_none());
+    computer.desk().tell_backup()
+}
+
+fn back_up_into(computer: &mut Computer, folder: &Path) {
+    std::fs::create_dir_all(folder).unwrap();
+    let place = computer.place.clone();
+    computer.desk().back_up_to(&place, folder).unwrap();
+}
+
+#[test]
+fn a_backup_checks_the_files_of_a_shared_space() {
+    let (root, mut manager, _, here, _) = unsent_file("share-backup-files");
+    back_up_into(&mut manager, &root.join("backups"));
+    assert_eq!(told_of_backup(&mut manager), None);
+    let mut bytes = std::fs::read(&here).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&here, bytes).unwrap();
+    assert_eq!(told_of_backup(&mut manager), Some("有附件損壞或不見"));
+    // A team vault may lack files that are still on their way.
+    std::fs::remove_file(&here).unwrap();
+    assert_eq!(told_of_backup(&mut manager), None);
+}
+
+#[test]
+fn a_space_that_is_only_asked_for_is_not_missed_in_a_backup() {
+    let (root, mut manager) = shared("share-backup-waits");
+    manager.sync();
+    let handed = manager.desk().invite("李美玲", false).unwrap();
+    let mut other = Computer::new(&root.join("other"));
+    let place = other.place.clone();
+    other.desk().ask_in(&place, &handed).unwrap();
+    back_up_into(&mut other, &root.join("backups"));
+    assert_eq!(told_of_backup(&mut other), None);
+}
+
+#[test]
+fn a_space_with_anything_in_ones_own_note_makes_no_room() {
+    let (root, mut manager) = shared("share-own-note");
+    manager.sync();
+    let handed = manager.desk().invite("李美玲", false).unwrap();
+    for (name, texts) in [
+        ("written", &["自己記的事"][..]),
+        ("erased", &["自己記的事", " \n"]),
+    ] {
+        let mut full = Computer::new(&root.join(name));
+        let place = full.place.clone();
+        full.desk().found(&place).unwrap();
+        full.desk().add_person("李美玲").unwrap();
+        let me = full.desk().vaults().me(Home::Team);
+        for text in texts {
+            full.desk().open(me).unwrap();
+            full.type_in("李美玲", text).unwrap();
+        }
+        let asked = full.desk().ask_in(&place, &handed);
+        assert_eq!(asked, Err(ShareError::HasNotes), "{name}");
+        assert_eq!(spaces(&root.join(name)), 1);
+    }
+}
+
 fn attached(manager: &mut Computer, id: Id) -> Id {
     manager.desk().open(id).unwrap();
     manager.desk().vaults().note(id).unwrap().files[0].id

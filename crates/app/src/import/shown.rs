@@ -1,6 +1,7 @@
 //! Pictures and other files that the notes being brought in show or name.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use fastnotes_note::File;
 use fastnotes_vault::Error;
@@ -22,7 +23,7 @@ pub struct Shown {
 }
 
 struct One {
-    name: String,
+    name: Arc<str>,
     bytes: Option<Vec<u8>>,
     /// What it is in the vault, once a note uses it.
     kept: Option<File>,

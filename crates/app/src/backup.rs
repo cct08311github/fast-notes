@@ -10,8 +10,11 @@ use std::time::{Duration, Instant};
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
 use fastnotes_note::library::{Library, SaveError};
-use fastnotes_note::{Note, Object, Personal, Settings, Shelf, Team};
-use fastnotes_vault::backup::{back_up, folder, lists, Backup, Done, Opener, Source, Tries, DAYS};
+use fastnotes_note::{Note, Object, Personal, Settings, Shelf, Space, Team};
+use fastnotes_team::exchange::Exchange;
+use fastnotes_vault::backup::{
+    back_up, folder, lists, Attachments, Backup, Done, Opener, Source, Tries, DAYS,
+};
 use fastnotes_vault::disk::{Disk, MemDisk, Until};
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::header::Unlocked;
@@ -24,7 +27,7 @@ use fastnotes_vault::{Error, ErrorKind};
 use crate::desk::{explain_store, full_time, note, Desk};
 use crate::page::{Of, Page, Row};
 use crate::past::{How, Past, Pasts};
-use crate::place::{Place, Secret};
+use crate::place::{wanted, Place, Secret};
 use crate::vaults::Home;
 
 /// Unlocking comes first, then a backup.
@@ -84,7 +87,9 @@ pub struct Task {
     /// Where the backups of all vaults are.
     place: PathBuf,
     /// The vaults, the personal one first.
-    vaults: Vec<(Layout, Unlocked)>,
+    vaults: Vec<(Layout, Unlocked, Attachments)>,
+    /// Whether a vault that belongs to a backup is not open, and so not among them.
+    incomplete: bool,
     what: What,
 }
 
@@ -154,7 +159,11 @@ impl Task {
         let mut sources = self
             .vaults
             .iter()
-            .map(|(layout, unlocked)| Source { layout, unlocked });
+            .map(|(layout, unlocked, attachments)| Source {
+                layout,
+                unlocked,
+                attachments,
+            });
         let personal = sources.next().ok_or(Error::new(ErrorKind::NotFound))?;
         let teams: Vec<Source> = sources.collect();
         let folder = folder(&self.place, &personal.unlocked.header.vault());
@@ -162,14 +171,16 @@ impl Task {
         if !again && days.days.iter().any(|made| made.day == day) {
             return Ok((None, days));
         }
-        let done = back_up(&mut self.disk, &self.place, &personal, &teams, day, now_ms)?;
+        let (disk, place) = (&mut self.disk, &self.place);
+        let incomplete = self.incomplete;
+        let done = back_up(disk, place, &personal, &teams, day, now_ms, incomplete)?;
         let days = self::days(&mut self.disk, &folder, personal.unlocked)?;
         Ok((Some(done), days))
     }
 
     fn read(&mut self, list: &Path) -> Result<Then, Error> {
         let missing = || Error::new(ErrorKind::NotFound);
-        let (_, personal) = self.vaults.first().ok_or_else(missing)?;
+        let (_, personal, _) = self.vaults.first().ok_or_else(missing)?;
         let folder = list.parent().ok_or_else(missing)?.to_path_buf();
         let backup = Backup::read(&mut self.disk, list)?;
         let vault = personal.header.vault();
@@ -329,8 +340,28 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             return None;
         }
         let vaults = self.vaults();
-        let mut sources = vec![vaults.mine.source()];
-        sources.extend(vaults.team.as_ref().map(Library::source));
+        // Those that have a note have to be there. A space may have some on their way.
+        let needed = vaults.mine.objects();
+        let needed = needed.flat_map(|(_, object, _)| object.attachments());
+        let mine = Attachments {
+            needed: needed.map(|id| id.0).collect(),
+            ..Attachments::default()
+        };
+        let (layout, unlocked) = vaults.mine.source();
+        let mut sources = vec![(layout, unlocked, mine)];
+        sources.extend(vaults.team.as_ref().map(|team| {
+            let exchange = vaults.sharing.exchange.iter();
+            let keys = exchange.flat_map(Exchange::file_keys);
+            let theirs = Attachments {
+                keys: keys.map(|(id, key)| (id.0, key)).collect(),
+                ..Attachments::default()
+            };
+            let (layout, unlocked) = team.source();
+            (layout, unlocked, theirs)
+        }));
+        let open = vaults.team.as_ref().map(|team| team.header().vault());
+        let known: Vec<Space> = vaults.mine.spaces().cloned().collect();
+        let incomplete = wanted(&known).any(|space| Some(space.vault) != open);
         self.backing_mut().busy = true;
         Some(Task {
             disk: Until {
@@ -339,6 +370,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             },
             place,
             vaults: sources,
+            incomplete,
             what,
         })
     }
@@ -358,7 +390,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             Did::Made(Ok((done, found))) => {
                 (backing.good, backing.days, backing.unread) = (today, found.days, found.unread);
                 if let Some(done) = done {
-                    if done.repaired > 0 {
+                    if done.repaired > 0 || done.damaged > 0 {
                         note("Backup", ErrorKind::Damaged);
                     }
                     if done.raw {
@@ -481,6 +513,15 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                     true,
                 );
             }
+            if done.incomplete {
+                let words = "這次備份沒有包含團隊空間，舊備份都保留著。";
+                say(words.into(), true);
+            }
+            if done.damaged > 0 {
+                let damaged = done.damaged;
+                let words = format!("有 {damaged} 個附件已損壞或不見，舊備份都保留著。");
+                say(words, true);
+            }
             if done.no_lock {
                 let words = "這個位置不能鎖定檔案，所以舊備份沒有清理。";
                 say(words.into(), false);
@@ -525,6 +566,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             Some(Err(_)) => Some("備份沒有成功"),
             Some(Ok(done)) if done.raw => Some("筆記庫的檔案有問題"),
             Some(Ok(done)) if done.repaired > 0 => Some("備份的磁碟可能有問題"),
+            Some(Ok(done)) if done.incomplete && done.damaged > 0 => Some("備份缺團隊空間和附件"),
+            Some(Ok(done)) if done.incomplete => Some("備份缺團隊空間"),
+            Some(Ok(done)) if done.damaged > 0 => Some("有附件損壞或不見"),
             _ => (backing.unread > 0).then_some("有備份讀不出來"),
         }
     }

@@ -12,6 +12,7 @@ use fastnotes_core::id::Id;
 use fastnotes_note::library::{Library, SaveError};
 use fastnotes_note::{Arrived, Damaged, File, Object, Pending, Stored, Team, VersionId, Write};
 
+use fastnotes_vault::attachment::OtherKey;
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::{Error, ErrorKind};
@@ -529,6 +530,15 @@ impl Exchange {
         library.receive(Vec::new(), writes, clock, rng)?;
         self.files.extend(new);
         Ok(added)
+    }
+
+    /// What the files of the attachments are encrypted with, by their ids.
+    pub fn file_keys(&self) -> impl Iterator<Item = (Id, OtherKey)> + '_ {
+        self.files.iter().filter_map(|(id, file)| {
+            let key = file.attached.file_key(&self.key).ok()?;
+            let space = self.key.space.0;
+            Some((*id, OtherKey { space, key }))
+        })
     }
 
     /// What is in an attachment. If it is not as it was, it is brought again.

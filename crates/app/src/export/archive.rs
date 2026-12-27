@@ -137,6 +137,8 @@ fn markdown(notes: &[Kept], names: &Names, attached: &Attached) -> Option<Vec<u8
         places.insert(file.id, format!("{FILES}/{name}"));
     }
     let mut files = Vec::with_capacity(notes.len());
+    // Names in place of ids can make it longer, a great deal for long ones.
+    let mut long = 0;
     for kept in notes {
         let document = Document::parse(kept.note.text.clone()).ok()?;
         let tags = kept.note.tags.iter().map(|id| name(*id));
@@ -172,11 +174,11 @@ fn markdown(notes: &[Kept], names: &Names, attached: &Attached) -> Option<Vec<u8
             out.push_str(&clean(&line));
             out.push('\n');
         }
+        long += out.len();
+        if long > 2 * LARGEST {
+            return None;
+        }
         files.push((format!("{}.md", stems.get(&kept.id)?), out));
-    }
-    // Names in place of ids can make it longer.
-    if files.iter().map(|(_, text)| text.len()).sum::<usize>() > 2 * LARGEST {
-        return None;
     }
     let files = files.iter().map(|(name, text)| (&**name, text.as_bytes()));
     let places = places.iter();

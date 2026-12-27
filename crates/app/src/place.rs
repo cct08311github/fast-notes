@@ -548,12 +548,7 @@ impl Place {
         let known: Vec<Space> = vaults.mine.spaces().cloned().collect();
         // One that does not open keeps nobody from the personal notes.
         let mut said = Vec::new();
-        let ready = || known.iter().filter(|space| !space.waits());
-        let replaced = |space: &&Space| {
-            let mut others = ready().filter_map(|other| other.shared.as_ref());
-            others.any(|other| other.instead == Some(space.vault))
-        };
-        for space in ready().filter(|space| !replaced(space)) {
+        for space in wanted(&known) {
             match self.open_space(space) {
                 Ok(team) if vaults.team.is_none() => {
                     vaults.team = Some(team);
@@ -691,6 +686,16 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         self.join(team);
         Ok(())
     }
+}
+
+/// The spaces whose vaults are to be open, and in every backup: those that the user was
+/// let into and whose place no other has taken.
+pub(crate) fn wanted(known: &[Space]) -> impl Iterator<Item = &Space> {
+    let ready = || known.iter().filter(|space| !space.waits());
+    ready().filter(move |space| {
+        let mut others = ready().filter_map(|other| other.shared.as_ref());
+        !others.any(|other| other.instead == Some(space.vault))
+    })
 }
 
 /// The folder name in a mark of [`WHOLE`], if it is one that this program writes.
