@@ -343,7 +343,9 @@ impl App {
         if let Screen::Work(work) = &mut self.screen {
             work.settings();
             if let Some(time) = notification_time() {
-                work.toast.set_stay(time, time.saturating_mul(2));
+                let double = time.saturating_mul(2);
+                work.toast.set_stay(time, double);
+                window::with_view(|view| view.set_stay(time, double));
             }
         }
     }
@@ -1963,19 +1965,55 @@ pub fn told() -> Option<String> {
     .flatten()
 }
 
-/// The words told above the toast, where they are and where the line under the title is,
-/// each as left, top, width and height, and the height of the window; for tests.
+/// What is said for a moment, for tests.
 #[cfg(feature = "test-hooks")]
-pub fn noticed() -> Option<(String, [f32; 4], [f32; 4], f32)> {
+pub struct Noticed {
+    /// The words of the toast.
+    pub toast: Option<String>,
+    /// Those of the box above it, empty without one.
+    pub words: String,
+    /// Whether the box holds them as secret.
+    pub secret: bool,
+    /// Where the box is, the line under the title and the left column, each as left, top,
+    /// width and height.
+    pub places: [[f32; 4]; 3],
+    /// How high all of the words of the box are.
+    pub needed: f32,
+}
+
+#[cfg(feature = "test-hooks")]
+/// What is said now.
+pub fn noticed() -> Option<Noticed> {
     with(|app| match &app.screen {
         Screen::Work(work) => {
-            let four = |r: Rect| [r.x, r.y, r.w, r.h];
-            let (words, at, line) = work.noticed()?;
-            Some((words, four(at), four(line), app.size().h))
+            let (toast, words, secret, places, needed) = work.noticed()?;
+            let places = places.map(|r| [r.x, r.y, r.w, r.h]);
+            Some(Noticed {
+                toast,
+                words,
+                secret,
+                places,
+                needed,
+            })
         }
         _ => None,
     })
     .flatten()
+}
+
+/// Says something as the notes do, for tests.
+#[cfg(feature = "test-hooks")]
+pub fn say(words: &str, action: Option<&str>, secret: bool) {
+    update(|app| {
+        if let Screen::Work(work) = &mut app.screen {
+            let now = Instant::now();
+            if secret {
+                work.toast.show_sensitive(words, action, now);
+            } else {
+                work.toast.show(words, action, now);
+            }
+        }
+    });
 }
 
 /// Takes a folder with backups to restore from, for tests, without the dialog.

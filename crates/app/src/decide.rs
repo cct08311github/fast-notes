@@ -125,6 +125,31 @@ impl Redraws {
     }
 }
 
+/// Least time that words too long for one line stay.
+const LONG: Duration = Duration::from_secs(10);
+
+/// How long long words stay where the system would have them stay for `time`.
+pub fn long_stay(time: Duration) -> Duration {
+    time.max(LONG)
+}
+
+/// The ways to cut words into a first clause and the rest, the shortest clause first.
+pub fn clauses(words: &str) -> impl Iterator<Item = (&str, &str)> {
+    let marks = words
+        .char_indices()
+        .filter(|&(_, c)| "，。：；".contains(c));
+    marks.filter_map(|(at, mark)| {
+        let (head, rest) = (&words[..at], &words[at + mark.len_utf8()..]);
+        (!head.is_empty() && !rest.is_empty()).then_some((head, rest))
+    })
+}
+
+/// The top and height of a box that ends at `foot`, `needed` high but not above `top`.
+pub fn box_place(foot: f32, top: f32, needed: f32) -> (f32, f32) {
+    let high = needed.min(foot - top).max(0.0);
+    (foot - high, high)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +227,32 @@ mod tests {
         assert_eq!((0..9).filter(|_| redraws.failed()).count(), 3);
         redraws.worked();
         assert!(redraws.failed());
+    }
+
+    #[test]
+    fn long_words_stay_long_enough_to_be_read() {
+        let secs = Duration::from_secs;
+        assert_eq!(long_stay(secs(4)), secs(10));
+        assert_eq!(long_stay(secs(30)), secs(30));
+    }
+
+    #[test]
+    fn a_message_is_cut_at_its_clauses() {
+        let cuts: Vec<_> = clauses("已新增，沒有列出：日期未到。").collect();
+        assert_eq!(
+            cuts,
+            [
+                ("已新增", "沒有列出：日期未到。"),
+                ("已新增，沒有列出", "日期未到。")
+            ]
+        );
+        assert_eq!(clauses("已完成").count(), 0);
+    }
+
+    #[test]
+    fn a_box_does_not_leave_its_column() {
+        assert_eq!(box_place(500.0, 0.0, 100.0), (400.0, 100.0));
+        assert_eq!(box_place(80.0, 20.0, 100.0), (20.0, 60.0));
+        assert_eq!(box_place(10.0, 20.0, 100.0), (10.0, 0.0));
     }
 }

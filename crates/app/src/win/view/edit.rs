@@ -5,7 +5,6 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use fast_ui::input::Event;
-use fast_ui::paint::Rect;
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{InlineKind, SyntaxError, MAX_BYTES};
 use fastnotes_edit::{Change, Direction, EditorError, Motion};
@@ -53,10 +52,7 @@ impl View {
     /// Shows a message.
     pub fn tell(&mut self, message: &str) {
         self.toast.show(message, None, Instant::now());
-        self.toast.place(
-            Rect::new(0.0, 0.0, self.size.0, self.size.1),
-            &self.renderer,
-        );
+        self.place_toast();
     }
 
     /// Lays out what a change touched and keeps the caret in sight; a refusal
@@ -627,6 +623,12 @@ impl View {
     /// A mouse event; true if something changed.
     pub fn mouse(&mut self, event: &Event, shift: bool) -> bool {
         let mut changed = self.toast.event(event, Instant::now());
+        if let Event::Down(x, y) | Event::DoubleClick(x, y) = *event {
+            // Nothing under a message is pressed.
+            if self.toast.covers(x, y) {
+                return true;
+            }
+        }
         changed |= self.bar.event(event);
         match *event {
             Event::Down(x, y) | Event::DoubleClick(x, y) => {

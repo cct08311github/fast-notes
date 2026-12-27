@@ -18,7 +18,7 @@ use fastnotes_app::win::clipboard;
 use fastnotes_app::win::frame::{
     back_up_into, backing, backup_stop, controls, create, dispatch, drop_files, end, export_file,
     export_listed, export_open, export_tasks, import_files, noticed, refuse_next_opening,
-    restore_out_of, settled, sharing, showing, stored, told, Choice,
+    restore_out_of, say, settled, sharing, showing, stored, told, Choice,
 };
 use fastnotes_app::win::window::with_view;
 use fastnotes_core::id::Id;
@@ -1303,6 +1303,12 @@ impl Frame {
         self.run();
     }
 
+    fn resize(&self, width: i32, height: i32) {
+        // SAFETY: a window of this thread.
+        unsafe { SetWindowPos(self.0, None, 0, 0, width, height, SWP_NOZORDER).unwrap() };
+        self.run();
+    }
+
     fn send(&self, message: u32, w: usize, l: isize) {
         // SAFETY: a window of this thread, and none of these messages takes a pointer.
         unsafe { SendMessageW(self.0, message, Some(WPARAM(w)), Some(LPARAM(l))) };
@@ -1391,12 +1397,17 @@ fn a_note_with_changes_that_cannot_be_stored_is_deleted_only_when_asked_twice() 
     // What a second press does is read next to why it was not stored, on more than the
     // one line a toast has.
     assert!(told().is_some());
-    let (words, at, line, high) = noticed().unwrap();
+    let said = noticed().unwrap();
+    let ([at, line, column], words) = (said.places, said.words);
     assert!(words.ends_with("找不回來"), "{words}");
     let apart = at[0] + at[2] <= line[0] || at[1] >= line[1] + line[3];
     assert!(apart, "{at:?} {line:?}");
-    assert!(at[1] >= 0.0 && at[1] + at[3] <= high, "{at:?} {high}");
-    assert!(at[3] > 40.0, "{at:?}");
+    assert!(within(at, column), "{at:?} {column:?}");
+    assert!(
+        at[3] >= said.needed && at[3] > 40.0,
+        "{at:?} {}",
+        said.needed
+    );
     // At once is by accident.
     frame.key(VK_DELETE, false);
     assert_eq!(stored(), Some(1));
@@ -1555,4 +1566,53 @@ fn a_short_password_does_not_outlast_a_change_that_did_not_open() {
     tab(2);
     frame.key(VK_RETURN, false);
     assert_eq!(showing(), "password");
+}
+
+fn within(inner: [f32; 4], outer: [f32; 4]) -> bool {
+    inner[1] >= outer[1] && inner[1] + inner[3] <= outer[1] + outer[3] && inner[2] <= outer[2]
+}
+
+#[test]
+fn what_a_toast_would_cut_off_is_told_in_a_box_on_a_narrow_window() {
+    let root = folder("frame-long");
+    let frame = begun(&root);
+    frame.note("甲");
+    // The narrowest the left column gets.
+    frame.resize(560, 420);
+    frame.key(VK_2, true);
+    // A short one stays in the toast.
+    say("已存檔", None, false);
+    frame.run();
+    let said = noticed().unwrap();
+    assert_eq!(
+        (said.toast.as_deref(), said.words.as_str()),
+        (Some("已存檔"), "")
+    );
+    let longest =
+        "團隊空間已經重建過，請先按「換過去」。沒有這個按鈕時，代表重建好的空間裡沒有這台電腦：\
+                   請主管重新邀請，主管自己則改用「另建團隊空間」。";
+    let with_button = "已取回筆記，但有 3 個附件在備份裡讀不到或已損壞，可以改用別天的備份";
+    let cases = [
+        (longest, None, false, None, longest),
+        (
+            with_button,
+            Some("復原"),
+            false,
+            Some("已取回筆記"),
+            &with_button[18..],
+        ),
+        (longest, None, true, None, longest),
+    ];
+    for (words, action, secret, toast, boxed) in cases {
+        say(words, action, secret);
+        frame.run();
+        let said = noticed().unwrap();
+        let [at, _, column] = said.places;
+        assert_eq!(column[2], 200.0);
+        assert_eq!(said.toast.as_deref(), toast, "{words}");
+        assert_eq!((said.words.as_str(), said.secret), (boxed, secret));
+        assert!(at[3] >= said.needed, "{at:?} {}", said.needed);
+        assert!(within(at, column), "{at:?} {column:?}");
+    }
+    frame.picture("long-words");
 }

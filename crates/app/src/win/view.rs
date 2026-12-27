@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fast_ui::d2d::Renderer;
 use fast_ui::paint::{Painter, Rect};
 use fast_ui::theme::{Theme, DARK, LIGHT};
-use fast_ui::widgets::{Axis, Scrollbar, Toast};
+use fast_ui::widgets::{Axis, Scrollbar};
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Inline, InlineKind, Line, LineKind, SyntaxError};
 use fastnotes_edit::{Change, Editor};
@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows_numerics::Vector2;
 
 use super::layout::{metrics, LineLayout, Shaper, MARGIN};
+use super::says::Says;
 use super::times;
 use crate::flow::{estimate, Flow};
 use crate::paragraph::{paragraph, ChipKind, Kind, Names, Sign};
@@ -102,7 +103,7 @@ pub struct View {
     /// The scrollbar; its offset is the scroll position.
     pub bar: Scrollbar,
     /// Messages.
-    pub toast: Toast,
+    pub(crate) toast: Says,
     /// Grows with every change of the text, composed text included.
     pub version: u64,
     /// The text can be read and copied but not changed.
@@ -136,7 +137,7 @@ impl View {
             lit: true,
             caret_width: 1.0,
             bar: Scrollbar::new(Axis::Vertical),
-            toast: Toast::default(),
+            toast: Says::default(),
             version: 0,
             locked: false,
             links: false,
@@ -196,8 +197,17 @@ impl View {
         } else {
             self.range(self.bar.offset());
         }
-        self.toast
-            .place(Rect::new(0.0, 0.0, width, height), &self.renderer);
+        self.place_toast();
+    }
+
+    fn place_toast(&mut self) {
+        let all = Rect::new(0.0, 0.0, self.size.0, self.size.1);
+        self.toast.place(all, all, &self.renderer);
+    }
+
+    /// Takes the times the system wants messages to stay.
+    pub fn set_stay(&mut self, plain: Duration, with_action: Duration) {
+        self.toast.set_stay(plain, with_action);
     }
 
     /// The height of a line before it is laid out.

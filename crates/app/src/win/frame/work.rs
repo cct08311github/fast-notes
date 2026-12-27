@@ -13,9 +13,9 @@ use fast_ui::d2d::{wheel_step, Renderer};
 use fast_ui::icons::Icon;
 use fast_ui::input::{Event, Key};
 use fast_ui::paint::{Font, Measure, Painter, Rect, Text};
-use fast_ui::theme::{CONTROL, CORNER, GAP};
+use fast_ui::theme::{CONTROL, GAP};
 use fast_ui::widgets::{
-    next_focus, Button, ButtonKind, Field, FieldAction, Focus, Items, List, ListAction, Row, Toast,
+    next_focus, Button, ButtonKind, Field, FieldAction, Focus, Items, List, ListAction, Row,
 };
 use fastnotes_core::date::Date;
 use fastnotes_core::id::Id;
@@ -35,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow, SWP_NOACTIVATE};
 
+use super::super::says::Says;
 use super::day::{Day, Wish};
 use super::edits::Edit;
 use super::kind::{Ask, Kind};
@@ -47,7 +48,7 @@ use super::Dialog;
 use crate::backup::{explain_folder, explain_restore, FolderError, Report, Task};
 use crate::board::Part;
 use crate::day::{explain_day, DayError, Deed};
-use crate::decide::{after_trip, After, Sure, STILL};
+use crate::decide::{after_trip, After, Sure};
 use crate::desk::{explain, explain_store, note, title_of, Desk};
 use crate::draft::Draft;
 use crate::export::{
@@ -58,9 +59,7 @@ use crate::files::{self, Picked};
 use crate::import;
 use crate::jot::Collected;
 use crate::kind::explain_kind;
-#[cfg(feature = "test-hooks")]
-use crate::page::Page;
-use crate::page::{Line, Of};
+use crate::page::{Line, Of, Page};
 use crate::paragraph::clean;
 use crate::paragraph::Names;
 use crate::past::{explain_wipe, Pasts};
@@ -86,13 +85,6 @@ type Notes = Desk<RealDisk, SystemClock, SystemRng>;
 /// Height of the strip with the title.
 const STRIP: f32 = 56.0;
 const UNSTORED: &str = "這則有修改還沒存，再按一次會連同沒存的修改一起刪除，找不回來";
-
-/// Words too long for the one line of a toast, which are read before the next step.
-struct Notice {
-    words: String,
-    until: Instant,
-    rect: Rect,
-}
 
 /// The windows the notes are shown with.
 #[derive(Clone, Copy)]
@@ -350,7 +342,6 @@ pub struct Work {
     delete: Button,
     /// Asked before a note is deleted with what is not stored.
     sure: Sure,
-    notice: Option<Notice>,
     kind: Kind,
     relate: Relate,
     /// The file of the open note that is to be written somewhere.
@@ -383,7 +374,7 @@ pub struct Work {
     /// The day the page is of.
     shown_on: Option<Date>,
     /// Messages.
-    pub toast: Toast,
+    pub toast: Says,
 }
 
 impl Work {
@@ -439,8 +430,7 @@ impl Work {
             kind_high: 0.0,
             page: Rect::default(),
             shown_on: None,
-            toast: Toast::default(),
-            notice: None,
+            toast: Says::default(),
         }
     }
 
@@ -1523,13 +1513,13 @@ impl Work {
             Ok(at) => {
                 self.panes.task[0].set("");
                 self.changed(at);
-                let listed = self.day.select(at);
-                self.toast.show("已新增工作", Some("復原"), now);
-                if !listed {
-                    // The toast keeps the way back; this is too long for it.
-                    let words = "這一頁目前沒有列出它：可能日期還沒到，或收合在某個標題下";
-                    self.tell(words, now);
-                }
+                let words = match self.day.select(at) {
+                    true => "已新增工作",
+                    false => {
+                        "已新增工作，但這一頁目前沒有列出它：可能日期還沒到，或收合在某個標題下"
+                    }
+                };
+                self.toast.show(words, Some("復原"), now);
             }
             Err(error) => self.day.hint(explain_day(&error), true),
         }
@@ -1712,7 +1702,6 @@ impl Work {
     /// Does what is due, and tells when to come back.
     pub fn tick(&mut self, now: Instant) {
         self.toast.tick(now);
-        self.notice = self.notice.take().filter(|notice| now < notice.until);
         if self.shown_on != self.desk.today() {
             self.listed();
         }
@@ -1735,7 +1724,6 @@ impl Work {
         let held = self.brought.is_some().then(|| now + HELD);
         let times = [
             self.toast.wake(now),
-            self.notice.as_ref().map(|notice| notice.until),
             self.desk.due(),
             self.desk.mark_due(),
             held,
@@ -1773,7 +1761,7 @@ impl Work {
     /// Shows the open note, or closes it if that fails: what is on the screen would be
     /// stored in its place.
     fn show(&mut self, title: String, text: String) {
-        self.notice = None;
+        self.toast.unask();
         let names = self.desk.names().clone();
         if !window::replace(text, names, self.locked()) {
             fast_log::error("Show", "Replace");
@@ -1800,7 +1788,7 @@ impl Work {
 
     /// Shows no note. The page about sharing stays.
     fn empty_page(&mut self) {
-        self.notice = None;
+        self.toast.unask();
         window::replace(String::new(), Names::default(), true);
         self.panes.title.set("");
         self.past.close();
@@ -1855,20 +1843,15 @@ impl Work {
         self.toast.show(words, None, now);
     }
 
-    /// Shows words above the toast, on as many rows as they take.
-    fn tell(&mut self, words: &str, now: Instant) {
-        self.notice = Some(Notice {
-            words: words.to_string(),
-            until: now + STILL,
-            rect: Rect::default(),
-        });
-    }
-
-    /// The words that are told and where, and where the line under the title is, for tests.
+    /// What is said and where, for tests.
     #[cfg(feature = "test-hooks")]
-    pub fn noticed(&self) -> Option<(String, Rect, Rect)> {
-        let notice = self.notice.as_ref()?;
-        Some((notice.words.clone(), notice.rect, self.said_at()))
+    #[allow(clippy::type_complexity)]
+    pub fn noticed(&self) -> Option<(Option<String>, String, bool, [Rect; 3], f32)> {
+        let (toast, long) = self.toast.shown();
+        let (words, secret, at, needed) = long.unwrap_or(("", false, Rect::default(), 0.0));
+        let places = [at, self.said_at(), self.left];
+        let toast = toast.map(str::to_string);
+        Some((toast, words.to_string(), secret, places, needed))
     }
 
     /// Stores the open note and has the window ask where to put it as a file.
@@ -1880,11 +1863,12 @@ impl Work {
         if !self.leave(now) {
             let why = self.trouble.unwrap_or_default();
             let words = format!("沒有匯出，這則筆記還沒存檔。{why}");
-            self.tell(&words, now);
+            self.toast.show(&words, None, now);
         } else if self.to_export().is_some() {
             self.ask_place(Dialog::Note);
         } else {
-            self.tell("這則筆記還是空的，寫一點內容再匯出", now);
+            self.toast
+                .show("這則筆記還是空的，寫一點內容再匯出", None, now);
         }
     }
 
@@ -2171,10 +2155,9 @@ impl Work {
         }
         // Stored first, so that bringing it back brings back all of it. A note that
         // cannot be stored can still be deleted, but what would be lost is told first.
-        let asked = self.notice.as_ref();
-        let asked = asked.is_some_and(|n| n.words == UNSTORED && now < n.until);
+        let asked = self.toast.asked(UNSTORED, now);
         if !self.leave(now) && !self.sure.again(id, now, asked) {
-            return self.tell(UNSTORED, now);
+            return self.toast.ask(UNSTORED, now);
         }
         let at = self.rows().place(id).unwrap_or(0);
         let stored = self.desk.vaults().object(id).is_some();
@@ -2564,18 +2547,7 @@ impl Work {
             Side::Day | Side::Team => self.day.list.rect(),
             Side::Notes => list,
         };
-        self.toast.place(list, m);
-        if let Some(notice) = &mut self.notice {
-            let w = (list.w - 4.0 * GAP).max(1.0);
-            let inside = (w - 4.0 * GAP).max(1.0);
-            let high = m.measure(&notice.words, Font::Body, Some(inside)).1.ceil() + 4.0 * GAP;
-            let foot = match self.toast.is_open() {
-                true => self.toast.rect().y - GAP,
-                false => list.bottom() - 4.0 * GAP,
-            };
-            let y = (foot - high).max(list.y);
-            notice.rect = Rect::new(list.x + 2.0 * GAP, y, w, high);
-        }
+        self.toast.place(list, self.left, m);
         self.panes.title.place(open.then_some(title), scale);
         let px = |v: f32| (v * scale).round() as i32;
         let r = self.page;
@@ -2718,14 +2690,6 @@ impl Work {
             p.text(Text::new(place, &words, Font::Body, t.text_dim).centered());
         }
         self.toast.paint(p);
-        if let Some(Notice { words, rect, .. }) = &self.notice {
-            p.fill(*rect, CORNER, t.surface);
-            p.frame(*rect, CORNER, 1.0, t.border);
-            let w = (rect.w - 4.0 * GAP).max(1.0);
-            let h = (rect.h - 4.0 * GAP).max(1.0);
-            let place = Rect::new(rect.x + 2.0 * GAP, rect.y + 2.0 * GAP, w, h);
-            p.text(Text::wrapped(place, words, Font::Body, t.text));
-        }
     }
 
     fn acted(&mut self, action: Option<ListAction>, now: Instant) {
@@ -2753,10 +2717,7 @@ impl Work {
             return false;
         }
         if let Event::Down(x, y) = *event {
-            let noticed = self.notice.as_ref();
-            if self.toast.is_open() && self.toast.rect().contains(x, y)
-                || noticed.is_some_and(|notice| notice.rect.contains(x, y))
-            {
+            if self.toast.covers(x, y) {
                 return false;
             }
             match self.side {
@@ -2929,7 +2890,8 @@ impl Work {
             if row == self.desk.open_note() {
                 self.remove(now);
             } else {
-                self.tell("要刪除哪一則，請先按 Enter 打開它，再按 Delete", now);
+                self.toast
+                    .show("要刪除哪一則，請先按 Enter 打開它，再按 Delete", None, now);
             }
         }
         here
