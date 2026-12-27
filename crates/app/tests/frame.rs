@@ -97,6 +97,13 @@ impl Frame {
 
     /// A key for whichever window has the keyboard, by the way of the message loop.
     fn key(&self, key: VIRTUAL_KEY, ctrl: bool) {
+        self.press(key, ctrl);
+        self.run();
+    }
+
+    /// The same, without handing on the messages that come of it. What a thread has done
+    /// is only taken in by one of those, so right after this the window is still busy.
+    fn press(&self, key: VIRTUAL_KEY, ctrl: bool) {
         let mut keys = [0u8; 256];
         keys[usize::from(VK_CONTROL.0)] = if ctrl { 0x80 } else { 0 };
         // SAFETY: the arrays outlive the calls.
@@ -115,7 +122,6 @@ impl Frame {
             });
             SetKeyboardState(&[0; 256]).unwrap();
         }
-        self.run();
     }
 
     fn focus(&self, hwnd: HWND) {
@@ -482,7 +488,9 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
 
     frame.write(0, "not the password");
     frame.focus(frame.control(0));
-    frame.key(VK_RETURN, false);
+    frame.press(VK_RETURN, false);
+    // Ending now would cut off what the thread is at.
+    assert_eq!((showing(), settled()), ("busy", Some(false)));
     frame.until("refused", || showing() == "password");
     frame.picture("5-wrong");
 

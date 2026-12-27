@@ -23,7 +23,7 @@ use fastnotes_vault::recovery::RecoveryKey;
 use fastnotes_vault::{Error, ErrorKind};
 use zeroize::Zeroizing;
 
-use crate::backup::Found;
+use crate::backup::{lost, Found};
 use crate::desk::{explain_store, note, Desk};
 use crate::vaults::Vaults;
 
@@ -173,7 +173,9 @@ impl Place {
         }
         let vault = own.header.vault();
         let layout = Layout::new(&there.vault, &there.anchors, &vault);
-        backup.restore(&mut RealDisk, from, 0, &own, &mut RealDisk, &layout, true)?;
+        backup
+            .restore(&mut RealDisk, from, 0, &own, &mut RealDisk, &layout, true)
+            .inspect_err(|error| lost(error))?;
         let held = RealDisk.lock(&layout.lock)?;
         let mine = Library::open(RealDisk, held, layout, own, Personal::new(Id(vault)))?;
         for (index, (vault, ..)) in backup.vaults()?.into_iter().enumerate().skip(1) {
@@ -183,7 +185,9 @@ impl Place {
             let own = backup.unlock_team(index, MasterKey::from_stored(space.key.clone()))?;
             let layout = Layout::new(&there.spaces.join(folder(&vault)), &there.anchors, &vault);
             let (from, to) = ((&mut RealDisk, from), &mut RealDisk);
-            backup.restore(from.0, from.1, index, &own, to, &layout, true)?;
+            backup
+                .restore(from.0, from.1, index, &own, to, &layout, true)
+                .inspect_err(|error| lost(error))?;
         }
         self.keep_jots(&there);
         // Nothing can be moved while it is open.

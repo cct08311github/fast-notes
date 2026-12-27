@@ -90,6 +90,18 @@ impl Read for Failing {
     }
 }
 
+/// Removes the copied files of a backup, which leaves its lists.
+fn remove_pool(folder: &Path) {
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            remove_pool(&path);
+        } else if path.extension().is_some_and(|e| e == "fnb") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
 fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
@@ -186,7 +198,35 @@ fn each_error_is_noted_once_and_without_a_name() {
     explain_restore(ErrorKind::Damaged);
     assert_eq!(noted(), ["Restore logged.rs"]);
     explain_restore(ErrorKind::NotFound);
-    assert_eq!(noted(), ["Restore logged.rs"]);
+    assert_eq!(noted(), [""; 0]);
+
+    // No backups in a folder is no error; a list that is damaged is one, noted once.
+    let empty = root.join("secret-empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let error = backup::Found::look(&empty).unwrap_err();
+    explain_restore(error.kind);
+    assert_eq!(noted(), [""; 0]);
+    std::fs::write(empty.join("20261227-0000000000000001.fnl"), b"damaged").unwrap();
+    let error = backup::Found::look(&empty).unwrap_err();
+    explain_restore(error.kind);
+    assert_eq!(noted(), ["Restore app/backup.rs"]);
+
+    // A file that is gone from the backup that was chosen.
+    let kept = root.join("secret-kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    let (place, mut desk) = computer(&root.join("lost"));
+    desk.back_up_to(&place, &kept).unwrap();
+    let report = desk.back_up(true).unwrap().run();
+    assert!(desk.backed_up(report).is_none());
+    let found = backup::Found::look(&kept).unwrap();
+    drop(desk);
+    remove_pool(&kept);
+    let right = Secret::Password(Zeroizing::new(PASSWORD.into()));
+    let restored = Place::new(&root.join("restored"), 256 << 20);
+    let error = restored.restore(&found, &right).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotFound);
+    explain_restore(error.kind);
+    assert_eq!(noted(), ["Restore app/place.rs"]);
 
     // A backup whose folder has given way to a file. The disk notes why.
     let folder = root.join("secret-backups");

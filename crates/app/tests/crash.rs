@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use fastnotes_app::win::crash::leave_no_copy;
@@ -52,9 +53,32 @@ fn breaks() {
             // The whole program has ended by now.
             std::process::exit(0);
         }
+        "both" => {
+            let together = Arc::new(Barrier::new(2));
+            let threads = [together.clone(), together].map(|together| {
+                std::thread::spawn(move || {
+                    together.wait();
+                    panic!("on purpose");
+                })
+            });
+            for thread in threads {
+                let _ = thread.join();
+            }
+            // The whole program has ended by now.
+            std::process::exit(0);
+        }
+        "overflow" => std::process::exit(overflow(0) as i32),
         // SAFETY: no pointers; nobody handles it, so nothing goes on after it.
         _ => unsafe { RaiseException(0xC000_0005, 1, None) },
     }
+}
+
+/// Calls itself until the stack is used up.
+#[allow(unconditional_recursion)]
+fn overflow(depth: u64) -> u64 {
+    let room = std::hint::black_box([depth; 64]);
+    // The room is used afterwards, so that each call needs a place of its own.
+    overflow(depth + 1) + std::hint::black_box(room)[0]
 }
 
 /// The exit code, and how many copies there are of the memory of that program.
@@ -113,6 +137,8 @@ fn no_copy_of_the_memory_is_left() {
         ("panic", 101),
         ("thread", 101),
         ("fault", 0xC000_0005_u32 as i32),
+        ("overflow", 0xC000_00FD_u32 as i32),
+        ("both", 101),
     ] {
         assert_eq!(broken(how, None), (code, 0), "{how}");
     }
@@ -121,26 +147,47 @@ fn no_copy_of_the_memory_is_left() {
 #[test]
 fn a_crash_is_noted_in_one_line() {
     let fault = 0xC000_0005_u32 as i32;
+    let overflow = 0xC000_00FD_u32 as i32;
+    // An error within the handling of a fault cannot be brought about from outside;
+    // "again" covers what handles it for both.
     for (how, code, stage) in [
         ("panic", 101, "Panic"),
         ("thread", 101, "Panic"),
         ("fault", fault, "Fault"),
+        ("overflow", overflow, "Fault"),
         // Another error while the first one is noted.
         ("again", 101, "Panic"),
+        ("both", 101, "Panic"),
     ] {
         let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("crash-{how}"));
         if folder.exists() {
             std::fs::remove_dir_all(&folder).unwrap();
         }
         assert_eq!(broken(how, Some(&folder)), (code, 0), "{how}");
-        let log = std::fs::read_to_string(folder.join("Logs").join("errors.log")).unwrap();
-        assert_eq!(log.lines().count(), 1, "{how}: {log}");
+        let log = std::fs::read_to_string(folder.join("Logs").join("errors.log"));
+        let log = if how == "both" {
+            // The second thread may end the program before the first one has written.
+            let log = log.unwrap_or_default();
+            assert!(log.lines().count() <= 1, "{how}: {log}");
+            if log.is_empty() {
+                continue;
+            }
+            assert!(log.ends_with('\n'), "{how}: {log}");
+            log
+        } else {
+            let log = log.unwrap();
+            assert_eq!(log.lines().count(), 1, "{how}: {log}");
+            log
+        };
         assert!(
             log.contains(&format!("kind=crash stage={stage}")),
             "{how}: {log}"
         );
         if stage == "Fault" {
-            assert!(log.contains("code=0xC0000005"), "{how}: {log}");
+            assert!(
+                log.contains(&format!("code=0x{:08X}", code as u32)),
+                "{how}: {log}"
+            );
         }
         assert!(!log.contains("on purpose"), "{how}: {log}");
     }

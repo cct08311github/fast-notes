@@ -121,7 +121,7 @@ impl Task {
             What::Make { day, now_ms, again } => Did::Made(self.make(day, now_ms, again)),
             What::Read(ref list) => {
                 let list = list.clone();
-                Did::Read(self.read(&list))
+                Did::Read(self.read(&list).inspect_err(|error| lost(error)))
             }
         })
     }
@@ -478,15 +478,23 @@ pub fn explain_folder(error: &FolderError) -> &'static str {
     }
 }
 
+/// Notes that a file of a backup that was chosen is not there. Other errors are noted by
+/// whoever explains them.
+#[track_caller]
+pub(crate) fn lost(error: &Error) {
+    if error.kind == ErrorKind::NotFound {
+        note("Restore", error.kind);
+    }
+}
+
 /// Why nothing came back from a backup.
 #[track_caller]
 pub fn explain_restore(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::WrongSecretOrDamaged => "密碼不對。要用備份當時的主密碼，改過密碼的請試舊的。",
-        ErrorKind::NotFound => {
-            note("Restore", kind);
-            "找不到可用或更早的備份，沒有更動任何檔案。"
-        }
+        // No backups there, or none earlier, which is no error. [`lost`] notes a file
+        // that is gone from the one that was chosen.
+        ErrorKind::NotFound => "找不到可用或更早的備份，沒有更動任何檔案。",
         ErrorKind::Damaged | ErrorKind::Unusable | ErrorKind::Exists => {
             note("Restore", kind);
             "這份備份有缺損，沒有更動任何檔案。可以試更早的一份。"
