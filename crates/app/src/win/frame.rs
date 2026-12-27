@@ -27,7 +27,10 @@ use fast_ui::input::{Event, Key};
 use fast_ui::paint::{Font, Painter, Rect, Text};
 use fast_ui::theme::Theme;
 use fastnotes_core::id::Id;
+use fastnotes_vault::env::{Clock as _, SystemClock, SystemRng};
+use fastnotes_vault::inbox::Inbox;
 use fastnotes_vault::quick::Quick;
+use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::{Error, ErrorKind};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::*;
@@ -51,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use zeroize::Zeroizing;
 
 use self::edits::Edit;
-use self::gate::{Answer, Ask, Gate, Notice, Then};
+use self::gate::{Answer, Ask, Gate, Notice, Offers, Then};
 use self::quick::Held;
 pub use self::save::Choice;
 use self::work::{Panes, Side, Work};
@@ -178,6 +181,8 @@ struct App {
     kept: Option<Box<Work>>,
     /// What opens the notes with a short password, until the computer sleeps.
     quick: Option<Held>,
+    /// Where something is jotted down while they are locked, once they were open.
+    inbox: Option<Inbox>,
     /// The notes were to be locked while a thread was unlocking them.
     late: bool,
     /// What the running thread was asked for, to ask again if it fails.
@@ -370,14 +375,54 @@ impl App {
     }
 
     fn ask(&mut self, ask: Ask, error: Option<&str>) {
+        self.ask_telling(ask, "", error);
+    }
+
+    /// As [`App::ask`], saying first what was done just now.
+    fn ask_telling(&mut self, ask: Ask, done: &str, error: Option<&str>) {
         let found = self.found.as_deref().filter(|_| ask.restores());
-        let gate = match found {
-            Some(found) => Gate::new(ask, self.secrets, &found.tell(zone_ms()), true, error),
+        let about = found.map(|found| found.tell(zone_ms()));
+        let offers = Offers {
             // What could not be stored would be lost.
-            None => Gate::new(ask, self.secrets, "", self.kept.is_none(), error),
+            closed: found.is_some() || self.kept.is_none(),
+            jots: self.inbox().is_some(),
         };
+        let about = about.as_deref().unwrap_or(done);
+        let gate = Gate::new(ask, self.secrets, about, offers, error);
         gate.start();
         self.screen = Screen::Ask(gate);
+    }
+
+    fn inbox(&self) -> Option<Inbox> {
+        let known = self.inbox.clone();
+        known.or_else(|| self.place.inbox(None))
+    }
+
+    /// Keeps what was typed until the notes are unlocked, or says why not and leaves it
+    /// there.
+    fn jot(&mut self) {
+        let inbox = self.inbox();
+        let Screen::Ask(gate) = &mut self.screen else {
+            return;
+        };
+        let Some((text, _)) = gate.secrets() else {
+            return;
+        };
+        let now = SystemClock.now_ms();
+        let kept = inbox
+            .ok_or(Error::new(ErrorKind::NotFound))
+            .and_then(|inbox| inbox.put(&mut RealDisk, &text, now, &mut SystemRng));
+        match kept {
+            Ok(_) => {
+                gate.clear();
+                let words = "已經記下，解鎖後會成為一則筆記。要看筆記請解鎖。";
+                self.ask_locked(words, None);
+            }
+            Err(error) if error.kind == ErrorKind::TooLarge => {
+                gate.refuse("沒有記下：這則太長，或還沒收進筆記的已經太多，請先解鎖。");
+            }
+            Err(error) => gate.refuse(&format!("沒有記下：{}", explain_store(error.kind))),
+        }
     }
 
     /// Goes on with what a form was filled in with.
@@ -386,7 +431,16 @@ impl App {
             return;
         };
         match answer {
+            Answer::Done if gate.ask == Ask::Jot => return self.jot(),
             Answer::Done => {}
+            Answer::Jot => {
+                gate.clear();
+                return self.ask(Ask::Jot, None);
+            }
+            Answer::Leave if gate.ask == Ask::Jot => {
+                gate.clear();
+                return self.ask_again(None);
+            }
             Answer::Other => {
                 gate.clear();
                 let other = gate.ask.other();
@@ -426,6 +480,7 @@ impl App {
             Ask::Password | Ask::Recovery | Ask::Quick => "正在解鎖…",
             Ask::Restore | Ask::RestoreKey => "正在還原，請不要關機…",
             Ask::Change | Ask::ChangeByKey => "正在更改主密碼，請不要關機…",
+            Ask::Jot => "",
         });
         self.keyboard_here();
         let (place, asked, found) = (self.place.clone(), self.asked, self.found.clone());
@@ -454,6 +509,8 @@ impl App {
                 })
             };
             match asked {
+                // That is done at once.
+                Ask::Jot => Err(ErrorKind::Cancelled.into()),
                 Ask::Change => change(Secret::Password(secret), new),
                 Ask::ChangeByKey => change(Secret::Recovery(secret), new),
                 Ask::New => place.create(&secret).map(|(u, key)| Done::Made(u, key)),
@@ -639,6 +696,8 @@ impl App {
                 }
             }
             Ok(Done::Unlocked(library, quick)) => {
+                // Not if the computer slept meanwhile: its memory may be on the disk.
+                let quick = quick.filter(|_| !self.late);
                 let chosen = quick.is_some();
                 let quick = quick.and_then(|quick| Held::new(quick.ok()?));
                 let lost = chosen && quick.is_none();
@@ -737,6 +796,7 @@ impl App {
 
     fn show(&mut self, work: Box<Work>) {
         self.count += 1;
+        self.inbox = self.place.inbox(Some(work.header()));
         self.screen = Screen::Work(work);
         self.restyle();
         if std::mem::take(&mut self.late) {
@@ -798,11 +858,15 @@ impl App {
 
     /// Asks for what the locked notes are unlocked with.
     fn ask_again(&mut self, words: Option<&str>) {
+        self.ask_locked("", words);
+    }
+
+    fn ask_locked(&mut self, done: &str, words: Option<&str>) {
         let ask = match self.quick {
             Some(_) => Ask::Quick,
             None => Ask::Password,
         };
-        self.ask(ask, words);
+        self.ask_telling(ask, done, words);
     }
 
     /// Locks, and only the master password unlocks: the memory may go to the disk.
@@ -1538,6 +1602,7 @@ pub fn create(root: &Path) -> Result<HWND> {
         screen: Screen::Busy(""),
         kept: None,
         quick: None,
+        inbox: None,
         late: false,
         asked: Ask::Password,
         sender,
@@ -1613,6 +1678,7 @@ pub fn showing() -> &'static str {
             Ask::Quick => "quick",
             Ask::Restore | Ask::RestoreKey => "restore",
             Ask::Change | Ask::ChangeByKey => "change",
+            Ask::Jot => "jot",
         },
         Screen::Busy(_) => "busy",
         Screen::Notice(notice) => match notice.then {

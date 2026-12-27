@@ -328,6 +328,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         }
     }
 
+    /// The day with its year and the minute of a time.
+    pub(crate) fn full_time(&self, ms: u64) -> String {
+        full_time(ms, self.zone_ms)
+    }
+
     /// The note that is open.
     pub fn open_note(&self) -> Option<Id> {
         self.page.as_ref().map(|page| page.id)
@@ -455,7 +460,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     }
 
     /// Stores all of these or none.
-    fn change(&mut self, home: Home, changes: Vec<Change>) -> Result<(), SaveError> {
+    pub(crate) fn change(&mut self, home: Home, changes: Vec<Change>) -> Result<(), SaveError> {
         let changed: Vec<Id> = changes.iter().map(Change::id).collect();
         self.vaults
             .save(home, changes, &self.clock, &mut self.rng)?;
@@ -767,6 +772,10 @@ fn trouble(findings: &Findings, copies: &Copies) -> impl Iterator<Item = &'stati
         (
             copies.damaged || copies.only_outside,
             "筆記庫開頭的檔案有損壞，已改用備用的那一份，請儘快備份",
+        ),
+        (
+            copies.behind || copies.old_password,
+            "上次更改主密碼沒有完成，更改前的主密碼還打得開，請鎖定後重新更改一次",
         ),
         (findings.torn, "最後一次修改沒有寫完，殘留的部分已另外保存"),
     ];

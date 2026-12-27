@@ -17,6 +17,7 @@ pub mod export;
 pub mod files;
 pub mod flow;
 pub mod import;
+pub mod jot;
 pub mod kind;
 pub mod page;
 pub mod paragraph;

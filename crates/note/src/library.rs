@@ -15,7 +15,8 @@ use fastnotes_vault::backup::Backup;
 use fastnotes_vault::compact::{compact, due, read_older, Task};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
-use fastnotes_vault::header::{Copies, Header, Unlocked};
+use fastnotes_vault::header::{catch_up, Copies, Header, Unlocked};
+use fastnotes_vault::inbox;
 use fastnotes_vault::open::{open, save_mark, Findings, Layout, Opened};
 use fastnotes_vault::segment::{Record, RecordKind};
 use fastnotes_vault::writer::Writer;
@@ -96,6 +97,16 @@ impl Change {
             Change::Delete(_) => None,
         }
     }
+}
+
+/// Something that was jotted down while the vault was locked.
+pub struct Jot {
+    /// The id for the note that is made of it.
+    pub id: Id,
+    /// When that was, as far as it tells, in UTC milliseconds.
+    pub time_ms: u64,
+    /// What was written, which is plain text.
+    pub text: Zeroizing<String>,
 }
 
 /// An object as it was.
@@ -227,6 +238,28 @@ impl<D: Disk> Library<D> {
         self.commit(vec![change], clock, rng)
     }
 
+    /// What was jotted down while the vault was locked. Anyone who can write to its folder
+    /// may have written it.
+    pub fn jots(&mut self) -> Result<Vec<Jot>, Error> {
+        let jots = inbox::read(&mut self.disk, &self.layout, &self.unlocked)?;
+        let jots = jots.into_iter().map(|jot| Jot {
+            id: Id(jot.id),
+            time_ms: jot.time_ms,
+            text: jot.text,
+        });
+        Ok(jots.collect())
+    }
+
+    /// Whether there is an object with this id, or was one that is deleted.
+    pub fn knows(&self, id: Id) -> bool {
+        self.places.contains_key(&id)
+    }
+
+    /// Removes one of [`Library::jots`] that was stored as a note.
+    pub fn drop_jot(&mut self, id: Id) -> Result<(), Error> {
+        inbox::remove(&mut self.disk, &self.layout, &id.0)
+    }
+
     /// Removes objects that were deleted for good, with all that they were before. What
     /// could not be deleted, as another program has it open, is tried again by
     /// [`Library::compact`]; gives how many files that are. Backups still have it. For what
@@ -240,6 +273,10 @@ impl<D: Disk> Library<D> {
         let gone = |id: &Id| self.places.get(id).is_some_and(|p| p.gone_ms.is_some());
         if !ids.iter().all(gone) {
             return Err(ErrorKind::NotFound.into());
+        }
+        // One that was jotted down would come back with its file.
+        for id in ids {
+            self.drop_jot(*id)?;
         }
         let purge: Vec<[u8; 16]> = ids.iter().map(|id| id.0).collect();
         let task = Task {
@@ -530,6 +567,8 @@ impl<D: Disk, S: Shelf> Library<D, S> {
                 confirmed,
                 clock.now_ms(),
             )?);
+            // If that fails, the copies say so, and it is tried the next time.
+            let _ = catch_up(&mut self.disk, &self.layout.header, &mut self.unlocked);
         }
         Ok(())
     }

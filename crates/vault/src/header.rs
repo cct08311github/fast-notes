@@ -11,6 +11,7 @@ use crate::env::Rng;
 use crate::keys::{self, Argon2Params, MasterKey, Password, Purpose, Secret};
 use crate::quick::Quick;
 use crate::recovery::RecoveryKey;
+use crate::seal::public;
 use crate::{Error, ErrorKind, Id, Result, FORMAT_VERSION};
 
 const MAGIC: &[u8; 4] = b"FNVH";
@@ -83,7 +84,7 @@ pub struct Header {
     kind: Kind,
     vault: Id,
     generation: u64,
-    /// For locked quick notes (§8); all zero until there is one.
+    /// For locked quick notes (§8); all zero for a team.
     inbox_key: [u8; 32],
     password: Option<Slot>,
     recovery: Option<Slot>,
@@ -127,6 +128,16 @@ impl Header {
     /// The settings of the password slot.
     pub fn password_params(&self) -> Option<Argon2Params> {
         self.password.map(|s| s.params)
+    }
+
+    /// What quick notes are sealed for while the vault is locked.
+    pub fn inbox_key(&self) -> Option<[u8; 32]> {
+        (self.inbox_key != [0; 32]).then_some(self.inbox_key)
+    }
+
+    /// What opens them.
+    pub(crate) fn inbox_secret(&self, mk: &MasterKey) -> Result<Secret> {
+        keys::sub_key(mk, &self.vault, Purpose::Inbox, &self.vault)
     }
 
     /// Everything the HMAC covers.
@@ -287,6 +298,11 @@ pub struct Copies {
     pub outside_ahead: bool,
     /// A copy in the vault folder is there but cannot be used.
     pub damaged: bool,
+    /// A copy is older than the one chosen, so that what the password was before opens
+    /// the vault as well.
+    pub behind: bool,
+    /// The vault was opened with that older password.
+    pub old_password: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,6 +403,7 @@ fn build_personal(
         recovery: Some(slot),
         mac: [0; 32],
     };
+    header.inbox_key = public(&*header.inbox_secret(&key)?);
     header.seal(&key)?;
     let copies = Copies::default();
     let unlocked = Unlocked {
@@ -447,6 +464,18 @@ fn is_newer(copy: &Result<Header>) -> bool {
     matches!(copy, Err(e) if e.kind == ErrorKind::NewerVersion)
 }
 
+/// The key for quick notes that all copies of a header have, without anything to vouch for
+/// it. There is none if they do not agree.
+pub(crate) fn claimed_inbox_key<D: Disk>(disk: &mut D, paths: &HeaderPaths) -> Option<[u8; 32]> {
+    let copies = read_copies(disk, paths);
+    if copies.iter().any(is_newer) {
+        return None;
+    }
+    let mut keys = copies.iter().flatten().map(Header::inbox_key);
+    let first = keys.next()??;
+    keys.all(|key| key == Some(first)).then_some(first)
+}
+
 /// Tries the secret on the copies in the vault folder, newest first, and on the
 /// outside one only when neither works; the header is then the newest copy in
 /// the folder that holds under the key.
@@ -486,14 +515,14 @@ fn choose<D: Disk>(
     for header in &inside {
         match open(header).and_then(|key| header.verify(&key).map(|()| key)) {
             Ok(found) => {
-                key = Some(found);
+                key = Some((found, header.generation));
                 break;
             }
             Err(e) if refused(&e) => failure = e,
             Err(e) => return Err(e),
         }
     }
-    if let Some(key) = key {
+    if let Some((key, opened)) = key {
         // The secret may be the old password on an older copy; the newest copy
         // under the same key is still the header of this vault.
         let mut chosen = None;
@@ -501,12 +530,17 @@ fn choose<D: Disk>(
             if header.verify(&key).is_err() {
                 copies.damaged = true;
             } else if chosen.is_none() {
+                copies.old_password = opened < header.generation;
                 chosen = Some(header);
+            } else if let Some(chosen) = &chosen {
+                copies.behind |= header.generation < chosen.generation;
             }
         }
         let header = chosen.ok_or(ErrorKind::Damaged)?;
-        copies.outside_ahead =
-            outside.is_some_and(|o| o.verify(&key).is_ok() && o.generation > header.generation);
+        if let Some(outside) = outside.filter(|outside| outside.verify(&key).is_ok()) {
+            copies.outside_ahead = outside.generation > header.generation;
+            copies.behind |= outside.generation < header.generation;
+        }
         return Ok(Unlocked {
             header,
             key,
@@ -675,6 +709,19 @@ fn rewrite<D: Disk>(disk: &mut D, paths: &HeaderPaths, unlocked: &Unlocked) -> R
         write_copy(disk, path, &bytes)?;
     }
     write_copy(disk, &paths.outside, &bytes)
+}
+
+/// Ends a change of the password that was cut short: the older copies become like the one
+/// that was chosen, so that the password from before opens nothing here. Not when it was
+/// that password that was typed, as the user may not know that there is a new one.
+pub fn catch_up<D: Disk>(disk: &mut D, paths: &HeaderPaths, unlocked: &mut Unlocked) -> Result<()> {
+    let copies = unlocked.copies;
+    if !copies.behind || copies.old_password || copies.newer_version || copies.outside_ahead {
+        return Ok(());
+    }
+    rewrite(disk, paths, unlocked)?;
+    unlocked.copies.behind = false;
+    Ok(())
 }
 
 /// Writes the header of a new vault. Refuses to replace one.

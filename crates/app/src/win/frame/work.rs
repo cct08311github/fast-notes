@@ -430,6 +430,7 @@ impl Work {
                 Err(error) => self.fixed = Some(explain_store(error.kind)),
             }
         }
+        let jots = self.jots();
         self.warning = self.desk.warning();
         let fixed = self.fixed.is_some();
         self.panes.search.set("");
@@ -447,6 +448,9 @@ impl Work {
         if let Some(first) = first.or(self.desk.at(0)) {
             self.open(first, now);
         }
+        if let Some(words) = jots {
+            self.toast.show(&words, None, now);
+        }
         let lost = self.desk.vaults().unreadable();
         if lost > 0 {
             let words = format!("有 {lost} 筆內容無法讀取，檔案保留著沒有更動");
@@ -456,6 +460,18 @@ impl Work {
             Side::Day | Side::Team => Stop::Tasks,
             Side::Notes => Stop::List,
         });
+    }
+
+    /// Makes notes of what was jotted down while they were locked, and tells of it.
+    fn jots(&mut self) -> Option<String> {
+        let Ok(jots) = self.desk.collect_jots() else {
+            return Some("鎖定時記下的內容讀不出來，下次解鎖會再試".into());
+        };
+        match (jots.taken, jots.left) {
+            (0, 0) => None,
+            (taken, 0) => Some(format!("鎖定時記下的 {taken} 則已放進筆記")),
+            (_, left) => Some(format!("鎖定時記下的有 {left} 則放不進筆記，檔案還留著")),
+        }
     }
 
     /// Says why the list is empty, if it is.
@@ -3059,6 +3075,10 @@ impl Work {
         // What a thread did meanwhile was not taken in.
         self.desk.begin_backups();
         self.leave(now);
+        if let Some(words) = self.jots() {
+            self.listed();
+            self.toast.show(&words, None, now);
+        }
         self.focus(Stop::Lock);
     }
 

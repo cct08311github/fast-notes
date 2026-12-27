@@ -272,8 +272,12 @@ fn all_of_it_comes_back_on_another_computer() {
     let held = new.restore(&found, &secret()).unwrap_err();
     assert_eq!(held.kind, ErrorKind::Locked);
     drop(desk);
+    // Nor what was jotted down and was never read.
+    let inbox = new.inbox(None).unwrap();
+    inbox.put(&mut RealDisk, "五", 0, &mut SystemRng).unwrap();
     let key = Secret::Recovery(Zeroizing::new(key));
     let old = new.restore(&found, &key).unwrap().unwrap();
+    assert_eq!(unlock(&new).collect_jots().unwrap().taken, 1);
     assert_eq!(text(&unlock(&new), since), None);
     let aside = Place::new(&old, 256 << 20);
     assert_eq!(text(&unlock(&aside), since), Some("四\n"));

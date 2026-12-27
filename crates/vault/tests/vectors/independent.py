@@ -165,6 +165,25 @@ def argon2id(password, salt, m_kib, t, p=1, n=32, secret=b"", data=b""):
         last = [a ^ b for a, b in zip(last, blocks[l][q - 1])]
     return _long_hash(struct.pack("<128Q", *last), n)
 
+def x25519(k, u=9):
+    """RFC 7748, section 5."""
+    p = 2 ** 255 - 19
+    k = int.from_bytes(k, "little") & ~7 & (2 ** 255 - 1) | 2 ** 254
+    x2, z2, x3, z3, swap = 1, 0, u, 1, 0
+    for t in range(254, -1, -1):
+        bit = k >> t & 1
+        if swap ^ bit:
+            x2, z2, x3, z3 = x3, z3, x2, z2
+        swap = bit
+        a, b, c, d = x2 + z2, x2 - z2, x3 + z3, x3 - z3
+        da, cb, aa, bb = d * a, c * b, a * a, b * b
+        x3, z3 = (da + cb) ** 2 % p, u * (da - cb) ** 2 % p
+        e = aa - bb
+        x2, z2 = aa * bb % p, e * (aa + 121665 * e) % p
+    if swap:
+        x2, z2 = x3, z3
+    return (x2 * pow(z2, p - 2, p) % p).to_bytes(32, "little")
+
 def self_check():
     v = {}
     for line in open("standard.txt"):
@@ -178,3 +197,6 @@ def self_check():
     for n in (0, 1, 64, 1024):
         assert blake3(bytes(i % 251 for i in range(n))) == h(f"blake3.{n}"), n
     assert argon2id(h("argon2.password"), h("argon2.salt"), 32, 3, 4, 32, h("argon2.secret"), h("argon2.data")) == h("argon2.tag")
+    # RFC 7748, section 5.2, after one iteration.
+    once = "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079"
+    assert x25519(bytes([9]) + bytes(31)).hex() == once

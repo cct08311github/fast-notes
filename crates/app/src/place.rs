@@ -14,6 +14,7 @@ use fastnotes_vault::header::{
     open_team, open_with_password, open_with_quick, open_with_recovery, Header, HeaderPaths,
     Unlocked,
 };
+use fastnotes_vault::inbox::{Inbox, MOST};
 use fastnotes_vault::keys::{Argon2Params, MasterKey};
 use fastnotes_vault::open::{self, create, Layout};
 use fastnotes_vault::quick::Quick;
@@ -181,6 +182,7 @@ impl Place {
             let (from, to) = ((&mut RealDisk, from), &mut RealDisk);
             backup.restore(from.0, from.1, index, &own, to, &layout, true)?;
         }
+        self.keep_jots(&there);
         // Nothing can be moved while it is open.
         drop((mine, lock));
         let old = format!("before-restore-{}", SystemClock.now_ms());
@@ -190,6 +192,22 @@ impl Place {
         drop(whole);
         self.swap()?;
         Ok(had.then(|| self.root.join(old)))
+    }
+
+    /// What was jotted down and is in no note yet goes along with what is restored. If it is
+    /// for another vault, that puts it aside. What cannot be copied stays in the folder with
+    /// what was here before.
+    fn keep_jots(&self, there: &Place) {
+        let to = there.vault.join("inbox");
+        let files = std::fs::read_dir(self.vault.join("inbox"));
+        let files = files.into_iter().flatten().flatten();
+        for file in files
+            .filter(|file| file.file_type().is_ok_and(|kind| kind.is_file()))
+            .take(MOST)
+        {
+            let _ = std::fs::create_dir_all(&to);
+            let _ = std::fs::copy(file.path(), to.join(file.file_name()));
+        }
     }
 
     /// Ends what [`Place::restore`] could not, as the computer went off: the notes from the
@@ -281,6 +299,15 @@ impl Place {
         create(&mut RealDisk, &layout, &unlocked, now, &mut SystemRng)?;
         let library = Library::open(RealDisk, lock, layout, unlocked, Personal::new(Id(vault)))?;
         Ok((Vaults::alone(library), recovery.text()))
+    }
+
+    /// Where something can be jotted down while the notes are locked. `header` is that of
+    /// the notes if they were open before, as nothing vouches for the one on the disk.
+    pub fn inbox(&self, header: Option<&Header>) -> Option<Inbox> {
+        match header {
+            Some(header) => Inbox::of(&self.vault, header),
+            None => Inbox::claimed(&mut RealDisk, &self.vault, &self.anchors),
+        }
     }
 
     /// Whether a secret opens a vault that is still open, with the header it was opened
