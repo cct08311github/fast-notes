@@ -44,7 +44,7 @@ jobs:
         if: env.FULL == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
         env:
           # Pictures of every screen, left by the tests of the main window.
           FASTNOTES_PICTURES: ${{ runner.os == 'Windows' && format('{0}/out/screens', github.workspace) || '' }}

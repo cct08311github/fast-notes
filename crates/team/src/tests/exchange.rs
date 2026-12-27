@@ -70,7 +70,7 @@ impl Folder {
         inner
             .files
             .keys()
-            .map(|p| p.display().to_string())
+            .map(|p| p.display().to_string().replace('\\', "/"))
             .collect()
     }
 }
