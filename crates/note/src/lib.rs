@@ -17,7 +17,7 @@ mod team;
 mod vouch;
 
 pub use shelf::{Made, Personal, Shelf, Taken, Write};
-pub use space::{Asked, Invited, Shared, Space, MAX_FOLDER, MAX_INVITES};
+pub use space::{Asked, Asking, Invited, Shared, Space, MAX_FOLDER, MAX_INVITES};
 pub use team::{Arrived, Member, Pending, Stored, Team, VersionId, MAX_PARENTS};
 pub use vouch::{read_vouched, vouched_bytes, Cause, Vouch};
 

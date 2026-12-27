@@ -12,7 +12,7 @@ use fastnotes_core::id::Id;
 use fastnotes_core::syntax::Anchor;
 use fastnotes_note::library::{Change, Library, SaveError};
 use fastnotes_note::{
-    Asked, Cause, Invited, Made, Note, Object, Personal, Shelf, Space, Stored, Team,
+    Asked, Asking, Cause, Invited, Made, Note, Object, Personal, Shelf, Space, Stored, Team,
 };
 use fastnotes_vault::disk::MemDisk;
 use fastnotes_vault::env::{SystemClock, SystemRng};
@@ -269,7 +269,10 @@ fn shared(space: &Space) -> Space {
         owner: Some([3; 32].into()),
         folder: r"\\server\部門".into(),
         invites: vec![invited.clone(), invited],
-        asked: Some(code(8)),
+        asking: Some(Asking {
+            code: code(8),
+            name: "陳".into(),
+        }),
     };
     Space {
         shared: Some(shared),
@@ -288,7 +291,7 @@ fn a_space_has_one_form() {
     let less = [
         part(|shared| shared.owner = None),
         part(|shared| shared.invites.clear()),
-        part(|shared| shared.asked = None),
+        part(|shared| shared.asking = None),
         full.clone(),
     ];
     for space in less {

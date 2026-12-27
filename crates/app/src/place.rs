@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use fastnotes_core::id::Id;
 use fastnotes_note::library::{new_id, Library, SaveError};
-use fastnotes_note::{Personal, Space, Team};
+use fastnotes_note::{Personal, Shared, Space, Team};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng, SystemClock, SystemRng};
 use fastnotes_vault::header::{
@@ -161,9 +161,14 @@ impl Place {
         let known: Vec<Space> = vaults.mine.spaces().cloned().collect();
         // One that does not open keeps nobody from the personal notes.
         let mut said = Vec::new();
-        for space in &known {
+        for space in known.iter().filter(|space| !space.waits()) {
             match self.open_space(space) {
-                Ok(team) if vaults.team.is_none() => vaults.team = Some(team),
+                Ok(team) if vaults.team.is_none() => {
+                    vaults.team = Some(team);
+                    if vaults.open_exchange().is_err() {
+                        said.push("團隊空間的同步紀錄有問題，目前只能閱讀".into());
+                    }
+                }
                 Ok(_) => said.push("還有另一個團隊空間，沒有顯示，檔案都保留著".into()),
                 Err(error) => {
                     let why = explain_store(error.kind);
@@ -180,7 +185,8 @@ impl Place {
         Ok(vaults)
     }
 
-    fn open_space(&self, space: &Space) -> Result<Library<RealDisk, Team>, Error> {
+    /// Opens the vault of a space.
+    pub(crate) fn open_space(&self, space: &Space) -> Result<Library<RealDisk, Team>, Error> {
         let root = self.spaces.join(folder(&space.vault));
         let layout = Layout::new(&root, &self.anchors, &space.vault);
         let lock = RealDisk.lock(&layout.lock)?;
@@ -189,8 +195,13 @@ impl Place {
         if unlocked.header.vault() != space.vault {
             return Err(ErrorKind::Damaged.into());
         }
-        // So far only who made a space is in it.
-        let shelf = Team::new(space.me, space.me);
+        // As long as it is not shared, only who made it is in it. After that the list of
+        // members says who the manager is.
+        let manager = match space.shared {
+            Some(_) => Id([0; 16]),
+            None => space.me,
+        };
+        let shelf = Team::new(manager, space.me);
         Library::open(RealDisk, lock, layout, unlocked, shelf)
     }
 
@@ -214,6 +225,20 @@ impl Place {
         &self,
         mine: &mut Library<RealDisk>,
     ) -> Result<Library<RealDisk, Team>, SaveError> {
+        let me = new_id(&mut SystemRng)?;
+        let space = self.make_space(mine, me, None)?;
+        let mut team = self.open_space(&space)?;
+        team.start_writing(false, &SystemClock)?;
+        Ok(team)
+    }
+
+    /// Makes the vault of a space, and keeps its key.
+    pub(crate) fn make_space(
+        &self,
+        mine: &mut Library<RealDisk>,
+        me: Id,
+        shared: Option<Shared>,
+    ) -> Result<Space, SaveError> {
         // A space whose key could not be kept is of no use.
         if !mine.writes() {
             return Err(Error::new(ErrorKind::ReadOnly).into());
@@ -226,20 +251,30 @@ impl Place {
         let space = Space {
             vault: unlocked.header.vault(),
             key: unlocked.key.stored(),
-            me: new_id(&mut SystemRng)?,
-            shared: None,
+            me,
+            shared,
         };
         let root = self.spaces.join(folder(&space.vault));
         std::fs::create_dir_all(&root).map_err(|e| failed(e))?;
         let layout = Layout::new(&root, &self.anchors, &space.vault);
-        let lock = RealDisk.lock(&layout.lock)?;
+        let _lock = RealDisk.lock(&layout.lock)?;
         let now = SystemClock.now_ms();
         create(&mut RealDisk, &layout, &unlocked, now, &mut SystemRng)?;
-        let shelf = Team::new(space.me, space.me);
-        let mut team = Library::open(RealDisk, lock, layout, unlocked, shelf)?;
-        team.start_writing(false, &SystemClock)?;
-        mine.keep_space(space, &SystemClock, &mut SystemRng)?;
-        Ok(team)
+        mine.keep_space(space.clone(), &SystemClock, &mut SystemRng)?;
+        Ok(space)
+    }
+
+    /// Lets go of a space with nothing in it that anyone could miss, whose vault is
+    /// closed.
+    pub(crate) fn drop_space(
+        &self,
+        mine: &mut Library<RealDisk>,
+        space: &Space,
+    ) -> Result<(), SaveError> {
+        mine.drop_space(space.id(), &SystemClock, &mut SystemRng)?;
+        // Without the key it is of no use, but in nobody's way either.
+        let _ = std::fs::remove_dir_all(self.spaces.join(folder(&space.vault)));
+        Ok(())
     }
 }
 

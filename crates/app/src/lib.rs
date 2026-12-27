@@ -2,7 +2,8 @@
 //! The notes behind it are found and saved by [`desk`], in the vault of [`place`]. The page
 //! of the day is in [`day`], the pages of the team in [`board`], what a note is in [`kind`] and
 //! what it belongs together with in [`relate`].
-//! Notes are private or of the team; [`vaults`] holds both, [`team`] makes the latter.
+//! Notes are private or of the team; [`vaults`] holds both, [`team`] makes the latter, and
+//! [`share`] exchanges it with the others.
 //! None of these knows about Windows; the `win` module draws them.
 
 pub mod board;
@@ -19,6 +20,7 @@ pub mod past;
 pub mod place;
 pub mod relate;
 pub mod sample;
+pub mod share;
 pub mod summary;
 pub mod team;
 pub mod text;

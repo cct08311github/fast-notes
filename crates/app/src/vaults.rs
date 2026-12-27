@@ -4,7 +4,7 @@
 use fastnotes_core::id::Id;
 use fastnotes_core::search::{Highlights, Hit, Query, Results};
 use fastnotes_note::library::{Change, Library, Older, SaveError};
-use fastnotes_note::{Note, Object, Shelf, Team};
+use fastnotes_note::{Note, Object, Shelf, Space, Team};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::{Error, ErrorKind};
@@ -12,6 +12,7 @@ use fastnotes_work::input::Member;
 use fastnotes_work::NoteKind;
 
 use crate::relate::tag_in;
+use crate::share::Sharing;
 
 /// Which vault a note is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +32,8 @@ pub struct Vaults<D: Disk> {
     pub team: Option<Library<D, Team>>,
     /// What the user should hear about the team space.
     pub trouble: Option<String>,
+    /// The exchange of the team space with the others.
+    pub sharing: Sharing,
 }
 
 impl<D: Disk> Vaults<D> {
@@ -40,12 +43,37 @@ impl<D: Disk> Vaults<D> {
             mine,
             team: None,
             trouble: None,
+            sharing: Sharing::default(),
         }
     }
 
     /// Whether there is a team space that could not be opened.
     pub fn shut(&self) -> bool {
-        self.team.is_none() && self.mine.spaces().next().is_some()
+        self.team.is_none() && self.space().is_some_and(|space| !space.waits())
+    }
+
+    /// What is kept about the team space that is shown, or that could not be opened.
+    pub fn space(&self) -> Option<&Space> {
+        let open = self.team.as_ref().map(|team| team.header().vault());
+        let mut spaces = self.mine.spaces();
+        spaces.find(|space| open.is_none_or(|vault| space.vault == vault))
+    }
+
+    /// Whether the user may change this object, or make it, as this kind of note.
+    pub fn may_change(&self, home: Home, id: Id, object: Option<&Object>) -> bool {
+        let shared = self.space().and_then(|space| space.shared.as_ref());
+        let (Home::Team, Some(team), Some(_)) = (home, &self.team, shared) else {
+            return true;
+        };
+        let person = |object: &Object| match object {
+            Object::Note(note) => matches!(note.kind, NoteKind::Person { .. }),
+            _ => false,
+        };
+        // Who is in the team is for the manager to say. The others would not see it.
+        let people = object.is_some_and(person) || team.object(id).is_some_and(person);
+        let exchange = self.sharing.exchange.as_ref();
+        exchange.is_some_and(|exchange| exchange.may_write())
+            && (!people || team.me() == team.work().manager())
     }
 
     /// How many records could not be read. They are kept as they are.
@@ -174,9 +202,20 @@ impl<D: Disk> Vaults<D> {
         clock: &impl Clock,
         rng: &mut impl Rng,
     ) -> Result<(), SaveError> {
+        let may = |change: &Change| self.may_change(home, change.id(), change.object());
+        if !changes.iter().all(may) {
+            return Err(Error::new(ErrorKind::ReadOnly).into());
+        }
         match (home, &mut self.team) {
             (Home::Mine, _) => self.mine.save(changes, clock, rng),
-            (Home::Team, Some(team)) => team.save(changes, clock, rng),
+            (Home::Team, Some(team)) => {
+                team.save(changes, clock, rng)?;
+                if let Some(exchange) = &self.sharing.exchange {
+                    // It is saved. What cannot be put together now is so later.
+                    let _ = exchange.merge(team);
+                }
+                Ok(())
+            }
             (Home::Team, None) => Err(Error::new(ErrorKind::ReadOnly).into()),
         }
     }
