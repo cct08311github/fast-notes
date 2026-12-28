@@ -2,7 +2,7 @@
 
 **接力棒：** 進行中：Codex（2026-12-29 07:46 UTC+8）。工作分支 `codex/4-damaged-vault-rescue`，目標 `main`。Issue #4 只做損壞檔案救援。先寫規格與失敗測試，救援只寫新庫，原檔保持原樣。試用回報優先。
 
-**禁止發佈。** PR #1、#3 已合併，舊分支已刪除。主線 `0a4320b` 的 CI 與公開檢查通過，但全版尚未審完。後續合併仍需完整的變更審查收據及最新提交的必要檢查。
+**禁止發佈。** PR #1、#3 已合併，舊分支已刪除。主線 `0a4320b` 的 CI 與公開檢查通過，但全版尚未審完。發佈前需用 ai-review 補審全部程式碼（含安全），修正屬實意見並複查通過。後續合併仍需完整的變更審查收據及最新提交的必要檢查。
 
 ## 審查與待確認
 
@@ -11,13 +11,13 @@
 
 ## 現況
 
-- 已有筆記、搜尋、工作管理、團隊共用、匯入匯出、附件、版本、備份與整庫還原。規格入口見 [AGENTS.md](../AGENTS.md)。程式入口在 `crates/app/src/desk.rs`、`win/frame.rs` 及 `win/frame/`。
+- 功能與歷程見 [history.md](history.md)，規格見 [AGENTS.md](../AGENTS.md)。程式入口在 `crates/app/src/desk.rs`、`win/frame.rs` 及 `win/frame/`。
 - 試用版來自 `6ec22c2` 的 CI 52303774718，`symbols` 內的 `fastnotes-trial.exe` 未簽章，保留到 2027-03-28。Wine 的 `window` 有 5 項文字點選定位測試失敗，該版 Windows 通過。
 - 錯誤在說明處用 `desk::note("階段", kind)` 記一次，不記內容、檔名或路徑。`Io` 由 vault 的 `disk_failed` 或 `place::failed` 記錄。當機由 `win/crash.rs` 處理，不可呼叫 `fast_log::catch_crashes`。
 
 ## 後續工作
 
-- `fast-protocol` 接好前不列入 `--capabilities`。共用元件需求只記在這裡。
+- `fast-protocol`（fast-common 的 `protocol/SPEC.md`，見 history.md「其他」）接好前不列入 `--capabilities`。
 - 假磁碟測試（storage-tests.md 第 2 節）、網路磁碟與同步資料夾偵測。
 - 真機測試強制關機、共用資料夾、鎖定睡眠、拖放、Word、Excel 匯出檔、注音組字中以滑鼠按「記下」或在「新增工作」按 Ctrl+1／2。
 - 內文圖片、PDF 與圖片文字等待隔離讀取測試結果。正式版前處理 `--measure`、`--png`、`--trial`，確認 `supply-chain`（`deny.toml` 有一項附理由的例外）。1.0 完整且通過全版 ai-review 後才邀請正式試用。

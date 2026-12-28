@@ -25,6 +25,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 ## 這個儲存庫要注意的事
 
 - 工作分支推送只觸發公開檢查。`ci.yml` 在推送至 `main` 或以 `workflow_dispatch` 指定分支時跑全部檢查。PR 貼 `check` 跑 Windows 測試及供應鏈檢查，貼 `check-release` 跑全部。重跑同一標籤時先移除再貼上。
+  - 試用程式只由全部檢查（含 `check-release`）產生，放在 `symbols`。Windows 全部檢查可能超過 20 分鐘，時限 40 分鐘。
   - 先用 `gh pr view <編號> --json headRefOid` 確認 PR 已指到新提交再貼標籤。手動執行用 `gh workflow run ci.yml --ref <分支>`，核對執行的提交。
   - 一段功能做完，而且 Linux 測試、兩個目標的 clippy（`--target x86_64-pc-windows-gnu`）與 Wine 都通過，才貼一次 `check`。連續兩次失敗就先在本機查原因。
   - 合併前先取得 ai-review 變更收據，確認最新提交的必要檢查通過。發佈的提交一定要通過 `check-release` 及全版審查。
