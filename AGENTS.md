@@ -6,9 +6,9 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 
 離線筆記與部門工作管理，Windows 專用。Rust：`crates/core`（文字語法）、`crates/edit`（編輯模型，不含畫面）、`crates/work`（工作管理）、`crates/vault`（加密筆記庫）、`crates/note`（存進筆記庫的物件內容，以及畫面使用的個人庫 `Library`）、`crates/team`（團隊同步的檔案與接收判斷，不碰磁碟）、`crates/app`（Windows 畫面）。核心禁用 `unsafe`。
 
-**主責：** Claude
+**主責：** Codex（2026-12-29 起）
 
-**工作分支：** claude/project-thread-rg87sw（草稿 PR 1，目標 main）
+**工作分支：** `codex/4-damaged-vault-rescue`（Issue #4，目標 `main`）
 
 **現況與下一步：** [docs/HANDOFF.md](docs/HANDOFF.md)
 
@@ -20,14 +20,14 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 - 量測：`cargo run --release -p fastnotes-core --example syntax_speed`、`-p fastnotes-edit --example edit_speed`、`-p fastnotes-work --example query_speed`；筆記庫另需 `cargo run --release --config profile.release.debug-assertions=true -p fastnotes-note --example library_speed`。
 - `cargo deny check` 在 2026-12-25 用 0.19.4 跑過並通過；只能經代理連線時，要在 `deny.toml` 的副本加 `git-fetch-with-cli = true`。CI 的 `supply-chain` job 用同一版檢查，和 `check` 在相同時機執行。
 
-先讀的文件：[計畫](docs/plan.md)；工作分支上的 `docs/work.md`（工作管理規則）、`docs/note-syntax.md`（文字語法）、`docs/format.md`（加密格式）、`docs/team.md`（團隊共用）、`docs/team-format.md`（同步檔案格式）、`docs/exports.md`（匯出）、`docs/screen-trial.md`（畫面試作）。`docs/storage-tests.md` 是測試設計，不是結果。
+先讀的文件：[計畫](docs/plan.md)、`docs/work.md`（工作管理規則）、`docs/note-syntax.md`（文字語法）、`docs/format.md`（加密格式）、`docs/team.md`（團隊共用）、`docs/team-format.md`（同步檔案格式）、`docs/exports.md`（匯出）、`docs/screen-trial.md`（畫面試作）。`docs/storage-tests.md` 是測試設計，不是結果。
 
 ## 這個儲存庫要注意的事
 
-- GitHub 的 Windows 檢查推送不會觸發，只在 PR 貼標籤時執行：`check` 只在 Windows 跑測試並留下畫面圖；`check-release` 跑全部。同一個標籤要再跑一次時，先移除再貼上。
-  - 剛推送完先用 `gh api repos/<擁有者>/fast-notes/pulls/1 --jq .head.sha` 確認 PR 已指到新提交再貼，否則會檢查到前一個提交。
+- 工作分支推送只觸發公開檢查。`ci.yml` 在推送至 `main` 或以 `workflow_dispatch` 指定分支時跑全部檢查。PR 貼 `check` 跑 Windows 測試及供應鏈檢查，貼 `check-release` 跑全部。重跑同一標籤時先移除再貼上。
+  - 先用 `gh pr view <編號> --json headRefOid` 確認 PR 已指到新提交再貼標籤。手動執行用 `gh workflow run ci.yml --ref <分支>`，核對執行的提交。
   - 一段功能做完，而且 Linux 測試、兩個目標的 clippy（`--target x86_64-pc-windows-gnu`）與 Wine 都通過，才貼一次 `check`。連續兩次失敗就先在本機查原因。
-  - 出版的那個提交一定要通過 `check-release`。
+  - 合併前先取得 ai-review 變更收據，確認最新提交的必要檢查通過。發佈的提交一定要通過 `check-release` 及全版審查。
   - 提交訊息不要寫 `[skip ci]`：最新提交有這幾個字時，貼標籤也不會執行。
 - 「今天」一律由參數傳入，程式不自己取時間；查詢只用 `NoteWork::read` 的結果。
 - 欄位只經 `Editor::apply` 修改；外來文字先用 `crates/core` 的 escape。
