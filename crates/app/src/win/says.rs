@@ -17,12 +17,14 @@ const INNER: f32 = 2.0 * GAP;
 /// How long a toast stays without and with a button, unless set otherwise.
 const STAY: (Duration, Duration) = (Duration::from_secs(4), Duration::from_secs(8));
 
-/// What was said, while it may still turn out to be too long for the toast.
+/// What was said, whole, while it may still have to be split, or split anew.
 struct Fresh {
     words: String,
     action: Option<String>,
     secret: bool,
     at: Instant,
+    /// The width it was last split for.
+    width: Option<f32>,
 }
 
 /// What the box shows.
@@ -80,6 +82,7 @@ impl Says {
             action: action.map(str::to_string),
             secret,
             at: now,
+            width: None,
         });
     }
 
@@ -168,21 +171,27 @@ impl Says {
         long.rect = Rect::new(bounds.x + 2.0 * GAP, y, w, h);
     }
 
-    /// Moves what does not fit in the line of the toast to the box.
+    /// Moves what does not fit in the line of the toast to the box, and back if it fits
+    /// after the width has changed.
     fn split(&mut self, bounds: Rect, m: &dyn Measure) {
-        if !self.toast.is_open() {
-            return;
-        }
-        let Some(fresh) = &self.fresh else {
+        let Some(fresh) = &mut self.fresh else {
             return;
         };
+        // Words with a button are gone once the toast is; without one, the box alone
+        // may hold them.
+        let boxed = fresh.action.is_none() && self.long.is_some();
+        if !(self.toast.is_open() || boxed) || fresh.width == Some(bounds.w) {
+            return;
+        }
+        fresh.width = Some(bounds.w);
+        let (words, action) = (fresh.words.clone(), fresh.action.clone());
+        let (secret, at) = (fresh.secret, fresh.at);
         // As wide as the toast makes its words at most.
         let pad = 3.0 * GAP;
-        let button = fresh.action.as_ref().map_or(0.0, |label| {
+        let button = action.as_ref().map_or(0.0, |label| {
             Button::new(label, ButtonKind::Normal).width(m) + pad
         });
         let room = (bounds.w - 4.0 * GAP).clamp(0.0, 480.0) - 2.0 * pad - button;
-        let secret = fresh.secret;
         let fits = move |words: &str| {
             let size = match secret {
                 true => m.measure_sensitive(words, Font::Body, None),
@@ -190,34 +199,45 @@ impl Says {
             };
             size.0.ceil() <= room
         };
-        if fits(&fresh.words) {
+        let (plain, with_action) = self.stay;
+        let stay = match action {
+            Some(_) => with_action,
+            None => plain,
+        };
+        if fits(&words) {
+            if self.long.take().is_some() {
+                // All in one line again, for as long as it was to be seen.
+                let left = match action {
+                    Some(_) => with_action,
+                    None => long_stay(plain),
+                };
+                self.toast.set_stay(left, left);
+                self.put(&words, action.as_deref(), secret, at);
+                self.toast.set_stay(plain, with_action);
+            }
             return;
         }
-        let Some(fresh) = self.fresh.take() else {
-            return;
-        };
-        let (plain, with_action) = self.stay;
-        let (rest, stay) = match &fresh.action {
+        let rest = match &action {
             None => {
                 self.toast.hide();
                 #[cfg(feature = "test-hooks")]
                 {
                     self.short = String::new();
                 }
-                (fresh.words.as_str(), plain)
+                words.as_str()
             }
             Some(label) => {
-                let cut = clauses(&fresh.words).find(|(head, _)| fits(head));
-                let (head, rest) = cut.unwrap_or((ABOVE, fresh.words.as_str()));
-                self.put(head, Some(label), fresh.secret, fresh.at);
-                (rest, with_action)
+                let cut = clauses(&words).find(|(head, _)| fits(head));
+                let (head, rest) = cut.unwrap_or((ABOVE, words.as_str()));
+                self.put(head, Some(label), secret, at);
+                rest
             }
         };
         self.long = Some(Long {
             words: rest.to_string(),
-            secret: fresh.secret,
+            secret,
             asks: false,
-            until: fresh.at + long_stay(stay),
+            until: at + long_stay(stay),
             rect: Rect::default(),
             needed: 0.0,
         });
@@ -244,14 +264,16 @@ impl Says {
     /// Takes away what is due.
     pub fn tick(&mut self, now: Instant) {
         self.toast.tick(now);
+        self.long = self.long.take().filter(|long| now < long.until);
         if !self.toast.is_open() {
-            self.fresh = None;
+            if self.long.is_none() {
+                self.fresh = None;
+            }
             #[cfg(feature = "test-hooks")]
             {
                 self.short = String::new();
             }
         }
-        self.long = self.long.take().filter(|long| now < long.until);
     }
 
     /// When to call [`Says::tick`] next.

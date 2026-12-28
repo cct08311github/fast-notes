@@ -754,6 +754,31 @@ fn a_copy_of_a_vault_does_not_send() {
 }
 
 #[test]
+fn a_copy_that_is_found_still_reads_what_was_agreed_to() {
+    let (_, mut all) = team(1);
+    let mut old = all[1].copied();
+    // Its file is made before the other one has written for the seat.
+    old.write(NOTE, "old\n");
+    old.trip();
+    assert!(!old.exchange.is_uploaded());
+    // Written without having seen that, so that it does not rest on it.
+    let (seat, other) = (all[0].seat(), Id([4; 16]));
+    all[0].write(other, "theirs\n");
+    all[0].sync();
+    // Two files, so that it is known before anything of the old one is put there.
+    for text in ["one\n", "two\n"] {
+        all[1].write(NOTE, text);
+        all[1].sync();
+    }
+    old.exchange.load.insert(seat, (u64::MAX - 9, 0));
+    old.exchange.allow(seat);
+    old.trip();
+    assert!(old.exchange.is_retired());
+    assert_eq!(old.text(other), Some("theirs\n"));
+    assert_eq!(old.exchange.troubles(), [Trouble::Copied]);
+}
+
+#[test]
 fn two_copies_that_write_at_once_are_found() {
     let (folder, mut all) = team(2);
     let mut twin = all[1].copied();

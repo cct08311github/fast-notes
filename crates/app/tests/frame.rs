@@ -1888,3 +1888,39 @@ fn what_a_toast_would_cut_off_is_told_in_a_box_on_a_narrow_window() {
     }
     frame.picture("long-words");
 }
+
+#[test]
+fn what_was_cut_for_one_width_is_cut_anew_for_another() {
+    let root = folder("frame-long-anew");
+    let frame = begun(&root);
+    frame.note("甲");
+    frame.key(VK_2, true);
+    let words = "已取回筆記，附件有少";
+    let show = |width| {
+        frame.resize(width, 420);
+        let said = noticed().unwrap();
+        println!(
+            "{width}: {:?} {:?} {:?}",
+            said.toast, said.words, said.places[2]
+        );
+        (said.toast.unwrap_or_default(), said.words)
+    };
+    let whole = (words.to_string(), String::new());
+    let cut = ("已取回筆記".to_string(), "附件有少".to_string());
+    frame.resize(1200, 420);
+    say(words, Some("復原"), false);
+    frame.run();
+    assert_eq!(show(1200), whole);
+    assert_eq!(show(560), cut);
+    assert_eq!(show(1200), whole);
+    assert_eq!(show(560), cut);
+
+    // Without a button all of it is in the one or the other.
+    let words = "已取回筆記，附件有少數讀不到";
+    frame.resize(1200, 420);
+    say(words, None, false);
+    frame.run();
+    assert_eq!(show(1200), (words.to_string(), String::new()));
+    assert_eq!(show(560), (String::new(), words.to_string()));
+    assert_eq!(show(1200), (words.to_string(), String::new()));
+}

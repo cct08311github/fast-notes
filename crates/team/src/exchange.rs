@@ -1011,7 +1011,7 @@ impl Exchange {
         if self.wanted().next().is_none() {
             self.brought = (0, 0);
         }
-        if !found.unread && !found.more {
+        if found.whole {
             // Everybody was asked for all they have.
             let much: BTreeSet<Id> = self.much().collect();
             self.load.retain(|seat, _| much.contains(seat));

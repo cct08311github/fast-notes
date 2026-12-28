@@ -382,9 +382,7 @@ impl Place {
         }
         std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
-        // Spaces can be left without a vault, and are moved aside with it.
-        let spaces = there(&self.spaces).unwrap_or(true) && !is_empty_dir(&self.spaces);
-        let had = !self.is_empty()? || spaces;
+        let had = self.has_notes()?;
         let there = self.next();
         remove_all(&there.root)?;
         for folder in there.parts() {
@@ -681,8 +679,9 @@ impl Place {
         let (mut old_left, seen_all) = vaults_below(&old.spaces);
         old_left.retain(|space| has_vault(&self.spaces.join(space)) != Some(true));
         let jots = self.jots_not_here(&old);
+        let had = old.has_notes().unwrap_or(true);
         Restored {
-            old: Some(old.root),
+            old: had.then_some(old.root),
             jots_left: jots.unwrap_or(0),
             jots_unread: jots.is_none(),
             newer: Vec::new(),
@@ -854,6 +853,13 @@ impl Place {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
             Err(error) => Err(failed(error)),
         }
+    }
+
+    /// Whether a restore moves anything aside from here that is to be told of. Spaces can
+    /// be left without a vault, and are moved along with it.
+    fn has_notes(&self) -> Result<bool, Error> {
+        let spaces = there(&self.spaces).unwrap_or(true) && !is_empty_dir(&self.spaces);
+        Ok(!self.is_empty()? || spaces)
     }
 
     /// Makes a new vault. The recovery key is given out this once.
@@ -1730,6 +1736,22 @@ mod tests {
             assert_eq!(words.matches(once).count(), 1, "{once}: {words}");
         }
         assert!(!words.contains("請不要刪除"), "{words}");
+    }
+
+    #[test]
+    fn a_restore_gone_on_with_names_a_folder_only_if_notes_are_in_it() {
+        let place = stopped("resumed-none");
+        for part in place.parts() {
+            std::fs::remove_file(part.join("x")).unwrap();
+        }
+        std::fs::write(place.vault.join("vault.lock"), "").unwrap();
+        assert_eq!(place.resume().unwrap().unwrap().old, None);
+
+        // Spaces alone are moved aside too.
+        let place = stopped("resumed-spaces");
+        std::fs::remove_file(place.vault.join("x")).unwrap();
+        let old = place.resume().unwrap().unwrap().old.unwrap();
+        assert_eq!(std::fs::read(old.join("spaces/x")).unwrap(), b"here");
     }
 
     #[test]

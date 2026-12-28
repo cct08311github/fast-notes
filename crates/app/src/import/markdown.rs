@@ -364,11 +364,21 @@ fn unpaired(list: &str, from: usize, quote: char) -> usize {
 
 fn unquoted(value: &str) -> String {
     let value = value.trim();
-    let inner = ['"', '\''].iter().find_map(|quote| {
-        let inner = value.strip_prefix(*quote)?.strip_suffix(*quote)?;
-        Some(inner)
-    });
-    inner.unwrap_or(value).to_string()
+    let inner = |quote| value.strip_prefix(quote)?.strip_suffix(quote);
+    if let Some(inner) = inner('\'') {
+        return inner.replace("''", "'");
+    }
+    let Some(inner) = inner('"') else {
+        return value.into();
+    };
+    // Only what stands for a quote or a backslash; another stays as written.
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        let next = (c == '\\').then(|| chars.next_if(|c| matches!(c, '"' | '\\')));
+        out.push(next.flatten().unwrap_or(c));
+    }
+    out
 }
 
 /// A run of at least three of these at the start.
@@ -1597,15 +1607,34 @@ mod tests {
             ("'90s, music", &["'90s", "music"][..]),
             ("'90s, music, 'rock'", &["'90s", "music", "rock"]),
             ("\"a, b\", c", &["a, b", "c"]),
-            ("'it''s', b", &["it''s", "b"]),
+            ("'it''s', b", &["it's", "b"]),
             ("'a, b' , c", &["a, b", "c"]),
-            ("\"a\\\", b\", c", &["a\\\", b", "c"]),
+            ("\"a\\\", b\", c", &["a\", b", "c"]),
             ("\"a, b", &["\"a", "b"]),
         ] {
             let got = separated(list, &[',']);
             let got: Vec<&str> = got.iter().map(|value| value.trim()).collect();
             assert_eq!(got, want, "{list:?}");
         }
+    }
+
+    #[test]
+    fn what_quotes_escape_is_read_back() {
+        for (value, want) in [
+            ("'it''s'", &["it's"][..]),
+            ("\"a\\\"b\"", &["a\"b"]),
+            // Not JSON, which these two lists are read as otherwise.
+            ("['it''s', \"a\\\\b\\q\"]", &["it's", "a\\b\\q"]),
+            ("\"a\\q\\\"\"", &["a\\q\""]),
+            ("it''s", &["it''s"]),
+            // What this program writes, which is read once.
+            ("[\"a\\\\\\\"\",\"''\"]", &["a\\\"", "''"]),
+        ] {
+            assert_eq!(listed(value), want, "{value}");
+        }
+        let mut head = Head::default();
+        head.yaml(&["aliases:", "  - 'it''s'", "  - \"a\\\"b\""]);
+        assert_eq!(head.aliases, ["it's", "a\"b"]);
     }
 
     /// Splits a list that may be long, and tells how many values it holds.

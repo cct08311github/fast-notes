@@ -178,6 +178,9 @@ pub(crate) struct Mine {
     /// Everything vouched for since the vault was opened, so that a line taken out and
     /// put back again by the user is still theirs, about the words it was written for.
     known: BTreeMap<Print, Print>,
+    /// The logs among `known` whose name others had at some time. They do not come back
+    /// by being put where they were, whatever becomes of those lines in between.
+    lost: BTreeSet<Print>,
     /// The names of their logs that were in a note.
     names: BTreeMap<Print, Anchor>,
     /// Names that others have in lines of it other than logs that count. A log of such a
@@ -231,17 +234,17 @@ impl Mine {
         self.vouched = vouched.to_vec();
     }
 
-    /// Forgets what was vouched for before and is not now, where others have its name in
-    /// what was shown last, so that taking it out and putting it back does not bring it
-    /// back. What has a name that is not known goes too.
+    /// To be called once what others made was shown: whatever was vouched for and has a
+    /// name that they have in it, or a name that is not known, is not to be put back any
+    /// more. That goes also for what is vouched for now, which counts until the user
+    /// takes it out.
     pub fn forget_brought(&mut self) {
-        let mut known = std::mem::take(&mut self.known);
-        known.retain(|log, _| {
-            let vouched = self.vouched.iter().any(|vouch| vouch.log == *log);
-            let name = self.names.get(log);
-            vouched || name.is_some_and(|name| !self.brought(*name))
-        });
-        self.known = known;
+        let brought = |log: &&Print| {
+            let name = self.names.get(*log);
+            name.is_none_or(|name| self.brought(*name))
+        };
+        let brought: Vec<Print> = self.known.keys().filter(brought).copied().collect();
+        self.lost.extend(brought);
     }
 
     /// What is vouched for when the user makes the note into one with these logs.
@@ -271,7 +274,10 @@ impl Mine {
             let known = || match cause {
                 // To choose what others made is not to say it again.
                 Cause::Chosen => None,
-                _ => self.known.get(&print).filter(|_| !self.brought(log.anchor)),
+                _ => self
+                    .known
+                    .get(&print)
+                    .filter(|_| !self.lost.contains(&print) && !self.brought(log.anchor)),
             };
             if let Some(words) = words.or_else(|| known().copied()) {
                 next.entry(print).or_insert(words);
@@ -556,6 +562,154 @@ mod tests {
             assert_eq!(valid(&text, &next), [("abcd".into(), false)]);
             let others = text.replace("^abcd", split);
             assert_eq!(put_back(&mut mine, &text, without, &others), [], "{split}");
+        }
+    }
+
+    /// Shows me what others made of the note, as a team space does.
+    fn others(mine: &mut Mine, text: &str) {
+        let vouched = mine.vouched.clone();
+        show(mine, text, &vouched, false);
+        mine.forget_brought();
+    }
+
+    /// Saves this text as mine.
+    fn save(mine: &mut Mine, to: &str) -> Vec<Vouch> {
+        let next = mine.next(&logs(to), ME, Cause::Written);
+        show(mine, to, &next, true);
+        next
+    }
+
+    #[test]
+    fn a_split_name_that_i_join_beside_my_log_stays_brought() {
+        for split in ["^ab\ncd", "^\nabcd"] {
+            let mut mine = Mine::default();
+            let task = "- [ ] 選廠商 ^t\n";
+            let log = format!("  - [!log] 可以 k:note by:[n:{ME}] ^abcd\n");
+            let text = format!("{task}{log}");
+            let name = Cause::Said(Anchor::parse("abcd").unwrap());
+            edit(&mut mine, task, &text, name);
+            let hidden = format!("{text}```\n{}```\n", log.replace("^abcd", split));
+            others(&mut mine, &hidden);
+            save(&mut mine, &format!("{text}```\n{log}```\n"));
+            save(&mut mine, &format!("{task}```\n{log}```\n"));
+            let next = save(&mut mine, &text);
+            assert_eq!(valid(&text, &next), [], "{split:?}");
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// The ways in which others hide a copy of my log.
+    #[derive(Clone, Copy)]
+    struct Hidden {
+        fenced: bool,
+        split: Option<usize>,
+        set_in: bool,
+        crowded: bool,
+        past_most: bool,
+    }
+
+    impl Hidden {
+        fn write(&self, log: &str, fill: &str) -> String {
+            let mut line = log.to_string();
+            if self.crowded {
+                let signs: String = (0..=MAX_SIGNS).map(|n| format!("^x{n} ")).collect();
+                line = line.replace("^abcd", &format!("{signs}^abcd"));
+            }
+            if let Some(at) = self.split {
+                let (head, tail) = "abcd".split_at(at);
+                line = line.replace("^abcd", &format!("^{head}\n{tail}"));
+            }
+            if self.set_in {
+                line = format!("- 別的\n      {}", line.trim_start());
+            }
+            if self.fenced {
+                line = format!("```\n{line}```\n");
+            }
+            match self.past_most {
+                true => format!("{fill}{line}"),
+                false => line,
+            }
+        }
+
+        /// Takes away one of the ways, if it is used.
+        fn open(&mut self, which: u64) {
+            match which {
+                0 => self.fenced = false,
+                1 => self.split = None,
+                2 => self.set_in = false,
+                3 => self.crowded = false,
+                _ => self.past_most = false,
+            }
+        }
+    }
+
+    #[test]
+    fn what_i_took_out_stays_out_however_others_hid_it() {
+        let rounds = std::env::var("FASTNOTES_ROUNDS").map_or(300, |n| n.parse().unwrap());
+        let task = "- [ ] 選廠商 ^t\n";
+        let log = format!("  - [!log] 可以 k:note by:[n:{ME}] ^abcd\n");
+        let text = format!("{task}{log}");
+        let print = logs(&text)[0].vouch.log;
+        let names: Vec<String> = (0..MAX_VOUCHED).map(|n| format!("^n{n}")).collect();
+        let lines = names.chunks(MAX_SIGNS).map(|some| some.join(" ") + "\n");
+        let fill: String = lines.collect();
+        for seed in 0..rounds {
+            let rng = &mut Rng((seed + 1u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let mut hidden = Hidden {
+                fenced: rng.below(2) == 0,
+                split: (rng.below(2) == 0).then(|| rng.below(5) as usize),
+                set_in: rng.below(3) == 0,
+                crowded: rng.below(4) == 0,
+                // Slow to read, so only now and then.
+                past_most: seed % 500 == 7,
+            };
+            if hidden.split.is_none() && !hidden.set_in && !hidden.crowded {
+                hidden.fenced = true;
+            }
+            let mut mine = Mine::default();
+            let name = Cause::Said(Anchor::parse("abcd").unwrap());
+            edit(&mut mine, task, &text, name);
+            let (mut there, mut taken) = (true, false);
+            // Mostly they hide it while mine is there, sometimes after I took it out.
+            if rng.below(4) == 0 {
+                save(&mut mine, task);
+                (there, taken) = (false, true);
+            }
+            let shown = |there: bool, hidden: &Hidden| {
+                let mine = if there { log.as_str() } else { "" };
+                format!("{task}{mine}{}", hidden.write(&log, &fill))
+            };
+            others(&mut mine, &shown(there, &hidden));
+            let mut more = String::new();
+            for _ in 0..rng.below(10) {
+                match rng.below(8) {
+                    0 => there = false,
+                    1 => there = true,
+                    2 => more.push_str("我\n"),
+                    which => hidden.open(which - 3),
+                }
+                let to = shown(there, &hidden) + &more;
+                let next = save(&mut mine, &to);
+                let written = logs(&to).iter().any(|log| log.vouch.log == print);
+                taken |= !written;
+                if written {
+                    let counts = next.iter().any(|vouch| vouch.log == print);
+                    assert_eq!(counts, !taken, "seed {seed}: {to:.300}");
+                }
+            }
+            let next = save(&mut mine, &text);
+            let counts = next.iter().any(|vouch| vouch.log == print);
+            assert_eq!(counts, !taken, "seed {seed}");
         }
     }
 

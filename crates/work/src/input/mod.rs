@@ -209,7 +209,7 @@ pub fn progress(text: &str) -> Option<Percent> {
             continue;
         }
         // A sign, a decimal point or a thousands mark: not a whole number.
-        let signed = head.ends_with(['.', ',', '-', '−', '﹣']) || full_width_sign(head);
+        let signed = head.ends_with(['.', '．', ',', '-', '−', '﹣']) || full_width_sign(head);
         if found.is_some() || signed || ends_a_range(head) {
             return None;
         }
@@ -231,7 +231,6 @@ const JOINS: [char; 10] = ['-', '−', '－', '﹣', '–', '—', '～', '~', '
 /// A number and one or more of [`JOINS`]: the digits behind are the end of a range.
 /// Not where the number is part of a name in Latin letters, as in `Q3 - 50%` or
 /// `GPT-4 - 50%`.
-/// Or a number and a wide point: the digits are its decimals.
 fn ends_a_range(head: &str) -> bool {
     let number = |text: &str| text.ends_with(|c: char| c.is_numeric() || "%％".contains(c));
     let trimmed = head.trim_end();
@@ -257,7 +256,7 @@ fn ends_a_range(head: &str) -> bool {
         let mut word = left.char_indices().rev().take_while(in_word);
         return !word.any(|(_, c)| latin(c));
     }
-    head.strip_suffix('．').is_some_and(number)
+    false
 }
 
 /// The line of a task in the personal vault, where everything is its owner's, so that

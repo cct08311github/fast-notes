@@ -263,8 +263,8 @@ pub struct Found {
     pub(crate) more: bool,
     /// What stopped it before the end.
     pub(crate) failed: Option<io::ErrorKind>,
-    /// Whether that kept something from being read, and not only from being written.
-    pub(crate) unread: bool,
+    /// Whether all that everybody was asked for has come, so that nothing is left over.
+    pub(crate) whole: bool,
 }
 
 /// What is where a file should be.
@@ -330,7 +330,6 @@ impl Errand {
         // wrote still comes.
         let mut unwritten = None;
         let read = self.go(share, rng, &mut found, &mut unwritten);
-        found.unread = read.is_err();
         found.failed = unwritten.or(read.err().map(|e| e.kind()));
         found
     }
@@ -369,8 +368,9 @@ impl Errand {
             if unwritten.is_some() {
                 break;
             }
+            // Nothing more is written for this seat, but the others are still read.
             if found.copied {
-                return Ok(());
+                break;
             }
             if let Spot::File(attached) = &spot {
                 // What is damaged here must not become that of all. It counts as
@@ -405,8 +405,8 @@ impl Errand {
         self.changes(share, found)?;
         self.forks(share, found)?;
         if let Err(error) = match unwritten {
-            None => self.fill(share, rng, found),
-            Some(_) => Ok(()),
+            None if !found.copied => self.fill(share, rng, found),
+            _ => Ok(()),
         } {
             *unwritten = Some(error.kind());
         }
@@ -417,7 +417,9 @@ impl Errand {
                 found.requests.push((*invite, file));
             }
         }
-        self.attachments(share, found)
+        self.attachments(share, found)?;
+        found.whole = !found.more;
+        Ok(())
     }
 
     /// The spaces next to this one that go on from it.
