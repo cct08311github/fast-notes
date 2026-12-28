@@ -1444,6 +1444,27 @@ fn a_restore_that_was_cut_short_is_told_of_once_it_is_done() {
 }
 
 #[test]
+fn a_restore_says_on_the_smallest_window_that_there_may_be_newer_backups() {
+    let root = folder("frame-not-all");
+    let backups = root.join("備份");
+    backed_up_by(&root.join("notes"), PASSWORD, &backups, "週會紀錄");
+    // More folders than are looked through.
+    for number in 0..=200 {
+        std::fs::create_dir_all(backups.join(format!("其他 {number}"))).unwrap();
+    }
+    let frame = Frame::new(&root.join("new"));
+    restore_out_of(&backups);
+    frame.until_shown("restore");
+    assert!(says("沒有全部找完，可能有更新的備份"), "{:?}", told());
+    frame.resize(300, 200);
+    let (wide, high) = frame.inside();
+    let (words, needed, around) = gate_places().unwrap();
+    assert!(within(around, [0.0, 0.0, wide, high]), "{around:?} {high}");
+    frame.picture("77-not-all-least");
+    assert!(words[3] >= needed, "{words:?} {needed}");
+}
+
+#[test]
 fn a_long_warning_is_all_there_on_the_smallest_window() {
     let root = folder("frame-tall");
     drop(begun(&root));

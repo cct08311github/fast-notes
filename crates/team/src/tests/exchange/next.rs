@@ -1065,3 +1065,51 @@ fn two_of_one_count_stay_in_doubt_after_one_is_gone() {
     assert_eq!(all[1].exchange.next().unwrap().count(), 2);
     assert_eq!(all[1].exchange.troubles(), []);
 }
+
+#[test]
+fn a_file_that_cannot_be_read_while_a_copy_is_checked_waits_for_the_next_time() {
+    use fastnotes_vault::disk::Fault;
+    let mut stalled = 0;
+    for at in 0.. {
+        let (folder, mut all) = team(1);
+        all[1].write(NOTE, "one\n");
+        everyone(&mut all);
+        let mut old = all.remove(0);
+        let mut new = build(&mut old, &seats(&all));
+        // All is there, and the check has begun.
+        while !new.exchange.is_uploaded() {
+            new.trip();
+        }
+        folder.take(new.space, Spot::Change(new.seat(), 1));
+        // Until it has seen that one is gone.
+        new.trip();
+        assert!(new.exchange.repaired().unwrap().left() > 0);
+        new.disk.0.borrow_mut().fail_at(at, Fault::Once);
+        let errand = new.exchange.errand(&mut new.library, true, Vec::new());
+        let reached = new.disk.0.borrow().operations() > at;
+        new.disk.0.borrow_mut().heal();
+        if !reached {
+            break;
+        }
+        let Ok(Some(errand)) = errand else {
+            continue;
+        };
+        if !errand.stalled {
+            continue;
+        }
+        stalled += 1;
+        let found = errand.run(&mut new.folder, &mut SystemRng);
+        let env = (&SystemClock, &mut SystemRng);
+        let taken = new.exchange.take(&mut new.library, found, env.0, env.1);
+        assert!(!taken.unwrap().1, "{at}");
+        // Once it can be read it is put there, and the check ends.
+        new.sync();
+        assert!(folder
+            .0
+            .borrow()
+            .files
+            .contains_key(&Spot::Change(new.seat(), 1).path(new.space)));
+        assert_eq!(new.exchange.repaired().map_or(0, |repair| repair.left()), 0);
+    }
+    assert!(stalled > 0);
+}

@@ -420,7 +420,7 @@ impl Place {
             let name = folder(&space.vault);
             if !needed.contains(&space.vault) {
                 // One that was replaced or archived may still hold what was not sent.
-                if !space.waits() && has_vault(&self.spaces.join(&name)) != Some(false) {
+                if has_vault(&self.spaces.join(&name)) != Some(false) {
                     old_left.push(name);
                 }
                 continue;
@@ -1856,6 +1856,38 @@ mod tests {
         // A file where the folders should be is certainly no space.
         std::fs::write(root.join("spaces"), "x").unwrap();
         assert!(!Place::new(&root, 0).has_space(&space));
+    }
+
+    #[test]
+    fn a_space_that_waited_and_cannot_be_carried_is_told_of() {
+        for broken in [false, true] {
+            let (place, mut desk) = notes(&format!("put-waiting-{broken}"));
+            let backups = place.root.join(format!("../put-waiting-{broken}-backups"));
+            let _ = std::fs::remove_dir_all(&backups);
+            std::fs::create_dir_all(&backups).unwrap();
+            let space = place.make_space(desk.personal(), Id([0; 16]), Some(shared(None)));
+            let vault = space.unwrap().vault;
+            desk.back_up_to(&place, &backups).unwrap();
+            let report = desk.back_up(true).unwrap().run();
+            desk.backed_up(report);
+            drop(desk);
+            if broken {
+                let root = place.spaces.join(folder(&vault));
+                for header in ["vault.hdr", "vault.hdr2"] {
+                    std::fs::write(root.join(header), "x").unwrap();
+                }
+                let outside = Layout::new(&root, &place.anchors, &vault).header.outside;
+                let _ = std::fs::remove_file(outside);
+            }
+
+            let found = Found::look(&backups).unwrap();
+            let secret = Secret::Password(Zeroizing::new(PASSWORD.into()));
+            let restored = place.restore(&found, &secret).unwrap();
+            let expected = broken.then(|| folder(&vault));
+            assert_eq!(restored.old_left, Vec::from_iter(expected));
+            assert!(restored.missing.is_empty() && restored.newer.is_empty());
+            assert_eq!(place.spaces.join(folder(&vault)).exists(), !broken);
+        }
     }
 
     #[test]

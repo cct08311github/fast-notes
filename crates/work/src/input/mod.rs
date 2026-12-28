@@ -229,7 +229,8 @@ fn full_width_sign(head: &str) -> bool {
 const JOINS: [char; 10] = ['-', '−', '－', '﹣', '–', '—', '～', '~', '至', '到'];
 
 /// A number and one or more of [`JOINS`]: the digits behind are the end of a range.
-/// Not where the number is part of a name in Latin letters, as in `Q3 - 50%`.
+/// Not where the number is part of a name in Latin letters, as in `Q3 - 50%` or
+/// `GPT-4 - 50%`.
 /// Or a number and a wide point: the digits are its decimals.
 fn ends_a_range(head: &str) -> bool {
     let number = |text: &str| text.ends_with(|c: char| c.is_numeric() || "%％".contains(c));
@@ -237,8 +238,24 @@ fn ends_a_range(head: &str) -> bool {
     let left = trimmed.trim_end_matches(|c: char| c.is_whitespace() || JOINS.contains(&c));
     if left.len() < trimmed.len() && number(left) {
         let latin = |c: char| c.is_ascii_alphabetic() || matches!(c, 'Ａ'..='Ｚ' | 'ａ'..='ｚ');
-        let in_word = |&c: &char| latin(c) || c.is_numeric() || ".,．%％".contains(c);
-        return !left.chars().rev().take_while(in_word).any(latin);
+        // A comma is only part of a number between digits, and a hyphen only of a name
+        // between a letter and a digit. Else they set words apart.
+        let in_word = |&(at, c): &(usize, char)| {
+            let before = || left.get(..at).and_then(|text| text.chars().next_back());
+            let after = || {
+                left.get(at + c.len_utf8()..)
+                    .and_then(|text| text.chars().next())
+            };
+            let digit = |c: Option<char>| c.is_some_and(char::is_numeric);
+            let letter = |c: Option<char>| c.is_some_and(latin);
+            match c {
+                ',' => digit(before()) && digit(after()),
+                '-' => letter(before()) && digit(after()) || digit(before()) && letter(after()),
+                _ => latin(c) || c.is_numeric() || ".．%％".contains(c),
+            }
+        };
+        let mut word = left.char_indices().rev().take_while(in_word);
+        return !word.any(|(_, c)| latin(c));
     }
     head.strip_suffix('．').is_some_and(number)
 }

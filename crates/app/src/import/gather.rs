@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use super::shown::{self, Mentioned};
-use super::{ending, notes_in, skipped, Source, LARGEST, MANY, TOO_MANY};
+use super::{ending, notes_in, skipped, Chosen, Source, LARGEST, MANY, TOO_MANY};
 use crate::export::{unpack_any, Room};
 
 /// How deep folders may be.
@@ -24,6 +24,7 @@ pub fn gather(chosen: &[PathBuf]) -> Vec<Source> {
     };
     // Files and folders of one name would be taken for each other.
     let mut taken = HashSet::new();
+    let mut folders: Vec<&Path> = Vec::new();
     for path in chosen {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let mut own = name.to_string();
@@ -41,7 +42,24 @@ pub fn gather(chosen: &[PathBuf]) -> Vec<Source> {
             number += 1;
             own = format!("{stem} ({number}){end}");
         }
+        let before = all.files.len();
         all.add(path, &own, 0);
+        if path.is_dir() {
+            continue;
+        }
+        let Some(file) = all.files.get_mut(before) else {
+            continue;
+        };
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let folder = folders.iter().position(|folder| *folder == parent);
+        let folder = folder.unwrap_or_else(|| {
+            folders.push(parent);
+            folders.len() - 1
+        });
+        file.chosen = Some(Chosen {
+            folder,
+            name: name.into(),
+        });
     }
     let mut files = unpacked(all.files);
     let mut mentioned = Mentioned::default();
@@ -53,7 +71,8 @@ pub fn gather(chosen: &[PathBuf]) -> Vec<Source> {
     let mut other = others.next();
     for file in &mut files {
         if let Some((_, path)) = other.take_if(|(name, _)| **name == *file.name) {
-            if mentioned.has(&file.name) {
+            let had = file.chosen.as_ref().map(|chosen| &chosen.name);
+            if mentioned.has(had.unwrap_or(&file.name)) {
                 file.bytes = read(&path, &mut room);
             }
             other = others.next();
@@ -94,6 +113,7 @@ fn unpacked_within(files: Vec<Source>, mut room: Room) -> Vec<Source> {
             name: format!("{}/{name}", file.name).into(),
             changed_ms: file.changed_ms,
             bytes: Ok(bytes),
+            chosen: None,
         }));
     }
     out
@@ -144,6 +164,7 @@ impl Gathered {
             name: name.into(),
             changed_ms,
             bytes,
+            chosen: None,
         });
     }
 
@@ -182,6 +203,7 @@ impl Gathered {
             name: name.into(),
             changed_ms: None,
             bytes: Err(why),
+            chosen: None,
         });
     }
 }
@@ -210,6 +232,7 @@ mod tests {
     #[test]
     fn packed_files_share_their_room() {
         let packed = |name: &str| Source {
+            chosen: None,
             name: format!("{name}.zip").into(),
             changed_ms: None,
             bytes: Ok(pack(&[("a.md", b"123"), ("b.md", b"456")])),
@@ -240,6 +263,7 @@ mod tests {
         let last = broken.windows(4).rposition(|bytes| bytes == b"PK\x01\x02");
         broken[last.unwrap() + 16] ^= 1;
         let packed = |name: &str, bytes: &[u8]| Source {
+            chosen: None,
             name: format!("{name}.zip").into(),
             changed_ms: None,
             bytes: Ok(bytes.to_vec()),

@@ -919,12 +919,14 @@ fn save_tail<D: Disk>(
     for p in disk.list(&layout.recovered)? {
         let name = p.file_name().unwrap_or_default().to_string_lossy();
         if name.ends_with(&unfinished) {
-            disk.remove(&p)?;
+            // One that is held by another does not stop anything: each try has its own.
+            let _ = disk.remove(&p);
         }
         saved |= name.ends_with(&same);
     }
     if saved {
-        return Ok(());
+        // The try that saved it may have stopped before its name was known to last.
+        return disk.sync_dir(&layout.recovered);
     }
     let file = disk.open_to_read(path)?;
     let len = disk.len(&file)?;

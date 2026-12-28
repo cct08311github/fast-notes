@@ -1,6 +1,7 @@
 //! Pictures and other files that the notes being brought in show or name.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::Arc;
 
 use fastnotes_core::id::Id;
@@ -21,10 +22,51 @@ pub struct Shown {
     /// By the whole name, and by the last part of it, both in small letters.
     paths: HashMap<String, usize>,
     names: HashMap<String, usize>,
+    /// The folders of pages that were chosen by themselves.
+    pages: HashMap<Arc<str>, usize>,
+    /// Files chosen by themselves, by where they were and what they were called.
+    beside: Beside<String, usize>,
+}
+
+/// What was chosen file by file, by its folder and its name there.
+pub struct Beside<K, V> {
+    here: HashMap<(usize, K), V>,
+    /// The folder that has a name, or none if several do.
+    folders: HashMap<K, Option<usize>>,
+}
+
+impl<K, V> Default for Beside<K, V> {
+    fn default() -> Self {
+        Beside {
+            here: HashMap::new(),
+            folders: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash, V> Beside<K, V> {
+    pub fn add(&mut self, folder: usize, name: K, value: V) {
+        let had = self.folders.entry(name.clone()).or_insert(Some(folder));
+        if *had != Some(folder) {
+            *had = None;
+        }
+        self.here.entry((folder, name)).or_insert(value);
+    }
+
+    pub fn get(&self, folder: usize, name: &K) -> Option<&V> {
+        self.here.get(&(folder, name.clone()))
+    }
+
+    /// Whether files of this name were in several folders.
+    pub fn apart(&self, name: &K) -> bool {
+        self.folders.get(name) == Some(&None)
+    }
 }
 
 struct One {
     name: Arc<str>,
+    /// What it was called, if it was chosen by itself, in small letters.
+    had: Option<String>,
     bytes: Option<Vec<u8>>,
     /// What it is in the vault, once a note uses it.
     kept: Option<File>,
@@ -38,18 +80,30 @@ impl Shown {
         let path = file.name.to_lowercase();
         self.names.entry(last(&path).into()).or_insert(at);
         self.paths.entry(path).or_insert(at);
+        let had = file.chosen.map(|chosen| {
+            let had = chosen.name.to_lowercase();
+            self.beside.add(chosen.folder, had.clone(), at);
+            had
+        });
         let bytes = file.bytes.unwrap_or_default();
         let fits = !bytes.is_empty() && self.size + bytes.len() <= LARGEST;
         self.size += if fits { bytes.len() } else { 0 };
         self.files.push(One {
             name: file.name,
+            had,
             bytes: fits.then_some(bytes),
             kept: None,
         });
     }
 
+    /// Notes where a page was that was chosen by itself.
+    pub fn page(&mut self, name: &Arc<str>, folder: usize) {
+        self.pages.insert(name.clone(), folder);
+    }
+
     /// The place of the file that a page names like this: beside itself, by the whole
-    /// name, or as Obsidian does by the last part alone.
+    /// name, or as Obsidian does by the last part alone. A page chosen by itself means
+    /// what was in its folder, and what several folders have by one name is not guessed at.
     fn find(&self, page: &str, target: &str) -> Option<usize> {
         if target.contains("://") {
             return None;
@@ -59,8 +113,20 @@ impl Shown {
         let beside = joined(&folder.to_lowercase(), &target);
         let beside = beside.and_then(|path| self.paths.get(&path));
         let whole = || self.paths.get(target.trim_start_matches('/'));
-        let last = || self.names.get(last(&target));
-        let at = beside.or_else(whole).or_else(last).copied()?;
+        let whole = beside.or_else(whole).copied();
+        let name = last(&target).to_string();
+        let any = || whole.or_else(|| self.names.get(&name).copied());
+        let at = match self.pages.get(page) {
+            None => any(),
+            Some(&folder) => {
+                let had = |at: &usize| self.files.get(*at)?.had.as_ref();
+                let near = || self.beside.get(folder, &name).copied();
+                let sure = |at: &usize| !had(at).is_some_and(|had| self.beside.apart(had));
+                // A file of a folder that was chosen as a whole, by its path.
+                let in_folder = whole.filter(|at| had(at).is_none());
+                in_folder.or_else(near).or_else(|| any().filter(sure))
+            }
+        }?;
         self.files.get(at)?.bytes.as_ref()?;
         Some(at)
     }
@@ -166,7 +232,8 @@ impl Mentioned {
         };
         // A title may be after an address.
         let words = text.split(AROUND);
-        let words = words.flat_map(|word| [word.trim(), word.split(' ').next().unwrap_or("")]);
+        let words =
+            words.flat_map(|word| [word.trim(), word.split([' ', '\t']).next().unwrap_or("")]);
         for word in words.filter(|word| word.contains('.') && word.len() < 1024) {
             self.names.insert(end_of(&decoded(word)));
         }

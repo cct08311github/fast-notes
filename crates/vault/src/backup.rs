@@ -639,6 +639,18 @@ pub fn back_up<D: Disk>(
             body.extend_from_slice(&file.hash);
         }
     }
+    // A file that was in the pool may be of a try that stopped before its name was known
+    // to last, so that is seen to before a list names it.
+    let pool = folder.join("pool");
+    let files = parts.iter().flat_map(|part| &part.files);
+    let dirs: BTreeSet<PathBuf> = files.map(|f| pool_folder(&folder, &f.hash)).collect();
+    for dir in &dirs {
+        disk.sync_dir(dir)?;
+    }
+    if !dirs.is_empty() {
+        disk.sync_dir(&pool)?;
+        disk.sync_dir(&folder)?;
+    }
     let tag = mac(personal.unlocked, &body)?.finalize().into_bytes();
     body.extend_from_slice(&tag);
     let hash: Hash = blake3::hash(&body).into();
@@ -1013,7 +1025,11 @@ impl Backup {
         let path = file.place(layout);
         // Being the listed one is not enough: that may be damaged.
         let there = match opens(to, &path, unlocked, file.id) {
-            Ok(Some(_)) => return Ok(()),
+            // It may be of a try that stopped before its name was known to last.
+            Ok(Some(_)) => {
+                sync_parent(to, &path)?;
+                return sync_above(to, &path);
+            }
             Ok(None) => true,
             Err(e) if e.kind == ErrorKind::NotFound => false,
             Err(e) => return Err(e),
@@ -1059,10 +1075,15 @@ fn bring_back<S: Disk, T: Disk>(
     path: &Path,
 ) -> Result<()> {
     copy(from, folder, entry, to, path)?;
+    sync_above(to, path)
+}
+
+/// Makes the folder of an attachment last, and that of all attachments in the vault.
+fn sync_above<D: Disk>(disk: &mut D, path: &Path) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    sync_parent(to, dir)?;
+    sync_parent(disk, dir)?;
     match dir.parent() {
-        Some(above) => sync_parent(to, above),
+        Some(above) => sync_parent(disk, above),
         None => Ok(()),
     }
 }

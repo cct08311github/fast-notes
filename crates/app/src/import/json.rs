@@ -302,6 +302,7 @@ mod tests {
             "format": "fastnotes", "version": 1, "names": {TAG: name}, "notes": notes,
         });
         let source = Source {
+            chosen: None,
             name: "很多.json".into(),
             changed_ms: None,
             bytes: Ok(Vec::new()),

@@ -18,6 +18,7 @@ use fastnotes_note::{Note, Object, Origin};
 fn file(name: &str, text: impl AsRef<[u8]>) -> Source {
     Source {
         name: name.into(),
+        chosen: None,
         changed_ms: Some(5),
         bytes: Ok(text.as_ref().to_vec()),
     }
@@ -1463,4 +1464,88 @@ fn the_head_of_a_page_holds_no_html_and_no_picture() {
     let (mut new, _) = common::desk();
     take(&mut new, vec![file("a.zip", packed)]);
     assert!(notes(&new).contains_key(title));
+}
+
+#[test]
+fn files_chosen_one_by_one_find_those_that_were_beside_them() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("import-beside");
+    let _ = std::fs::remove_dir_all(&root);
+    let put = |name: &str, content: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        path
+    };
+    let chosen = [
+        put("1/a.md", "![](pic.png) [[b]] [x](b.md)"),
+        put("1/pic.png", "one"),
+        put("1/b.md", "first"),
+        put("2/a.md", "![](pic.png) [[b]] [x](b.md)"),
+        put("2/pic.png", "two!"),
+        put("2/b.md", "second"),
+        // Nothing of these names was beside this one, so neither is meant.
+        put("3/c.md", "![](pic.png) [[b]]"),
+    ];
+    let (mut desk, _) = desk();
+    let report = take(&mut desk, gather(&chosen));
+    assert_eq!((report.added, report.left), (5, 1));
+    let all = notes(&desk);
+    for (note, len, other) in [("a", 3, "b"), ("a (2)", 4, "b (2)")] {
+        let note = &all[note].1;
+        assert_eq!(note.files.len(), 1, "{}", note.text);
+        assert_eq!(note.files[0].len, len);
+        let link = format!("[[n:{}]]", all[other].0);
+        assert_eq!(note.text.matches(&link).count(), 2, "{}", note.text);
+    }
+    let lost = &all["c"].1;
+    assert!(lost.files.is_empty());
+    // Both stay as words.
+    assert!(
+        !lost.text.contains("[[n:") && lost.text.contains("pic.png"),
+        "{}",
+        lost.text
+    );
+}
+
+#[test]
+fn a_file_chosen_under_a_numbered_name_is_still_read() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("import-numbered");
+    let _ = std::fs::remove_dir_all(&root);
+    // The first of the name is named by no note.
+    let chosen = ["1/pic.png", "2/a.md", "2/pic.png"].map(|name| root.join(name));
+    for (path, content) in chosen.iter().zip(["one", "![](pic.png)", "two!"]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let (mut desk, _) = desk();
+    let report = take(&mut desk, gather(&chosen));
+    assert_eq!((report.added, report.left), (1, 1));
+    assert_eq!(notes(&desk)["a"].1.files[0].len, 4);
+}
+
+#[test]
+fn a_title_or_a_size_after_the_name_of_a_picture_is_no_part_of_it() {
+    let (mut desk, _) = desk();
+    let report = take(
+        &mut desk,
+        vec![
+            file(
+                "a.md",
+                "![甲](pic.png (標題)) ![乙](pic.png =100x200) ![丙](my pic.png) \
+                 [丁](b.md (標題)) ![戊](沒有.png (標題))",
+            ),
+            file("pic.png", "one"),
+            file("my pic.png", "three"),
+            file("b.md", "x"),
+        ],
+    );
+    assert_eq!((report.added, report.left), (2, 1));
+    let all = notes(&desk);
+    let note = &all["a"].1;
+    assert_eq!(note.files.len(), 2, "{}", note.text);
+    assert_eq!(note.text.matches("](a:").count(), 3, "{}", note.text);
+    assert!(note.text.contains(&format!("[[n:{}]]", all["b"].0)));
+    assert!(!note.text.contains("100x200"), "{}", note.text);
+    assert_eq!(note.text.matches("標題").count(), 1, "{}", note.text);
+    assert!(note.text.contains("沒有.png (標題)"), "{}", note.text);
 }

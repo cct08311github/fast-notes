@@ -1018,7 +1018,9 @@ impl Exchange {
             self.allowed.clear();
         }
         self.state.stops = self.received.stops().collect();
-        let built = self.see_to_copy();
+        // It has to be called even then, as it is what moves the check on. With something
+        // that cannot be read just now, going again at once would not get further.
+        let built = self.see_to_copy() && !found.stalled;
         if self.state != before || self.unstored {
             let state = write(Entry::State(self.state.clone()));
             library.receive(Vec::new(), vec![state], clock, rng)?;

@@ -1044,7 +1044,13 @@ impl Found {
         let objects = vaults.iter().map(|(_, _, objects)| *objects);
         let objects = objects.fold(0, u32::saturating_add);
         let time = full_time(self.chosen.time_ms, zone_ms);
-        let told = format!("這份備份是 {time} 存的，有 {objects} 筆內容");
+        let mut told = format!("這份備份是 {time} 存的，有 {objects} 筆內容");
+        if let Some(failure) = self.failure {
+            told.push_str(match failure.kind {
+                CUT => "。沒有全部找完，可能有更新的備份",
+                _ => "。有資料夾讀不到，可能有更新的備份",
+            });
+        }
         match self.passed_over {
             true => format!("較新的備份讀不出來，改用較早的一份。{told}"),
             false => told,
@@ -1244,6 +1250,36 @@ mod trying {
                 assert!(words.starts_with("這份備份不是用這個密碼建立的。"));
                 let more = words.ends_with("另有資料夾讀不到，裡面可能有打得開的備份。");
                 assert_eq!(more, failure.is_some(), "{words}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_backup_found_says_that_there_may_be_newer_ones() {
+        const OWN: &str = "自己的主密碼 一二三四五六";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/another-may-be");
+        let _ = std::fs::remove_dir_all(&root);
+        let theirs = list_of(&root.join("theirs"), "別人的主密碼 一二三四五六");
+        let own = list_of(&root.join("own"), OWN);
+        let secret = Secret::Password(zeroize::Zeroizing::new(OWN.into()));
+        for (failure, more) in [
+            (Some(CUT.into()), Some("沒有全部找完，可能有更新的備份")),
+            (
+                Some(ErrorKind::Io.into()),
+                Some("有資料夾讀不到，可能有更新的備份"),
+            ),
+            (None, None),
+        ] {
+            let lists = vec![theirs.clone(), own.clone(), theirs.clone()];
+            let found = Found::newest(lists, failure).unwrap();
+            let earlier = found.earlier().unwrap();
+            let other = found.opened_by(&secret, MEMORY).unwrap();
+            for one in [found, earlier, other] {
+                let told = one.tell(0);
+                match more {
+                    Some(more) => assert!(told.ends_with(more), "{told}"),
+                    None => assert!(!told.contains("可能有更新的備份"), "{told}"),
+                }
             }
         }
     }

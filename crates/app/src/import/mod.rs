@@ -29,7 +29,7 @@ use crate::vaults::Home;
 pub use gather::{gather, unpacked};
 
 use markdown::Page;
-use shown::Shown;
+use shown::{Beside, Shown};
 
 /// How many files are read at once.
 const MANY: usize = 60_000;
@@ -56,6 +56,17 @@ pub struct Source {
     pub changed_ms: Option<u64>,
     /// What is in it, or why that is not known.
     pub bytes: Result<Vec<u8>, &'static str>,
+    /// For a file that was chosen by itself.
+    pub chosen: Option<Chosen>,
+}
+
+/// Which of the files chosen by themselves were in one folder, and what each was called
+/// there. Only to find what was beside a note: never shown or stored.
+pub struct Chosen {
+    /// A number for the folder.
+    pub folder: usize,
+    /// What the file was called.
+    pub name: Arc<str>,
 }
 
 /// What came of it.
@@ -136,6 +147,11 @@ struct Names {
     refused_names: HashSet<Vec<u16>>,
     /// Files that notes may show.
     shown: Shown,
+    /// For notes of files chosen by themselves: the folder and name of each file.
+    chosen: HashMap<Arc<str>, (usize, Arc<str>)>,
+    /// Those notes by where they were, and the name that each had there.
+    beside: Beside<Vec<u16>, Id>,
+    had: HashMap<Id, Vec<u16>>,
     /// How many files are shown that are not brought in.
     left: usize,
     /// How much all that names add to the texts may still be.
@@ -207,15 +223,33 @@ impl Names {
         let folder = page.rsplit_once('/').map_or("", |(folder, _)| folder);
         let path = name.strip_suffix(".md").unwrap_or(name);
         let beside = shown::joined(folder, path).and_then(|path| self.paths.get(&folded(&path)));
-        let found = beside
-            .or_else(|| self.paths.get(&folded(path.trim_start_matches('/'))))
-            .or_else(|| self.notes.get(&folded(name)));
+        let whole = beside.or_else(|| self.paths.get(&folded(path.trim_start_matches('/'))));
         let last = || {
             let (_, last) = name.rsplit_once('/')?;
             let key = folded(last);
             self.notes.get(&key).filter(|_| !self.twice.contains(&key))
         };
-        found.or_else(last).copied()
+        let any = || {
+            let found = whole.or_else(|| self.notes.get(&folded(name)));
+            found.or_else(last).copied()
+        };
+        let Some((folder, _)) = self.chosen.get(page) else {
+            return any();
+        };
+        // A page chosen by itself means what was beside it, unless it names a folder that
+        // is there. What several folders have by one name is not guessed at.
+        let keys = [
+            folded(path),
+            folded(path.rsplit('/').next().unwrap_or(path)),
+        ];
+        let in_folder = whole.filter(|id| path.contains('/') && !self.had.contains_key(id));
+        let near = || keys.iter().find_map(|key| self.beside.get(*folder, key));
+        let sure = |id: &Id| {
+            let had = self.had.get(id);
+            !had.is_some_and(|had| keys.contains(had) && self.beside.apart(had))
+        };
+        let found = in_folder.or_else(near).copied();
+        found.or_else(|| any().filter(sure))
     }
 
     /// The title of the note of this id in a file of this program, if it is not taken.
@@ -232,6 +266,8 @@ impl Names {
         self.twice.clear();
         self.blocks.clear();
         self.gone.clear();
+        self.beside = Beside::default();
+        self.had.clear();
         let taken = || notes.iter().rev().filter(|(id, _)| !rejected.contains(id));
         for (id, one) in notes {
             if let Some(old) = one.id {
@@ -255,6 +291,14 @@ impl Names {
             self.notes.insert(folded(&one.name), *id);
             if !stems.insert(folded(&one.name)) {
                 self.twice.insert(folded(&one.name));
+            }
+            // One file of JSON has many notes, which are not called after it.
+            if let Some((folder, file)) = self.chosen.get(&one.file) {
+                if ending(&one.file) != "json" {
+                    let had = folded(&markdown::called(file).0);
+                    self.beside.add(*folder, had.clone(), *id);
+                    self.had.insert(*id, had);
+                }
             }
             if let Body::Page(page) = &one.body {
                 self.blocks
@@ -360,6 +404,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let mut found = Vec::new();
         let now = self.now_ms();
         let (files, shown) = opened(files, &mut report);
+        let of = |file: &Source| {
+            let chosen = file.chosen.as_ref()?;
+            Some((file.name.clone(), (chosen.folder, chosen.name.clone())))
+        };
+        let chosen = files.iter().filter_map(of).collect();
         let mut read_before = HashSet::new();
         for file in files {
             let bytes = match &file.bytes {
@@ -416,6 +465,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             refused: Vec::new(),
             refused_names: HashSet::new(),
             shown,
+            chosen,
+            beside: Beside::default(),
+            had: HashMap::new(),
             left: 0,
             room,
             used: 0,
@@ -709,6 +761,9 @@ fn opened(files: Vec<Source>, report: &mut Report) -> (Vec<Source>, Shown) {
                 shown.add(file);
                 continue;
             }
+        }
+        if let Some(chosen) = &file.chosen {
+            shown.page(&file.name, chosen.folder);
         }
         match room.checked_sub(size) {
             Some(left) if out.len() < MANY => {

@@ -493,6 +493,13 @@ fn a_range_needs_a_number_on_both_sides() {
         "（40 - 50%",
         "Q3-50%",
         "Q3 -50%",
+        // A comma that sets words apart, not the thousands of a number.
+        "KPI,40 ~ 50%",
+        "KPI，40 ~ 50%",
+        "1,000 - 50%",
+        // A dash between two words or two numbers is no part of a name.
+        "A-B 40 - 50%",
+        "Q3 1-40 - 50%",
     ] {
         assert_eq!(found(text), None, "{text}");
     }
@@ -502,6 +509,9 @@ fn a_range_needs_a_number_on_both_sides() {
         "v2.1 - 50%",
         "Q3 至 50%",
         "Ｑ３－50%",
+        "GPT-4 - 50%",
+        "4-K - 50%",
+        "v1.2 - 50%",
         "進度－50%",
         "已達到 50%",
     ] {

@@ -909,3 +909,113 @@ fn one_older_folder_header_is_asked_about_when_the_other_is_gone_or_damaged() {
         }
     }
 }
+
+/// Each folder that leads to the attachment has to be on the disk.
+fn holding(place: &Path) -> Vec<PathBuf> {
+    let above = place.ancestors().skip(1).take(3);
+    above.map(Path::to_path_buf).collect()
+}
+
+#[test]
+fn an_attachment_found_in_place_is_synced_again() {
+    let (mut disk, p, _, file) = two_vaults();
+    let backup = p.last(&mut disk);
+    let place = attachment::path(&p.l, &file);
+    let above = holding(&place)[2].clone();
+    let mut faulty = Faulty::new(disk.clone());
+    faulty.disk.remove(&place).unwrap();
+    let mut failed = false;
+    let at_above = above.clone();
+    faulty.rule(move |_, op, at| {
+        let now = op == Op::SyncDir && at == at_above && !failed;
+        failed |= now;
+        now.then_some(ErrorKind::Io)
+    });
+    let mut fetch = |faulty: &mut Faulty| {
+        backup.restore_attachment(&mut disk, &p.folder(), 0, &file, faulty, &p.l, &p.u)
+    };
+    assert_eq!(fetch(&mut faulty).unwrap_err().kind, ErrorKind::Io);
+    // It is there and opens, but its name may not last yet.
+    assert!(faulty.disk.bytes(&place).is_some());
+    faulty.synced.clear();
+    fetch(&mut faulty).unwrap();
+    for dir in holding(&place) {
+        assert!(faulty.synced.contains(&dir), "{dir:?} {:?}", faulty.synced);
+    }
+}
+
+#[test]
+fn a_file_found_in_the_pool_is_synced_before_a_list_names_it() {
+    let mut disk = MemDisk::default();
+    let p = Vault::personal(&mut disk, "v");
+    p.put(&mut disk, 1, b"one", Vec::new());
+    let mut faulty = Faulty::new(disk.clone());
+    let pool = folder(Path::new(PLACE), &p.u.header.vault()).join("pool");
+    let mut failed = None;
+    let failing = Rc::new(std::cell::RefCell::new(None::<PathBuf>));
+    let seen = failing.clone();
+    let under = pool.clone();
+    faulty.rule(move |_, op, at| {
+        let now = op == Op::SyncDir && at.parent() == Some(under.as_path()) && failed.is_none();
+        if now {
+            failed = Some(());
+            *seen.borrow_mut() = Some(at.to_path_buf());
+        }
+        now.then_some(ErrorKind::Io)
+    });
+    let run = |faulty: &mut Faulty| p.back_up(faulty, &[], 20260101);
+    assert_eq!(run(&mut faulty).unwrap_err().kind, ErrorKind::Io);
+    let dir = failing.borrow().clone().unwrap();
+    faulty.synced.clear();
+    run(&mut faulty).unwrap();
+    for dir in [dir.as_path(), pool.as_path(), pool.parent().unwrap()] {
+        assert!(faulty.synced.iter().any(|d| d == dir), "{dir:?}");
+    }
+}
+
+/// Opens a vault and makes it ready to be written.
+fn start<D: Disk>(v: &Vault, disk: &mut D) -> u64 {
+    let mut opened = open(disk, &v.l, &v.u).unwrap();
+    let len = opened.position.len;
+    opened.start_writing(disk, &v.l, &v.u, false, NOW).unwrap();
+    len
+}
+
+#[test]
+fn a_tail_that_was_saved_is_synced_and_a_left_over_does_not_stop_writing() {
+    for saved in [true, false] {
+        let mut disk = MemDisk::default();
+        let v = Vault::personal(&mut disk, "v");
+        let (_, mut w) = v.writer(&mut disk);
+        let records = [record(1, b"one", Vec::new())];
+        w.commit(&mut disk, &v.u.key, &records, &At(NOW), &mut SystemRng)
+            .unwrap();
+        let segment = segment_path(&v.l, &w);
+        let mut bytes = disk.bytes(&segment).unwrap().to_vec();
+        bytes.extend([9u8; 100]);
+        disk.put(&segment, bytes);
+        let mut once = disk.clone();
+        let len = start(&v, &mut once);
+        if saved {
+            // Saved, with the segment as it was.
+            for tail in files(&mut once, &v.l.recovered) {
+                let kept = once.bytes(&tail).unwrap().to_vec();
+                disk.put(&tail, kept);
+            }
+        }
+        // Left over from a time that was cut short.
+        let name = segment.file_stem().unwrap().to_string_lossy().into_owned();
+        let left =
+            v.l.recovered
+                .join(format!("{:016x}-{name}-{len:x}.tail.new", 1u64));
+        disk.put(&left, vec![1; 3]);
+        let mut faulty = Faulty::new(disk);
+        let shut = left.clone();
+        faulty.rule(move |_, op, at| (op == Op::Remove && at == shut).then_some(ErrorKind::Io));
+        start(&v, &mut faulty);
+        assert!(faulty.synced.contains(&v.l.recovered), "{saved}");
+        let kept = files(&mut faulty.disk, &v.l.recovered);
+        let tails = kept.iter().filter(|p| p.extension().unwrap() == "tail");
+        assert_eq!(tails.count(), 1, "{saved} {kept:?}");
+    }
+}

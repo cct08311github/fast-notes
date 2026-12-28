@@ -73,14 +73,7 @@ pub fn read(file: &Source, text: &str, now: u64) -> Found {
         parts(text, &mut head)
     };
     let mut page = Page { parts, own };
-    let name = stem(&file.name);
-    // How Logseq writes the names of files.
-    let name = name
-        .replace("___", "/")
-        .replace("%2F", "/")
-        .replace("%3A", ":");
-    let journal = Date::parse(&name.replace('_', "-")).filter(|_| name.len() == 10);
-    let name = journal.map_or(name, |day| day.to_string());
+    let (name, journal) = called(&file.name);
     let title = head.title.unwrap_or_else(|| name.clone());
     let mut note = blank(file, &title, now);
     let created = head.created.or_else(|| midnight(journal?));
@@ -119,6 +112,17 @@ pub fn read(file: &Source, text: &str, now: u64) -> Found {
         unchecked: false,
         body: Body::Page(page),
     }
+}
+
+/// What a page in a file of this name is called, and the day if it is a journal.
+pub(super) fn called(file: &str) -> (String, Option<Date>) {
+    // How Logseq writes the names of files.
+    let name = stem(file)
+        .replace("___", "/")
+        .replace("%2F", "/")
+        .replace("%3A", ":");
+    let journal = Date::parse(&name.replace('_', "-")).filter(|_| name.len() == 10);
+    (journal.map_or(name, |day| day.to_string()), journal)
 }
 
 fn midnight(day: Date) -> Option<u64> {
@@ -1168,9 +1172,16 @@ impl Writer<'_, '_> {
         written: &str,
         depth: usize,
     ) -> Result<(), Error> {
+        // A title in brackets or a size may follow a name after a blank, and a name may
+        // have blanks in it, so the whole of it is looked for first.
         if let Piece::Picture(label, target) | Piece::Address(label, target) = piece {
             if self.file(label, target)? {
                 return Ok(());
+            }
+            if let Some(first) = before_blank(target) {
+                if self.file(label, first)? {
+                    return Ok(());
+                }
             }
         }
         match piece {
@@ -1211,8 +1222,11 @@ impl Writer<'_, '_> {
             }
             Piece::Address(label, target) => {
                 // An address elsewhere is no file among these, whatever its end.
-                let file = target.strip_suffix(".md").filter(|_| !external(target));
-                let note = file.and_then(|name| self.names.note(self.page, &decoded(name)));
+                let named = |target: &str| {
+                    let file = target.strip_suffix(".md").filter(|_| !external(target));
+                    file.and_then(|name| self.names.note(self.page, &decoded(name)))
+                };
+                let note = named(target).or_else(|| before_blank(target).and_then(named));
                 if note.is_some() {
                     self.link(note.map(|id| (id, None)));
                     return Ok(());
@@ -1496,6 +1510,10 @@ fn picture(name: &str) -> bool {
     })
 }
 
+fn before_blank(target: &str) -> Option<&str> {
+    target.split_once([' ', '\t']).map(|(first, _)| first)
+}
+
 /// `[words](address "title")` and its length.
 fn address(rest: &str) -> Option<(&str, &str, usize)> {
     let mut depth = 0_usize;
@@ -1556,6 +1574,7 @@ mod tests {
     fn lines(text: &str) -> usize {
         let file = Source {
             name: "x.md".into(),
+            chosen: None,
             changed_ms: None,
             bytes: Ok(Vec::new()),
         };
