@@ -39,7 +39,10 @@ use windows::core::{w, Result};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect, HDC};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient, ValidateRect, HDC,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::RegisterSuspendResumeNotification;
 use windows::Win32::System::RemoteDesktop::{
@@ -63,7 +66,7 @@ pub use self::save::Choice;
 use self::work::{Panes, Side, Work};
 use super::{current_theme, folder, window};
 use crate::backup::{explain_refused, Found, Report};
-use crate::decide::{ignores_repeat, Redraws, Typing};
+use crate::decide::{ignores_repeat, least_window, Redraws, Typing};
 use crate::desk::{changed_but_shut, explain_store, maybe_changed, note, restored_but_shut};
 use crate::export::{ArchiveFormat, TableFormat};
 use crate::files::{self, Picked};
@@ -610,15 +613,31 @@ impl App {
 
     /// Asks for a password, or for a new one if there are no notes yet.
     fn first(&mut self) {
-        let settled = self.place.settle();
-        match settled.and_then(|went_on| Ok((went_on, self.place.is_empty()?))) {
-            Ok((went_on, empty)) => {
+        let resumed = self.place.resume();
+        match resumed.and_then(|resumed| Ok((resumed, self.place.is_empty()?))) {
+            Ok((resumed, empty)) => {
                 let ask = if empty { Ask::New } else { Ask::Password };
-                let words = "上次的還原中途停了，現在已經完成。";
-                self.ask_telling(ask, if went_on { words } else { "" }, None);
+                let words = resumed.map(|resumed| {
+                    let done = "上次的還原中途停了，現在已經完成。";
+                    self.told_of_left(done, resumed.words().1)
+                });
+                self.ask_telling(ask, &words.unwrap_or_default(), None);
             }
             Err(error) => self.screen = Screen::Notice(Notice::failed(explain_store(error.kind))),
         }
+    }
+
+    /// What to say of a restore on the password screen. What it left behind also stays in
+    /// sight once the notes are open.
+    fn told_of_left(&mut self, done: &str, left: Option<String>) -> String {
+        let words = match &left {
+            Some(left) => format!("{done}{left}。"),
+            None => done.into(),
+        };
+        if left.is_some() {
+            self.carried.borrow_mut().left_behind = left;
+        }
+        words
     }
 
     /// Asks which folder the backups are in, once the state is free.
@@ -784,9 +803,8 @@ impl App {
                 // It is of the notes that were here before.
                 self.inbox = None;
                 let (done, left) = restored.words();
-                let left = left.map(|left| format!("{left}。")).unwrap_or_default();
                 let why = restored_but_shut(error.kind);
-                let done = format!("{done}。{left}");
+                let done = self.told_of_left(&format!("{done}。"), left);
                 self.ask_telling(Ask::Password, &done, Some(&why));
             }
             Ok(Done::Another(found)) => {
@@ -1568,6 +1586,14 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             return LRESULT(0);
         }
         WM_ERASEBKGND => return LRESULT(1),
+        WM_GETMINMAXINFO if lparam.0 != 0 => {
+            // SAFETY: with this message the parameter points to the sizes to fill in.
+            let sizes = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            if let Some((x, y)) = least(hwnd) {
+                sizes.ptMinTrackSize = POINT { x, y };
+            }
+            return LRESULT(0);
+        }
         WM_SIZE => drop(update(|_| ())),
         WM_MOUSEMOVE => {
             let mut track = TRACKMOUSEEVENT {
@@ -1698,6 +1724,30 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     }
     // SAFETY: the arguments are the ones received.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// The least size of the window where it is now, by [`least_window`].
+fn least(hwnd: HWND) -> Option<(i32, i32)> {
+    // SAFETY: a window of this thread, and the structures outlive the calls.
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        let mut border = RECT::default();
+        let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+        let none = WINDOW_EX_STYLE::default();
+        AdjustWindowRectExForDpi(&mut border, style, false, none, dpi).ok()?;
+        let screen = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut about = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(screen, &mut about).ok().ok()?;
+        let work = about.rcWork;
+        Some(least_window(
+            dpi,
+            (border.right - border.left, border.bottom - border.top),
+            (work.right - work.left, work.bottom - work.top),
+        ))
+    }
 }
 
 /// Makes the window, not yet shown, for the vault below a folder.
@@ -2015,6 +2065,16 @@ pub fn say(words: &str, action: Option<&str>, secret: bool) {
             }
         }
     });
+}
+
+/// See [`Work::past_note`].
+#[cfg(feature = "test-hooks")]
+pub fn past_note() -> Option<(String, [f32; 4], f32)> {
+    with(|app| match &app.screen {
+        Screen::Work(work) => Some(work.past_note()),
+        _ => None,
+    })
+    .flatten()
 }
 
 /// Takes a folder with backups to restore from, for tests, without the dialog.

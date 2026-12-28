@@ -48,6 +48,16 @@ fn an_unknown_space_is_told_of_unless_it_was_never_finished() {
 }
 
 #[test]
+fn an_unknown_space_with_only_the_second_header_is_told_of() {
+    let (root, place, desk) = begun("space-unknown-second");
+    drop(desk);
+    let unknown = root.join("spaces/0123");
+    std::fs::create_dir_all(&unknown).unwrap();
+    std::fs::write(unknown.join("vault.hdr2"), b"").unwrap();
+    assert!(trouble(&place).unwrap().contains("找不到金鑰"));
+}
+
+#[test]
 fn the_mark_of_a_space_being_made_goes_once_its_key_is_kept() {
     let (root, place, mut desk) = begun("space-made");
     desk.found(&place).unwrap();

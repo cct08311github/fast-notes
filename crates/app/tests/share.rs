@@ -994,6 +994,29 @@ fn go_on(computer: &mut Computer) {
 }
 
 #[test]
+fn a_space_made_anew_without_a_button_says_why() {
+    let (root, mut manager) = shared("share-next-not-yet");
+    let mut other = join(&root, &mut manager, "李美玲", false);
+    other.sync();
+    manager.sync();
+    manager.desk().plan(false).unwrap();
+    let place = manager.place.clone();
+    manager.desk().rebuild(&place).unwrap();
+    manager.sync();
+    other.sync();
+    // The folder was not reached since it was opened.
+    assert!(row_of(&mut other, Of::Next).unwrap().agree.is_some());
+    // The folder cannot be reached any more.
+    std::fs::rename(root.join("share"), root.join("away")).unwrap();
+    other.sync();
+    let row = row_of(&mut other, Of::Next).unwrap();
+    assert_eq!(row.agree, None);
+    assert!(row.detail.contains("現在還不能換"), "{row:?}");
+    assert!(row.detail.contains("連上共用資料夾"), "{row:?}");
+    assert!(!row.detail.contains("換過去以後"), "{row:?}");
+}
+
+#[test]
 fn who_has_left_sees_nothing_more_and_the_others_go_on() {
     let (root, mut manager) = shared("share-rebuild");
     let mut stays = join(&root, &mut manager, "李美玲", false);

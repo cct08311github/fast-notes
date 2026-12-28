@@ -8,17 +8,18 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use fastnotes_app::decide::{LEAST, UNSTORED, WIPE_SURE};
 use fastnotes_app::desk::Desk;
 use fastnotes_app::export::{ArchiveFormat, Format, TableFormat};
 use fastnotes_app::page::{Of, Row};
 use fastnotes_app::place::Place;
-use fastnotes_app::share::Standing;
+use fastnotes_app::share::{explain_share, ShareError, Standing};
 use fastnotes_app::vaults::Home;
 use fastnotes_app::win::clipboard;
 use fastnotes_app::win::frame::{
     back_up_into, backing, backup_stop, controls, create, dispatch, drop_files, end, export_file,
-    export_listed, export_open, export_tasks, import_files, noticed, refuse_next_opening,
-    restore_out_of, say, settled, sharing, showing, stored, told, Choice,
+    export_listed, export_open, export_tasks, import_files, noticed, past_note,
+    refuse_next_opening, restore_out_of, say, settled, sharing, showing, stored, told, Choice,
 };
 use fastnotes_app::win::window::with_view;
 use fastnotes_core::id::Id;
@@ -815,6 +816,15 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     frame.key(VK_RETURN, false);
     assert_eq!(text(), whole);
     frame.picture("77-sure");
+    // All of what the second press does is there on the smallest window.
+    frame.resize(300, 200);
+    let (words, at, needed) = past_note().unwrap();
+    assert_eq!(words, WIPE_SURE);
+    assert!(at[3] >= needed, "{at:?} {needed}");
+    let (wide, high) = frame.inside();
+    assert!(at[0] + at[2] <= wide && at[1] + at[3] <= high, "{at:?}");
+    frame.picture("77-sure-least");
+    frame.resize(1000, 700);
     std::thread::sleep(std::time::Duration::from_millis(800));
     frame.key(VK_RETURN, false);
     assert_ne!(text(), whole);
@@ -1274,6 +1284,12 @@ fn a_restore_whose_notes_do_not_open_is_still_told_of() {
     answer_password(&frame);
     frame.until_shown("notes");
     assert_eq!(frame.read(3), "週會紀錄");
+    // What did not come along stays in sight, also after locking.
+    assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
+    frame.key(VK_L, true);
+    answer_password(&frame);
+    frame.until_shown("notes");
+    assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
 }
 
 #[test]
@@ -1308,6 +1324,14 @@ impl Frame {
             });
         }
         self.run();
+    }
+
+    /// The width and height of the inside of the window.
+    fn inside(&self) -> (f32, f32) {
+        let mut rect = RECT::default();
+        // SAFETY: a window of this thread, and the rectangle outlives the call.
+        unsafe { GetClientRect(self.0, &mut rect).unwrap() };
+        (rect.right as f32, rect.bottom as f32)
     }
 
     fn resize(&self, width: i32, height: i32) {
@@ -1579,6 +1603,39 @@ fn within(inner: [f32; 4], outer: [f32; 4]) -> bool {
     let [x, y, w, h] = inner;
     let [left, top, wide, high] = outer;
     x >= left && x + w <= left + wide && y >= top && y + h <= top + high
+}
+
+#[test]
+fn the_window_stops_where_what_asks_twice_still_fits() {
+    let root = folder("frame-least");
+    let frame = begun(&root);
+    frame.note("甲");
+    frame.resize(300, 200);
+    let (wide, high) = frame.inside();
+    assert!(
+        wide >= LEAST.0 as f32 && high >= LEAST.1 as f32,
+        "{wide} {high}"
+    );
+    assert!(wide < 700.0 && high < 500.0, "{wide} {high}");
+    let asks = [
+        UNSTORED,
+        explain_share(&ShareError::Uncollected),
+        explain_share(&ShareError::Behind),
+    ];
+    // Over the list of each of the pages with the notes, the day and the team.
+    for page in [VK_1, VK_2, VK_3] {
+        frame.key(page, true);
+        for words in asks {
+            say(words, None, false);
+            frame.run();
+            let said = noticed().unwrap();
+            let [at, _, column] = said.places;
+            assert_eq!(said.words, words);
+            assert!(at[3] >= said.needed, "{words}: {at:?} {}", said.needed);
+            assert!(within(at, column), "{at:?} {column:?}");
+        }
+        frame.picture("least-asks");
+    }
 }
 
 #[test]

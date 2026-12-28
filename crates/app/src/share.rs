@@ -564,6 +564,14 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         })
     }
 
+    /// Whether there is such a vault to tell of that is, or one that is not, on this
+    /// computer.
+    pub(crate) fn keeps_one(&self, here: bool) -> bool {
+        let gone = &self.vaults().gone;
+        self.unnoted()
+            .any(|space| gone.contains(&space.vault) != here)
+    }
+
     /// Whether there is such a vault to tell of.
     pub fn keeps_aside(&self) -> bool {
         self.unnoted().next().is_some()
@@ -1062,8 +1070,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         }
         match &sharing.left {
             Some(words) => said.push(words.clone()),
-            None if self.keeps_aside() => said.push(ASIDE.into()),
+            None if self.keeps_one(true) => said.push(ASIDE.into()),
             None => {}
+        }
+        if self.keeps_one(false) {
+            said.push(GONE.into());
         }
         if let Some((team, exchange)) = self.vaults().team.as_ref().zip(sharing.exchange.as_ref()) {
             let kept = team.pending().count();
@@ -1176,6 +1187,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 /// What is said as long as the vault of a space before is kept and the user has not put
 /// the notice away.
 const ASIDE: &str = "舊的團隊空間有內容沒有搬過來，檔案仍留在這台電腦，不在備份裡，請不要刪除。";
+
+const GONE: &str = "換過來以前的內容不在這台電腦的筆記資料夾裡，沒送出的修改沒有搬過來。如果做過還原，舊的檔案在 before-restore- 開頭的資料夾，請不要刪除。";
 
 /// Whether a vault that does not open for this reason never will by itself.
 fn hopeless(kind: ErrorKind) -> bool {
@@ -1388,14 +1401,15 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
 
     /// Keeps the vault of a space where it is, out of use. As it says that it took its
     /// own place, it is neither opened nor copied any more.
-    fn set_aside(&mut self, mut space: Space) -> Result<(), SaveError> {
+    fn set_aside(&mut self, mut space: Space, here: bool) -> Result<(), SaveError> {
         let vault = space.vault;
         if let Some(shared) = &mut space.shared {
             shared.instead = Some(vault);
+            shared.noted = false;
         }
         self.keep_space(space)?;
-        // It was just open, or did not open although it is there.
-        self.vaults_mut().aside.insert(vault);
+        // It was just open, or did not open.
+        self.vaults_mut().keep_aside(vault, here);
         Ok(())
     }
 
@@ -1428,15 +1442,12 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             Err(error) => {
                 note("Share", error.kind);
                 if !here || hopeless(error.kind) {
-                    let vault = old.vault;
-                    self.set_aside(old)?;
-                    let words = if here {
-                        "換過來以前的內容打不開，沒送出的修改沒有帶過來。舊的檔案仍留在這台電腦，不在備份裡，請不要刪除。"
-                    } else {
-                        self.vaults_mut().aside.remove(&vault);
-                        "換過來以前的內容不在這台電腦的筆記資料夾裡，沒送出的修改沒有搬過來。如果做過還原，舊的檔案在 FastNotes 資料夾裡 before-restore- 開頭的資料夾，請不要刪除。"
-                    };
-                    self.vaults_mut().sharing.left = Some(words.into());
+                    self.set_aside(old, here)?;
+                    // One that is not here is told of by [`GONE`].
+                    if here {
+                        let words = "換過來以前的內容打不開，沒送出的修改沒有帶過來。舊的檔案仍留在這台電腦，不在備份裡，請不要刪除。";
+                        self.vaults_mut().sharing.left = Some(words.into());
+                    }
                 } else {
                     self.vaults_mut().sharing.stuck |= !passing(error.kind);
                 }
@@ -1456,7 +1467,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             Ok(Over::Again) => Ok((BTreeSet::new(), true)),
             Ok(Over::Later) => Ok(nothing()),
             Ok(Over::Done(changed)) => {
-                self.set_aside(old)?;
+                self.set_aside(old, true)?;
                 let words = format!(
                     "換過來以前有 {unread} 份修改讀不出來，沒有帶過去。舊的檔案仍留在這台電腦，裡面可能還有沒搬完的內容，不在備份裡，請不要刪除。"
                 );

@@ -141,10 +141,23 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             Standing::Broken => {}
         }
         if self.keeps_aside() {
+            let (title, mut detail) = match self.keeps_one(true) {
+                true => (
+                    "舊的團隊資料還留在這台電腦",
+                    String::from("裡面可能有還沒搬完的內容，而且不在備份裡，請不要刪除"),
+                ),
+                false => ("換過來以前的內容不在這台電腦", String::new()),
+            };
+            if self.keeps_one(false) {
+                if !detail.is_empty() {
+                    detail.push_str("；另有");
+                }
+                detail.push_str("沒搬過來的修改，做過還原的話在 before-restore- 資料夾，請勿刪除");
+            }
             let row = Row {
                 of: Of::Aside,
-                title: "舊的團隊資料還留在這台電腦".into(),
-                detail: "裡面可能有還沒搬完的內容，而且不在備份裡，請不要刪除".into(),
+                title: title.into(),
+                detail,
                 agree: Some("知道了"),
                 take_back: None,
             };

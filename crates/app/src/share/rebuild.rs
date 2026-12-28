@@ -202,10 +202,23 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             if !exchange.split_in(next).is_empty() {
                 detail += "；有人的檔案出現過兩個版本，以主管那台電腦的為準";
             }
-            if self.is_out() {
-                detail += "；換過去以後，還要按「重新加入」才能送出修改";
-            }
-            let agree = self.may_go_on().is_ok().then_some("換過去");
+            let agree = match self.may_go_on() {
+                Ok(()) => {
+                    if self.is_out() {
+                        detail += "；換過去以後，還要按「重新加入」才能送出修改";
+                    }
+                    Some("換過去")
+                }
+                // Without the button, say why in the sense of the error.
+                Err(error) => {
+                    detail += match error {
+                        ShareError::Busy => "；現在還不能換：上一次的內容還在搬，請等一下",
+                        _ if self.is_out() => "；現在不能換：這台電腦要請主管重新邀請",
+                        _ => "；現在還不能換：要先連上共用資料夾，把修改送完",
+                    };
+                    None
+                }
+            };
             let title = "主管重建了團隊空間";
             return vec![row(Of::Next, title, detail, agree, None)];
         }

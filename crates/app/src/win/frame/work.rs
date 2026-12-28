@@ -50,7 +50,7 @@ use super::Dialog;
 use crate::backup::{explain_folder, explain_restore, FolderError, Report, Task};
 use crate::board::Part;
 use crate::day::{explain_day, DayError, Deed};
-use crate::decide::{after_trip, trip_words, After, Sure};
+use crate::decide::{after_trip, trip_words, After, Sure, Warned, UNSTORED};
 use crate::desk::{explain, explain_store, note, title_of, Desk};
 use crate::draft::Draft;
 use crate::export::{
@@ -86,7 +86,6 @@ type Notes = Desk<RealDisk, SystemClock, SystemRng>;
 
 /// Height of the strip with the title.
 const STRIP: f32 = 56.0;
-const UNSTORED: &str = "這則有修改還沒存，再按一次會連同沒存的修改一起刪除，找不回來";
 
 /// The windows the notes are shown with.
 #[derive(Clone, Copy)]
@@ -343,6 +342,8 @@ pub struct Work {
     delete: Button,
     /// Asked before a note is deleted with what is not stored.
     sure: Sure,
+    /// About making the space anew or taking it over.
+    warned: Warned,
     kind: Kind,
     relate: Relate,
     /// The file of the open note that is to be written somewhere.
@@ -417,6 +418,7 @@ impl Work {
             export: Button::new("匯出", ButtonKind::Normal),
             delete: Button::icon_only(Icon::Trash, "刪除筆記"),
             sure: Sure::default(),
+            warned: Warned::default(),
             kind: Kind::new(panes.kind),
             relate: Relate::new(panes.relate),
             wanted: None,
@@ -819,6 +821,11 @@ impl Work {
 
     fn share(&mut self, ask: sheet::Ask, now: Instant) {
         use sheet::Ask;
+        // These say to press once more; a double press must not be that.
+        let warns = matches!(ask, Ask::Agree(Of::Plan | Of::Again));
+        if warns && self.warned.too_soon(now) {
+            return;
+        }
         let done = match ask {
             Ask::Turn => return self.shut_sheet(),
             Ask::Type => return self.focus(Stop::ShareLine),
@@ -918,7 +925,12 @@ impl Work {
         };
         match done {
             Ok(words) => self.shared(words, now),
-            Err(error) => self.toast.show(explain_share(&error), None, now),
+            Err(error) => {
+                if matches!(error, ShareError::Uncollected | ShareError::Behind) {
+                    self.warned.told(now);
+                }
+                self.toast.show(explain_share(&error), None, now);
+            }
         }
     }
 
@@ -1866,6 +1878,14 @@ impl Work {
         let places = [at, self.said_at(), self.left];
         let toast = toast.map(str::to_string);
         Some((toast, words.to_string(), secret, places, needed))
+    }
+
+    /// The words under the older versions, where they are, as left, top, width and
+    /// height, and how high all of them are; for tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn past_note(&self) -> (String, [f32; 4], f32) {
+        let (words, at, needed) = self.past.noted();
+        (words.to_string(), [at.x, at.y, at.w, at.h], needed)
     }
 
     /// Stores the open note and has the window ask where to put it as a file.

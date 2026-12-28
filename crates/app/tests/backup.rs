@@ -330,6 +330,27 @@ fn a_jotting_that_is_too_long_stays_behind_and_is_told_of() {
 }
 
 #[test]
+fn jottings_that_cannot_be_looked_through_are_not_counted_as_one() {
+    let root = folder("backup-jots-unread");
+    let backups = root.join("backups");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    drop(desk);
+    std::fs::write(root.join("notes/vault/inbox"), "not a folder").unwrap();
+    let found = Found::look(&backups).unwrap();
+    let restored = place.restore(&found, &secret()).unwrap();
+    assert_eq!((restored.jots_left, restored.jots_unread), (0, true));
+    let old = restored.old.as_ref().unwrap().file_name().unwrap();
+    let words = restored.words().1.unwrap();
+    let told = format!("原檔在 {} 的 vault\\inbox", old.to_str().unwrap());
+    assert!(
+        words.contains("鎖定時記下的內容讀不到") && words.contains(&told),
+        "{words}"
+    );
+}
+
+#[test]
 fn a_damaged_backup_changes_nothing() {
     let root = folder("backup-damaged");
     let backups = root.join("backups");
@@ -915,7 +936,29 @@ fn a_space_of_before_that_is_not_here_is_not_said_to_be() {
     let told = |words: &str| troubles.iter().any(|t| t.contains(words));
     assert!(told("before-restore-"), "{troubles:?}");
     assert!(!told("仍留在這台電腦"), "{troubles:?}");
+    assert!(desk.keeps_aside());
+    // Until the user has seen it, also after unlocking again.
+    drop(desk);
+    let mut desk = unlock(&place);
+    let troubles = desk.troubles();
+    let told = |words: &str| troubles.iter().any(|t| t.contains(words));
+    assert!(told("不在這台電腦的筆記資料夾裡"), "{troubles:?}");
+    assert!(!told("仍留在這台電腦"), "{troubles:?}");
+    let row = desk
+        .share_page()
+        .rows
+        .into_iter()
+        .find(|row| row.of == Of::Aside);
+    assert!(row.unwrap().detail.contains("before-restore-"));
+    desk.put_away().unwrap();
+    drop(desk);
+    let desk = unlock(&place);
     assert!(!desk.keeps_aside());
+    let troubles = desk.troubles();
+    assert!(
+        !troubles.iter().any(|t| t.contains("before-restore-")),
+        "{troubles:?}"
+    );
 }
 
 #[test]
@@ -1183,7 +1226,7 @@ fn a_backup_tells_of_attachments_that_cannot_be_checked() {
 
 #[test]
 fn an_attachment_that_was_damaged_when_backed_up_is_counted() {
-    let root = folder("backup-damaged-file");
+    let root = folder("backup-damaged-attachment");
     let backups = root.join("backups");
     let (place, mut desk, _) = begun(&root.join("notes"));
     let id = write(&mut desk, Home::Mine, "有附件", "原來的內容\n");

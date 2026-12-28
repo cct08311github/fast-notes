@@ -43,11 +43,21 @@ pub struct Vaults<D: Disk> {
     /// over, so that the user can join or found one anew.
     pub(crate) lost: Vec<[u8; 16]>,
 
-    /// The vaults of spaces before this one that are out of use and are there.
+    /// The vaults of spaces before this one that are out of use and are to be told of.
     pub(crate) aside: BTreeSet<[u8; 16]>,
+    /// Those of them whose folder is not on this computer.
+    pub(crate) gone: BTreeSet<[u8; 16]>,
 }
 
 impl<D: Disk> Vaults<D> {
+    /// Takes note of a vault that is out of use, and whether its folder is here.
+    pub(crate) fn keep_aside(&mut self, vault: [u8; 16], here: bool) {
+        self.aside.insert(vault);
+        if !here {
+            self.gone.insert(vault);
+        }
+    }
+
     /// The personal vault alone.
     pub fn alone(mine: Library<D>) -> Self {
         Vaults {
@@ -58,6 +68,7 @@ impl<D: Disk> Vaults<D> {
             lost: Vec::new(),
 
             aside: BTreeSet::new(),
+            gone: BTreeSet::new(),
         }
     }
 

@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use fast_ui::d2d::{wheel_step, Renderer};
 use fast_ui::input::Event;
-use fast_ui::paint::{Font, Painter, Rect, Text};
+use fast_ui::paint::{Font, Measure, Painter, Rect, Text};
 use fast_ui::theme::{CONTROL, GAP};
 use fast_ui::widgets::{Button, ButtonKind, Items, List, ListAction, Row};
 
+use crate::decide::WIPE_SURE;
 use crate::past::{Past, Pasts};
 
 /// What the button to remove a note says at first.
@@ -66,6 +67,9 @@ pub struct PastPane {
     title: String,
     /// What to know of the chosen one.
     note: String,
+    /// How high all of the words of the note are.
+    #[cfg(feature = "test-hooks")]
+    needed: f32,
     title_at: Rect,
     note_at: Rect,
 }
@@ -85,6 +89,8 @@ impl PastPane {
             told: Vec::new(),
             title: String::new(),
             note: String::new(),
+            #[cfg(feature = "test-hooks")]
+            needed: 0.0,
             title_at: Rect::default(),
             note_at: Rect::default(),
         }
@@ -147,7 +153,7 @@ impl PastPane {
         let Some(asked) = self.asked else {
             self.asked = Some(now);
             self.wipe.label = "確定永久刪除".into();
-            self.note = "會連同所有舊版本清掉，之後無法復原。先前的備份裡還會有，直到那些備份過期；還原前保留的舊資料裡也還有。要刪除請再按一次。".into();
+            self.note = WIPE_SURE.into();
             return None;
         };
         (now.saturating_duration_since(asked) >= TWICE).then_some(Ask::Wipe)
@@ -173,8 +179,19 @@ impl PastPane {
         let rows = (self.told.len() as f32).clamp(1.0, ROWS) * self.list.row_height();
         let under = strip.bottom() + 1.0 + 2.0 * GAP;
         self.list.set_rect(Rect::new(left, under, w, rows));
-        self.note_at = Rect::new(left, under + rows, w, CONTROL);
+        let high = m.measure(&self.note, Font::Body, Some(w)).1.ceil();
+        self.note_at = Rect::new(left, under + rows, w, high.max(CONTROL));
+        #[cfg(feature = "test-hooks")]
+        {
+            self.needed = high;
+        }
         self.note_at.bottom() + GAP - strip.bottom()
+    }
+
+    /// The words under the list, where they are and how high all of them are; for tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn noted(&self) -> (&str, Rect, f32) {
+        (&self.note, self.note_at, self.needed)
     }
 
     /// Draws all of it but the text.
@@ -188,7 +205,12 @@ impl PastPane {
             self.wipe.paint(p);
         }
         self.list.paint(p, &Told(&self.told));
-        p.text(Text::new(self.note_at, &self.note, Font::Body, t.text_dim));
+        p.text(Text::wrapped(
+            self.note_at,
+            &self.note,
+            Font::Body,
+            t.text_dim,
+        ));
     }
 
     /// Follows the mouse.

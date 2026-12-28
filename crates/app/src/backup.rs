@@ -827,6 +827,8 @@ pub struct Found {
     failure: Option<Error>,
     /// Whether one that is newer by its name could not be read, so this one stands in.
     passed_over: bool,
+    /// Whether one could not be read on the way to this one, in this look or before it.
+    unread: bool,
     /// Whether the last search for another one left some untried.
     skipped: AtomicBool,
     /// Whether it met one that cannot be read or tried.
@@ -870,6 +872,7 @@ impl Found {
                         lists,
                         failure: None,
                         passed_over: false,
+                        unread: false,
                         skipped: AtomicBool::new(false),
                         untried: AtomicBool::new(false),
                     })
@@ -940,6 +943,7 @@ impl Found {
                             lists,
                             failure,
                             passed_over: false,
+                            unread: self.unread_so_far(),
                             skipped: AtomicBool::new(false),
                             untried: AtomicBool::new(false),
                         });
@@ -971,13 +975,18 @@ impl Found {
     pub fn why(&self, kind: ErrorKind) -> String {
         let cut = self.failure.is_some_and(|failure| failure.kind == CUT);
         let part = cut || self.skipped.load(Ordering::Relaxed);
-        // A newer one that was passed over could not be tried either.
-        let untried = self.passed_over || self.untried.load(Ordering::Relaxed);
+        let untried = self.unread_so_far();
         match kind {
             ErrorKind::WrongSecretOrDamaged if part => explain_refused(CUT, false),
             ErrorKind::WrongSecretOrDamaged if untried => UNTRIED.into(),
             _ => explain_refused(kind, self.unlisted()),
         }
+    }
+
+    /// Whether there is one that the secret could not be tried on. A newer one that was
+    /// passed over could not be either.
+    fn unread_so_far(&self) -> bool {
+        self.passed_over || self.unread || self.untried.load(Ordering::Relaxed)
     }
 
     /// What to say when `other` takes the place of this one.
@@ -1003,8 +1012,10 @@ impl Found {
     /// The one before this one.
     pub fn earlier(&self) -> Result<Found, Error> {
         let found = Found::from(self.lists.clone(), self.at + 1)?;
+        let passed = found.at > self.at + 1;
         Ok(Found {
             failure: self.failure,
+            unread: passed || self.unread_so_far(),
             ..found
         })
     }
@@ -1270,6 +1281,25 @@ mod trying {
         let found = Found::newest(lists, None).unwrap();
         let refused = found.opened_by(&secret, MEMORY).unwrap_err();
         assert_eq!(found.why(refused.kind), NOT_ALL);
+    }
+
+    #[test]
+    fn going_to_an_earlier_backup_keeps_that_one_could_not_be_read() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/another-earlier");
+        let _ = std::fs::remove_dir_all(&root);
+        let good = list_of(&root, "第一個人的主密碼 一二三四");
+        let bad = good.with_file_name("20000101-0000000000000001.fnl");
+        std::fs::write(&bad, "x").unwrap();
+        let secret = Secret::Password(zeroize::Zeroizing::new("自己的主密碼 一二三四五六".into()));
+        // Passed over while going back, and passed over before that.
+        for lists in [
+            vec![good.clone(), bad.clone(), good.clone()],
+            vec![bad.clone(), good.clone(), good.clone()],
+        ] {
+            let found = Found::newest(lists, None).unwrap().earlier().unwrap();
+            let refused = found.opened_by(&secret, MEMORY).unwrap_err();
+            assert_eq!(found.why(refused.kind), UNTRIED);
+        }
     }
 
     #[test]

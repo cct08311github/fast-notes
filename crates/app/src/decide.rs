@@ -70,7 +70,7 @@ impl Sure {
     pub fn again(&mut self, id: Id, now: Instant, shown: bool) -> bool {
         if let Some((asked, at)) = self.0.filter(|_| shown) {
             let since = now.saturating_duration_since(at);
-            if asked == id && since < TWICE {
+            if asked == id && by_accident(since) {
                 return false;
             }
             if asked == id && since <= STILL {
@@ -80,6 +80,29 @@ impl Sure {
         }
         self.0 = Some((id, now));
         false
+    }
+}
+
+/// Whether a press this long after the one before is part of it.
+fn by_accident(since: Duration) -> bool {
+    since < TWICE
+}
+
+/// Since the user was told that pressing once more does it all the same.
+#[derive(Debug, Default)]
+pub struct Warned(Option<Instant>);
+
+impl Warned {
+    /// They were told of it just now.
+    pub fn told(&mut self, now: Instant) {
+        self.0 = Some(now);
+    }
+
+    /// Whether this press came too soon for the words to have been read, so that it does
+    /// not count.
+    pub fn too_soon(&self, now: Instant) -> bool {
+        self.0
+            .is_some_and(|at| by_accident(now.saturating_duration_since(at)))
     }
 }
 
@@ -145,6 +168,24 @@ const LONG: Duration = Duration::from_secs(10);
 pub fn long_stay(time: Duration) -> Duration {
     time.max(LONG)
 }
+
+/// The least that the inside of the main window can be, in units of 96 to the inch: what
+/// asks for a second press still fits. The left column is at its narrowest then.
+pub const LEAST: (i32, i32) = (624, 440);
+
+/// The least size of the window itself, in pixels, on a screen with `dpi` to the inch and
+/// this much room, with a frame that adds `border` to the inside.
+pub fn least_window(dpi: u32, border: (i32, i32), room: (i32, i32)) -> (i32, i32) {
+    let px = |units: i32| (units * dpi as i32 + 48) / 96;
+    let (wide, high) = (px(LEAST.0) + border.0, px(LEAST.1) + border.1);
+    (wide.min(room.0), high.min(room.1))
+}
+
+/// Asked before a note whose changes cannot be stored is deleted.
+pub const UNSTORED: &str = "這則有修改還沒存，再按一次會連同沒存的修改一起刪除，找不回來";
+/// Asked before older versions are removed for good.
+pub const WIPE_SURE: &str =
+    "會連同所有舊版本清掉，之後無法復原。先前的備份裡還會有，直到那些備份過期；還原前保留的舊資料裡也還有。要刪除請再按一次。";
 
 /// The ways to cut words into a first clause and the rest, the shortest clause first.
 pub fn clauses(words: &str) -> impl Iterator<Item = (&str, &str)> {
@@ -263,10 +304,30 @@ mod tests {
     }
 
     #[test]
+    fn the_window_is_no_smaller_than_its_words_need_or_the_screen_allows() {
+        assert_eq!(least_window(96, (16, 39), (1920, 1040)), (640, 479));
+        assert_eq!(least_window(144, (24, 59), (1920, 1040)), (960, 719));
+        // A screen that is smaller than that.
+        assert_eq!(least_window(192, (32, 78), (1024, 728)), (1024, 728));
+    }
+
+    #[test]
     fn a_box_does_not_leave_its_column() {
         assert_eq!(box_place(500.0, 0.0, 100.0), (400.0, 100.0));
         assert_eq!(box_place(80.0, 20.0, 100.0), (20.0, 60.0));
         assert_eq!(box_place(10.0, 20.0, 100.0), (10.0, 0.0));
+    }
+
+    #[test]
+    fn a_press_right_after_a_warning_does_not_count() {
+        let start = Instant::now();
+        let mut warned = Warned::default();
+        assert!(!warned.too_soon(start));
+        warned.told(start);
+        for (after, too_soon) in [(0, true), (699, true), (700, false), (20_000, false)] {
+            let now = start + Duration::from_millis(after);
+            assert_eq!(warned.too_soon(now), too_soon, "{after}");
+        }
     }
 }
 
