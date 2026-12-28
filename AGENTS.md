@@ -28,7 +28,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
   - 試用程式只由全部檢查（含 `check-release`）產生，放在 `symbols`。Windows 全部檢查可能超過 20 分鐘，時限 40 分鐘。
   - 先用 `gh pr view <編號> --json headRefOid` 確認 PR 已指到新提交再貼標籤。手動執行用 `gh workflow run ci.yml --ref <分支>`，核對執行的提交。
   - 一段功能做完，而且 Linux 測試、兩個目標的 clippy（`--target x86_64-pc-windows-gnu`）與 Wine 都通過，才貼一次 `check`。連續兩次失敗就先在本機查原因。
-  - 合併前先取得 ai-review 變更收據，確認最新提交的必要檢查通過。發佈的提交一定要通過 `check-release` 及全版審查。
+  - 合併前先取得 ai-review 變更收據，確認最新提交通過 GitHub 分支規則列出的必要檢查（目前為 `check (windows-latest)`、`public-check`）。發佈的提交一定要通過 `check-release` 及全版審查。
   - 提交訊息不要寫 `[skip ci]`：最新提交有這幾個字時，貼標籤也不會執行。
 - 「今天」一律由參數傳入，程式不自己取時間；查詢只用 `NoteWork::read` 的結果。
 - 欄位只經 `Editor::apply` 修改；外來文字先用 `crates/core` 的 escape。

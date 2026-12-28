@@ -11,8 +11,8 @@
 
 ## 現況
 
-- 功能與歷程見 [history.md](history.md)，規格見 [AGENTS.md](../AGENTS.md)。程式入口在 `crates/app/src/desk.rs`、`win/frame.rs` 及 `win/frame/`。
-- 試用版來自 `6ec22c2` 的 CI 52303774718，`symbols` 內的 `fastnotes-trial.exe` 未簽章，保留到 2027-03-28。Wine 的 `window` 有 5 項文字點選定位測試失敗，該版 Windows 通過。
+- 規格見 [AGENTS.md](../AGENTS.md)。程式入口在 `crates/app/src/desk.rs`、`win/frame.rs` 及 `win/frame/`。
+- 試用版來自 CI 52303774718（`6ec22c2`，與主線 `0a4320b` 只差本文件），`symbols` 內的 `fastnotes-trial.exe` 未簽章，保留到 2027-03-28。Wine 的 `window` 有 5 項文字點選定位測試失敗，該版 Windows 通過。
 - 錯誤在說明處用 `desk::note("階段", kind)` 記一次，不記內容、檔名或路徑。`Io` 由 vault 的 `disk_failed` 或 `place::failed` 記錄。當機由 `win/crash.rs` 處理，不可呼叫 `fast_log::catch_crashes`。
 
 ## 後續工作
