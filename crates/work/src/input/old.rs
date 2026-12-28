@@ -69,6 +69,7 @@ fn between_digits(line: &str, at: usize, colon: char) -> bool {
 }
 
 /// A half width colon of `http://` and the like, or behind it up to the next blank.
+/// One that a blank or nothing follows ends the address.
 fn in_address(line: &str, at: usize, colon: char) -> bool {
     let rest = line.get(at + colon.len_utf8()..);
     let before = line.get(..at).unwrap_or_default();
@@ -76,7 +77,9 @@ fn in_address(line: &str, at: usize, colon: char) -> bool {
         .rsplit(char::is_whitespace)
         .next()
         .unwrap_or_default();
-    colon == ':' && (rest.is_some_and(|rest| rest.starts_with("//")) || word.contains("://"))
+    let ends = rest.is_none_or(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+    let inside = rest.is_some_and(|rest| rest.starts_with("//")) || word.contains("://");
+    colon == ':' && !ends && inside
 }
 
 /// The line without the bullets and numbers in front of it.

@@ -455,6 +455,24 @@ fn a_range_or_a_decimal_is_no_percentage() {
 }
 
 #[test]
+fn a_full_width_minus_is_a_sign_unless_it_follows_words_or_digits() {
+    let found = |text: &str| progress(text).map(Percent::get);
+    for text in [
+        "－50%",
+        "成長 －50%",
+        "成長：－50%",
+        "成長，－50%",
+        "（－50%）",
+        "成長(－50%",
+        "30%－50%",
+        "3－5%",
+    ] {
+        assert_eq!(found(text), None, "{text}");
+    }
+    assert_eq!(found("進度－50%"), Some(50));
+}
+
+#[test]
 fn a_range_needs_a_number_on_both_sides() {
     let found = |text: &str| progress(text).map(Percent::get);
     for mark in ["-", "−", "－", "﹣", "–", "——", "～", "~", "至", "到"] {

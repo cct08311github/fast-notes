@@ -53,7 +53,10 @@ fn gather(
             Some(bytes)
         });
         match fits {
-            Some(bytes) => drop(read.insert(file.id, bytes)),
+            Some(bytes) => {
+                lost.remove(&file.id);
+                read.insert(file.id, bytes);
+            }
             None => drop(lost.insert(file.id)),
         }
     }
@@ -268,6 +271,24 @@ mod tests {
         assert_eq!(state_words(&task), "需要主管");
         task.manager_replied = true;
         assert_eq!(state_words(&task), "主管已回覆");
+    }
+
+    #[test]
+    fn a_file_read_after_it_failed_once_is_not_missing() {
+        let file = |id| {
+            let file = File {
+                id: Id([id; 16]),
+                len: 1,
+                name: String::new(),
+            };
+            (Home::Mine, file)
+        };
+        let mut asked = 0;
+        let (read, lost) = gather(vec![file(1), file(1), file(2), file(2)], 8, |_, file| {
+            asked += 1;
+            (file.id.0[0] == 1 && asked > 1).then(|| Zeroizing::new(vec![0]))
+        });
+        assert_eq!((read.len(), lost), (1, 1));
     }
 
     #[test]

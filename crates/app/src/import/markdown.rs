@@ -298,8 +298,9 @@ fn separated(list: &str, by: &[char]) -> Vec<String> {
     let mut from = 0;
     // Up to here is within quotes.
     let mut quoted = 0;
-    // Where the last search for the end of each kind of quote began and ended.
-    let mut ends = [(0, 0); 2];
+    // Where the last search for the end of each kind of quote began and ended, and
+    // whether that end can close a value.
+    let mut ends = [(0, 0, false); 2];
     let mut links = 0_usize;
     let mut before = ' ';
     // Whether nothing but blanks is in this value so far.
@@ -309,12 +310,14 @@ fn separated(list: &str, by: &[char]) -> Vec<String> {
             _ if at < quoted => {}
             // Without its end, a quote is a character like any other, as in `'90s`.
             '"' | '\'' if empty => {
-                let (began, end) = &mut ends[usize::from(c == '"')];
+                let (began, end, closes) = &mut ends[usize::from(c == '"')];
                 if at < *began || at >= *end {
                     (*began, *end) = (at, unpaired(list, at + 1, c));
+                    // Looked at once: what is blank behind it may be long.
+                    let after = list.get(*end + 1..).map(str::trim_start);
+                    *closes = after.is_some_and(|after| after.is_empty() || after.starts_with(by));
                 }
-                let after = list.get(*end + 1..).map(str::trim_start);
-                if after.is_some_and(|after| after.is_empty() || after.starts_with(by)) {
+                if *closes {
                     quoted = *end + 1;
                 }
             }
@@ -1586,12 +1589,33 @@ mod tests {
         }
     }
 
+    /// Splits a list that may be long, and tells how many values it holds.
+    fn values(list: &str) -> usize {
+        let start = Instant::now();
+        let found = separated(list, &[',']).len();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        found
+    }
+
+    #[test]
+    fn many_empty_quotes_are_read_in_one_pass() {
+        assert_eq!(values(&"'', ".repeat(200_000)), 200_001);
+    }
+
     #[test]
     fn many_quotes_that_are_not_closed_are_read_in_one_pass() {
-        let list = "'', ".repeat(200_000);
-        let start = Instant::now();
-        assert_eq!(separated(&list, &[',']).len(), 200_001);
-        assert!(start.elapsed() < Duration::from_secs(10));
+        // No quote that could end one is followed by a separator.
+        assert_eq!(values(&"'a, ".repeat(200_000)), 200_001);
+        // The only quote has nothing behind it that could end it.
+        let alone = format!("'a{}", ", b".repeat(200_000));
+        assert_eq!(values(&alone), 200_001);
+        // Every one shares a far end, behind which there is a lot of blank.
+        let shared = format!("'a, {}'{}x", "''b, ".repeat(100_000), " ".repeat(400_000));
+        assert_eq!(values(&shared), 100_002);
     }
 
     #[test]

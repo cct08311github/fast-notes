@@ -111,3 +111,16 @@ fn no_colon_inside_an_address_names_a_topic() {
         ]
     );
 }
+
+#[test]
+fn a_colon_followed_by_a_blank_ends_an_address() {
+    let text = "網站 http://example.com: 已上線\n下載 http://example.com/x:\nhttp://a.b:8080/x";
+    let found = split_report(text);
+    assert_eq!(
+        found.topics,
+        [
+            topic("網站 http://example.com", &["已上線"]),
+            topic("下載 http://example.com/x", &["http://a.b:8080/x"]),
+        ]
+    );
+}

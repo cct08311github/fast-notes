@@ -118,8 +118,8 @@ fn all_notes_go_into_one_file_with_names_and_links() {
 #[test]
 fn a_file_that_is_not_encrypted_does_not_name_a_sensitive_note() {
     let mut desk = team_desk();
-    let secret = write_in(&mut desk, Home::Mine, "機密甲", "內容");
-    let goal = write_in(&mut desk, Home::Mine, "機密乙", "");
+    let secret = write_in(&mut desk, Home::Mine, "機密甲", "琥珀色的內文");
+    let goal = write_in(&mut desk, Home::Mine, "機密乙", "靛青色的內文");
     desk.set_kind("目標 2026").unwrap();
     write_in(&mut desk, Home::Mine, "重點", "");
     desk.set_kind("重點 1月 機密乙").unwrap();
@@ -132,7 +132,8 @@ fn a_file_that_is_not_encrypted_does_not_name_a_sensitive_note() {
 
     let table = desk.task_table(Home::Mine).unwrap();
     let cells = format!("{:?}", table.rows);
-    assert!(!cells.contains("機密"), "{cells}");
+    let shows = |out: &str| ["機密", "琥珀色", "靛青色"].iter().any(|w| out.contains(w));
+    assert!(!shows(&cells), "{cells}");
     assert!(
         cells.contains("回覆 （敏感筆記） 與 （敏感筆記） 今天看"),
         "{cells}"
@@ -146,10 +147,10 @@ fn a_file_that_is_not_encrypted_does_not_name_a_sensitive_note() {
     };
     let pages = unpack_any(&pages, &mut room).unwrap().into_iter();
     let pages: String = pages
-        .map(|(_, page)| String::from_utf8(page).unwrap())
+        .map(|(name, page)| name + &String::from_utf8(page).unwrap())
         .collect();
     for out in [String::from_utf8(json).unwrap(), pages] {
-        assert!(!out.contains("機密"), "{out}");
+        assert!(!shows(&out), "{out}");
         assert!(out.contains("（敏感筆記）"), "{out}");
     }
     // The one the screen shows is not changed.

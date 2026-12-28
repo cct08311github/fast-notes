@@ -49,6 +49,11 @@ fn ends_in_attachment_target(line: &str) -> bool {
 /// trailing field, when inserted after `before` on the same line. `\r\n` and
 /// `\r` become `\n`.
 ///
+/// Only what is left of the insertion is looked at. Where `before` leaves an
+/// attachment mark half written (`[name](a:`) and a `)` already stands right
+/// of the insertion, an identifier in `text` completes it: the caller has to
+/// refuse that.
+///
 /// Inside a code block or code span nothing should be escaped; the caller
 /// decides that.
 pub fn escape(before: &str, text: &str) -> String {

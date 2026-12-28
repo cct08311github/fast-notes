@@ -218,10 +218,11 @@ pub fn progress(text: &str) -> Option<Percent> {
     found
 }
 
-/// A full-width minus on the digits is a sign, unless it follows words directly.
+/// A full-width minus on the digits is a sign, unless it follows a word or a
+/// number directly.
 fn full_width_sign(head: &str) -> bool {
     let before = head.strip_suffix('－');
-    before.is_some_and(|text| text.chars().next_back().is_none_or(char::is_whitespace))
+    before.is_some_and(|text| !text.ends_with(char::is_alphanumeric))
 }
 
 /// What stands between the two ends of a range.

@@ -9,7 +9,7 @@ use common::*;
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{escape, Anchor, Document, Due};
 use fastnotes_work::report::{
-    apply, weekly, Changes, Item, Period, ReasonKind, Report, Section, Since, TopicEntry,
+    apply, weekly, Changes, Item, Key, Period, ReasonKind, Report, Section, Since, TopicEntry,
 };
 use fastnotes_work::{NoteKind, NoteWork, PersonalSnapshot, Signed, TeamSnapshot, Waiting};
 use serde_json::Value as Json;
@@ -581,6 +581,14 @@ fn words_about_unnamed_work_follow_it_when_lines_move() {
         let (words, next) = said(body, &saved);
         assert!(words.iter().all(Option::is_none), "{body}: {words:?}");
         assert!(next.0.iter().all(|c| c.text.is_none()), "{body}");
+        // What the user wrote is handed back, and stays.
+        let handed_back = |saved: &Changes| {
+            let arranged = apply(&alone(body), saved);
+            let words = arranged.unmatched().iter();
+            words.filter_map(|c| c.text.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(handed_back(&saved), ["first", "second"], "{body}");
+        assert_eq!(handed_back(&next), ["first", "second"], "{body}");
     }
     // What is written on the one that stays is not lost to the records of before.
     let (_, mut next) = said("- [ ] a", &saved);
@@ -706,4 +714,30 @@ fn words_wait_for_unnamed_work_that_is_in_another_section() {
         assert_eq!(words_at(body, &next).1, Vec::<String>::new(), "{body}");
         assert_eq!(words_at("- [ ] a", &next).0, ["mine"], "{body}");
     }
+}
+
+#[test]
+fn work_named_in_another_section_is_not_found_by_its_words() {
+    let mut saved = Changes::of(&loose("- [ ] a\n- [x] a done:2026-12-22 ^t1"));
+    for change in &mut saved.0 {
+        let words = match change.key {
+            Key::Line(..) => "unnamed",
+            _ => "named",
+        };
+        change.text = Some(words.to_string());
+    }
+    let shown = |body: &str| {
+        let arranged = apply(&loose(body), &saved);
+        let mut found: Vec<(usize, Option<String>)> = arranged
+            .entries(Section::Progress)
+            .iter()
+            .map(|e| (e.entry.items[0].source.line, e.text.clone()))
+            .collect();
+        found.sort();
+        found
+    };
+    // The named one came to where work of the same words stands without a name.
+    let unnamed = Some("unnamed".to_string());
+    assert_eq!(shown("- [ ] a\n- [ ] a ^t1"), [(0, unnamed), (1, None)]);
+    assert_eq!(shown("- [ ] a ^t1"), [(0, None)]);
 }

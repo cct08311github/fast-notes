@@ -5,7 +5,8 @@
 //! escaped, in code too: programs do not agree on what is code, so none of it is trusted.
 //!
 //! What was added can be told apart from what was there: a sign that had no backslash of
-//! its own gets one, and one that had is written as an entity, which shows the same.
+//! its own gets one, and one that had is written as an entity. Outside code that shows
+//! the same; in code a program shows the added backslash or the entity as written.
 
 use super::archive::FILES;
 

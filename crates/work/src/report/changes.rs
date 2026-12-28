@@ -82,7 +82,8 @@ struct Lines<'a> {
     /// The line and number of each record with this text, in line order.
     records: HashMap<Said<'a>, Vec<(usize, usize)>>,
     /// The lines of the entries of this period with this text, in order: those
-    /// known by their line, and those named since, whose name no record has.
+    /// known by their line, and those named since, whose name no record of any
+    /// section has.
     entries: HashMap<Said<'a>, Vec<usize>>,
     /// What each line holds now.
     held: HashMap<(Id, usize), &'a Written>,
@@ -114,7 +115,10 @@ impl<'a> Lines<'a> {
                 };
                 let by_line = match key {
                     Key::Line(..) => true,
-                    Key::Named(..) => !recorded.contains_key(&(key, section)),
+                    // Named work that moved here is still known by its name.
+                    Key::Named(..) => Section::ALL
+                        .iter()
+                        .all(|&any| !recorded.contains_key(&(key, any))),
                     Key::Topic(_) => false,
                 };
                 if by_line {
