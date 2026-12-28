@@ -664,8 +664,17 @@ fn a_space_seen_that_could_not_be_stored_counts_even_when_it_is_gone() {
     let before = folder.names();
     member.sync();
     assert_eq!(folder.names(), before);
+    // Opened again, or with another folder, it has not looked yet: nothing is written,
+    // and it is not said to be gone before the folder was listed.
     member.again();
     assert!(!member.exchange.writes());
+    assert!(!member.exchange.troubles().contains(&Trouble::Replaced));
+    member.sync();
+    assert!(member.exchange.troubles().contains(&Trouble::Replaced));
+    member.exchange.forget_folder();
+    assert!(!member.exchange.writes());
+    assert!(!member.exchange.troubles().contains(&Trouble::Replaced));
+    member.sync();
     assert!(member.exchange.troubles().contains(&Trouble::Replaced));
 }
 

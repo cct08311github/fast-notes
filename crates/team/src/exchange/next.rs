@@ -164,6 +164,7 @@ impl Exchange {
             .into_iter()
             .filter_map(|(space, list)| Next::read(space, list, before));
         self.next = next.collect();
+        self.looked = true;
         // Once seen, it has taken the place of this one, whether it stays or not.
         let newest = self
             .newest()
@@ -181,7 +182,8 @@ impl Exchange {
 
     pub(super) fn next_trouble(&self) -> Option<Trouble> {
         let Some((newest, only)) = self.newest() else {
-            return (self.state.replaced > 0).then_some(Trouble::Replaced);
+            // Before the folder was listed, nothing is known of whether it is there.
+            return (self.looked && self.state.replaced > 0).then_some(Trouble::Replaced);
         };
         let two_seen = newest.count() == self.state.replaced && self.state.replaced_by.is_none();
         match self.next() {

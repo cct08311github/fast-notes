@@ -1352,6 +1352,52 @@ fn a_lock_while_changing_the_password_still_tells_of_it() {
 }
 
 #[test]
+fn a_change_of_the_password_is_told_of_before_an_older_vault_is_gone_on_with() {
+    let root = folder("frame-change-older");
+    let frame = begun(&root);
+    frame.lock();
+    let (vault, before) = (root.join("vault"), root.join("before"));
+    copy(&vault, &before);
+    answer_password(&frame);
+    frame.until_shown("notes");
+    frame.key(VK_N, true);
+    frame.write(3, "週會紀錄");
+    frame.type_note("討論新版時程");
+    frame.key(VK_S, true);
+    frame.lock();
+    // The vault as it was, beside what is known of it outside.
+    std::fs::remove_dir_all(&vault).unwrap();
+    copy(&before, &vault);
+    (0..5).for_each(|_| frame.key(VK_TAB, false));
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "change");
+    frame.write(0, PASSWORD);
+    frame.write(1, "another long password");
+    frame.write(10, "another long password");
+    frame.focus(frame.control(10));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("older");
+    assert!(says("主密碼已更改。"), "{:?}", told());
+    // SAFETY: a window of this thread.
+    unsafe { SetWindowPos(frame.0, None, 0, 0, 624, 440, SWP_NOMOVE | SWP_NOZORDER) }.unwrap();
+    frame.picture("5-change-older");
+}
+
+/// Copies a folder with all that is in it.
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+#[test]
 fn a_restore_that_fails_after_ending_an_earlier_one_tells_of_both() {
     let root = folder("frame-ended");
     let backups = root.join("備份");

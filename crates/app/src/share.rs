@@ -1436,11 +1436,15 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             Ok::<_, Error>((from, there))
         };
         // It may not be here, as after a restore that did not bring it.
-        let here = place.has_space(&old);
+        let here = place.space_there(&old);
         let (mut from, there) = match open() {
             Ok(opened) => opened,
             Err(error) => {
                 note("Share", error.kind);
+                // While it cannot be told whether it is here, it is tried again.
+                let Some(here) = here else {
+                    return Ok(nothing());
+                };
                 if !here || hopeless(error.kind) {
                     self.set_aside(old, here)?;
                     // One that is not here is told of by [`GONE`].

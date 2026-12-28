@@ -505,6 +505,26 @@ fn write_new_does_not_replace_a_vault() {
 }
 
 #[test]
+fn a_copy_that_cannot_be_read_is_told_of_rather_than_a_damaged_one() {
+    let team = new_team(&mut CountingRng(1)).unwrap();
+    let mut whole = MemDisk::default();
+    write_new(&mut whole, &paths(), &team).unwrap();
+    whole.put(&paths().first, b"damaged".to_vec());
+    whole.remove(&paths().outside).unwrap();
+    let mut failed = 0;
+    for operation in 0..8 {
+        let mut disk = whole.clone();
+        disk.fail_at(operation, Fault::Once);
+        let key = MasterKey::from_bytes_for_test(team.key.bytes_for_test());
+        if let Err(error) = open_team(&mut disk, &paths(), key) {
+            assert_eq!(error.kind, ErrorKind::Io, "operation {operation}");
+            failed += 1;
+        }
+    }
+    assert!(failed > 0);
+}
+
+#[test]
 fn team_vault() {
     let team = new_team(&mut CountingRng(1)).unwrap();
     assert_eq!(team.header.kind(), Kind::Team);

@@ -498,23 +498,22 @@ fn choose<D: Disk>(
         newer_version: found.iter().any(is_newer),
         ..Copies::default()
     };
+    // A copy that cannot be read might be the newest one: then none is written anew.
+    let errors = || found.iter().filter_map(|c| c.as_ref().err());
+    let unread = errors().find(|e| {
+        !matches!(
+            e.kind,
+            ErrorKind::NotFound | ErrorKind::Damaged | ErrorKind::NewerVersion
+        )
+    });
+    let unreadable = unread.is_some();
     let mut failure = Error::new(ErrorKind::NotFound);
     if copies.newer_version {
         failure = ErrorKind::NewerVersion.into();
-    } else if let Some(e) = found
-        .iter()
-        .filter_map(|c| c.as_ref().err())
-        .find(|e| e.kind != ErrorKind::NotFound)
-    {
+    } else if let Some(e) = unread.or_else(|| errors().find(|e| e.kind != ErrorKind::NotFound)) {
+        // What cannot be read says more than what is damaged: it may be read later.
         failure = *e;
     }
-    // A copy that cannot be read might be the newest one: then none is written anew.
-    let unreadable = found.iter().any(|c| {
-        matches!(c, Err(e) if !matches!(
-            e.kind,
-            ErrorKind::NotFound | ErrorKind::Damaged | ErrorKind::NewerVersion
-        ))
-    });
     let missing = found
         .iter()
         .any(|c| matches!(c, Err(e) if matches!(e.kind, ErrorKind::NotFound | ErrorKind::Damaged)));

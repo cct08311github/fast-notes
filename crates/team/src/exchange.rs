@@ -152,6 +152,9 @@ pub struct Exchange {
     next: Vec<Next>,
     /// The highest count of those that were begun.
     started: u64,
+    /// Whether the spaces in the folder have been listed, since this was opened or the
+    /// folder was changed.
+    looked: bool,
 }
 
 impl Exchange {
@@ -283,6 +286,7 @@ impl Exchange {
             repair: None,
             next: Vec::new(),
             started: 0,
+            looked: false,
         };
         exchange.started = exchange.state.replaced;
         exchange.put_back();
@@ -397,6 +401,7 @@ impl Exchange {
         self.spoiled.clear();
         self.absent.clear();
         self.next.clear();
+        self.looked = false;
         self.put_back();
     }
 
@@ -916,6 +921,7 @@ impl Exchange {
         self.left_behind = old.left_behind;
         self.repair = old.repair.or(self.repair.take());
         self.next = old.next;
+        self.looked = old.looked;
         self.started = self.started.max(old.started);
     }
 

@@ -854,22 +854,15 @@ impl App {
                     Some(held) if self.asked == Ask::Quick => held.right(),
                     held => *held = quick,
                 }
-                self.opened(new(library));
-                if let (Screen::Work(work), true) = (&mut self.screen, lost) {
-                    let words = "短密碼這次沒有設定成功，鎖定後請用主密碼解鎖";
-                    work.say(words, Instant::now());
-                }
+                let words = "短密碼這次沒有設定成功，鎖定後請用主密碼解鎖";
+                self.opened(new(library), lost.then_some(words));
             }
             Ok(Done::Changed(Ok(library))) => {
                 self.quick = None;
-                self.opened(new(library));
-                match &mut self.screen {
-                    Screen::Work(work) => work.say("主密碼已更改", Instant::now()),
-                    // Locked meanwhile: the old password no longer opens them.
-                    Screen::Ask(_) if self.kept.is_none() => {
-                        self.ask_locked("主密碼已更改。", None)
-                    }
-                    _ => {}
+                self.opened(new(library), Some("主密碼已更改"));
+                // Locked meanwhile: the old password no longer opens them.
+                if matches!(self.screen, Screen::Ask(_)) && self.kept.is_none() {
+                    self.ask_locked("主密碼已更改。", None);
                 }
             }
             Ok(Done::Changed(Err(error))) => {
@@ -897,8 +890,9 @@ impl App {
         }
     }
 
-    /// Shows notes that were unlocked, unless there is something to read first.
-    fn opened(&mut self, work: Box<Work>) {
+    /// Shows notes that were unlocked, unless there is something to read first. `said`
+    /// is told either way.
+    fn opened(&mut self, work: Box<Work>, said: Option<&str>) {
         match work.doubted() {
             // They were to be locked meanwhile, and what has to be read first would keep
             // them open. It is shown the next time.
@@ -906,8 +900,13 @@ impl App {
                 drop(work);
                 self.ask_again(None);
             }
-            Some(which) => self.screen = Screen::Notice(Notice::older(which, work)),
-            None => self.work(work, true, false),
+            Some(which) => self.screen = Screen::Notice(Notice::older(which, said, work)),
+            None => {
+                self.work(work, true, false);
+                if let (Screen::Work(work), Some(said)) = (&mut self.screen, said) {
+                    work.say(said, Instant::now());
+                }
+            }
         }
     }
 
@@ -2043,6 +2042,7 @@ pub fn told() -> Option<String> {
     with(|app| match &app.screen {
         Screen::Ask(gate) => Some(gate.told()),
         Screen::Work(work) => work.said().map(|(words, _)| words),
+        Screen::Notice(notice) => Some(notice.told()),
         _ => None,
     })
     .flatten()

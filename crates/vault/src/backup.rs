@@ -152,7 +152,7 @@ pub struct Tries<'a> {
     /// Each header that was tried, with what it opened to.
     seen: Vec<([u8; HEADER_LEN], Option<Unlocked>)>,
     derived: usize,
-    limited: bool,
+    left: usize,
 }
 
 impl<'a> Tries<'a> {
@@ -162,7 +162,7 @@ impl<'a> Tries<'a> {
             with,
             seen: Vec::new(),
             derived: 0,
-            limited: false,
+            left: 0,
         }
     }
 
@@ -173,7 +173,12 @@ impl<'a> Tries<'a> {
 
     /// Whether a header was left untried as there had been enough derivations.
     pub fn limited(&self) -> bool {
-        self.limited
+        self.left > 0
+    }
+
+    /// How often that was so.
+    pub fn left(&self) -> usize {
+        self.left
     }
 
     /// As [`Backup::unlock`]. No derivation is made once there have been `most`.
@@ -188,7 +193,7 @@ impl<'a> Tries<'a> {
             return backup.unlock_as(known);
         }
         if self.derived >= most {
-            self.limited = true;
+            self.left += 1;
             return Err(ErrorKind::WrongSecretOrDamaged.into());
         }
         self.derived += 1;

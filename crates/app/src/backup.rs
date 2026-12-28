@@ -782,8 +782,15 @@ fn lists_of(
             cut = true;
             break;
         }
-        match entry {
-            Ok(folder) if folder.is_dir() => {
+        // One of a vault that cannot even be looked at may have backups.
+        let looked = entry.map(|path| (std::fs::metadata(&path), path));
+        match looked {
+            Ok((Err(error), folder))
+                if of_a_vault(&folder) && error.kind() != std::io::ErrorKind::NotFound =>
+            {
+                failure = Some(crate::place::failed(error));
+            }
+            Ok((Ok(found), folder)) if found.is_dir() => {
                 others += usize::from(!of_a_vault(&folder));
                 if others > MOST_OTHERS && !of_a_vault(&folder) {
                     cut = true;
@@ -929,11 +936,18 @@ impl Found {
             let before = if number == 0 { 0 } else { tries.derived() };
             let most = (before + DERIVED_HERE).min(MOST_DERIVED);
             skipped |= lists.len().saturating_sub(from) > MOST_LISTS;
+            // Whether a list that is newer than the chosen one was not tried.
+            let newer = std::cell::Cell::new(false);
+            let untried = || {
+                newer.set(true);
+                untried();
+            };
             for (at, list) in lists.iter().enumerate().skip(from).take(MOST_LISTS) {
                 let Ok(chosen) = Backup::read(&mut RealDisk, list) else {
                     untried();
                     continue;
                 };
+                let left = tries.left();
                 match tries.unlock(&chosen, most) {
                     Ok(_) => {
                         let failure = self.failure;
@@ -942,14 +956,18 @@ impl Found {
                             chosen,
                             lists,
                             failure,
-                            passed_over: false,
+                            // In the folder of the one shown, the switch already says
+                            // that this is an earlier one.
+                            passed_over: newer.get() && folder != here,
                             unread: self.unread_so_far(),
                             skipped: AtomicBool::new(false),
                             untried: AtomicBool::new(false),
                         });
                     }
                     Err(error) => match error.kind {
-                        ErrorKind::WrongSecretOrDamaged => {}
+                        ErrorKind::WrongSecretOrDamaged => {
+                            newer.set(newer.get() || tries.left() > left);
+                        }
                         ErrorKind::ParamsOutOfRange
                         | ErrorKind::Damaged
                         | ErrorKind::NotFound
@@ -1303,6 +1321,29 @@ mod trying {
     }
 
     #[test]
+    fn going_to_another_folder_says_that_a_newer_one_there_cannot_be_read() {
+        const OWN: &str = "自己的主密碼 一二三四五六";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/another-newer");
+        let _ = std::fs::remove_dir_all(&root);
+        let theirs = list_of(&root.join("theirs"), "別人的主密碼 一二三四五六");
+        let own = list_of(&root.join("own"), OWN);
+        let bad = own.with_file_name("29991231-0fffffffffffffff.fnl");
+        std::fs::write(&bad, "x").unwrap();
+        let secret = Secret::Password(zeroize::Zeroizing::new(OWN.into()));
+        let found = Found::newest(vec![theirs.clone(), bad.clone(), own.clone()], None).unwrap();
+        let other = found.opened_by(&secret, MEMORY).unwrap();
+        assert!(other.tell(0).starts_with("較新的備份讀不出來"));
+        // Within one folder the words of the switch say that it is an earlier one.
+        let newer = own.with_file_name("29991230-0fffffffffffffff.fnl");
+        std::fs::write(&newer, "x").unwrap();
+        let beside = own.with_file_name("29991231-1fffffffffffffff.fnl");
+        std::fs::copy(&theirs, &beside).unwrap();
+        let shown = Found::newest(vec![beside, newer, own], None).unwrap();
+        let shown = shown.opened_by(&secret, MEMORY).unwrap();
+        assert!(shown.tell(0).starts_with("這份備份是"));
+    }
+
+    #[test]
     fn a_secret_is_wrong_only_once_every_backup_was_tried() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/another-all");
         let _ = std::fs::remove_dir_all(&root);
@@ -1339,6 +1380,17 @@ mod listing {
         } else {
             vec![day]
         })
+    }
+
+    #[test]
+    fn a_vault_folder_that_cannot_be_looked_at_is_not_taken_to_be_missing() {
+        let place = Path::new(env!("CARGO_MANIFEST_DIR"));
+        // No system can look at a name with a NUL in it.
+        let below = [Ok(PathBuf::from("\0").join(VAULT))];
+        let (lists, failure) =
+            lists_of(place, below.into_iter(), |folder| list(place, folder)).unwrap();
+        assert!(lists.is_empty());
+        assert_eq!(failure.map(|error| error.kind), Some(ErrorKind::Io));
     }
 
     #[test]

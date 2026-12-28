@@ -560,11 +560,13 @@ impl Notice {
     }
 
     /// Asks whether to go on with an older vault.
-    pub fn older(which: &str, work: Box<Work>) -> Notice {
+    pub fn older(which: &str, said: Option<&str>, work: Box<Work>) -> Notice {
+        // What has just happened goes first, as this is all that is shown.
+        let said = said.map(|said| format!("{said}。")).unwrap_or_default();
         let card = Card::new(
             CardKind::Warning,
             &format!("{which}比上次開啟時舊，或內容不同"),
-            "可能是還原了備份，也可能是檔案被換掉。最近的修改也許不在裡面。",
+            &format!("{said}可能是還原了備份，也可能是檔案被換掉。最近的修改也許不在裡面。"),
             "如果剛還原過備份，可以繼續使用。不確定時請先只看，不會更動任何檔案。",
             vec![
                 Button::new("先只看，不修改", ButtonKind::Primary),
@@ -599,6 +601,15 @@ impl Notice {
             place: Rect::default(),
             then,
         }
+    }
+
+    /// What it says, for tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn told(&self) -> String {
+        let card = &self.card;
+        [&card.title, &card.reason, &card.next]
+            .map(String::as_str)
+            .concat()
     }
 
     /// Places it in the middle.

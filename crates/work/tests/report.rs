@@ -734,6 +734,24 @@ fn words_are_handed_back_when_their_line_is_now_known_otherwise() {
 }
 
 #[test]
+fn words_are_handed_back_when_their_work_moved_down_and_under_a_topic() {
+    let mut saved = worded("- [ ] a", &["mine"]);
+    saved.0[0].moved = Some(Section::Done);
+    // Its old line is empty or holds no work, and the same words are elsewhere.
+    for body in ["x\n- [ ] a", "\n\n- [ ] a"] {
+        let arranged = apply(&filed(body), &saved);
+        let [change] = arranged.unmatched() else {
+            panic!("{body} {:?}", arranged.unmatched());
+        };
+        assert_eq!(change.text.as_deref(), Some("mine"));
+        assert_eq!(change.moved, Some(Section::Done));
+    }
+    // Rewritten as well, it cannot be told from deleted work, so they wait.
+    let next = apply(&filed("x\n- [ ] a, reworded"), &saved).changes();
+    assert!(next.1.is_empty());
+}
+
+#[test]
 fn words_wait_for_unnamed_work_that_is_in_another_section() {
     let saved = worded("- [ ] a", &["mine"]);
     // Whether its old line is now empty or holds other work.

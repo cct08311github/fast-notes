@@ -87,6 +87,8 @@ struct Lines<'a> {
     entries: HashMap<Said<'a>, Vec<usize>>,
     /// The lines that hold work now.
     held: HashSet<(Id, usize)>,
+    /// What the work of each note says now, however it is known.
+    written: HashSet<(Id, &'a Written)>,
 }
 
 fn said(change: &Change) -> Option<&Written> {
@@ -109,6 +111,7 @@ impl<'a> Lines<'a> {
                 for item in &entry.items {
                     let at = (item.source.note, item.source.line);
                     lines.held.insert(at);
+                    lines.written.insert((item.source.note, &item.written));
                 }
                 let (Some(key), Some(item)) = (key(entry), entry.items.first()) else {
                     continue;
@@ -150,8 +153,9 @@ impl<'a> Lines<'a> {
     }
 
     /// Whether there is work of its text that a record was not found to be,
-    /// which it would be taken for later, or its line still holds work, other or
-    /// known in another way by now, and its own is not in another section.
+    /// which it would be taken for later. Or its own is not in another section,
+    /// and its line still holds work, other or known in another way by now, or
+    /// its note has work of its text that is known in another way.
     fn stale(&self, change: &Change) -> bool {
         let Key::Line(note, line) = change.key else {
             return false;
@@ -164,7 +168,8 @@ impl<'a> Lines<'a> {
         }
         // Gone to another section, it waits as named work does.
         let elsewhere = Section::ALL.iter().any(|&section| there(section));
-        !elsewhere && self.held.contains(&(note, line))
+        let same = || said(change).is_some_and(|text| self.written.contains(&(note, text)));
+        !elsewhere && (self.held.contains(&(note, line)) || same())
     }
 }
 

@@ -383,7 +383,8 @@ impl Place {
         std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
         // Spaces can be left without a vault, and are moved aside with it.
-        let had = !self.is_empty()? || (self.spaces.exists() && !is_empty_dir(&self.spaces));
+        let spaces = there(&self.spaces).unwrap_or(true) && !is_empty_dir(&self.spaces);
+        let had = !self.is_empty()? || spaces;
         let there = self.next();
         remove_all(&there.root)?;
         for folder in there.parts() {
@@ -419,7 +420,7 @@ impl Place {
             let name = folder(&space.vault);
             if !needed.contains(&space.vault) {
                 // One that was replaced or archived may still hold what was not sent.
-                if !space.waits() && has_vault(&self.spaces.join(&name)) {
+                if !space.waits() && has_vault(&self.spaces.join(&name)) != Some(false) {
                     old_left.push(name);
                 }
                 continue;
@@ -434,7 +435,7 @@ impl Place {
             let shared = space.shared.as_ref();
             missing.push(Gone {
                 shared: shared.map_or_else(String::new, |shared| shared.folder.clone()),
-                left: has_vault(&self.spaces.join(&name)).then_some(name),
+                left: (has_vault(&self.spaces.join(&name)) != Some(false)).then_some(name),
             });
         }
         let names: Vec<String> = known.iter().map(|space| folder(&space.vault)).collect();
@@ -476,7 +477,7 @@ impl Place {
         let name = folder(&space.vault);
         let from = Layout::new(&self.spaces.join(&name), &self.anchors, &space.vault);
         let to = Layout::new(&there.spaces.join(&name), &there.anchors, &space.vault);
-        if !has_vault(&from.root) {
+        if has_vault(&from.root) == Some(false) {
             return Ok(false);
         }
         // Held while it is copied, so that nothing writes to it meanwhile.
@@ -524,7 +525,7 @@ impl Place {
     /// from what was moved aside, and then it is not lost any more.
     fn lost(&self, space: &Space) -> bool {
         let root = self.spaces.join(folder(&space.vault));
-        root.join(LOST).is_file() && !has_vault(&root)
+        root.join(LOST).is_file() && has_vault(&root) == Some(false)
     }
 
     /// The lost spaces that are not archived, each after those whose place it was to
@@ -561,16 +562,22 @@ impl Place {
         let kept = known.iter().filter(|space| is_archived(space));
         let told = kept.filter_map(|space| {
             let noted = space.shared.as_ref().is_some_and(|shared| shared.noted);
-            let here = has_vault(&self.spaces.join(folder(&space.vault)));
+            let here = has_vault(&self.spaces.join(folder(&space.vault))) != Some(false);
             let gone = !noted && !self.has_space(space);
             (here || gone).then_some((space.vault, here))
         });
         told.collect()
     }
 
-    /// Whether the folder of a space is here.
+    /// Whether the folder of a space is here, or may be.
     pub(crate) fn has_space(&self, space: &Space) -> bool {
-        self.spaces.join(folder(&space.vault)).is_dir()
+        self.space_there(space) != Some(false)
+    }
+
+    /// Whether the folder of a space is here; `None` if that cannot be told.
+    pub(crate) fn space_there(&self, space: &Space) -> Option<bool> {
+        let found = there(&self.spaces.join(folder(&space.vault)));
+        found.map_err(|e| failed(e)).ok()
     }
 
     /// What was jotted down and is in no note yet goes along with what is restored. If it is
@@ -672,7 +679,7 @@ impl Place {
     fn left_after(&self, name: &str) -> Restored {
         let old = Place::new(&self.root.join(name), self.memory);
         let (mut old_left, seen_all) = vaults_below(&old.spaces);
-        old_left.retain(|space| !has_vault(&self.spaces.join(space)));
+        old_left.retain(|space| has_vault(&self.spaces.join(space)) != Some(true));
         let jots = self.jots_not_here(&old);
         Restored {
             old: Some(old.root),
@@ -1115,9 +1122,27 @@ pub(crate) fn wanted(known: &[Space]) -> impl Iterator<Item = &Space> {
     })
 }
 
-/// Whether there is a header of a vault in this folder.
-fn has_vault(root: &Path) -> bool {
-    root.join("vault.hdr").exists() || root.join("vault.hdr2").exists()
+/// Whether something is at `path`. It is an error if that cannot be told, but not if a
+/// file is where one of its folders should be.
+fn there(path: &Path) -> std::io::Result<bool> {
+    match path.try_exists() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => Ok(false),
+        found => found,
+    }
+}
+
+/// Whether there is a header of a vault in this folder; `None` if that cannot be told,
+/// which is never taken to say that there is nothing.
+fn has_vault(root: &Path) -> Option<bool> {
+    let found = ["vault.hdr", "vault.hdr2"].map(|name| there(&root.join(name)));
+    match found {
+        [Ok(true), _] | [_, Ok(true)] => Some(true),
+        [Ok(false), Ok(false)] => Some(false),
+        [Err(error), _] | [_, Err(error)] => {
+            failed(error);
+            None
+        }
+    }
 }
 
 /// The names of the folders below `spaces` with a vault that was finished, in order,
@@ -1134,13 +1159,9 @@ fn vaults_below(spaces: &Path) -> (Vec<String>, bool) {
 /// [`vaults_below`] for what the folder lists. What can be seen is kept.
 fn finished_below(entries: impl Iterator<Item = std::io::Result<PathBuf>>) -> (Vec<String>, bool) {
     // A file among them has nothing below it.
-    let there = |path: PathBuf| match path.try_exists() {
-        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => Ok(false),
-        found => found,
-    };
     let finished = |folder: &Path| -> std::io::Result<bool> {
-        let has = there(folder.join("vault.hdr"))? || there(folder.join("vault.hdr2"))?;
-        Ok(has && !there(folder.join(MAKING))?)
+        let has = there(&folder.join("vault.hdr"))? || there(&folder.join("vault.hdr2"))?;
+        Ok(has && !there(&folder.join(MAKING))?)
     };
     let mut names = Vec::new();
     let mut all = true;
@@ -1749,6 +1770,34 @@ mod tests {
         assert_eq!(seen, (vec!["a".to_string(), "b".to_string()], false));
         let seen = finished_below([Ok(root.join("loose"))].into_iter());
         assert_eq!(seen, (Vec::new(), true));
+    }
+
+    #[test]
+    fn what_cannot_be_looked_at_is_not_taken_to_be_gone() {
+        // No system can look at a name with a NUL in it.
+        let root = Path::new("\0");
+        assert_eq!(has_vault(root), None);
+        let unlocked = new_team(&mut SystemRng).unwrap();
+        let space = Space {
+            vault: unlocked.header.vault(),
+            key: unlocked.key.stored(),
+            me: Id([1; 16]),
+            shared: None,
+        };
+        let place = Place::new(root, 0);
+        assert_eq!(place.space_there(&space), None);
+        assert!(place.has_space(&space));
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/not-gone");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(has_vault(&root), Some(false));
+        assert_eq!(Place::new(&root, 0).space_there(&space), Some(false));
+        std::fs::write(root.join("vault.hdr2"), "x").unwrap();
+        assert_eq!(has_vault(&root), Some(true));
+        // A file where the folders should be is certainly no space.
+        std::fs::write(root.join("spaces"), "x").unwrap();
+        assert!(!Place::new(&root, 0).has_space(&space));
     }
 
     #[test]
