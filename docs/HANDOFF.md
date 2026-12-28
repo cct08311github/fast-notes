@@ -1,23 +1,29 @@
 # FastNotes 交接
 
-**接力棒：** 進行中（Claude，2026-12-27 起）。工作分支：claude/project-thread-rg87sw（草稿 PR 1）；目前的修改在 `claude/project-thread-g9lrw8`（已含 `claude/project-thread-f169yd`），審查完一起併回。
+**接力棒：** 可接手（Claude，2026-12-28 交棒）。工作分支：claude/project-thread-rg87sw（草稿 PR 1，目標 main）。使用者要求全部工具暫停，**等使用者通知才繼續**。
 
 這裡只寫現況；各功能的位置與做法、歷次審查的逐項處理在 [history.md](history.md)，用 grep 查，不要整份讀。
 
-## 接手第一件事：併回工作分支
+## 接手第一件事：合併到 main（PR 1）
 
-1. 錯誤日誌 PR 2 已合進工作分支（62e482c），也已併入 `claude/project-thread-g9lrw8`，並為審查修正新增的失敗補了日誌。
-2. 917add7 的審查意見與八輪複審（ddc3aff、128d320、2bd165c、4bcef3f、34f9445、5d472b9、6f17e83、412389a）的意見都已處理。順序：這個分支先跑完 Windows 檢查並凍結，從 62e482c 起的差異整批送 ai-review，有收據後才併回工作分支；一輪的意見一次修完再送。
-   - 還沒有 PR 的分支這樣跑全部檢查（同 `check-release`）：`gh api -X POST repos/<擁有者>/fast-notes/actions/workflows/ci.yml/dispatches -f ref=<分支>`。
-3. 新增失敗時：在說明錯誤的地方用 `desk::note("階段", kind)` 記一次，不寫內容、檔名、路徑。`Io` 已由 vault 的 `disk_failed` 或 `place::failed` 記過。當機由 `win/crash.rs` 處理，不可呼叫 `fast_log::catch_crashes`。
+審查修正已在 2026-12-28 併回工作分支（6ec22c2）。合併到 main 是另一個較大的範圍，`review_gate.py check auto --target origin/main` 目前沒有通過，在等：
+
+1. `docs/templates/` 的 3 個 `.docx` 有改過，審查工具不支援這種格式，分段清單產生不出來。由使用者決定更新技能，或讓這 3 個檔不出現在差異裡。
+2. `docs/screens/` 的 2 張圖要逐檔檢查，並由使用者看過清單與雜湊後同意。
+3. 文字估計 44 段要送審；併回時的 16 段收據比較基準不同，不能沿用。等使用者說額度夠了再送，一輪的意見一次修完。
+4. PR 1 改成可審查，必要檢查（`check (windows-latest)`、`public-check`）在最新提交上通過。
+
+開發注意：新增失敗時，在說明錯誤的地方用 `desk::note("階段", kind)` 記一次，不寫內容、檔名、路徑。`Io` 已由 vault 的 `disk_failed` 或 `place::failed` 記過。當機由 `win/crash.rs` 處理，不可呼叫 `fast_log::catch_crashes`。
+
+不貼標籤也能跑全部檢查（同 `check-release`）：`gh api -X POST repos/<擁有者>/fast-notes/actions/workflows/ci.yml/dispatches -f ref=<分支>`。
 
 ## 現況
 
 完成並接上畫面：筆記與格式編輯、搜尋、今天頁、團隊頁（計畫、專案、週報、月報、年終）、匯入與匯出、附件、舊版本與永久刪除、每日備份與整個還原、同事共用、更改主密碼、短密碼、鎖定時先記一筆、閒置時整理。
 
 - 規則：`format.md`（加密）、`team.md` 與 `team-format.md`（同步）、`work.md`、`note-syntax.md`、`exports.md`。入口：`crates/app/src/desk.rs`（不含畫面）、`win/frame.rs`、`win/frame/`。
-- ad578e8：Windows 檢查全部通過（含 `crash`），圖看過。
-- 審查修正都在 `claude/project-thread-g9lrw8`。24427f9：Linux 全部測試（項數見最新一次 `ci`）、兩個目標的 clippy、不含測試功能的 clippy、加長隨機測試（每項 10,000 輪）與 Wine 主視窗 33 項都通過；之後只改這份文件。Windows 檢查以這個分支最新一次手動執行的 `ci` 為準（前一次 412389a 全部通過）。Windows 全部檢查超過 20 分鐘，所以時限是 40 分鐘。
+- 6ec22c2：Linux 984 項、Windows 1,048 項與 `supply-chain` 全部通過（`ci` 執行 52303774718），圖看過；加長隨機測試（每項 10,000 輪）與 Wine 主視窗 33 項也通過。之後只改這份文件。Windows 全部檢查超過 20 分鐘，所以時限是 40 分鐘。
+- 測試版：同一次執行的產出物 `symbols` 裡的 `fastnotes-trial.exe`，未簽章，保留到 2027-03-28。
 - Wine 的 `window` 測試有 5 項失敗，因為 Wine 沒有文字點選定位；真的 Windows 上都通過。
 - 貼 `check` 只跑測試；測試版程式要貼 `check-release` 才會產生。
 
@@ -27,11 +33,12 @@
 |---|---|
 | 8ce5b08 以前的全部程式 | Fable 審過並複查，意見已修 |
 | core（73f8927） | 外部審查由 Claude 審完，意見已修 |
-| 917add7 的全部程式（不含測試檔、圖片、docx 範本） | ai-review 審完 20 份，沒有通過；意見已處理，待複審 |
-| 62e482c 到 412389a 的修正 | ai-review 審了八輪（12、14、15，之後每輪 16 份），沒有通過；後五輪只剩低風險，意見已修，和之後的修正一起待複審 |
+| 917add7 的全部程式（不含測試檔、圖片、docx 範本） | ai-review 審完 20 份，意見已處理，由下一列的範圍複審 |
+| 62e482c 到 6ec22c2 的修正 | ai-review 第九輪通過（16 段，收據齊全）；使用者接受 1 項極低風險不修，列在「還沒做」 |
+| main 到工作分支的整個差異 | 待審，見上面 |
 | 其他範圍 | 見 history.md「審查狀態」 |
 
-## 下一步（併回之後）
+## 下一步（合併到 main 之後）
 
 1. 917add7 的意見裡刻意不改的小項與理由在私人專案檔案，其他人請向使用者索取。
 2. 接 `fast-protocol`（fast-common 的 `protocol/SPEC.md`）；接好前不要列進 `--capabilities`，細節在 history.md「其他」。
@@ -44,6 +51,7 @@
 
 - 沒有任何人有的附件，警告沒有「不再等」；讀不出共同祖先時每次同步都重算。
 - 備份時有附件讀不出來的提示，鎖定再解鎖後不會再出現（沒有存下這個狀態）；缺團隊空間的提示會。
+- 匯入 Markdown 時，檔頭清單前面有沒結尾的單引號（`'90s`），後面又有開頭是跳脫引號而且含逗號的單引號名稱，那個名稱會在逗號處被切成兩個（`import/markdown.rs` 的 `separated`；沿用舊結果時沒看下一個字是不是引號）。內文與原始檔不受影響。
 - 標籤名稱兩人同時改沒有選擇畫面；共用資料夾的舊空間、`before-restore-…` 不自動清；團隊庫的附件不回收。
 - 標題下的警告和解鎖頁的說明在最小視窗、三類都滿三項時仍可能放不下。
 - 本機剛中止的備份還沒放開鎖時，會顯示「另一台電腦正在備份」，十分鐘後自動再試；檔案伺服器的鎖行為沒有實測。
