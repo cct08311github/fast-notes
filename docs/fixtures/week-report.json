@@ -1,0 +1,747 @@
+{
+ "today": "2026-12-24",
+ "from": "2026-12-21",
+ "items": [
+  {
+   "topic": "館舍巡檢",
+   "major": false,
+   "private": false,
+   "owner": "同事丙",
+   "text": "巡檢表 24 項",
+   "state": "todo",
+   "due": "2026-12-30",
+   "log": []
+  },
+  {
+   "topic": "館舍巡檢",
+   "major": false,
+   "private": false,
+   "owner": "同事丙",
+   "text": "整理照片",
+   "state": "todo",
+   "due": "2026-12-30",
+   "log": []
+  },
+  {
+   "topic": "館舍巡檢",
+   "major": false,
+   "private": false,
+   "owner": "同事丙",
+   "text": "排下一季日期",
+   "state": "todo",
+   "due": "2026-12-30",
+   "log": []
+  },
+  {
+   "topic": "借書證合併",
+   "major": false,
+   "private": false,
+   "owner": "同事甲",
+   "text": "核對兩份名單",
+   "state": "wait",
+   "due": "2026-12-11",
+   "to": "櫃台",
+   "since": "2026-12-22",
+   "log": [
+    {
+     "on": "2026-12-22",
+     "by": "同事甲",
+     "kind": "note",
+     "text": "名單各看過一遍，差異已列成一張表"
+    }
+   ]
+  },
+  {
+   "topic": "過期刊物",
+   "major": false,
+   "private": false,
+   "owner": "同事乙",
+   "text": "決定保留年限",
+   "state": "todo",
+   "due": "tbd",
+   "log": []
+  },
+  {
+   "topic": "讀者建議",
+   "major": false,
+   "private": false,
+   "owner": "我",
+   "text": "補齊建議的分類",
+   "state": "todo",
+   "log": []
+  },
+  {
+   "topic": "讀者建議",
+   "major": false,
+   "private": false,
+   "owner": "我",
+   "text": "選出要做的建議",
+   "state": "todo",
+   "due": "tbd",
+   "log": []
+  },
+  {
+   "topic": "閱覽室桌椅",
+   "major": false,
+   "private": false,
+   "owner": "同事乙",
+   "text": "樣品試坐",
+   "state": "done",
+   "done": "2026-12-24",
+   "due": "2026-12-24",
+   "log": [
+    {
+     "on": "2026-12-18",
+     "by": "同事乙",
+     "kind": "note",
+     "text": "試坐 25%",
+     "pct": 25
+    },
+    {
+     "on": "2026-12-24",
+     "by": "同事乙",
+     "kind": "note",
+     "text": "試坐 100%",
+     "pct": 100
+    }
+   ]
+  },
+  {
+   "topic": "閱覽室桌椅",
+   "major": false,
+   "private": false,
+   "owner": "同事乙",
+   "text": "訂購全部桌椅",
+   "state": "wait",
+   "due": "2027-03",
+   "to": "廠商",
+   "since": "2026-12-21",
+   "log": []
+  },
+  {
+   "topic": "屋頂補漏",
+   "major": false,
+   "private": false,
+   "owner": "同事甲",
+   "text": "第一面補完，等天晴再看",
+   "state": "done",
+   "done": "2026-12-21",
+   "due": "2026-12-21",
+   "log": []
+  },
+  {
+   "topic": "屋頂補漏",
+   "major": false,
+   "private": false,
+   "owner": "同事甲",
+   "text": "第一面淋水測試",
+   "state": "todo",
+   "due": "2026-12-30",
+   "log": []
+  },
+  {
+   "topic": "屋頂補漏",
+   "major": false,
+   "private": false,
+   "owner": "同事甲",
+   "text": "約師傅看第二面",
+   "state": "todo",
+   "due": "2027-04",
+   "log": []
+  },
+  {
+   "topic": "導覽手冊",
+   "major": false,
+   "private": false,
+   "owner": "同事乙",
+   "text": "手冊加兩頁地圖",
+   "state": "done",
+   "done": "2026-12-23",
+   "due": "2026-12-23",
+   "log": []
+  },
+  {
+   "topic": "新春市集",
+   "major": false,
+   "private": false,
+   "owner": "同事甲",
+   "text": "完成場地布置並彩排",
+   "state": "done",
+   "done": "2026-12-21",
+   "due": "2026-12-21",
+   "log": []
+  },
+  {
+   "topic": "新春市集",
+   "major": false,
+   "private": false,
+   "owner": "同事甲",
+   "text": "攤位報名持續收件",
+   "state": "todo",
+   "log": []
+  },
+  {
+   "topic": "電梯保養",
+   "major": false,
+   "private": false,
+   "owner": "同事丙",
+   "text": "更換三個零件並試運轉",
+   "state": "done",
+   "done": "2026-12-23",
+   "due": "2026-12-23",
+   "log": []
+  },
+  {
+   "topic": "還書箱",
+   "major": false,
+   "private": false,
+   "owner": "同事丙",
+   "text": "裝好，收到第一本書",
+   "state": "done",
+   "done": "2026-12-22",
+   "due": "2026-12-22",
+   "log": []
+  },
+  {
+   "topic": "問卷整理",
+   "major": false,
+   "private": false,
+   "owner": "我",
+   "text": "整理完五箱問卷",
+   "state": "done",
+   "done": "2026-12-21",
+   "due": "2026-12-21",
+   "log": []
+  },
+  {
+   "topic": "藏書清點",
+   "major": false,
+   "private": false,
+   "owner": "同事乙",
+   "text": "清點完二樓",
+   "state": "done",
+   "done": "2026-12-23",
+   "due": "2026-12-23",
+   "log": []
+  },
+  {
+   "topic": "志工排班",
+   "major": false,
+   "private": false,
+   "owner": "同事甲",
+   "text": "班表定稿並公布",
+   "state": "done",
+   "done": "2026-12-22",
+   "due": "2026-12-22",
+   "log": []
+  },
+  {
+   "topic": "志工排班",
+   "major": false,
+   "private": false,
+   "owner": "同事甲",
+   "text": "開始用新班表",
+   "state": "todo",
+   "due": "2026-12-30",
+   "log": [
+    {
+     "on": "2026-12-23",
+     "by": "同事甲",
+     "kind": "note",
+     "text": "班表已貼在公布欄，12/30 開始"
+    }
+   ]
+  },
+  {
+   "topic": "巡迴講座",
+   "major": false,
+   "private": false,
+   "owner": "同事丙",
+   "text": "第一場確認講者",
+   "state": "todo",
+   "log": []
+  },
+  {
+   "topic": "巡迴講座",
+   "major": false,
+   "private": false,
+   "owner": "同事丙",
+   "text": "第二場借場地",
+   "state": "todo",
+   "log": []
+  },
+  {
+   "topic": "巡迴講座",
+   "major": false,
+   "private": false,
+   "owner": "同事甲",
+   "text": "第三場寫文案",
+   "state": "todo",
+   "log": []
+  },
+  {
+   "topic": "巡迴講座",
+   "major": false,
+   "private": false,
+   "owner": "同事乙",
+   "text": "第四場約時間",
+   "state": "todo",
+   "log": []
+  },
+  {
+   "topic": "影音區",
+   "major": false,
+   "private": false,
+   "owner": "同事乙",
+   "text": "擺設草圖討論",
+   "state": "done",
+   "done": "2026-12-21",
+   "due": "2026-12-21",
+   "log": []
+  },
+  {
+   "topic": "影音區",
+   "major": false,
+   "private": false,
+   "owner": "同事乙",
+   "text": "修改草圖並量尺寸",
+   "state": "todo",
+   "due": "2027-01-05",
+   "log": []
+  },
+  {
+   "topic": "明年活動",
+   "major": false,
+   "private": false,
+   "owner": "我",
+   "text": "列出想辦的活動，先填大項",
+   "state": "todo",
+   "log": []
+  },
+  {
+   "topic": "明年活動",
+   "major": false,
+   "private": false,
+   "owner": "我",
+   "text": "提一項增購清單",
+   "state": "todo",
+   "log": []
+  },
+  {
+   "topic": "明年活動",
+   "major": false,
+   "private": false,
+   "owner": "我",
+   "text": "回顧一項去年的活動",
+   "state": "todo",
+   "log": []
+  },
+  {
+   "topic": "場地租借",
+   "major": false,
+   "private": false,
+   "owner": "同事丙",
+   "text": "甲場地送件",
+   "state": "todo",
+   "due": "2027-01-05",
+   "log": []
+  },
+  {
+   "topic": "場地租借",
+   "major": false,
+   "private": false,
+   "owner": "同事丙",
+   "text": "乙場地填表中",
+   "state": "todo",
+   "log": []
+  },
+  {
+   "topic": "場地租借",
+   "major": false,
+   "private": false,
+   "owner": "同事甲",
+   "text": "丙場地填表中",
+   "state": "todo",
+   "log": []
+  },
+  {
+   "topic": "展覽海報",
+   "major": false,
+   "private": false,
+   "owner": "同事乙",
+   "text": "交出第一版海報",
+   "state": "done",
+   "done": "2026-12-21",
+   "due": "2026-12-21",
+   "log": []
+  },
+  {
+   "topic": "展覽海報",
+   "major": false,
+   "private": false,
+   "owner": "同事乙",
+   "text": "收好字型檔",
+   "state": "todo",
+   "log": []
+  },
+  {
+   "topic": "兒童閱讀區",
+   "major": true,
+   "private": false,
+   "owner": "同事丙",
+   "text": "施工",
+   "state": "todo",
+   "due": "2027-06",
+   "limit": "2027-09",
+   "log": [
+    {
+     "on": "2026-12-17",
+     "by": "同事丙",
+     "kind": "note",
+     "text": "施工進度 60%",
+     "pct": 60
+    },
+    {
+     "on": "2026-12-23",
+     "by": "同事丙",
+     "kind": "note",
+     "text": "施工進度 70%",
+     "pct": 70
+    }
+   ]
+  },
+  {
+   "topic": "兒童閱讀區",
+   "major": true,
+   "private": false,
+   "owner": "我",
+   "text": "確認範圍，圖面待選定",
+   "state": "todo",
+   "log": []
+  },
+  {
+   "topic": "兒童閱讀區",
+   "major": true,
+   "private": false,
+   "owner": "同事甲",
+   "text": "和木工約定每月看進度",
+   "state": "done",
+   "done": "2026-12-23",
+   "due": "2026-12-23",
+   "log": []
+  },
+  {
+   "topic": "兒童閱讀區",
+   "major": true,
+   "private": false,
+   "owner": "同事丙",
+   "text": "貼出施工日期",
+   "state": "done",
+   "done": "2026-12-23",
+   "due": "2026-12-23",
+   "log": []
+  },
+  {
+   "topic": "兒童閱讀區",
+   "major": true,
+   "private": false,
+   "owner": "同事甲",
+   "text": "新書採購清單",
+   "state": "todo",
+   "due": "2027-03",
+   "log": []
+  },
+  {
+   "topic": "兒童閱讀區",
+   "major": true,
+   "private": false,
+   "owner": "同事乙",
+   "text": "試擺書架",
+   "state": "todo",
+   "log": []
+  },
+  {
+   "topic": "鄰館合作",
+   "major": true,
+   "private": false,
+   "owner": "我",
+   "text": "細談辦法，時間由對方決定",
+   "state": "wait",
+   "to": "鄰館",
+   "since": "2026-12-14",
+   "log": []
+  },
+  {
+   "topic": "",
+   "major": false,
+   "private": true,
+   "owner": "我",
+   "text": "買朋友的生日禮物",
+   "state": "todo",
+   "due": "2026-12-30",
+   "log": []
+  }
+ ],
+ "sections": [
+  "需關注事項",
+  "本週完成",
+  "其他推進",
+  "重大項目進度"
+ ],
+ "expected": [
+  {
+   "topic": "兒童閱讀區",
+   "section": 3,
+   "items": [
+    "施工",
+    "確認範圍，圖面待選定",
+    "和木工約定每月看進度",
+    "貼出施工日期",
+    "新書採購清單",
+    "試擺書架"
+   ]
+  },
+  {
+   "topic": "鄰館合作",
+   "section": 3,
+   "items": [
+    "細談辦法，時間由對方決定"
+   ]
+  },
+  {
+   "topic": "館舍巡檢",
+   "section": 2,
+   "items": [
+    "巡檢表 24 項",
+    "整理照片",
+    "排下一季日期"
+   ]
+  },
+  {
+   "topic": "借書證合併",
+   "section": 0,
+   "items": [
+    "核對兩份名單"
+   ]
+  },
+  {
+   "topic": "過期刊物",
+   "section": 0,
+   "items": [
+    "決定保留年限"
+   ]
+  },
+  {
+   "topic": "讀者建議",
+   "section": 0,
+   "items": [
+    "補齊建議的分類",
+    "選出要做的建議"
+   ]
+  },
+  {
+   "topic": "閱覽室桌椅",
+   "section": 0,
+   "items": [
+    "訂購全部桌椅"
+   ]
+  },
+  {
+   "topic": "閱覽室桌椅",
+   "section": 1,
+   "items": [
+    "樣品試坐"
+   ]
+  },
+  {
+   "topic": "屋頂補漏",
+   "section": 1,
+   "items": [
+    "第一面補完，等天晴再看",
+    "第一面淋水測試",
+    "約師傅看第二面"
+   ]
+  },
+  {
+   "topic": "導覽手冊",
+   "section": 1,
+   "items": [
+    "手冊加兩頁地圖"
+   ]
+  },
+  {
+   "topic": "新春市集",
+   "section": 1,
+   "items": [
+    "完成場地布置並彩排",
+    "攤位報名持續收件"
+   ]
+  },
+  {
+   "topic": "電梯保養",
+   "section": 1,
+   "items": [
+    "更換三個零件並試運轉"
+   ]
+  },
+  {
+   "topic": "還書箱",
+   "section": 1,
+   "items": [
+    "裝好，收到第一本書"
+   ]
+  },
+  {
+   "topic": "問卷整理",
+   "section": 1,
+   "items": [
+    "整理完五箱問卷"
+   ]
+  },
+  {
+   "topic": "藏書清點",
+   "section": 1,
+   "items": [
+    "清點完二樓"
+   ]
+  },
+  {
+   "topic": "志工排班",
+   "section": 1,
+   "items": [
+    "班表定稿並公布",
+    "開始用新班表"
+   ]
+  },
+  {
+   "topic": "巡迴講座",
+   "section": 2,
+   "items": [
+    "第一場確認講者",
+    "第二場借場地",
+    "第三場寫文案",
+    "第四場約時間"
+   ]
+  },
+  {
+   "topic": "影音區",
+   "section": 1,
+   "items": [
+    "擺設草圖討論",
+    "修改草圖並量尺寸"
+   ]
+  },
+  {
+   "topic": "明年活動",
+   "section": 2,
+   "items": [
+    "列出想辦的活動，先填大項",
+    "提一項增購清單",
+    "回顧一項去年的活動"
+   ]
+  },
+  {
+   "topic": "場地租借",
+   "section": 2,
+   "items": [
+    "甲場地送件",
+    "乙場地填表中",
+    "丙場地填表中"
+   ]
+  },
+  {
+   "topic": "展覽海報",
+   "section": 1,
+   "items": [
+    "交出第一版海報",
+    "收好字型檔"
+   ]
+  }
+ ],
+ "user_placement": [
+  {
+   "topic": "館舍巡檢",
+   "section": 0
+  },
+  {
+   "topic": "借書證合併",
+   "section": 0
+  },
+  {
+   "topic": "過期刊物",
+   "section": 0
+  },
+  {
+   "topic": "讀者建議",
+   "section": 0
+  },
+  {
+   "topic": "閱覽室桌椅",
+   "section": 0
+  },
+  {
+   "topic": "屋頂補漏",
+   "section": 1
+  },
+  {
+   "topic": "導覽手冊",
+   "section": 1
+  },
+  {
+   "topic": "新春市集",
+   "section": 1
+  },
+  {
+   "topic": "電梯保養",
+   "section": 1
+  },
+  {
+   "topic": "還書箱",
+   "section": 1
+  },
+  {
+   "topic": "問卷整理",
+   "section": 1
+  },
+  {
+   "topic": "藏書清點",
+   "section": 1
+  },
+  {
+   "topic": "閱覽室桌椅",
+   "section": 1
+  },
+  {
+   "topic": "志工排班",
+   "section": 2
+  },
+  {
+   "topic": "巡迴講座",
+   "section": 2
+  },
+  {
+   "topic": "影音區",
+   "section": 2
+  },
+  {
+   "topic": "明年活動",
+   "section": 2
+  },
+  {
+   "topic": "場地租借",
+   "section": 2
+  },
+  {
+   "topic": "展覽海報",
+   "section": 2
+  },
+  {
+   "topic": "兒童閱讀區",
+   "section": 3
+  },
+  {
+   "topic": "鄰館合作",
+   "section": 3
+  }
+ ]
+}

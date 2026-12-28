@@ -1,0 +1,1021 @@
+//! Single files that fail, and what is kept or written again then.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use fastnotes_vault::attachment;
+use fastnotes_vault::backup::{back_up, folder, lists, Attachments, Backup, Done, Source};
+use fastnotes_vault::compact::{compact, read_older, Task};
+use fastnotes_vault::disk::{Disk, Fault, MemDisk};
+use fastnotes_vault::env::{Clock, SystemRng};
+use fastnotes_vault::header::{
+    catch_up, change_password, new_personal, new_team, open_with_password, Unlocked,
+};
+use fastnotes_vault::keys::Argon2Params;
+use fastnotes_vault::open::{create, open, save_mark, Layout, Opened};
+use fastnotes_vault::segment::{read_segment_header, Record, RecordKind};
+use fastnotes_vault::writer::Writer;
+use fastnotes_vault::{ErrorKind, Id, Result};
+use zeroize::Zeroizing;
+
+const NOW: u64 = 1_767_225_600_000;
+const DAY: u64 = 24 * 3600 * 1000;
+const PLACE: &str = "backups";
+const PASSWORD: &str = "a long enough password";
+const OTHER: &str = "another long password";
+const RAM: u64 = 8 << 30;
+
+struct At(u64);
+impl Clock for At {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op {
+    Open,
+    OpenToRead,
+    Read(u64),
+    Write,
+    SyncDir,
+    Remove,
+    List,
+    Create,
+}
+
+/// What an operation on a path is to fail with, if at all.
+type Rule = Box<dyn FnMut(&mut MemDisk, Op, &Path) -> Option<ErrorKind>>;
+
+struct Faulty {
+    disk: MemDisk,
+    rule: Rule,
+    synced: Vec<PathBuf>,
+}
+
+impl Faulty {
+    fn new(disk: MemDisk) -> Self {
+        Faulty {
+            disk,
+            rule: Box::new(|_, _, _| None),
+            synced: Vec::new(),
+        }
+    }
+
+    fn rule(&mut self, rule: impl FnMut(&mut MemDisk, Op, &Path) -> Option<ErrorKind> + 'static) {
+        self.rule = Box::new(rule);
+    }
+
+    fn check(&mut self, op: Op, path: &Path) -> Result<()> {
+        match (self.rule)(&mut self.disk, op, path) {
+            Some(kind) => Err(kind.into()),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Disk for Faulty {
+    type File = (usize, PathBuf);
+    type Lock = ();
+
+    fn lock(&mut self, _: &Path) -> Result<()> {
+        Ok(())
+    }
+    fn create_new(&mut self, path: &Path) -> Result<Self::File> {
+        self.check(Op::Create, path)?;
+        Ok((self.disk.create_new(path)?, path.to_path_buf()))
+    }
+    fn open(&mut self, path: &Path) -> Result<Self::File> {
+        self.check(Op::Open, path)?;
+        Ok((self.disk.open(path)?, path.to_path_buf()))
+    }
+    fn open_to_read(&mut self, path: &Path) -> Result<Self::File> {
+        self.check(Op::OpenToRead, path)?;
+        Ok((self.disk.open(path)?, path.to_path_buf()))
+    }
+    fn read_at(&mut self, file: &Self::File, at: u64, out: &mut [u8]) -> Result<usize> {
+        self.check(Op::Read(at), &file.1)?;
+        self.disk.read_at(&file.0, at, out)
+    }
+    fn write_at(&mut self, file: &Self::File, at: u64, data: &[u8]) -> Result<()> {
+        self.check(Op::Write, &file.1)?;
+        self.disk.write_at(&file.0, at, data)
+    }
+    fn len(&mut self, file: &Self::File) -> Result<u64> {
+        self.disk.len(&file.0)
+    }
+    fn sync_file(&mut self, file: &Self::File) -> Result<()> {
+        self.disk.sync_file(&file.0)
+    }
+    fn sync_dir(&mut self, dir: &Path) -> Result<()> {
+        self.check(Op::SyncDir, dir)?;
+        self.synced.push(dir.to_path_buf());
+        self.disk.sync_dir(dir)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        self.disk.rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> Result<()> {
+        self.check(Op::Remove, path)?;
+        self.disk.remove(path)
+    }
+    fn create_dir(&mut self, dir: &Path) -> Result<()> {
+        self.disk.create_dir(dir)
+    }
+    fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>> {
+        self.check(Op::List, dir)?;
+        self.disk.list(dir)
+    }
+}
+
+struct Vault {
+    u: Unlocked,
+    l: Layout,
+}
+
+impl Vault {
+    fn at(disk: &mut MemDisk, root: &str, u: Unlocked) -> Vault {
+        let l = Layout::new(Path::new(root), Path::new("anchors"), &u.header.vault());
+        create(disk, &l, &u, NOW, &mut SystemRng).unwrap();
+        Vault { u, l }
+    }
+
+    fn new(disk: &mut MemDisk, root: &str) -> Vault {
+        Vault::at(disk, root, new_team(&mut SystemRng).unwrap())
+    }
+
+    fn personal(disk: &mut MemDisk, root: &str) -> Vault {
+        let params = Argon2Params::MINIMUM;
+        let (u, _) = new_personal(PASSWORD, params, RAM, &mut SystemRng).unwrap();
+        Vault::at(disk, root, u)
+    }
+
+    fn writer(&self, disk: &mut MemDisk) -> (Opened, Writer<usize>) {
+        let mut opened = open(disk, &self.l, &self.u).unwrap();
+        let writer = opened
+            .start_writing(disk, &self.l, &self.u, false, NOW)
+            .unwrap();
+        (opened, writer)
+    }
+
+    fn put(&self, disk: &mut MemDisk, object: u8, content: &[u8], attachments: Vec<Id>) {
+        let (_, mut w) = self.writer(disk);
+        let record = record(object, content, attachments);
+        w.commit(disk, &self.u.key, &[record], &At(NOW), &mut SystemRng)
+            .unwrap();
+        save_mark(disk, &self.l, &self.u, &w.position()).unwrap();
+    }
+
+    fn compact<D: Disk>(&self, disk: &mut D, purge: &[Id]) -> fastnotes_vault::compact::Compacted {
+        let at = open(disk, &self.l, &self.u).unwrap().position;
+        let task = Task {
+            purge,
+            all_history: true,
+        };
+        compact(
+            disk,
+            &self.l,
+            &self.u,
+            &at,
+            task,
+            NOW,
+            &mut SystemRng,
+            &|| false,
+        )
+        .unwrap()
+    }
+
+    fn source(&self) -> Source<'_> {
+        Source {
+            layout: &self.l,
+            unlocked: &self.u,
+            attachments: Attachments::NONE,
+        }
+    }
+
+    fn back_up<D: Disk>(&self, disk: &mut D, teams: &[Source<'_>], day: u32) -> Result<Done> {
+        let place = Path::new(PLACE);
+        back_up(disk, place, &self.source(), teams, day, NOW, false)
+    }
+
+    fn folder(&self) -> PathBuf {
+        folder(Path::new(PLACE), &self.u.header.vault())
+    }
+
+    fn last(&self, disk: &mut MemDisk) -> Backup {
+        let list = lists(disk, &self.folder()).unwrap().pop().unwrap();
+        let backup = Backup::read(disk, &list).unwrap();
+        backup.verify(&self.u).unwrap();
+        backup
+    }
+
+    /// The latest backup restored elsewhere, and opened.
+    fn restored(&self, disk: &mut MemDisk) -> (MemDisk, Layout, Opened) {
+        let backup = self.last(disk);
+        let mut to = MemDisk::default();
+        let l = Layout::new(
+            Path::new("new"),
+            Path::new("anchors"),
+            &self.u.header.vault(),
+        );
+        backup
+            .restore(disk, &self.folder(), 0, &self.u, &mut to, &l, true)
+            .unwrap();
+        let opened = open(&mut to, &l, &self.u).unwrap();
+        (to, l, opened)
+    }
+}
+
+fn record(object: u8, content: &[u8], attachments: Vec<Id>) -> Record {
+    Record {
+        kind: RecordKind::Put,
+        object: [object; 16],
+        object_generation: 1,
+        time_ms: NOW,
+        version: None,
+        attachments,
+        content: Zeroizing::new(content.to_vec()),
+    }
+}
+
+fn contents(opened: &Opened) -> Vec<Vec<u8>> {
+    let objects = opened.objects.values();
+    objects.map(|r| r.content.to_vec()).collect()
+}
+
+fn files(disk: &mut MemDisk, dir: &Path) -> Vec<PathBuf> {
+    disk.list(dir).unwrap()
+}
+
+/// Where the writer is writing.
+fn segment_path(l: &Layout, w: &Writer<usize>) -> PathBuf {
+    let name = w.position().segment.map(|b| format!("{b:02x}")).concat();
+    l.live.join(format!("{name}.fns"))
+}
+
+/// A vault with two older versions in `hist/` and one attachment.
+fn with_history(disk: &mut MemDisk, v: &Vault) -> Id {
+    let file = attachment::add(disk, &v.l, &v.u, &mut &b"a file"[..], &mut SystemRng).unwrap();
+    v.put(disk, 1, b"one", vec![file.id]);
+    v.put(disk, 1, b"two", vec![file.id]);
+    v.compact(disk, &[]);
+    assert!(!files(disk, &v.l.hist).is_empty());
+    file.id
+}
+
+#[test]
+fn a_file_header_copy_that_cannot_be_read_leaves_the_other() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let segment = files(&mut disk, &v.l.live).remove(0);
+    let mut disk = Faulty::new(disk);
+    let vault = v.u.header.vault();
+    let header = |disk: &mut Faulty| read_segment_header(disk, &segment, &v.u.key, &vault);
+    disk.rule(|_, op, _| (op == Op::Read(0)).then_some(ErrorKind::Io));
+    header(&mut disk).unwrap();
+    disk.rule(|_, op, _| matches!(op, Op::Read(_)).then_some(ErrorKind::Io));
+    assert_eq!(header(&mut disk).unwrap_err().kind, ErrorKind::Io);
+    disk.rule(|_, op, _| (op == Op::Read(0)).then_some(ErrorKind::Cancelled));
+    assert_eq!(header(&mut disk).unwrap_err().kind, ErrorKind::Cancelled);
+    // One that could be read and does not hold, next to one that could not be read.
+    let mut bytes = disk.disk.bytes(&segment).unwrap().to_vec();
+    bytes[4096 + 20] ^= 1;
+    disk.disk.put(&segment, bytes);
+    disk.rule(|_, op, _| (op == Op::Read(0)).then_some(ErrorKind::Io));
+    assert_eq!(header(&mut disk).unwrap_err().kind, ErrorKind::Io);
+}
+
+#[test]
+fn many_candidates_after_damage_use_up_the_search() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let segment = files(&mut disk, &v.l.live).remove(0);
+    let mut bytes = disk.bytes(&segment).unwrap().to_vec();
+    bytes.extend(b"FNR1".repeat(4096));
+    disk.put(&segment, bytes);
+    let opened = open(&mut disk, &v.l, &v.u).unwrap();
+    // What could not be looked through counts as later records.
+    assert!(!opened.findings.read_only.is_empty());
+}
+
+#[test]
+fn purged_files_whose_folder_cannot_be_synced_are_reported() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let file = with_history(&mut disk, &v);
+    let mut disk = Faulty::new(disk);
+    let place = attachment::path(&v.l, &file);
+    let dir = place.parent().unwrap().to_path_buf();
+    let mut removed = false;
+    let (at, of) = (place.clone(), dir.clone());
+    disk.rule(move |_, op, path| {
+        removed |= op == Op::Remove && path == at;
+        (removed && op == Op::SyncDir && path == of).then_some(ErrorKind::Io)
+    });
+    let done = v.compact(&mut disk, &[[1; 16]]);
+    assert_eq!(done.left_behind, [place]);
+}
+
+#[test]
+fn a_kept_file_that_cannot_be_purged_is_reported() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let file = with_history(&mut disk, &v);
+    let aside = attachment::path(&v.l, &file).with_extension("bad");
+    disk.put(&aside, vec![1]);
+    let mut disk = Faulty::new(disk);
+    let at = aside.clone();
+    disk.rule(move |_, op, path| (op == Op::Remove && path == at).then_some(ErrorKind::Io));
+    let done = v.compact(&mut disk, &[[1; 16]]);
+    assert_eq!(done.left_behind, [aside]);
+}
+
+#[test]
+fn only_damage_makes_the_history_incomplete() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    with_history(&mut disk, &v);
+    let hist = files(&mut disk, &v.l.hist).remove(0);
+    let mut disk = Faulty::new(disk);
+    let at = hist.clone();
+    for kind in [ErrorKind::Io, ErrorKind::Cancelled, ErrorKind::OutOfMemory] {
+        let at = at.clone();
+        disk.rule(move |_, op, path| (matches!(op, Op::Read(_)) && path == at).then_some(kind));
+        let read = read_older(&mut disk, &v.l, &v.u);
+        assert_eq!(read.unwrap_err().kind, kind);
+    }
+    disk.rule(|_, _, _| None);
+    disk.disk.remove(&hist).unwrap();
+    assert!(!read_older(&mut disk, &v.l, &v.u).unwrap().1);
+}
+
+#[test]
+fn an_old_generation_damaged_in_the_middle_is_put_aside() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let (_, mut w) = v.writer(&mut disk);
+    for content in [b"one", b"two", b"six"] {
+        let records = [record(1, content, Vec::new())];
+        w.commit(&mut disk, &v.u.key, &records, &At(NOW), &mut SystemRng)
+            .unwrap();
+    }
+    save_mark(&mut disk, &v.l, &v.u, &w.position()).unwrap();
+    let old = segment_path(&v.l, &w);
+    v.compact(&mut disk, &[]);
+    // A byte of the second transaction: the third one still holds.
+    let mut bytes = disk.bytes(&old).unwrap().to_vec();
+    let starts: Vec<usize> = (8192..bytes.len() - 4)
+        .filter(|i| &bytes[*i..*i + 4] == b"FNR1")
+        .collect();
+    bytes[starts[2] + 45] ^= 1;
+    disk.put(&old, bytes.clone());
+    v.put(&mut disk, 2, b"after", Vec::new());
+    assert!(disk.bytes(&old).is_none());
+    let kept = files(&mut disk, &v.l.recovered);
+    assert!(kept.iter().any(|p| disk.bytes(p) == Some(&bytes[..])));
+}
+
+#[test]
+fn half_a_saved_tail_does_not_count() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let (_, mut w) = v.writer(&mut disk);
+    let records = [record(1, b"one", Vec::new())];
+    w.commit(&mut disk, &v.u.key, &records, &At(NOW), &mut SystemRng)
+        .unwrap();
+    let newest = segment_path(&v.l, &w);
+    let mut bytes = disk.bytes(&newest).unwrap().to_vec();
+    let tail = vec![9u8; 3 << 20];
+    bytes.extend(&tail);
+    disk.put(&newest, bytes);
+    for n in 0.. {
+        let mut disk = disk.clone();
+        let mut opened = open(&mut disk, &v.l, &v.u).unwrap();
+        disk.fail_at(n, Fault::Stop);
+        let done = opened.start_writing(&mut disk, &v.l, &v.u, false, NOW);
+        disk.heal();
+        if done.is_ok() {
+            assert!(n > 10);
+            break;
+        }
+        let mut again = open(&mut disk, &v.l, &v.u).unwrap();
+        again
+            .start_writing(&mut disk, &v.l, &v.u, false, NOW + 1)
+            .unwrap();
+        let kept = files(&mut disk, &v.l.recovered);
+        assert!(
+            kept.iter().any(
+                |p| p.extension().unwrap() == "tail" && disk.bytes(p).unwrap().ends_with(&tail)
+            ),
+            "failing at {n}"
+        );
+        assert!(kept.iter().all(|p| p.extension().unwrap() == "tail"));
+    }
+}
+
+#[test]
+fn a_new_folder_for_what_is_put_aside_is_synced_into_the_vault() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let newest = files(&mut disk, &v.l.live).remove(0);
+    let mut bytes = disk.bytes(&newest).unwrap().to_vec();
+    bytes.extend([9u8; 100]);
+    disk.put(&newest, bytes);
+    let mut disk = Faulty::new(disk);
+    let mut opened = open(&mut disk, &v.l, &v.u).unwrap();
+    opened
+        .start_writing(&mut disk, &v.l, &v.u, false, NOW)
+        .unwrap();
+    assert!(disk.synced.contains(&v.l.root));
+}
+
+fn password_opens(disk: &mut MemDisk, v: &Vault, password: &str) -> Result<Unlocked> {
+    open_with_password(disk, &v.l.header, password, RAM)
+}
+
+#[test]
+fn folder_headers_put_back_to_an_earlier_state_are_asked_about_and_rewritten() {
+    let mut disk = MemDisk::default();
+    let mut v = Vault::personal(&mut disk, "v");
+    let inside = [v.l.header.first.clone(), v.l.header.second.clone()];
+    let old = disk.bytes(&inside[0]).unwrap().to_vec();
+    let params = Argon2Params::MINIMUM;
+    change_password(
+        &mut disk,
+        &v.l.header,
+        &mut v.u,
+        OTHER,
+        params,
+        RAM,
+        &mut SystemRng,
+    )
+    .unwrap();
+    for path in &inside {
+        disk.put(path, old.clone());
+    }
+    let unlocked = password_opens(&mut disk, &v, OTHER).unwrap();
+    assert!(unlocked.copies.folder_behind && unlocked.copies.behind);
+    let mut opened = open(&mut disk, &v.l, &unlocked).unwrap();
+    assert!(opened.needs_confirmation(&unlocked));
+    let refused = opened.start_writing(&mut disk, &v.l, &unlocked, false, NOW);
+    assert_eq!(
+        refused.map(|_| ()).unwrap_err().kind,
+        ErrorKind::Unconfirmed
+    );
+    let mut unlocked = unlocked;
+    catch_up(&mut disk, &v.l.header, &mut unlocked).unwrap();
+    assert!(!unlocked.copies.folder_behind);
+    let wrong = password_opens(&mut disk, &v, PASSWORD);
+    assert_eq!(wrong.unwrap_err().kind, ErrorKind::WrongSecretOrDamaged);
+    password_opens(&mut disk, &v, OTHER).unwrap();
+}
+
+#[test]
+fn missing_and_damaged_header_copies_are_written_again() {
+    let mut disk = MemDisk::default();
+    let v = Vault::personal(&mut disk, "v");
+    let paths = v.l.header.clone();
+    let all = [&paths.first, &paths.second, &paths.outside];
+    let whole = disk.bytes(&paths.first).unwrap().to_vec();
+    for spoiled in all {
+        for bytes in [None, Some(vec![7; 10])] {
+            match bytes {
+                Some(bytes) => disk.put(spoiled, bytes),
+                None => disk.remove(spoiled).unwrap(),
+            }
+            let mut unlocked = password_opens(&mut disk, &v, PASSWORD).unwrap();
+            assert!(unlocked.copies.lacking);
+            catch_up(&mut disk, &paths, &mut unlocked).unwrap();
+            for path in all {
+                assert_eq!(disk.bytes(path), Some(&whole[..]));
+            }
+        }
+    }
+    // One of a newer version is left as it is.
+    let mut newer = whole.clone();
+    newer[4..6].copy_from_slice(&[0xff, 0x7f]);
+    disk.put(&paths.second, newer.clone());
+    disk.remove(&paths.outside).unwrap();
+    let mut unlocked = password_opens(&mut disk, &v, PASSWORD).unwrap();
+    catch_up(&mut disk, &paths, &mut unlocked).unwrap();
+    assert_eq!(disk.bytes(&paths.second), Some(&newer[..]));
+    assert!(disk.bytes(&paths.outside).is_none());
+}
+
+/// A personal vault with history and a team vault, each backed up fine once.
+fn two_vaults() -> (MemDisk, Vault, Vault, Id) {
+    let mut disk = MemDisk::default();
+    let personal = Vault::personal(&mut disk, "p");
+    let team = Vault::new(&mut disk, "t");
+    let file = with_history(&mut disk, &personal);
+    team.put(&mut disk, 2, b"ours", Vec::new());
+    let done = personal
+        .back_up(&mut disk, &[team.source()], 20260101)
+        .unwrap();
+    assert!(done.cleared);
+    (disk, personal, team, file)
+}
+
+/// A backup while `rule` is in force.
+fn faulted(
+    disk: &MemDisk,
+    personal: &Vault,
+    team: &Vault,
+    rule: impl FnMut(&mut MemDisk, Op, &Path) -> Option<ErrorKind> + 'static,
+) -> (MemDisk, Result<Done>) {
+    let mut faulty = Faulty::new(disk.clone());
+    faulty.rule(rule);
+    let done = personal.back_up(&mut faulty, &[team.source()], 20260102);
+    (faulty.disk, done)
+}
+
+fn failing(
+    path: PathBuf,
+    kind: ErrorKind,
+) -> impl FnMut(&mut MemDisk, Op, &Path) -> Option<ErrorKind> {
+    move |_, op, at| (matches!(op, Op::Read(_)) && at == path).then_some(kind)
+}
+
+#[test]
+fn an_attachment_that_cannot_be_read_is_left_out() {
+    let (disk, p, t, file) = two_vaults();
+    let place = attachment::path(&p.l, &file);
+    let rule = failing(place.clone(), ErrorKind::Io);
+    let (mut disk, done) = faulted(&disk, &p, &t, rule);
+    let done = done.unwrap();
+    assert!(done.damaged == 1 && !done.incomplete && !done.cleared);
+    let (mut to, l, opened) = p.restored(&mut disk);
+    assert_eq!(contents(&opened), [b"two".to_vec()]);
+    assert!(to
+        .list(attachment::path(&l, &file).parent().unwrap())
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_history_file_that_cannot_be_read_is_left_out() {
+    let (disk, p, t, _) = two_vaults();
+    let hist = files(&mut disk.clone(), &p.l.hist).remove(0);
+    for open_fails in [false, true] {
+        let at = hist.clone();
+        let rule = move |_: &mut MemDisk, op, path: &Path| {
+            let hit = match op {
+                Op::OpenToRead => open_fails,
+                Op::Read(_) => true,
+                _ => false,
+            };
+            (hit && path == at).then_some(ErrorKind::Io)
+        };
+        let (mut disk, done) = faulted(&disk, &p, &t, rule);
+        let done = done.unwrap();
+        assert!(done.damaged == 1 && !done.incomplete && !done.cleared);
+        let (.., opened) = p.restored(&mut disk);
+        assert!(opened.findings.history_incomplete && opened.findings.read_only.is_empty());
+        assert_eq!(contents(&opened), [b"two".to_vec()]);
+    }
+}
+
+#[test]
+fn a_team_vault_that_cannot_be_read_is_left_out_and_nothing_else_is() {
+    let (disk, p, t, _) = two_vaults();
+    let live = files(&mut disk.clone(), &t.l.live).pop().unwrap();
+    let (mut disk, done) = faulted(&disk, &p, &t, failing(live.clone(), ErrorKind::Io));
+    let done = done.unwrap();
+    assert!(done.incomplete && !done.cleared);
+    assert_eq!(p.last(&mut disk).vaults().unwrap().len(), 1);
+    let (.., done) = faulted(&disk, &p, &t, failing(live, ErrorKind::Cancelled));
+    assert_eq!(done.unwrap_err().kind, ErrorKind::Cancelled);
+}
+
+#[test]
+fn what_ends_a_backup() {
+    let (disk, p, t, file) = two_vaults();
+    let live = files(&mut disk.clone(), &p.l.live).pop().unwrap();
+    let (.., done) = faulted(&disk, &p, &t, failing(live, ErrorKind::Io));
+    assert_eq!(done.unwrap_err().kind, ErrorKind::Io);
+    let place = attachment::path(&p.l, &file);
+    let (.., done) = faulted(&disk, &p, &t, failing(place, ErrorKind::Cancelled));
+    assert_eq!(done.unwrap_err().kind, ErrorKind::Cancelled);
+    // The backup folder cannot be written to.
+    let mut changed = disk.clone();
+    p.put(&mut changed, 3, b"new", Vec::new());
+    let writing = |_: &mut MemDisk, op, path: &Path| {
+        (op == Op::Write && path.starts_with(PLACE)).then_some(ErrorKind::Io)
+    };
+    for team_only in [false, true] {
+        let mut changed = changed.clone();
+        if team_only {
+            t.put(&mut changed, 4, b"more", Vec::new());
+        }
+        let (.., done) = faulted(&changed, &p, &t, writing);
+        assert_eq!(done.unwrap_err().kind, ErrorKind::Io);
+    }
+}
+
+#[test]
+fn saving_during_a_backup_of_a_vault_without_all_its_history() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    with_history(&mut disk, &v);
+    v.put(&mut disk, 1, b"three", Vec::new());
+    v.compact(&mut disk, &[]);
+    // Preparing to write removes what is no longer listed.
+    let (_, mut writer) = v.writer(&mut disk);
+    let hist = files(&mut disk, &v.l.hist).remove(0);
+    disk.remove(&hist).unwrap();
+    let mut faulty = Faulty::new(disk);
+    let (l, key) = (v.l.clone(), v.u.again());
+    let mut lists_of_live = 0;
+    let saved = Rc::new(Cell::new(false));
+    let flag = saved.clone();
+    // Saved after the vault was looked at and before its files are copied.
+    faulty.rule(move |disk, op, path| {
+        lists_of_live += usize::from(op == Op::List && path == l.live);
+        let now = op == Op::List && (path == l.hist || lists_of_live == 2);
+        if now && !flag.get() {
+            flag.set(true);
+            let records = [record(5, b"later", Vec::new())];
+            writer
+                .commit(disk, &key.key, &records, &At(NOW + DAY), &mut SystemRng)
+                .unwrap();
+        }
+        None
+    });
+    let done = v.back_up(&mut faulty, &[], 20260101).unwrap();
+    assert!(done.raw && !done.cleared);
+    assert!(saved.get());
+    let source = open(&mut faulty.disk, &v.l, &v.u).unwrap();
+    assert!(contents(&source).contains(&b"later".to_vec()));
+    let (.., opened) = v.restored(&mut faulty.disk);
+    assert_eq!(contents(&opened), [b"three".to_vec()]);
+}
+
+#[test]
+fn an_attachment_in_place_that_is_not_the_backed_up_one_is_replaced() {
+    let (mut disk, p, _, file) = two_vaults();
+    let backup = p.last(&mut disk);
+    let place = attachment::path(&p.l, &file);
+    let whole = disk.bytes(&place).unwrap().to_vec();
+    let fetch = |disk: &mut MemDisk| {
+        let mut from = disk.clone();
+        backup.restore_attachment(&mut from, &p.folder(), 0, &file, disk, &p.l, &p.u)
+    };
+    for bad in [vec![1; 3], vec![2; 4]] {
+        disk.put(&place, bad);
+        fetch(&mut disk).unwrap();
+        assert_eq!(disk.bytes(&place), Some(&whole[..]));
+    }
+    // Both that were there are kept.
+    let kept = files(&mut disk, place.parent().unwrap());
+    for bad in [vec![1u8; 3], vec![2; 4]] {
+        assert!(kept.iter().any(|k| disk.bytes(k) == Some(&bad[..])));
+    }
+    // It stays where it was if the backup cannot give a better one.
+    disk.put(&place, vec![3; 5]);
+    let pool: Vec<PathBuf> = (0..=255u8)
+        .flat_map(|n| files(&mut disk, &p.folder().join("pool").join(format!("{n:02x}"))))
+        .collect();
+    for path in pool {
+        disk.remove(&path).unwrap();
+    }
+    assert_eq!(fetch(&mut disk).unwrap_err().kind, ErrorKind::NotFound);
+    assert_eq!(disk.bytes(&place), Some(&[3u8; 5][..]));
+}
+
+#[test]
+fn the_backup_just_made_is_kept_whatever_the_clock_said() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    for day in 20260101..=20260131 {
+        v.back_up(&mut disk, &[], day).unwrap();
+    }
+    v.back_up(&mut disk, &[], 20250101).unwrap();
+    let kept = lists(&mut disk, &v.folder()).unwrap();
+    assert!(kept
+        .iter()
+        .any(|p| p.to_string_lossy().contains("20250101")));
+}
+
+#[test]
+fn new_folders_of_backups_and_restores_are_synced_into_their_parents() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let file = with_history(&mut disk, &v);
+    let mut faulty = Faulty::new(disk);
+    v.back_up(&mut faulty, &[], 20260101).unwrap();
+    for dir in [PathBuf::from(PLACE), v.folder(), v.folder().join("pool")] {
+        assert!(faulty.synced.contains(&dir), "{dir:?}");
+    }
+    let backup = v.last(&mut faulty.disk);
+    let mut to = Faulty::new(MemDisk::default());
+    let l = Layout::new(
+        Path::new("n/v"),
+        Path::new("n/anchors"),
+        &v.u.header.vault(),
+    );
+    let mut from = faulty.disk.clone();
+    backup
+        .restore(&mut from, &v.folder(), 0, &v.u, &mut to, &l, true)
+        .unwrap();
+    let attachments = l.attachments.clone();
+    let dir = attachment::path(&l, &file).parent().unwrap().to_path_buf();
+    assert!(dir.starts_with(&attachments));
+    for dir in [PathBuf::from("n"), l.root.clone(), attachments] {
+        assert!(to.synced.contains(&dir), "{dir:?}");
+    }
+}
+
+#[test]
+fn looking_at_a_vault_needs_no_right_to_write() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    with_history(&mut disk, &v);
+    let mut disk = Faulty::new(disk);
+    disk.rule(|_, op, path| {
+        (op == Op::Open && path.extension().is_some()).then_some(ErrorKind::Io)
+    });
+    let opened = open(&mut disk, &v.l, &v.u).unwrap();
+    assert!(!opened.findings.history_incomplete);
+    assert!(read_older(&mut disk, &v.l, &v.u).unwrap().1);
+}
+
+#[test]
+fn a_candidate_that_cannot_be_read_is_not_passed_over() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let segment = files(&mut disk, &v.l.live).remove(0);
+    let mut bytes = disk.bytes(&segment).unwrap().to_vec();
+    // Only the search for later records looks at the second of these.
+    let second = bytes.len() as u64 + 4;
+    bytes.extend(b"FNR1".repeat(20));
+    disk.put(&segment, bytes);
+    let mut disk = Faulty::new(disk);
+    for kind in [ErrorKind::Io, ErrorKind::Cancelled] {
+        disk.rule(move |_, op, _| (op == Op::Read(second)).then_some(kind));
+        let opened = open(&mut disk, &v.l, &v.u);
+        assert_eq!(opened.map(|_| ()).unwrap_err().kind, kind);
+    }
+}
+
+#[test]
+fn headers_and_attachments_are_read_without_the_right_to_write() {
+    let mut disk = MemDisk::default();
+    let v = Vault::personal(&mut disk, "v");
+    let file = attachment::add(&mut disk, &v.l, &v.u, &mut &b"a file"[..], &mut SystemRng).unwrap();
+    let mut disk = Faulty::new(disk);
+    disk.rule(|_, op, _| (op == Op::Open).then_some(ErrorKind::Io));
+    open_with_password(&mut disk, &v.l.header, PASSWORD, RAM).unwrap();
+    let held = attachment::Attachment::open(&mut disk, &v.l, &v.u, &file).unwrap();
+    assert_eq!(*held.chunk(&mut disk, 0).unwrap(), b"a file");
+    attachment::get(&mut disk, &v.l, &file).unwrap();
+}
+
+#[test]
+fn a_folder_that_cannot_be_listed_is_counted_and_nothing_is_cleared() {
+    let (disk, p, t, file) = two_vaults();
+    let folder = attachment::path(&p.l, &file)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    // The attachment that the records need is in there, and is not counted twice.
+    let needed = Attachments {
+        needed: [file].into(),
+        ..Attachments::default()
+    };
+    let mut faulty = Faulty::new(disk.clone());
+    let listed = folder.clone();
+    faulty.rule(move |_, op, at| (op == Op::List && at == listed).then_some(ErrorKind::Io));
+    let source = Source {
+        attachments: &needed,
+        ..p.source()
+    };
+    let place = Path::new(PLACE);
+    let done = back_up(
+        &mut faulty,
+        place,
+        &source,
+        &[t.source()],
+        20260102,
+        NOW,
+        false,
+    );
+    let done = done.unwrap();
+    assert!(done.damaged == 1 && !done.incomplete && !done.cleared);
+    let (.., done) = faulted(&disk, &p, &t, move |_, op, at| {
+        (op == Op::List && at == folder).then_some(ErrorKind::Cancelled)
+    });
+    assert_eq!(done.unwrap_err().kind, ErrorKind::Cancelled);
+}
+
+#[test]
+fn a_file_put_aside_comes_back_if_that_cannot_be_put_on_the_disk() {
+    let (mut disk, p, _, file) = two_vaults();
+    let backup = p.last(&mut disk);
+    let place = attachment::path(&p.l, &file);
+    disk.put(&place, vec![3; 5]);
+    let dir = place.parent().unwrap().to_path_buf();
+    let mut faulty = Faulty::new(disk.clone());
+    let mut failed = false;
+    faulty.rule(move |_, op, at| {
+        let now = op == Op::SyncDir && at == dir && !failed;
+        failed |= now;
+        now.then_some(ErrorKind::Io)
+    });
+    let done = backup.restore_attachment(&mut disk, &p.folder(), 0, &file, &mut faulty, &p.l, &p.u);
+    assert_eq!(done.unwrap_err().kind, ErrorKind::Io);
+    assert_eq!(faulty.disk.bytes(&place), Some(&[3u8; 5][..]));
+}
+
+#[test]
+fn a_first_header_that_cannot_be_read_leaves_the_second() {
+    let mut disk = MemDisk::default();
+    let v = Vault::personal(&mut disk, "v");
+    let first = v.l.header.first.clone();
+    let mut faulty = Faulty::new(disk);
+    faulty
+        .rule(move |_, op, at| (matches!(op, Op::Read(_)) && at == first).then_some(ErrorKind::Io));
+    let unlocked = open_with_password(&mut faulty, &v.l.header, PASSWORD, RAM).unwrap();
+    assert!(unlocked.header == v.u.header);
+}
+
+/// A personal vault and its header as it was with each password, the oldest first.
+fn three_generations() -> (MemDisk, Vault, [Vec<u8>; 3]) {
+    let mut disk = MemDisk::default();
+    let mut v = Vault::personal(&mut disk, "v");
+    let first = v.l.header.first.clone();
+    let mut kept = vec![disk.bytes(&first).unwrap().to_vec()];
+    for password in [OTHER, "a third password, long enough"] {
+        let params = Argon2Params::MINIMUM;
+        change_password(
+            &mut disk,
+            &v.l.header,
+            &mut v.u,
+            password,
+            params,
+            RAM,
+            &mut SystemRng,
+        )
+        .unwrap();
+        kept.push(disk.bytes(&first).unwrap().to_vec());
+    }
+    (disk, v, kept.try_into().unwrap())
+}
+
+#[test]
+fn no_header_copy_is_written_while_one_cannot_be_read() {
+    let (mut disk, v, [one, two, three]) = three_generations();
+    let paths = v.l.header.clone();
+    let copies = [
+        (&paths.first, one),
+        (&paths.second, two),
+        (&paths.outside, three),
+    ];
+    for (path, bytes) in &copies {
+        disk.put(path, bytes.clone());
+    }
+    let outside = paths.outside.clone();
+    let mut faulty = Faulty::new(disk);
+    faulty.rule(move |_, op, at| {
+        (matches!(op, Op::Read(_)) && at == outside).then_some(ErrorKind::Io)
+    });
+    let mut unlocked = open_with_password(&mut faulty, &paths, OTHER, RAM).unwrap();
+    catch_up(&mut faulty, &paths, &mut unlocked).unwrap();
+    for (path, bytes) in &copies {
+        assert_eq!(faulty.disk.bytes(path), Some(&bytes[..]), "{path:?}");
+    }
+}
+
+#[test]
+fn one_older_folder_header_is_asked_about_when_the_other_is_gone_or_damaged() {
+    for other in [None, Some(vec![7u8; 10])] {
+        let (mut disk, v, [one, _, three]) = three_generations();
+        let paths = v.l.header.clone();
+        disk.put(&paths.first, one);
+        match &other {
+            Some(bytes) => disk.put(&paths.second, bytes.clone()),
+            None => disk.remove(&paths.second).unwrap(),
+        }
+        disk.put(&paths.outside, three.clone());
+        let password = "a third password, long enough";
+        let mut unlocked = password_opens(&mut disk, &v, password).unwrap();
+        assert!(unlocked.copies.folder_behind, "{other:?}");
+        let opened = open(&mut disk, &v.l, &unlocked).unwrap();
+        assert!(opened.needs_confirmation(&unlocked));
+        catch_up(&mut disk, &paths, &mut unlocked).unwrap();
+        for path in [&paths.first, &paths.second, &paths.outside] {
+            assert_eq!(disk.bytes(path), Some(&three[..]));
+        }
+    }
+}
+
+/// Each folder that leads to the attachment has to be on the disk.
+fn holding(place: &Path) -> Vec<PathBuf> {
+    let above = place.ancestors().skip(1).take(3);
+    above.map(Path::to_path_buf).collect()
+}
+
+#[test]
+fn an_attachment_found_in_place_is_synced_again() {
+    let (mut disk, p, _, file) = two_vaults();
+    let backup = p.last(&mut disk);
+    let place = attachment::path(&p.l, &file);
+    let above = holding(&place)[2].clone();
+    let mut faulty = Faulty::new(disk.clone());
+    faulty.disk.remove(&place).unwrap();
+    let mut failed = false;
+    let at_above = above.clone();
+    faulty.rule(move |_, op, at| {
+        let now = op == Op::SyncDir && at == at_above && !failed;
+        failed |= now;
+        now.then_some(ErrorKind::Io)
+    });
+    let mut fetch = |faulty: &mut Faulty| {
+        backup.restore_attachment(&mut disk, &p.folder(), 0, &file, faulty, &p.l, &p.u)
+    };
+    assert_eq!(fetch(&mut faulty).unwrap_err().kind, ErrorKind::Io);
+    // It is there and opens, but its name may not last yet.
+    assert!(faulty.disk.bytes(&place).is_some());
+    faulty.synced.clear();
+    fetch(&mut faulty).unwrap();
+    for dir in holding(&place) {
+        assert!(faulty.synced.contains(&dir), "{dir:?} {:?}", faulty.synced);
+    }
+}
+
+#[test]
+fn a_file_found_in_the_pool_is_synced_before_a_list_names_it() {
+    let mut disk = MemDisk::default();
+    let p = Vault::personal(&mut disk, "v");
+    p.put(&mut disk, 1, b"one", Vec::new());
+    let mut faulty = Faulty::new(disk.clone());
+    let pool = folder(Path::new(PLACE), &p.u.header.vault()).join("pool");
+    let mut failed = None;
+    let failing = Rc::new(std::cell::RefCell::new(None::<PathBuf>));
+    let seen = failing.clone();
+    let under = pool.clone();
+    faulty.rule(move |_, op, at| {
+        let now = op == Op::SyncDir && at.parent() == Some(under.as_path()) && failed.is_none();
+        if now {
+            failed = Some(());
+            *seen.borrow_mut() = Some(at.to_path_buf());
+        }
+        now.then_some(ErrorKind::Io)
+    });
+    let run = |faulty: &mut Faulty| p.back_up(faulty, &[], 20260101);
+    assert_eq!(run(&mut faulty).unwrap_err().kind, ErrorKind::Io);
+    let dir = failing.borrow().clone().unwrap();
+    faulty.synced.clear();
+    run(&mut faulty).unwrap();
+    for dir in [dir.as_path(), pool.as_path(), pool.parent().unwrap()] {
+        assert!(faulty.synced.iter().any(|d| d == dir), "{dir:?}");
+    }
+}
+
+/// Opens a vault and makes it ready to be written.
+fn start<D: Disk>(v: &Vault, disk: &mut D) -> u64 {
+    let mut opened = open(disk, &v.l, &v.u).unwrap();
+    let len = opened.position.len;
+    opened.start_writing(disk, &v.l, &v.u, false, NOW).unwrap();
+    len
+}
+
+#[test]
+fn a_tail_that_was_saved_is_synced_and_a_left_over_does_not_stop_writing() {
+    for saved in [true, false] {
+        let mut disk = MemDisk::default();
+        let v = Vault::personal(&mut disk, "v");
+        let (_, mut w) = v.writer(&mut disk);
+        let records = [record(1, b"one", Vec::new())];
+        w.commit(&mut disk, &v.u.key, &records, &At(NOW), &mut SystemRng)
+            .unwrap();
+        let segment = segment_path(&v.l, &w);
+        let mut bytes = disk.bytes(&segment).unwrap().to_vec();
+        bytes.extend([9u8; 100]);
+        disk.put(&segment, bytes);
+        let mut once = disk.clone();
+        let len = start(&v, &mut once);
+        if saved {
+            // Saved, with the segment as it was.
+            for tail in files(&mut once, &v.l.recovered) {
+                let kept = once.bytes(&tail).unwrap().to_vec();
+                disk.put(&tail, kept);
+            }
+        }
+        // Left over from a time that was cut short.
+        let name = segment.file_stem().unwrap().to_string_lossy().into_owned();
+        let left =
+            v.l.recovered
+                .join(format!("{:016x}-{name}-{len:x}.tail.new", 1u64));
+        disk.put(&left, vec![1; 3]);
+        let mut faulty = Faulty::new(disk);
+        let shut = left.clone();
+        faulty.rule(move |_, op, at| (op == Op::Remove && at == shut).then_some(ErrorKind::Io));
+        start(&v, &mut faulty);
+        assert!(faulty.synced.contains(&v.l.recovered), "{saved}");
+        let kept = files(&mut faulty.disk, &v.l.recovered);
+        let tails = kept.iter().filter(|p| p.extension().unwrap() == "tail");
+        assert_eq!(tails.count(), 1, "{saved} {kept:?}");
+    }
+}

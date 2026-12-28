@@ -1,0 +1,59 @@
+[package]
+name = "fastnotes-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "fastnotes-trial"
+path = "src/main.rs"
+
+[dependencies]
+fast-log = { workspace = true }
+fastnotes-core = { path = "../core" }
+fastnotes-edit = { path = "../edit" }
+fastnotes-note = { path = "../note" }
+fastnotes-team = { path = "../team" }
+fastnotes-vault = { path = "../vault" }
+fastnotes-work = { path = "../work" }
+# To read and fill in templates of Word.
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+quick-xml = "=0.43.0"
+# To write all notes as JSON.
+serde_json = "=1.0.157"
+unicode-segmentation = "1"
+zeroize = "=1.8.2"
+
+# What only tests may do; the tests ask for it through the line below.
+[features]
+test-hooks = []
+
+[dev-dependencies]
+fastnotes-app = { path = ".", features = ["test-hooks"] }
+fastnotes-vault = { path = "../vault", features = ["test-hooks"] }
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+
+# The shared widgets and Windows' own API; nothing of it is built elsewhere.
+[target.'cfg(windows)'.dependencies]
+fast-ui = { git = "https://github.com/cct08311github/fast-common", rev = "e427e46250297fc8c85bba638f40404439ce7be1" }
+fast-look = { git = "https://github.com/cct08311github/fast-common", rev = "e427e46250297fc8c85bba638f40404439ce7be1" }
+windows-numerics = "=0.3.1"
+windows = { version = "=0.62.2", features = [
+  "Win32_Foundation", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_NetworkManagement_WNet", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_Globalization", "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Kernel", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Controls", "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-core = "=0.62.2"
+# Taking a picture of a window.
+windows = { version = "=0.62.2", features = ["Win32_Storage_Xps"] }

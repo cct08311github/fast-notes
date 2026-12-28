@@ -1,0 +1,660 @@
+//! What is shown before the notes: making a vault, unlocking it, waiting, and what
+//! has to be read first.
+
+use fast_ui::d2d::Renderer;
+use fast_ui::input::{Event, Key};
+use fast_ui::paint::{Font, Painter, Rect, Text};
+use fast_ui::theme::{CONTROL, GAP};
+use fast_ui::widgets::{next_focus, Button, ButtonKind, Card, CardKind, Field, FieldAction, Focus};
+use fastnotes_vault::quick::MIN_SHORT_CHARS;
+use zeroize::Zeroizing;
+
+use super::edits::Edit;
+use super::work::Work;
+
+/// Width of what is asked.
+const WIDTH: f32 = 420.0;
+
+/// What a form asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// A master password for a new vault, twice.
+    New,
+    /// The master password.
+    Password,
+    /// The recovery key.
+    Recovery,
+    /// The master password of a backup.
+    Restore,
+    /// The recovery key of a backup.
+    RestoreKey,
+    /// The short password that was chosen when the notes were last unlocked in full.
+    Quick,
+    /// The master password and a new one, twice.
+    Change,
+    /// The recovery key and a new master password, twice.
+    ChangeByKey,
+    /// Something to be kept while the notes are locked.
+    Jot,
+}
+
+impl Ask {
+    /// Whether it is for a backup.
+    pub fn restores(self) -> bool {
+        matches!(self, Ask::Restore | Ask::RestoreKey)
+    }
+
+    /// Whether it is for a new master password.
+    pub fn changes(self) -> bool {
+        matches!(self, Ask::Change | Ask::ChangeByKey)
+    }
+
+    fn by_key(self) -> bool {
+        matches!(self, Ask::Recovery | Ask::RestoreKey | Ask::ChangeByKey)
+    }
+
+    /// Whether a short password can be chosen with it.
+    pub fn shortens(self) -> bool {
+        matches!(self, Ask::Password | Ask::Recovery)
+    }
+
+    /// The other way to unlock the same.
+    pub fn other(self) -> Ask {
+        match self {
+            Ask::New => Ask::New,
+            Ask::Password => Ask::Recovery,
+            Ask::Recovery | Ask::Quick => Ask::Password,
+            Ask::Restore => Ask::RestoreKey,
+            Ask::RestoreKey => Ask::Restore,
+            Ask::Change => Ask::ChangeByKey,
+            Ask::ChangeByKey => Ask::Change,
+            Ask::Jot => Ask::Jot,
+        }
+    }
+}
+
+/// What came of an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// The form was filled in.
+    Done,
+    /// The other way to unlock was chosen.
+    Other,
+    /// The notes are to come from a backup.
+    Restore,
+    /// Another master password is wanted.
+    Change,
+    /// Something is to be jotted down, without unlocking.
+    Jot,
+    /// An older backup is wanted.
+    Earlier,
+    /// Nothing is to be restored or changed.
+    Leave,
+}
+
+/// What a form offers besides what it asks for.
+#[derive(Clone, Copy, Debug)]
+pub struct Offers {
+    /// No notes are kept in memory, so that others can be restored in their place or the
+    /// password changed.
+    pub closed: bool,
+    /// Something can be jotted down while the notes are locked.
+    pub jots: bool,
+}
+
+/// A form with up to three fields for secrets.
+pub struct Gate {
+    /// What it asks for.
+    pub ask: Ask,
+    fields: Vec<(Field, Edit)>,
+    buttons: Vec<Button>,
+    /// What each button stands for.
+    answers: Vec<Answer>,
+    says: (&'static str, String),
+    title: Rect,
+    words: Rect,
+    /// How high all of the words are, for tests.
+    #[cfg(feature = "test-hooks")]
+    needed: f32,
+}
+
+impl Gate {
+    /// The form, with what went wrong the last time. `about` tells which backup it is
+    /// for, or what was done just now. The fields are secrets but the one for `jot`.
+    pub fn new(
+        ask: Ask,
+        mut edits: [Edit; 3],
+        jot: Edit,
+        about: &str,
+        offers: Offers,
+        error: Option<&str>,
+    ) -> Gate {
+        let closed = offers.closed;
+        const KEY: &str = "復原金鑰（九組，每組四個字）";
+        const NEW: &str = "新的主密碼（至少 12 個字）";
+        const SHORT: &str = "短密碼（可不填，至少 6 個字）";
+        let labels: &[&str] = match ask {
+            Ask::New => &["主密碼（至少 12 個字）", "再輸入一次"],
+            Ask::Password if closed => &["主密碼", SHORT],
+            Ask::Recovery if closed => &[KEY, SHORT],
+            Ask::Password => &["主密碼"],
+            Ask::Quick => &["短密碼"],
+            Ask::Restore => &["備份當時的主密碼"],
+            Ask::Recovery | Ask::RestoreKey => &[KEY],
+            Ask::Change => &["目前的主密碼", NEW, "再輸入一次新的"],
+            Ask::ChangeByKey => &[KEY, NEW, "再輸入一次新的"],
+            Ask::Jot => &["要記的事"],
+        };
+        jot.set("");
+        jot.place(None, 1.0);
+        if ask == Ask::Jot {
+            edits[0] = jot;
+        }
+        let fields = labels
+            .iter()
+            .zip(edits)
+            .enumerate()
+            .map(|(i, (label, edit))| {
+                let masked = ask != Ask::Jot && (i > 0 || !ask.by_key());
+                let mut field = Field::new("");
+                field.label = (*label).into();
+                field.masked = masked;
+                edit.set("");
+                if ask != Ask::Jot {
+                    edit.hide_text(masked);
+                }
+                (field, edit)
+            });
+        let mut fields: Vec<_> = fields.collect();
+        if let Some((field, _)) = fields.first_mut() {
+            field.error = error.map(str::to_string);
+        }
+        let first = match ask {
+            Ask::New => "建立筆記庫",
+            Ask::Password | Ask::Recovery | Ask::Quick => "解鎖",
+            Ask::Restore | Ask::RestoreKey => "還原",
+            Ask::Change | Ask::ChangeByKey => "更改主密碼",
+            Ask::Jot => "記下",
+        };
+        let other = match ask.by_key() || ask == Ask::Quick {
+            true => "改用主密碼",
+            false => "改用復原金鑰",
+        };
+        let change = match ask {
+            Ask::Recovery => "設定新的主密碼",
+            _ => "更改主密碼",
+        };
+        let unlocks = ask.shortens();
+        let more = [
+            (!matches!(ask, Ask::New | Ask::Jot), Answer::Other, other),
+            (
+                (unlocks || ask == Ask::Quick) && offers.jots,
+                Answer::Jot,
+                "先記一筆",
+            ),
+            (unlocks && closed, Answer::Change, change),
+            (
+                (unlocks || ask == Ask::New) && closed,
+                Answer::Restore,
+                "從備份還原",
+            ),
+            (ask.restores(), Answer::Earlier, "更早的一份"),
+            (
+                ask.restores() || ask.changes() || ask == Ask::Jot,
+                Answer::Leave,
+                "取消",
+            ),
+        ];
+        let mut buttons = vec![Button::new(first, ButtonKind::Primary)];
+        let mut answers = vec![Answer::Done];
+        for (_, answer, label) in more.into_iter().filter(|(shown, ..)| *shown) {
+            buttons.push(Button::new(label, ButtonKind::Normal));
+            answers.push(answer);
+        }
+        Gate {
+            ask,
+            fields,
+            buttons,
+            answers,
+            says: says(ask, about),
+            title: Rect::default(),
+            words: Rect::default(),
+            #[cfg(feature = "test-hooks")]
+            needed: 0.0,
+        }
+    }
+
+    /// What is under the title and what went wrong, for tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn told(&self) -> String {
+        let error = self
+            .fields
+            .first()
+            .and_then(|(field, _)| field.error.clone());
+        format!("{}{}", self.says.1, error.unwrap_or_default())
+    }
+
+    /// Tells what went wrong.
+    pub fn refuse(&mut self, why: &str) {
+        if let Some((field, _)) = self.fields.first_mut() {
+            field.error = Some(why.into());
+        }
+    }
+
+    /// Places everything in the middle. Where there is not room for all of it, the column
+    /// gets wider, then begins higher up, and then the words get less, never the fields
+    /// and buttons.
+    pub fn layout(&mut self, bounds: Rect, scale: f32, m: &Renderer) {
+        let most = (bounds.w - 8.0 * GAP).max(1.0);
+        let above = Font::Title.line() + 2.0 * GAP;
+        let mut w = WIDTH.min(most);
+        let (wanted, room) = loop {
+            let x = bounds.x + ((bounds.w - w) / 2.0).floor();
+            let wanted = fast_ui::paint::Measure::measure(m, &self.says.1, Font::Body, Some(w)).1;
+            // Under the words.
+            let mut below = 6.0 * GAP;
+            for (field, edit) in &mut self.fields {
+                field.focused = edit.focused();
+                field.filled = !edit.text().is_empty();
+                below += field.place(x, 0.0, w, m) + 4.0 * GAP;
+            }
+            below += self.flow(x, 0.0, w, m);
+            let room = bounds.h - 2.0 * GAP - above - below;
+            if wanted <= room || w >= most {
+                break (wanted, room);
+            }
+            w = most;
+        };
+        let x = bounds.x + ((bounds.w - w) / 2.0).floor();
+        let top = (bounds.h * 0.18).min(2.0 * GAP + room - wanted);
+        let top = top.max(2.0 * GAP).floor();
+        self.title = Rect::new(x, top, w, Font::Title.line());
+        let mut y = top + above;
+        let mut high = wanted;
+        if wanted > room + 2.0 * GAP - top {
+            // Whole lines only.
+            let line = Font::Body.line();
+            high = ((room + 2.0 * GAP - top) / line).floor().max(0.0) * line;
+        }
+        self.words = Rect::new(x, y, w, high);
+        #[cfg(feature = "test-hooks")]
+        {
+            self.needed = wanted;
+        }
+        y = self.words.bottom() + 6.0 * GAP;
+        for (field, edit) in &mut self.fields {
+            y += field.place(x, y, w, m) + 4.0 * GAP;
+            edit.place(field.editing().then(|| field.edit_rect()), scale);
+        }
+        self.flow(x, y, w, m);
+    }
+
+    /// Places the buttons in rows from `y` on, and tells how much of the height they take.
+    fn flow(&mut self, x: f32, mut y: f32, w: f32, m: &Renderer) -> f32 {
+        let from = y;
+        let mut at = x;
+        for button in &mut self.buttons {
+            let wide = button.width(m);
+            if at > x && at + wide > x + w {
+                (at, y) = (x, y + CONTROL + 2.0 * GAP);
+            }
+            button.rect = Rect::new(at, y + GAP, wide, CONTROL);
+            at += wide + 2.0 * GAP;
+        }
+        match self.buttons.is_empty() {
+            true => 0.0,
+            false => y - from + GAP + CONTROL,
+        }
+    }
+
+    /// Where the words are and how high all of them are, and what is around all that is
+    /// placed, each as left, top, width and height; for tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn places(&self) -> ([f32; 4], f32, [f32; 4]) {
+        let fields = self.fields.iter().map(|(field, _)| field.box_rect());
+        let buttons = self.buttons.iter().map(|button| button.rect);
+        let all = fields
+            .chain(buttons)
+            .chain([self.title, self.words])
+            .collect::<Vec<_>>();
+        let least = |of: fn(&Rect) -> f32| all.iter().map(of).fold(f32::MAX, f32::min);
+        let most = |of: fn(&Rect) -> f32| all.iter().map(of).fold(f32::MIN, f32::max);
+        let (left, top) = (least(|r| r.x), least(|r| r.y));
+        let around = [
+            left,
+            top,
+            most(|r| r.right()) - left,
+            most(|r| r.bottom()) - top,
+        ];
+        let words = self.words;
+        ([words.x, words.y, words.w, words.h], self.needed, around)
+    }
+
+    /// Draws it.
+    pub fn paint(&self, p: &mut Painter) {
+        let (title, words) = &self.says;
+        let t = p.theme;
+        p.text(Text::new(self.title, title, Font::Title, t.text));
+        p.text(Text::wrapped(self.words, words, Font::Body, t.text_dim));
+        for (field, _) in &self.fields {
+            field.paint(p);
+        }
+        for button in &self.buttons {
+            button.paint(p);
+        }
+    }
+
+    /// Lets typing go to the first field.
+    pub fn start(&self) {
+        if let Some((_, edit)) = self.fields.first() {
+            edit.focus();
+        }
+    }
+
+    /// Follows the mouse.
+    pub fn mouse(&mut self, event: &Event) -> Option<Answer> {
+        let mut into = None;
+        for (field, edit) in &mut self.fields {
+            if field.event(event) == Some(FieldAction::Focus) {
+                into = Some(*edit);
+            }
+        }
+        if let Some(edit) = into {
+            self.focus_button(None);
+            edit.focus();
+        }
+        if let Event::Down(..) = event {
+            self.focus_button(None);
+        }
+        let hit = (0..self.buttons.len()).filter(|&i| self.buttons[i].event(event));
+        self.answers.get(hit.last()?).copied()
+    }
+
+    fn focus_button(&mut self, at: Option<usize>) {
+        for (i, button) in self.buttons.iter_mut().enumerate() {
+            button.focus = if at == Some(i) {
+                Focus::Keyboard
+            } else {
+                Focus::None
+            };
+        }
+    }
+
+    /// Follows a key; Tab goes round fields and buttons. `leave` takes the keyboard
+    /// out of the fields.
+    pub fn key(&mut self, key: Key, shift: bool, leave: impl Fn()) -> Option<Answer> {
+        let fields = self.fields.len();
+        let field = self.fields.iter().position(|(_, edit)| edit.focused());
+        let button = self.buttons.iter().position(|b| b.focus != Focus::None);
+        match key {
+            Key::Tab => {
+                let now = field.or(button.map(|b| b + fields));
+                let next = next_focus(now, fields + self.buttons.len(), shift, |_| true)?;
+                self.focus_button(next.checked_sub(fields));
+                match self.fields.get(next) {
+                    Some((_, edit)) => edit.focus(),
+                    None => leave(),
+                }
+                None
+            }
+            Key::Enter => match field {
+                // The short password can be left out, so nobody is led to it.
+                Some(at) if at + 1 < fields && !self.ask.shortens() => {
+                    self.fields[at + 1].1.focus();
+                    None
+                }
+                Some(_) => Some(Answer::Done),
+                None => self.press(key),
+            },
+            _ => self.press(key),
+        }
+    }
+
+    fn press(&mut self, key: Key) -> Option<Answer> {
+        let at = self.buttons.iter().position(|b| b.focus != Focus::None)?;
+        self.buttons[at]
+            .event(&Event::Key(key))
+            .then(|| self.answers.get(at).copied())?
+    }
+
+    /// The secret typed, and the new master password or the short one that was chosen, if
+    /// they can be right; otherwise the form says why not.
+    pub fn secrets(&mut self) -> Option<(Zeroizing<String>, Option<Zeroizing<String>>)> {
+        let typed: Vec<_> = self.fields.iter().map(|(_, edit)| edit.text()).collect();
+        // Where the new password is; it is typed once more in the next field.
+        let new = typed.len().checked_sub(2).filter(|_| !self.ask.shortens());
+        let empty = typed.iter().position(|typed| typed.is_empty());
+        let short = typed.get(1).filter(|_| self.ask.shortens());
+        let wrong = if let Some(at) = empty.filter(|at| *at == 0 || short.is_none()) {
+            Some((at, "請先輸入。"))
+        } else if short.is_some_and(|short| (1..MIN_SHORT_CHARS).contains(&short.chars().count())) {
+            Some((1, "短密碼至少要 6 個字；不用的話請留空。"))
+        } else if new.is_some_and(|at| typed[at].chars().count() < 12) {
+            Some((new?, "主密碼至少要 12 個字。"))
+        } else if new.is_some_and(|at| typed[at] != typed[at + 1]) {
+            Some((new? + 1, "兩次輸入的主密碼不一樣。"))
+        } else if self.ask == Ask::Change && typed[0] == typed[1] {
+            Some((1, "新的主密碼和目前的一樣。"))
+        } else {
+            None
+        };
+        for (field, _) in &mut self.fields {
+            field.error = None;
+        }
+        if let Some((at, why)) = wrong {
+            self.fields[at].0.error = Some(why.into());
+            self.fields[at].1.focus();
+            return None;
+        }
+        let mut typed = typed.into_iter();
+        let secret = typed.next()?;
+        let new = typed
+            .next()
+            .filter(|new| self.ask != Ask::New && !new.is_empty());
+        Some(match self.ask {
+            ask if ask.by_key() => (tidy(&secret), new),
+            _ => (secret, new),
+        })
+    }
+
+    /// Empties the fields and leaves them where they are.
+    pub fn empty(&self) {
+        for (_, edit) in &self.fields {
+            edit.set("");
+        }
+    }
+
+    /// Takes the secrets out of the fields.
+    pub fn clear(&self) {
+        for (_, edit) in &self.fields {
+            edit.set("");
+            edit.place(None, 1.0);
+        }
+    }
+}
+
+/// A recovery key as it was shown: written by hand and typed again, it may have other
+/// spaces, lines and case.
+fn tidy(typed: &str) -> Zeroizing<String> {
+    let mut key = Zeroizing::new(String::with_capacity(2 * typed.len()));
+    let parts = typed.chars().filter(|c| !c.is_whitespace() && *c != '-');
+    for (i, c) in parts.enumerate() {
+        if i > 0 && i % 4 == 0 {
+            key.push('-');
+        }
+        key.push(c.to_ascii_uppercase());
+    }
+    key
+}
+
+/// The title and what is under it.
+fn says(ask: Ask, about: &str) -> (&'static str, String) {
+    match ask {
+        Ask::Password | Ask::Quick if !about.is_empty() => ("解鎖筆記", about.into()),
+        Ask::Jot => (
+            "先記一筆",
+            "不用解鎖就能寫。內容會加密存放，寫下後在這裡看不到，下次解鎖時自動成為一則筆記。".into(),
+        ),
+        Ask::New => (
+            "建立你的筆記庫",
+            "筆記全部加密存在這台電腦，不會連上網路。主密碼忘記時只能用復原金鑰開啟，沒有其他辦法。".into(),
+        ),
+        Ask::Password => (
+            "解鎖筆記",
+            "輸入主密碼以開啟筆記庫。也填短密碼的話，之後鎖定時用它就能解鎖，直到電腦睡眠或程式關閉。短密碼不存檔，只能防止旁人順手打開。".into(),
+        ),
+        Ask::Quick => (
+            "解鎖筆記",
+            "輸入剛才設定的短密碼。".into(),
+        ),
+        Ask::Recovery => (
+            "用復原金鑰解鎖",
+            "輸入建立筆記庫時抄下的復原金鑰，包含中間的橫線。忘記主密碼時，請按「設定新的主密碼」。".into(),
+        ),
+        Ask::Change | Ask::ChangeByKey => (
+            if ask == Ask::Change { "更改主密碼" } else { "設定新的主密碼" },
+            "復原金鑰不變，原來抄下的仍然有效。更改前做的備份，還是要用當時的主密碼或復原金鑰開啟。".into(),
+        ),
+        Ask::Restore | Ask::RestoreKey => (
+            "從備份還原",
+            format!("{about}。這台電腦上原來的筆記會整份移到旁邊保留，不會刪除。只想找回幾則時，請取消，解鎖後用「今天」頁的「備份」。"),
+        ),
+    }
+}
+
+/// What a notice stands before.
+pub enum Then {
+    /// The recovery key was shown once; the notes come next.
+    Key(Box<Work>),
+    /// The vault is older than it was: go on with it, or only look.
+    Older(Box<Work>),
+    /// Nothing can be done here; the window closes.
+    Close,
+}
+
+/// Something that has to be read before going on.
+pub struct Notice {
+    card: Card,
+    key: Option<Zeroizing<String>>,
+    place: Rect,
+    /// What comes next.
+    pub then: Then,
+}
+
+impl Notice {
+    /// Shows the recovery key this once.
+    pub fn key(key: Zeroizing<String>, work: Box<Work>) -> Notice {
+        let card = Card::new(
+            CardKind::Info,
+            "請抄下復原金鑰",
+            "忘記主密碼時，只有它能打開你的筆記。這個畫面只會出現一次，程式不會另外留存。",
+            "抄在紙上，和電腦分開放。不要拍照上傳，也不要存在這台電腦。",
+            vec![Button::new("已經抄好，開始使用", ButtonKind::Primary)],
+        );
+        let mut notice = Notice::new(card, Some(key), Then::Key(work));
+        // Enter is still down from the form, and must not take the key away unseen.
+        for button in &mut notice.card.buttons {
+            button.focus = Focus::None;
+        }
+        notice
+    }
+
+    /// Asks whether to go on with an older vault.
+    pub fn older(which: &str, said: Option<&str>, work: Box<Work>) -> Notice {
+        // What has just happened goes first, as this is all that is shown.
+        let said = said.map(|said| format!("{said}。")).unwrap_or_default();
+        let card = Card::new(
+            CardKind::Warning,
+            &format!("{which}比上次開啟時舊，或內容不同"),
+            &format!("{said}可能是還原了備份，也可能是檔案被換掉。最近的修改也許不在裡面。"),
+            "如果剛還原過備份，可以繼續使用。不確定時請先只看，不會更動任何檔案。",
+            vec![
+                Button::new("先只看，不修改", ButtonKind::Primary),
+                Button::new("繼續使用這份", ButtonKind::Normal),
+            ],
+        );
+        Notice::new(card, None, Then::Older(work))
+    }
+
+    /// Tells why there is nothing to open.
+    pub fn failed(reason: &str) -> Notice {
+        let card = Card::new(
+            CardKind::Error,
+            "無法開啟筆記",
+            reason,
+            "沒有更動任何檔案。",
+            vec![
+                Button::new("關閉", ButtonKind::Primary),
+                Button::new("從備份還原", ButtonKind::Normal),
+            ],
+        );
+        Notice::new(card, None, Then::Close)
+    }
+
+    fn new(mut card: Card, key: Option<Zeroizing<String>>, then: Then) -> Notice {
+        if let Some(button) = card.buttons.first_mut() {
+            button.focus = Focus::Pointer;
+        }
+        Notice {
+            card,
+            key,
+            place: Rect::default(),
+            then,
+        }
+    }
+
+    /// What it says, for tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn told(&self) -> String {
+        let card = &self.card;
+        [&card.title, &card.reason, &card.next]
+            .map(String::as_str)
+            .concat()
+    }
+
+    /// Places it in the middle.
+    pub fn layout(&mut self, bounds: Rect, m: &Renderer) {
+        let w = (WIDTH + 60.0).min(bounds.w - 8.0 * GAP).max(1.0);
+        let x = bounds.x + ((bounds.w - w) / 2.0).floor();
+        let y = (bounds.h * 0.18).floor();
+        let above = if self.key.is_some() { 64.0 } else { 0.0 };
+        self.place = Rect::new(x, y, w, 48.0);
+        self.card.place(x, y + above, w, m);
+    }
+
+    /// Draws it.
+    pub fn paint(&self, p: &mut Painter) {
+        if let Some(key) = &self.key {
+            let t = p.theme;
+            p.fill(self.place, fast_ui::theme::CORNER, t.control);
+            p.frame(self.place, fast_ui::theme::CORNER, 1.0, t.border);
+            let text = Text::new(self.place, key, Font::Mono, t.text);
+            p.text(text.centered().sensitive());
+        }
+        self.card.paint(p);
+    }
+
+    /// Follows the mouse: the button that was clicked.
+    pub fn mouse(&mut self, event: &Event) -> Option<usize> {
+        self.card.event(event)
+    }
+
+    /// Follows a key: the button that was pressed.
+    pub fn key_down(&mut self, key: Key, shift: bool) -> Option<usize> {
+        let buttons = &mut self.card.buttons;
+        let now = buttons.iter().position(|b| b.focus != Focus::None);
+        if key == Key::Tab {
+            let next = next_focus(now, buttons.len(), shift, |_| true);
+            for (i, button) in buttons.iter_mut().enumerate() {
+                button.focus = if next == Some(i) {
+                    Focus::Keyboard
+                } else {
+                    Focus::None
+                };
+            }
+            return None;
+        }
+        let at = now?;
+        buttons.get_mut(at)?.event(&Event::Key(key)).then_some(at)
+    }
+}
