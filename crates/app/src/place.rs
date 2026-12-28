@@ -106,6 +106,25 @@ pub struct Restored {
     pub old_left: Vec<String>,
 }
 
+/// Why [`Place::restore`] did not restore.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unrestored {
+    /// What went wrong.
+    pub kind: ErrorKind,
+    /// Set if an earlier restore that had stopped half way was ended on the way, with
+    /// what that left to tell. The notes are then other ones than before.
+    pub ended: Option<Option<String>>,
+}
+
+impl From<Error> for Unrestored {
+    fn from(error: Error) -> Self {
+        Unrestored {
+            kind: error.kind,
+            ended: None,
+        }
+    }
+}
+
 /// A team space that a restore could not bring back.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Gone {
@@ -303,23 +322,33 @@ impl Place {
 
     /// Puts what is in a backup in the place of what is here. Until all of it is copied and
     /// checked, nothing changes.
-    pub fn restore(&self, found: &Found, secret: &Secret) -> Result<Restored, Error> {
+    pub fn restore(&self, found: &Found, secret: &Secret) -> Result<Restored, Unrestored> {
         self.put_back(found, secret)
-            .inspect_err(|error| lost(error))
+            .inspect_err(|error| lost(&Error::new(error.kind)))
     }
 
     /// What [`Place::restore`] does.
-    fn put_back(&self, found: &Found, secret: &Secret) -> Result<Restored, Error> {
-        // One that stopped half way is ended first, as its copy is about to be removed.
-        let before = self.resume()?.and_then(|ended| ended.words().1);
+    fn put_back(&self, found: &Found, secret: &Secret) -> Result<Restored, Unrestored> {
         let (backup, from) = found.backup();
+        // Nothing here changes for a wrong secret.
         let own = found.unlock(secret, self.memory)?;
-        std::fs::create_dir_all(&self.root).map_err(|e| failed(e))?;
-        let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
-        let mut restored =
-            self.put_locked(backup, from, own, |folder| RealDisk.sync_dir(folder))?;
-        restored.before = before.or(restored.before);
-        Ok(restored)
+        // One that stopped half way is ended first, as its copy is about to be removed.
+        let ended = self.resume()?.map(|ended| ended.words().1);
+        let put = || -> Result<Restored, Unrestored> {
+            std::fs::create_dir_all(&self.root).map_err(|e| failed(e))?;
+            let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
+            self.put_locked(backup, from, own, |folder| RealDisk.sync_dir(folder))
+        };
+        match put() {
+            Ok(mut restored) => {
+                restored.before = ended.flatten().or(restored.before);
+                Ok(restored)
+            }
+            Err(error) => Err(Unrestored {
+                ended: ended.or(error.ended),
+                ..error
+            }),
+        }
     }
 
     /// What is done of [`Place::restore`] while [`RESTORES`] is held.
@@ -329,11 +358,24 @@ impl Place {
         from: &Path,
         own: Unlocked,
         sync: impl FnMut(&Path) -> Result<(), Error>,
-    ) -> Result<Restored, Error> {
+    ) -> Result<Restored, Unrestored> {
         // Another may have stopped half way since, and what it copied is about to be
         // removed. Goes before the vault is made, as it may have to be moved here.
-        let ended = self.end_marked(sync)?;
-        let before = ended.and_then(|ended| ended.words().1);
+        let ended = self.end_marked(sync)?.map(|ended| ended.words().1);
+        match self.put_over(backup, from, own) {
+            Ok(mut restored) => {
+                restored.before = ended.flatten();
+                Ok(restored)
+            }
+            Err(error) => Err(Unrestored {
+                kind: error.kind,
+                ended,
+            }),
+        }
+    }
+
+    /// The rest of [`Place::put_locked`], once no restore is left half done.
+    fn put_over(&self, backup: &Backup, from: &Path, own: Unlocked) -> Result<Restored, Error> {
         // Still marked: the moves are not known to be on the disk, so nothing is removed.
         if self.marked().map_err(|e| failed(e))? {
             return Err(ErrorKind::Io.into());
@@ -396,13 +438,7 @@ impl Place {
             });
         }
         let names: Vec<String> = known.iter().map(|space| folder(&space.vault)).collect();
-        let (mut newer, spaces_unread) = match vaults_below(&self.spaces) {
-            Ok(found) => (found, false),
-            Err(error) => {
-                fast_log::error("Restore", &error);
-                (Vec::new(), true)
-            }
-        };
+        let (mut newer, seen_all) = vaults_below(&self.spaces);
         newer.retain(|name| !names.contains(name));
         let jots = self.keep_jots(&there);
         // Nothing can be moved while it is open.
@@ -423,8 +459,8 @@ impl Place {
             jots_left: jots.unwrap_or(0),
             jots_unread: jots.is_none(),
             newer,
-            spaces_unread,
-            before,
+            spaces_unread: !seen_all,
+            before: None,
             resumed: false,
             missing,
             old_left,
@@ -635,13 +671,7 @@ impl Place {
     /// it, so this is told from the disk.
     fn left_after(&self, name: &str) -> Restored {
         let old = Place::new(&self.root.join(name), self.memory);
-        let (mut old_left, spaces_unread) = match vaults_below(&old.spaces) {
-            Ok(found) => (found, false),
-            Err(error) => {
-                fast_log::error("Restore", &error);
-                (Vec::new(), true)
-            }
-        };
+        let (mut old_left, seen_all) = vaults_below(&old.spaces);
         old_left.retain(|space| !has_vault(&self.spaces.join(space)));
         let jots = self.jots_not_here(&old);
         Restored {
@@ -649,7 +679,7 @@ impl Place {
             jots_left: jots.unwrap_or(0),
             jots_unread: jots.is_none(),
             newer: Vec::new(),
-            spaces_unread,
+            spaces_unread: !seen_all,
             before: None,
             resumed: true,
             missing: Vec::new(),
@@ -969,7 +999,7 @@ impl Place {
     /// Whether there is a vault below the spaces that no key was kept for.
     fn unknown_space(&self, known: &[Space]) -> bool {
         let known: Vec<String> = known.iter().map(|space| folder(&space.vault)).collect();
-        let found = vaults_below(&self.spaces).unwrap_or_default();
+        let (found, _) = vaults_below(&self.spaces);
         found.iter().any(|name| !known.contains(name))
     }
 
@@ -1090,21 +1120,45 @@ fn has_vault(root: &Path) -> bool {
     root.join("vault.hdr").exists() || root.join("vault.hdr2").exists()
 }
 
-/// The names of the folders below `spaces` with a vault that was finished, in order.
-/// Making one may have stopped before there was anything in it, or before its key was
-/// kept: then nobody has written in it.
-fn vaults_below(spaces: &Path) -> std::io::Result<Vec<String>> {
-    let folders = match std::fs::read_dir(spaces) {
-        Ok(folders) => folders,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+/// The names of the folders below `spaces` with a vault that was finished, in order,
+/// and whether all of it could be looked through. Making one may have stopped before
+/// there was anything in it, or before its key was kept: then nobody has written in it.
+fn vaults_below(spaces: &Path) -> (Vec<String>, bool) {
+    match std::fs::read_dir(spaces) {
+        Ok(entries) => finished_below(entries.map(|entry| entry.map(|entry| entry.path()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), true),
+        Err(error) => finished_below(std::iter::once(Err(error))),
+    }
+}
+
+/// [`vaults_below`] for what the folder lists. What can be seen is kept.
+fn finished_below(entries: impl Iterator<Item = std::io::Result<PathBuf>>) -> (Vec<String>, bool) {
+    // A file among them has nothing below it.
+    let there = |path: PathBuf| match path.try_exists() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => Ok(false),
+        found => found,
     };
-    let finished = |folder: &PathBuf| has_vault(folder) && !folder.join(MAKING).exists();
-    let folders = folders.flatten().filter(|found| finished(&found.path()));
-    let names = folders.map(|found| found.file_name().to_string_lossy().into_owned());
-    let mut names: Vec<String> = names.collect();
+    let finished = |folder: &Path| -> std::io::Result<bool> {
+        let has = there(folder.join("vault.hdr"))? || there(folder.join("vault.hdr2"))?;
+        Ok(has && !there(folder.join(MAKING))?)
+    };
+    let mut names = Vec::new();
+    let mut all = true;
+    for entry in entries {
+        match entry.and_then(|folder| Ok((finished(&folder)?, folder))) {
+            Ok((true, folder)) => {
+                let name = folder.file_name().unwrap_or_default();
+                names.push(name.to_string_lossy().into_owned());
+            }
+            Ok((false, _)) => {}
+            Err(error) => {
+                fast_log::error("Restore", &error);
+                all = false;
+            }
+        }
+    }
     names.sort();
-    Ok(names)
+    (names, all)
 }
 
 /// Keeps a space only for its key and files: it takes its own place, see [`is_archived`].
@@ -1635,6 +1689,68 @@ mod tests {
         assert!(words.contains("before-restore-1 的 spaces\\aaa"), "{words}");
     }
 
+    /// A place with a restore that stopped half way, and a backup of which the files
+    /// are gone, so that restoring it fails after the password was found to be right.
+    fn stopped_and_broken(name: &str) -> (Place, Found, Secret) {
+        let (found, secret) = backed(name);
+        let place = stopped_with_some_left(&format!("{name}/notes"));
+        let place = Place::new(&place.root, 256 << 20);
+        let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
+        assert!(place.swap_by(rename, no_sync).is_err());
+        std::fs::remove_dir_all(found.backup().1.join("pool")).unwrap();
+        (place, found, secret)
+    }
+
+    #[test]
+    fn a_wrong_password_ends_no_earlier_restore() {
+        let (place, found, _) = stopped_and_broken("put-wrong");
+        let wrong = Secret::Password(Zeroizing::new("另一個夠長的主密碼 六五四三二一".into()));
+        let refused = place.restore(&found, &wrong).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::WrongSecretOrDamaged);
+        assert_eq!(refused.ended, None);
+        assert!(place.unfinished());
+    }
+
+    fn told_although_it_failed(refused: Unrestored) {
+        let words = refused.ended.unwrap().unwrap();
+        assert!(words.contains("before-restore-1 的 spaces\\aaa"), "{words}");
+    }
+
+    #[test]
+    fn a_restore_that_fails_still_tells_of_the_one_it_ended() {
+        let (place, found, secret) = stopped_and_broken("put-failed");
+        told_although_it_failed(place.restore(&found, &secret).unwrap_err());
+        assert!(!place.unfinished());
+
+        // Also if it stopped after it was looked for.
+        let (place, found, secret) = stopped_and_broken("put-failed-late");
+        let (backup, from) = found.backup();
+        let own = found.unlock(&secret, 256 << 20).unwrap();
+        let sync = |folder: &Path| RealDisk.sync_dir(folder);
+        told_although_it_failed(place.put_locked(backup, from, own, sync).unwrap_err());
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_read_leaves_the_others_seen() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/below-one-bad");
+        let _ = std::fs::remove_dir_all(&root);
+        for name in ["a", "b"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("vault.hdr"), "x").unwrap();
+        }
+        std::fs::write(root.join("loose"), "x").unwrap();
+        let entries = [
+            Ok(root.join("b")),
+            Err(std::io::ErrorKind::PermissionDenied.into()),
+            Ok(root.join("loose")),
+            Ok(root.join("a")),
+        ];
+        let seen = finished_below(entries.into_iter());
+        assert_eq!(seen, (vec!["a".to_string(), "b".to_string()], false));
+        let seen = finished_below([Ok(root.join("loose"))].into_iter());
+        assert_eq!(seen, (Vec::new(), true));
+    }
+
     #[test]
     fn team_data_newer_than_the_backup_is_told_of() {
         let (place, mut desk) = notes("put-newer-teams");
@@ -1646,7 +1762,8 @@ mod tests {
         desk.backed_up(report);
         desk.found(&place).unwrap();
         drop(desk);
-        let spaces = vaults_below(&place.spaces).unwrap();
+        let (spaces, whole) = vaults_below(&place.spaces);
+        assert!(whole);
         assert_eq!(spaces.len(), 1);
         let newer = &spaces[0];
         let making = place.spaces.join("0000");

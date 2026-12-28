@@ -162,6 +162,9 @@ enum Done {
     Restored(Notes, Restored),
     /// Restored one, which then did not open.
     Shut(Restored, Error),
+    /// Did not restore, after ending an earlier restore that had stopped half way. It
+    /// holds what that left to tell.
+    Ended(Option<String>, Error),
     /// Found that the secret opens the backup of another vault than the one shown.
     Another(Found),
     /// Changed the master password, and then opened the notes or not.
@@ -544,11 +547,22 @@ impl App {
             let restore = |secret| {
                 let found = found.ok_or(Error::new(ErrorKind::NotFound))?;
                 let restored = match place.restore(&found, &secret) {
-                    // It is not restored before the user has seen which one it is.
-                    Err(error) if error.kind == ErrorKind::WrongSecretOrDamaged => {
-                        return place.another(&found, &secret).map(Done::Another);
-                    }
-                    other => other?,
+                    Ok(restored) => restored,
+                    Err(refused) => match refused.ended {
+                        // The secret was found to be right before that.
+                        Some(left) => {
+                            let kind = match refused.kind {
+                                ErrorKind::WrongSecretOrDamaged => ErrorKind::Damaged,
+                                kind => kind,
+                            };
+                            return Ok(Done::Ended(left, kind.into()));
+                        }
+                        // It is not restored before the user has seen which one it is.
+                        None if refused.kind == ErrorKind::WrongSecretOrDamaged => {
+                            return place.another(&found, &secret).map(Done::Another);
+                        }
+                        None => return Err(refused.kind.into()),
+                    },
                 };
                 let notes = place.unlock(&secret);
                 #[cfg(feature = "test-hooks")]
@@ -764,7 +778,11 @@ impl App {
         };
         self.unlocked = Instant::now();
         // What was to be told of the notes that were here before is over.
-        if matches!(done, Ok(Done::Restored(..) | Done::Shut(..))) {
+        let others = matches!(
+            done,
+            Ok(Done::Restored(..) | Done::Shut(..) | Done::Ended(..))
+        );
+        if others {
             self.carried = Rc::default();
         }
         let carried = self.carried.clone();
@@ -774,7 +792,7 @@ impl App {
             Box::new(Work::new(notes, place, panes, zone_ms(), carried))
         };
         match done {
-            Err(error) => self.refused(error),
+            Err(error) => self.refused("", error),
             Ok(Done::Made(library, key)) => {
                 self.screen = Screen::Notice(Notice::key(key, new(library)));
             }
@@ -786,15 +804,15 @@ impl App {
             Ok(Done::Restored(library, restored)) => {
                 self.quick = None;
                 self.found = None;
-                self.work(new(library), true, false);
-                if let Screen::Work(work) = &mut self.screen {
-                    let (done, left) = restored.words();
-                    if restored.old.is_some() {
-                        work.say(&done, Instant::now());
-                    }
-                    if let Some(left) = left {
-                        work.left_behind(left);
-                    }
+                let (done, left) = restored.words();
+                let work = new(library);
+                // Kept first, so that locking at once does not lose it.
+                let told = self.told_of_left(&format!("{done}。"), left);
+                self.work(work, true, false);
+                match &mut self.screen {
+                    Screen::Work(work) if restored.old.is_some() => work.say(&done, Instant::now()),
+                    Screen::Ask(_) if self.kept.is_none() => self.ask_locked(&told, None),
+                    _ => {}
                 }
             }
             Ok(Done::Shut(restored, error)) => {
@@ -806,6 +824,14 @@ impl App {
                 let why = restored_but_shut(error.kind);
                 let done = self.told_of_left(&format!("{done}。"), left);
                 self.ask_telling(Ask::Password, &done, Some(&why));
+            }
+            Ok(Done::Ended(left, error)) => {
+                // These are of the notes that were here before.
+                self.quick = None;
+                self.inbox = None;
+                let done = "上次的還原中途停了，現在已經完成。";
+                let done = self.told_of_left(done, left);
+                self.refused(&done, error);
             }
             Ok(Done::Another(found)) => {
                 let words = self.found.as_ref().map(|shown| shown.tell_switched(&found));
@@ -837,8 +863,13 @@ impl App {
             Ok(Done::Changed(Ok(library))) => {
                 self.quick = None;
                 self.opened(new(library));
-                if let Screen::Work(work) = &mut self.screen {
-                    work.say("主密碼已更改", Instant::now());
+                match &mut self.screen {
+                    Screen::Work(work) => work.say("主密碼已更改", Instant::now()),
+                    // Locked meanwhile: the old password no longer opens them.
+                    Screen::Ask(_) if self.kept.is_none() => {
+                        self.ask_locked("主密碼已更改。", None)
+                    }
+                    _ => {}
                 }
             }
             Ok(Done::Changed(Err(error))) => {
@@ -880,15 +911,16 @@ impl App {
         }
     }
 
-    fn refused(&mut self, error: Error) {
+    /// `done` is what to say first of a restore.
+    fn refused(&mut self, done: &str, error: Error) {
         if self.asked.restores() {
             let why = match self.found.as_deref() {
                 Some(found) => found.why(error.kind),
                 None => explain_refused(error.kind, false),
             };
             let told = |place: &Place| match place.unfinished() {
-                true => format!("{why}還原還沒搬完，下次開啟程式會接著完成。"),
-                false => why.clone(),
+                true => format!("{done}{why}還原還沒搬完，下次開啟程式會接著完成。"),
+                false => format!("{done}{why}"),
             };
             return match self.found {
                 Some(_) => {

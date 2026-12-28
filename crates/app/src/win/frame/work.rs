@@ -529,12 +529,6 @@ impl Work {
         told
     }
 
-    /// Warns of what a restore left behind, also after locking.
-    pub fn left_behind(&mut self, words: String) {
-        self.carried.borrow_mut().left_behind = Some(words.clone());
-        self.warn([words]);
-    }
-
     /// Adds what is wrong to the line under the title.
     pub fn warn(&mut self, more: impl IntoIterator<Item = String>) {
         let parts = self.warning.take().into_iter().chain(more);

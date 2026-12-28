@@ -1006,10 +1006,12 @@ impl Backup {
             .attachment(index, id)
             .ok_or(Error::new(ErrorKind::NotFound))?;
         let path = file.place(layout);
-        let there = match holds(to, &path, file.len, &file.hash)? {
-            Some(true) => return Ok(()),
-            Some(false) if opens(to, &path, unlocked, file.id)?.is_some() => return Ok(()),
-            held => held.is_some(),
+        // Being the listed one is not enough: that may be damaged.
+        let there = match opens(to, &path, unlocked, file.id) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => true,
+            Err(e) if e.kind == ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
         };
         // The same bytes are checked again as they are copied.
         if opens(from, &pool_file(folder, &file.hash), unlocked, file.id)? != Some(file.hash) {

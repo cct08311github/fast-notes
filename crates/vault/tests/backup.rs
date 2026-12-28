@@ -882,3 +882,25 @@ fn a_damaged_file_of_older_versions_is_copied_told_and_clears_nothing() {
     disk.put(&hist, longer);
     assert_eq!(v.back_up(&mut disk, 20260102, NOW + DAY).damaged, 0);
 }
+
+#[test]
+fn an_attachment_that_is_damaged_here_and_in_the_backup_is_not_taken_as_whole() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let file = attachment::add(&mut disk, &v.l, &v.u, &mut &b"a file"[..], &mut SystemRng).unwrap();
+    v.put(&mut disk, 1, b"note", vec![file.id], NOW);
+    let path = attachment::path(&v.l, &file.id);
+    let mut spoiled = disk.bytes(&path).unwrap().to_vec();
+    *spoiled.last_mut().unwrap() ^= 1;
+    disk.put(&path, spoiled.clone());
+    v.back_up(&mut disk, 20260101, NOW);
+    let list = lists(&mut disk, &v.folder()).unwrap().pop().unwrap();
+    let backup = Backup::read(&mut disk, &list).unwrap();
+    let mut from = disk.clone();
+    let done =
+        backup.restore_attachment(&mut from, &v.folder(), 0, &file.id, &mut disk, &v.l, &v.u);
+    assert_eq!(done.unwrap_err().kind, ErrorKind::Damaged);
+    let beside = disk.list(path.parent().unwrap()).unwrap();
+    assert_eq!(beside, std::slice::from_ref(&path));
+    assert_eq!(disk.bytes(&path), Some(&spoiled[..]));
+}

@@ -1823,6 +1823,22 @@ fn take_over_again(manager: &mut Computer) {
 }
 
 #[test]
+fn a_manager_who_has_to_reach_the_folder_first_is_told_that() {
+    let (mut manager, _other, root, _, _, _) = put_back_from_before_anew("share-anew-away");
+    manager.write("新的", "還沒送出\n");
+    manager.sync();
+    manager.sync();
+    assert!(manager.desk().is_out());
+    assert!(row_of(&mut manager, Of::Next).unwrap().agree.is_some());
+    std::fs::rename(root.join("share"), root.join("away")).unwrap();
+    manager.sync();
+    let row = row_of(&mut manager, Of::Next).unwrap();
+    assert_eq!(row.agree, None);
+    assert!(row.detail.contains("連上共用資料夾"), "{row:?}");
+    assert!(!row.detail.contains("重新邀請"), "{row:?}");
+}
+
+#[test]
 fn a_manager_put_back_from_before_makes_the_space_anew_again_if_it_is_gone() {
     // Whether or not the copy saw the other space before it went.
     for seen in [false, true] {

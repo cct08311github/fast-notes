@@ -1293,6 +1293,94 @@ fn a_restore_whose_notes_do_not_open_is_still_told_of() {
     assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
 }
 
+/// Takes the files away from all backups below this folder.
+fn remove_pools(backups: &Path) {
+    for entry in std::fs::read_dir(backups).unwrap() {
+        let _ = std::fs::remove_dir_all(entry.unwrap().path().join("pool"));
+    }
+}
+
+/// Sends the form, and has the computer locked before the thread is done.
+fn answered_and_locked(frame: &Frame, field: usize) {
+    frame.focus(frame.control(field));
+    frame.press(VK_RETURN, false);
+    assert_eq!(showing(), "busy");
+    // SAFETY: a window of this thread, and no pointers.
+    unsafe {
+        let locked = Some(WPARAM(WTS_SESSION_LOCK as usize));
+        SendMessageW(frame.0, WM_WTSSESSION_CHANGE, locked, Some(LPARAM(0)));
+    }
+    frame.until("done", || showing() != "busy");
+}
+
+#[test]
+fn a_lock_while_restoring_still_tells_of_what_was_left() {
+    let root = folder("frame-restore-late");
+    with_bad_jottings(&root);
+    let frame = Frame::new(&root.join("notes"));
+    restore_out_of(&root.join("備份"));
+    frame.until_shown("restore");
+    frame.write(0, PASSWORD);
+    answered_and_locked(&frame, 0);
+    assert_eq!(showing(), "password");
+    for words in [
+        "已還原",
+        "before-restore-",
+        "1 則鎖定時記下的內容沒有帶過來",
+    ] {
+        assert!(says(words), "{words}: {:?}", told());
+    }
+    answer_password(&frame);
+    frame.until_shown("notes");
+    assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
+}
+
+#[test]
+fn a_lock_while_changing_the_password_still_tells_of_it() {
+    let root = folder("frame-change-late");
+    let frame = begun(&root);
+    frame.lock();
+    (0..5).for_each(|_| frame.key(VK_TAB, false));
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "change");
+    frame.write(0, PASSWORD);
+    frame.write(1, "another long password");
+    frame.write(10, "another long password");
+    answered_and_locked(&frame, 10);
+    assert_eq!(showing(), "password");
+    assert!(says("主密碼已更改"), "{:?}", told());
+}
+
+#[test]
+fn a_restore_that_fails_after_ending_an_earlier_one_tells_of_both() {
+    let root = folder("frame-ended");
+    let backups = root.join("備份");
+    let notes = root.join("notes");
+    backed_up_by(&notes, PASSWORD, &backups, "週會紀錄");
+    let frame = Frame::new(&notes);
+    // It stopped half way since the window was opened, with a jotting left behind.
+    std::fs::create_dir_all(notes.join("before-restore-1/vault/inbox")).unwrap();
+    std::fs::write(notes.join("before-restore-1/vault/inbox/00.fni"), [1]).unwrap();
+    std::fs::create_dir_all(notes.join("restoring")).unwrap();
+    std::fs::write(notes.join("restoring/whole"), "before-restore-1").unwrap();
+    restore_out_of(&backups);
+    frame.until_shown("restore");
+    remove_pools(&backups);
+    answer_password(&frame);
+    frame.until("refused", || showing() != "busy");
+    assert_eq!(showing(), "restore");
+    for words in ["上次的還原中途停了", "1 則鎖定時記下的內容沒有帶過來"] {
+        assert!(says(words), "{words}: {:?}", told());
+    }
+    // The notes are still to be had, and it stays in sight there.
+    (0..4).for_each(|_| frame.key(VK_TAB, false));
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "password");
+    answer_password(&frame);
+    frame.until_shown("notes");
+    assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
+}
+
 #[test]
 fn a_restore_that_was_cut_short_is_told_of_once_it_is_done() {
     let root = folder("frame-settled");

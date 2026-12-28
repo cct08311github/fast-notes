@@ -50,10 +50,16 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// before it has another seat.
     fn may_go_on(&self) -> Result<(), ShareError> {
         self.may_leave()?;
-        match self.is_out() && self.vaults().owner().is_none() {
+        match self.needs_invitation() {
             true => Err(ShareError::NotYet),
             false => Ok(()),
         }
+    }
+
+    /// Whether only another invitation gets this computer on. Who has the key of the
+    /// list needs none.
+    fn needs_invitation(&self) -> bool {
+        self.is_out() && self.vaults().owner().is_none()
     }
 
     /// Whether all that is needed to leave this space is here.
@@ -213,7 +219,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 Err(error) => {
                     detail += match error {
                         ShareError::Busy => "；現在還不能換：上一次的內容還在搬，請等一下",
-                        _ if self.is_out() => "；現在不能換：這台電腦要請主管重新邀請",
+                        _ if self.needs_invitation() => "；現在不能換：這台電腦要請主管重新邀請",
                         _ => "；現在還不能換：要先連上共用資料夾，把修改送完",
                     };
                     None
