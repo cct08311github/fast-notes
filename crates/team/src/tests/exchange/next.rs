@@ -932,6 +932,51 @@ fn which_space_was_seen_is_kept_besides_its_count() {
 }
 
 #[test]
+fn two_of_one_count_stay_in_doubt_even_when_that_cannot_be_stored() {
+    use fastnotes_vault::disk::Fault;
+    let (folder, mut all) = team(1);
+    all[0].write(NOTE, "one\n");
+    everyone(&mut all);
+    let mut back = all[0].copied();
+    let mut old = all.remove(0);
+    let mut member = all.remove(0);
+    back.owner = Some(Signing::from_stored(old.owner.as_ref().unwrap().stored()));
+    let keep = [(member.seat(), Role::Editor)];
+    let mut built = build(&mut old, &keep);
+    built.sync();
+    member.sync();
+    let first = built.space;
+    assert_eq!(member.exchange.next().unwrap().space(), first);
+
+    let mut second = build(&mut back, &keep);
+    second.sync();
+    let errand = member
+        .exchange
+        .errand(&mut member.library, false, Vec::new());
+    let found = errand
+        .unwrap()
+        .unwrap()
+        .run(&mut member.folder, &mut SystemRng);
+    member.disk.0.borrow_mut().fail_at(0, Fault::Once);
+    let env = (&SystemClock, &mut SystemRng);
+    let taken = member
+        .exchange
+        .take(&mut member.library, found, env.0, env.1);
+    assert!(taken.is_err());
+    member.disk.0.borrow_mut().heal();
+    // What the vault has names the first one, which must not be followed for that.
+    remove_space(&folder, second.space);
+    for again in [false, true] {
+        if again {
+            member.again();
+        }
+        member.sync();
+        assert!(member.exchange.next().is_none());
+        assert_eq!(member.exchange.troubles(), [Trouble::TwoNext]);
+    }
+}
+
+#[test]
 fn what_could_be_read_counts_although_nothing_could_be_written() {
     let (folder, mut all) = team(1);
     everyone(&mut all);

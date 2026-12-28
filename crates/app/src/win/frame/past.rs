@@ -1,7 +1,7 @@
 //! Older versions of a note or the deleted ones, in the place of the open note: a list
 //! under the title, and below it the text of the chosen one, not to be changed.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use fast_ui::d2d::{wheel_step, Renderer};
 use fast_ui::input::Event;
@@ -9,16 +9,13 @@ use fast_ui::paint::{Font, Measure, Painter, Rect, Text};
 use fast_ui::theme::{CONTROL, GAP};
 use fast_ui::widgets::{Button, ButtonKind, Items, List, ListAction, Row};
 
-use crate::decide::WIPE_SURE;
+use crate::decide::{by_accident, WIPE_SURE};
 use crate::past::{Past, Pasts};
 
 /// What the button to remove a note says at first.
 const WIPE: &str = "永久刪除";
 /// Most rows shown without scrolling.
 const ROWS: f32 = 5.0;
-
-/// Two presses within this time are one, made by accident.
-const TWICE: Duration = Duration::from_millis(700);
 
 /// What the user wants done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,7 +153,7 @@ impl PastPane {
             self.note = WIPE_SURE.into();
             return None;
         };
-        (now.saturating_duration_since(asked) >= TWICE).then_some(Ask::Wipe)
+        (!by_accident(now.saturating_duration_since(asked))).then_some(Ask::Wipe)
     }
 
     /// Places the buttons and the title in the strip, the rest below it, and gives the

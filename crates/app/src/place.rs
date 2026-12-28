@@ -40,6 +40,8 @@ const ASIDE: &str = "before-restore-";
 const MAKING: &str = "making";
 /// In the folder of a space whose vault a restore could not bring back.
 const LOST: &str = "lost";
+/// How many of a kind are named among what did not come along.
+const MOST_NAMED: usize = 3;
 /// How many templates are offered.
 const MOST_TEMPLATES: usize = 20;
 /// The templates there are at first.
@@ -125,43 +127,60 @@ impl Restored {
         };
         let mut left = Vec::new();
         left.extend(self.before.clone());
-        for gone in &self.missing {
+        let kept = old.as_deref().unwrap_or("原來的資料夾");
+        // After the first few of a kind the rest are only counted.
+        let more = |all: usize, left: &mut Vec<String>| {
+            if all > MOST_NAMED {
+                let rest = all - MOST_NAMED;
+                left.push(format!("另外還有 {rest} 個，都在 {kept} 的 spaces 裡"));
+            }
+        };
+        for gone in self.missing.iter().take(MOST_NAMED) {
             let folder = match gone.shared.as_str() {
                 "" => String::new(),
                 shared => format!("（共用資料夾：{shared}）"),
             };
-            let kept = match (&old, &gone.left) {
+            let files = match (&old, &gone.left) {
                 (Some(old), Some(space)) => {
                     format!("原來的檔案在 {old} 的 spaces\\{space}")
                 }
                 _ => "這台電腦上沒有可以帶回的檔案".into(),
             };
-            left.push(format!(
-                "備份裡沒有團隊空間{folder}，沒有還原它。{kept}。到「共用」頁可以貼邀請重新加入，或另建一個"
-            ));
+            left.push(format!("備份裡沒有團隊空間{folder}，沒有還原它。{files}"));
         }
-        if let Some(old) = &old {
-            for name in &self.old_left {
+        // These may have no files here, so no folder is named for the rest.
+        if self.missing.len() > MOST_NAMED {
+            let rest = self.missing.len() - MOST_NAMED;
+            left.push(format!("另外還有 {rest} 個團隊空間也沒有還原"));
+        }
+        if !self.missing.is_empty() {
+            left.push("到「共用」頁可以貼邀請重新加入，或另建一個".into());
+        }
+        if old.is_some() {
+            for name in self.old_left.iter().take(MOST_NAMED) {
                 left.push(format!(
-                    "舊的團隊資料沒有帶過來，原檔在 {old} 的 spaces\\{name}，請不要刪除"
+                    "舊的團隊資料沒有帶過來，原檔在 {kept} 的 spaces\\{name}"
                 ));
             }
+            more(self.old_left.len(), &mut left);
         }
-        let kept = old.as_deref().unwrap_or("原來的資料夾");
-        for name in &self.newer {
+        for name in self.newer.iter().take(MOST_NAMED) {
             left.push(format!(
-                "有備份之後才有的團隊資料沒有帶過來，原檔在 {kept} 的 spaces\\{name}。打開它的金鑰只在還原前的筆記裡，請保留整個 {kept}，不要刪除"
+                "有備份之後才有的團隊資料沒有帶過來，原檔在 {kept} 的 spaces\\{name}"
             ));
         }
-        if self.resumed && !self.old_left.is_empty() {
-            left.push(format!(
-                "打開它們的金鑰可能只在還原前的筆記裡，請保留整個 {kept}，不要刪除"
-            ));
-        }
+        more(self.newer.len(), &mut left);
         if self.spaces_unread {
-            left.push(format!(
-                "原本的團隊資料讀不到，可能有沒帶過來的，請保留整個 {kept}，不要刪除"
-            ));
+            left.push("原本的團隊資料讀不到，可能有沒帶過來的".into());
+        }
+        let old_teams = old.is_some() && !self.old_left.is_empty();
+        if !self.newer.is_empty() {
+            left.push("打開備份之後才有的團隊資料，金鑰只在還原前的筆記裡".into());
+        } else if self.resumed && old_teams {
+            left.push("打開它們的金鑰可能只在還原前的筆記裡".into());
+        }
+        if old_teams || !self.newer.is_empty() || self.spaces_unread {
+            left.push(format!("請保留整個 {kept}，不要刪除"));
         }
         if self.jots_unread {
             left.push(format!(
@@ -313,13 +332,8 @@ impl Place {
     ) -> Result<Restored, Error> {
         // Another may have stopped half way since, and what it copied is about to be
         // removed. Goes before the vault is made, as it may have to be moved here.
-        let stopped = match self.marked().map_err(|e| failed(e))? {
-            true => self.old_name()?,
-            false => None,
-        };
-        let ended = self.go_on_by(sync)?;
-        let before = stopped.filter(|_| ended);
-        let before = before.and_then(|old| self.left_after(&old).words().1);
+        let ended = self.end_marked(sync)?;
+        let before = ended.and_then(|ended| ended.words().1);
         // Still marked: the moves are not known to be on the disk, so nothing is removed.
         if self.marked().map_err(|e| failed(e))? {
             return Err(ErrorKind::Io.into());
@@ -589,8 +603,20 @@ impl Place {
             return Ok(None);
         }
         let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
+        self.end_marked(|folder| RealDisk.sync_dir(folder))
+    }
+
+    /// [`Place::go_on_by`], and what did not come along if it went on. [`RESTORES`] must be
+    /// held. Another may have ended it before that, and then there is nothing to do.
+    fn end_marked(
+        &self,
+        sync: impl FnMut(&Path) -> Result<(), Error>,
+    ) -> Result<Option<Restored>, Error> {
+        if !self.marked().map_err(|e| failed(e))? {
+            return Ok(None);
+        }
         let old = self.old_name()?;
-        let ended = self.go_on()?;
+        let ended = self.go_on_by(sync)?;
         Ok(old.filter(|_| ended).map(|old| self.left_after(&old)))
     }
 
@@ -666,6 +692,7 @@ impl Place {
 
     /// Goes on with a restore if one is still marked. [`RESTORES`] must be held: only then
     /// does the mark stay as it is seen.
+    #[cfg(test)]
     fn go_on(&self) -> Result<bool, Error> {
         self.go_on_by(|folder| RealDisk.sync_dir(folder))
     }
@@ -1517,12 +1544,59 @@ mod tests {
         assert_eq!(restored.jots_left, 1);
         let words = restored.words().1.unwrap();
         for part in [
-            "原檔在 before-restore-1 的 spaces\\aaa，請不要刪除",
-            "請保留整個 before-restore-1",
+            "原檔在 before-restore-1 的 spaces\\aaa",
+            "請保留整個 before-restore-1，不要刪除",
             "有 1 則鎖定時記下的內容沒有帶過來",
         ] {
             assert!(words.contains(part), "{words}");
         }
+    }
+
+    #[test]
+    fn a_mark_that_another_has_ended_before_the_lock_was_held_is_no_error() {
+        let place = stopped("resumed-gone");
+        std::fs::remove_file(place.next().root.join(WHOLE)).unwrap();
+        assert_eq!(place.end_marked(no_sync).unwrap(), None);
+        assert_eq!(std::fs::read(place.vault.join("x")).unwrap(), b"here");
+    }
+
+    #[test]
+    fn many_things_left_behind_are_counted_and_the_advice_is_said_once() {
+        let names = |letter: &str| (1..=5).map(|n| format!("{letter}{n}")).collect::<Vec<_>>();
+        let gone = |name: String| Gone {
+            shared: String::new(),
+            left: Some(name),
+        };
+        let restored = Restored {
+            old: Some(PathBuf::from("before-restore-1")),
+            jots_left: 0,
+            jots_unread: false,
+            newer: names("n"),
+            spaces_unread: true,
+            before: None,
+            resumed: false,
+            missing: names("m").into_iter().map(gone).collect(),
+            old_left: names("o"),
+        };
+        let words = restored.words().1.unwrap();
+        for letter in ["m", "n", "o"] {
+            for n in 1..=3 {
+                assert!(words.contains(&format!("spaces\\{letter}{n}")), "{words}");
+            }
+            assert!(!words.contains(&format!("spaces\\{letter}4")), "{words}");
+        }
+        let more = "另外還有 2 個，都在 before-restore-1 的 spaces 裡";
+        assert_eq!(words.matches(more).count(), 2, "{words}");
+        let more = "另外還有 2 個團隊空間也沒有還原";
+        assert_eq!(words.matches(more).count(), 1, "{words}");
+        for once in [
+            "請保留整個 before-restore-1，不要刪除",
+            "金鑰只在",
+            "貼邀請重新加入",
+        ] {
+            assert_eq!(words.matches(once).count(), 1, "{once}: {words}");
+        }
+        assert!(!words.contains("請不要刪除"), "{words}");
     }
 
     #[test]

@@ -18,8 +18,9 @@ use fastnotes_app::vaults::Home;
 use fastnotes_app::win::clipboard;
 use fastnotes_app::win::frame::{
     back_up_into, backing, backup_stop, controls, create, dispatch, drop_files, end, export_file,
-    export_listed, export_open, export_tasks, import_files, noticed, past_note,
-    refuse_next_opening, restore_out_of, say, settled, sharing, showing, stored, told, Choice,
+    export_listed, export_open, export_tasks, gate_places, import_files, noticed, past_note,
+    refuse_next_opening, restore_out_of, say, settled, sharing, showing, stored, told, told_box,
+    Choice,
 };
 use fastnotes_app::win::window::with_view;
 use fastnotes_core::id::Id;
@@ -1306,6 +1307,56 @@ fn a_restore_that_was_cut_short_is_told_of_once_it_is_done() {
     drop(frame);
     let _frame = Frame::new(&root);
     assert!(!says("上次的還原"), "{:?}", told());
+}
+
+#[test]
+fn a_long_warning_is_all_there_on_the_smallest_window() {
+    let root = folder("frame-tall");
+    drop(begun(&root));
+    let restoring = root.join("restoring");
+    std::fs::create_dir_all(&restoring).unwrap();
+    std::fs::write(restoring.join("whole"), "before-restore-1").unwrap();
+    // What the restore that was cut short left behind.
+    let old = root.join("before-restore-1");
+    for space in ["a", "b", "c", "d"].map(|c| c.repeat(32)) {
+        std::fs::create_dir_all(old.join("spaces").join(&space)).unwrap();
+        std::fs::write(old.join("spaces").join(&space).join("vault.hdr"), [1]).unwrap();
+    }
+    std::fs::create_dir_all(old.join("vault/inbox")).unwrap();
+    std::fs::write(old.join("vault/inbox/00.fni"), [1]).unwrap();
+    let frame = Frame::new(&root);
+    assert_eq!(showing(), "password");
+    assert!(says("請保留整個 before-restore-1"), "{:?}", told());
+    frame.resize(300, 200);
+    let (wide, high) = frame.inside();
+    let (words, needed, around) = gate_places().unwrap();
+    assert!(within(around, [0.0, 0.0, wide, high]), "{around:?} {high}");
+    eprintln!("gate {words:?} {needed} {around:?} {wide} {high}");
+    frame.picture("80-long-gate-least");
+    assert!(words[3] >= needed, "{words:?} {needed}");
+
+    answer_password(&frame);
+    frame.until_shown("notes");
+    for open in [false, true] {
+        if open {
+            frame.key(VK_N, true);
+        }
+        assert!(says("請保留整個 before-restore-1"), "{:?}", told());
+        let (at, needed, page) = told_box().unwrap();
+        eprintln!("work {open} {at:?} {needed} {page:?}");
+        frame.picture(if open {
+            "82-long-warning-note"
+        } else {
+            "81-long-warning-none"
+        });
+        assert!(needed > 40.0, "{needed}");
+        assert!(at[3] >= needed, "{at:?} {needed}");
+        assert!(within(at, [0.0, 0.0, wide, high]), "{at:?}");
+        if open {
+            assert!(page[1] >= at[1] + at[3], "{at:?} {page:?}");
+            assert!(page[3] >= 100.0, "{page:?}");
+        }
+    }
 }
 
 impl Frame {

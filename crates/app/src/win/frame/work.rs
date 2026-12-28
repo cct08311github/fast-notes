@@ -289,6 +289,18 @@ impl Items for Rows<'_> {
     }
 }
 
+/// Above and below the words under the title, so that one line of them is in the middle
+/// of the height of a control.
+fn said_edge() -> f32 {
+    ((CONTROL - Font::Body.line()) / 2.0).max(0.0)
+}
+
+/// The part of the place of those words that they are drawn in.
+fn inset(at: Rect) -> Rect {
+    let edge = said_edge();
+    Rect::new(at.x, at.y + edge, at.w, (at.h - 2.0 * edge).max(0.0))
+}
+
 /// Places buttons of the same width side by side.
 fn row(buttons: &mut [Button], x: f32, y: f32, wide: f32) {
     let step = (wide + GAP) / buttons.len() as f32;
@@ -372,6 +384,11 @@ pub struct Work {
     strip: Rect,
     /// Height of what is between the title and the note.
     kind_high: f32,
+    /// Where all of what [`Work::said`] has is drawn.
+    told_at: Rect,
+    /// How high all of those words are, for tests.
+    #[cfg(feature = "test-hooks")]
+    told_needed: f32,
     page: Rect,
     /// The day the page is of.
     shown_on: Option<Date>,
@@ -436,6 +453,9 @@ impl Work {
             left: Rect::default(),
             strip: Rect::default(),
             kind_high: 0.0,
+            told_at: Rect::default(),
+            #[cfg(feature = "test-hooks")]
+            told_needed: 0.0,
             page: Rect::default(),
             shown_on: None,
             toast: Says::default(),
@@ -1875,7 +1895,7 @@ impl Work {
     pub fn noticed(&self) -> Option<(Option<String>, String, bool, [Rect; 3], f32)> {
         let (toast, long) = self.toast.shown();
         let (words, secret, at, needed) = long.unwrap_or(("", false, Rect::default(), 0.0));
-        let places = [at, self.said_at(), self.left];
+        let places = [at, self.told_at, self.left];
         let toast = toast.map(str::to_string);
         Some((toast, words.to_string(), secret, places, needed))
     }
@@ -2521,11 +2541,6 @@ impl Work {
             (start - left - pad).max(1.0),
             line,
         );
-        let told = match self.said() {
-            Some(_) if self.usable(Stop::Choose) => CONTROL + 2.0 * GAP,
-            Some(_) => CONTROL,
-            None => 0.0,
-        };
         let w = (self.strip.right() - left - pad).max(1.0);
         self.kind_high = self.kind.place(left, STRIP + 1.0, w, scale, m)
             + self.relate.place(left, STRIP + 1.0, w, scale, m);
@@ -2540,10 +2555,50 @@ impl Work {
             self.choose.rect = Rect::new(self.strip.right() - pad - w, y, w, CONTROL);
         }
         self.sheet.place(self.strip, bounds.h, left, scale, m);
-        let under = STRIP + 1.0 + self.kind_high + told;
-        self.page = Rect::new(wide, under, self.strip.w, (bounds.h - under).max(0.0));
-
         let open = self.desk.open_note().is_some();
+        let said = self.said().map(|(words, _)| words);
+        // The line under the title is as high as its words, so that none are cut off, but
+        // they take no more than half of what is left, so that the note can still be
+        // written in. Without a note there is nothing to leave room for.
+        let above = STRIP + 1.0 + self.kind_high;
+        let half = ((bounds.h - above) / 2.0).floor() + 2.0 * said_edge();
+        let high = |words: &str, w: f32, most: f32| {
+            let needed = m.measure(words, Font::Body, Some(w)).1.ceil() + 2.0 * said_edge();
+            (needed, needed.min(most).max(CONTROL))
+        };
+        let mut needed = 0.0;
+        let told = match &said {
+            Some(words) if open => {
+                let mut at = self.said_at();
+                (needed, at.h) = high(words, at.w, half);
+                self.told_at = at;
+                match self.usable(Stop::Choose) {
+                    true => at.h + 2.0 * GAP,
+                    false => at.h,
+                }
+            }
+            Some(_) => CONTROL,
+            None => 0.0,
+        };
+        let under = above + told;
+        self.page = Rect::new(wide, under, self.strip.w, (bounds.h - under).max(0.0));
+        if !open {
+            // In the middle of where a note would be.
+            let w = (self.page.w - 8.0 * GAP).max(1.0);
+            let mut h = CONTROL;
+            if let Some(words) = &said {
+                (needed, h) = high(words, w, self.page.h);
+            }
+            let y = (self.page.bottom() * 0.4).floor();
+            let y = y.min(self.page.bottom() - h).max(self.page.y);
+            self.told_at = Rect::new(self.page.x + 4.0 * GAP, y, w, h);
+        }
+        #[cfg(feature = "test-hooks")]
+        {
+            self.told_needed = needed;
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        let _ = needed;
         let search = self.side == Side::Notes && self.search.editing();
         let search = search.then(|| self.search.edit_rect());
         self.panes.search.place(search, scale);
@@ -2620,7 +2675,15 @@ impl Work {
         (!words.is_empty()).then_some((words, false))
     }
 
-    /// Where that line is when a note is open.
+    /// Where the words of [`Work::said`] are, how high all of them are, and where the
+    /// note is, each place as left, top, width and height; for tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn told_box(&self) -> ([f32; 4], f32, [f32; 4]) {
+        let [at, page] = [self.told_at, self.page].map(|r| [r.x, r.y, r.w, r.h]);
+        (at, self.told_needed, page)
+    }
+
+    /// Where that line begins when a note is open.
     fn said_at(&self) -> Rect {
         let left = self.strip.x + 6.0 * GAP;
         let mut right = self.strip.right() - 2.0 * GAP;
@@ -2703,9 +2766,13 @@ impl Work {
                 if self.usable(Stop::Choose) {
                     self.choose.paint(p);
                 }
-                let place = self.said_at();
                 let color = if bad { t.error } else { t.text_dim };
-                p.text(Text::new(place, &words, Font::Body, color));
+                p.text(Text::wrapped(
+                    inset(self.told_at),
+                    &words,
+                    Font::Body,
+                    color,
+                ));
             }
         } else if self.past.is_open() {
             p.fill(self.strip, 0.0, t.control);
@@ -2716,12 +2783,10 @@ impl Work {
             p.hairline(self.strip.x, self.strip.bottom(), self.strip.w);
             self.sheet.paint(p);
         } else {
-            let w = (self.page.w - 8.0 * GAP).max(1.0);
-            let y = (self.page.bottom() * 0.4).floor();
-            let place = Rect::new(self.page.x + 4.0 * GAP, y, w, CONTROL);
+            let place = inset(self.told_at);
             let said = self.said().map(|(words, _)| words);
             let words = said.unwrap_or_else(|| "從左邊選一則筆記，或按 Ctrl+N 寫新的".into());
-            p.text(Text::new(place, &words, Font::Body, t.text_dim).centered());
+            p.text(Text::wrapped(place, &words, Font::Body, t.text_dim).centered());
         }
         self.toast.paint(p);
     }

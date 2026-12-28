@@ -2016,6 +2016,26 @@ pub fn told() -> Option<String> {
     .flatten()
 }
 
+/// See [`Work::told_box`].
+#[cfg(feature = "test-hooks")]
+pub fn told_box() -> Option<([f32; 4], f32, [f32; 4])> {
+    with(|app| match &app.screen {
+        Screen::Work(work) => Some(work.told_box()),
+        _ => None,
+    })
+    .flatten()
+}
+
+/// See [`Gate::places`].
+#[cfg(feature = "test-hooks")]
+pub fn gate_places() -> Option<([f32; 4], f32, [f32; 4])> {
+    with(|app| match &app.screen {
+        Screen::Ask(gate) => Some(gate.places()),
+        _ => None,
+    })
+    .flatten()
+}
+
 /// What is said for a moment, for tests.
 #[cfg(feature = "test-hooks")]
 pub struct Noticed {

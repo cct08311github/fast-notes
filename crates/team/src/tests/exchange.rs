@@ -974,6 +974,44 @@ fn what_stops_the_exchange_is_not_forgotten_when_it_cannot_be_stored() {
 }
 
 #[test]
+fn a_seat_that_was_stopped_stays_stopped_when_it_cannot_be_stored() {
+    use fastnotes_vault::disk::Fault;
+    let (folder, mut all) = team(1);
+    everyone(&mut all);
+    let mut twin = all[1].copied();
+    let (space, seat) = (all[1].space, all[1].seat());
+    let number = all[1].exchange.received().next(seat);
+    all[1].write(NOTE, "one\n");
+    all[1].sync();
+    all[0].sync();
+    // Another file with the same number.
+    let spot = || Spot::Change(seat, number);
+    let first = folder.take(space, spot());
+    twin.write(NOTE, "two\n");
+    twin.sync();
+    let other = folder.take(space, spot());
+    folder.put(space, spot(), &first);
+    let one = &mut all[0];
+    let errand = one.exchange.errand(&mut one.library, false, Vec::new());
+    let mut found = errand
+        .unwrap()
+        .unwrap()
+        .run(&mut one.folder, &mut SystemRng);
+    found.forks.push((seat, number, "other".into(), other));
+    one.disk.0.borrow_mut().fail_at(0, Fault::Once);
+    let env = (&SystemClock, &mut SystemRng);
+    let taken = one.exchange.take(&mut one.library, found, env.0, env.1);
+    assert!(taken.is_err());
+    one.disk.0.borrow_mut().heal();
+    let stopped = Trouble::Stopped(seat, Stop::Forked);
+    assert!(one.exchange.troubles().contains(&stopped));
+    // Nothing shows the other file again, so only what was kept in memory can.
+    one.sync();
+    one.again();
+    assert!(one.exchange.troubles().contains(&stopped));
+}
+
+#[test]
 fn much_at_once_is_asked_about() {
     let (_, mut all) = team(1);
     let seat = all[1].seat();

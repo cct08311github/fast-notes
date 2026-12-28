@@ -84,7 +84,7 @@ impl Sure {
 }
 
 /// Whether a press this long after the one before is part of it.
-fn by_accident(since: Duration) -> bool {
+pub(crate) fn by_accident(since: Duration) -> bool {
     since < TWICE
 }
 

@@ -4,7 +4,7 @@
 use fast_ui::d2d::Renderer;
 use fast_ui::input::{Event, Key};
 use fast_ui::paint::{Font, Painter, Rect, Text};
-use fast_ui::theme::GAP;
+use fast_ui::theme::{CONTROL, GAP};
 use fast_ui::widgets::{next_focus, Button, ButtonKind, Card, CardKind, Field, FieldAction, Focus};
 use fastnotes_vault::quick::MIN_SHORT_CHARS;
 use zeroize::Zeroizing;
@@ -113,6 +113,9 @@ pub struct Gate {
     says: (&'static str, String),
     title: Rect,
     words: Rect,
+    /// How high all of the words are, for tests.
+    #[cfg(feature = "test-hooks")]
+    needed: f32,
 }
 
 impl Gate {
@@ -216,6 +219,8 @@ impl Gate {
             says: says(ask, about),
             title: Rect::default(),
             words: Rect::default(),
+            #[cfg(feature = "test-hooks")]
+            needed: 0.0,
         }
     }
 
@@ -236,31 +241,93 @@ impl Gate {
         }
     }
 
-    /// Places everything in the middle.
+    /// Places everything in the middle. Where there is not room for all of it, the column
+    /// gets wider, then begins higher up, and then the words get less, never the fields
+    /// and buttons.
     pub fn layout(&mut self, bounds: Rect, scale: f32, m: &Renderer) {
-        let w = WIDTH.min(bounds.w - 8.0 * GAP).max(1.0);
+        let most = (bounds.w - 8.0 * GAP).max(1.0);
+        let above = Font::Title.line() + 2.0 * GAP;
+        let mut w = WIDTH.min(most);
+        let (wanted, room) = loop {
+            let x = bounds.x + ((bounds.w - w) / 2.0).floor();
+            let wanted = fast_ui::paint::Measure::measure(m, &self.says.1, Font::Body, Some(w)).1;
+            // Under the words.
+            let mut below = 6.0 * GAP;
+            for (field, edit) in &mut self.fields {
+                field.focused = edit.focused();
+                field.filled = !edit.text().is_empty();
+                below += field.place(x, 0.0, w, m) + 4.0 * GAP;
+            }
+            below += self.flow(x, 0.0, w, m);
+            let room = bounds.h - 2.0 * GAP - above - below;
+            if wanted <= room || w >= most {
+                break (wanted, room);
+            }
+            w = most;
+        };
         let x = bounds.x + ((bounds.w - w) / 2.0).floor();
-        let mut y = (bounds.h * 0.18).floor();
-        self.title = Rect::new(x, y, w, Font::Title.line());
-        y = self.title.bottom() + 2.0 * GAP;
-        let high = fast_ui::paint::Measure::measure(m, &self.says.1, Font::Body, Some(w)).1;
+        let top = (bounds.h * 0.18).min(2.0 * GAP + room - wanted);
+        let top = top.max(2.0 * GAP).floor();
+        self.title = Rect::new(x, top, w, Font::Title.line());
+        let mut y = top + above;
+        let mut high = wanted;
+        if wanted > room + 2.0 * GAP - top {
+            // Whole lines only.
+            let line = Font::Body.line();
+            high = ((room + 2.0 * GAP - top) / line).floor().max(0.0) * line;
+        }
         self.words = Rect::new(x, y, w, high);
+        #[cfg(feature = "test-hooks")]
+        {
+            self.needed = wanted;
+        }
         y = self.words.bottom() + 6.0 * GAP;
         for (field, edit) in &mut self.fields {
-            field.focused = edit.focused();
-            field.filled = !edit.text().is_empty();
             y += field.place(x, y, w, m) + 4.0 * GAP;
             edit.place(field.editing().then(|| field.edit_rect()), scale);
         }
+        self.flow(x, y, w, m);
+    }
+
+    /// Places the buttons in rows from `y` on, and tells how much of the height they take.
+    fn flow(&mut self, x: f32, mut y: f32, w: f32, m: &Renderer) -> f32 {
+        let from = y;
         let mut at = x;
         for button in &mut self.buttons {
             let wide = button.width(m);
             if at > x && at + wide > x + w {
-                (at, y) = (x, y + fast_ui::theme::CONTROL + 2.0 * GAP);
+                (at, y) = (x, y + CONTROL + 2.0 * GAP);
             }
-            button.rect = Rect::new(at, y + GAP, wide, fast_ui::theme::CONTROL);
+            button.rect = Rect::new(at, y + GAP, wide, CONTROL);
             at += wide + 2.0 * GAP;
         }
+        match self.buttons.is_empty() {
+            true => 0.0,
+            false => y - from + GAP + CONTROL,
+        }
+    }
+
+    /// Where the words are and how high all of them are, and what is around all that is
+    /// placed, each as left, top, width and height; for tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn places(&self) -> ([f32; 4], f32, [f32; 4]) {
+        let fields = self.fields.iter().map(|(field, _)| field.box_rect());
+        let buttons = self.buttons.iter().map(|button| button.rect);
+        let all = fields
+            .chain(buttons)
+            .chain([self.title, self.words])
+            .collect::<Vec<_>>();
+        let least = |of: fn(&Rect) -> f32| all.iter().map(of).fold(f32::MAX, f32::min);
+        let most = |of: fn(&Rect) -> f32| all.iter().map(of).fold(f32::MIN, f32::max);
+        let (left, top) = (least(|r| r.x), least(|r| r.y));
+        let around = [
+            left,
+            top,
+            most(|r| r.right()) - left,
+            most(|r| r.bottom()) - top,
+        ];
+        let words = self.words;
+        ([words.x, words.y, words.w, words.h], self.needed, around)
     }
 
     /// Draws it.
