@@ -509,11 +509,22 @@ fn pasted_text_does_not_turn_the_signs_around_it_into_a_format() {
 /// Escaping looks only left of where the text goes, so the check of the paste has to
 /// refuse what would be completed together with what stands on the right.
 #[test]
-fn an_identifier_does_not_complete_an_attachment_written_around_it() {
-    for text in ["[p](a:)", "![p](a:)", "[p](a:0)"] {
-        let at = text.len() - 1;
-        let mut note = editor(text, at);
-        let pasted = &ID[usize::from(text.ends_with("0)"))..];
+fn an_identifier_does_not_complete_a_mark_written_around_it() {
+    // What stands on each side of the cursor. A `0` is the first digit of the identifier.
+    for (left, right) in [
+        ("[p](a:", ")"),
+        ("![p](a:", ")"),
+        ("[p](a:0", ")"),
+        ("[[n:", "]]"),
+        ("#[t:", "]"),
+        ("@[n:", "]"),
+        ("[[n:0", "]]"),
+        ("#[t:0", "]"),
+        ("@[n:0", "]"),
+    ] {
+        let text = format!("{left}{right}");
+        let mut note = editor(&text, left.len());
+        let pasted = &ID[usize::from(left.ends_with('0'))..];
         assert_eq!(
             note.paste(pasted),
             Err(EditorError::WouldCreateMark),

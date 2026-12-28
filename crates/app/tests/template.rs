@@ -650,10 +650,15 @@ fn rows_in_controls_are_filled_and_the_table_stays() {
         .concat(),
     ] {
         let body = format!("<w:tbl><w:tblPr/>{rows}</w:tbl>");
-        let xml = filled(&template(&body, &[]), &note()).unwrap();
-        let marks = ["{{#", "{{/", "{{內容}}"];
+        // Without the braces that are words of the note, any that are left are marks.
+        let mut note = note();
+        note.text = TEXT.replace(" {{標題}}", "");
+        let xml = filled(&template(&body, &[]), &note).unwrap();
         assert!(xml.contains("<w:tbl>"), "{xml}");
-        assert!(!marks.iter().any(|mark| xml.contains(mark)), "{xml}");
+        assert!(!xml.contains("{{"), "{xml}");
+        if rows.contains("{{標題}}") {
+            assert!(words(&xml).contains("週報 &amp; ‹202E›反"), "{xml}");
+        }
     }
     // A paragraph in a control at the end of a cell is its last one.
     let cell = format!("<w:tc>{}</w:tc>", control(&p("{{標題}}")));

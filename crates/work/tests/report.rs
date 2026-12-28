@@ -651,6 +651,15 @@ fn loose(body: &str) -> Report {
     report(&team)
 }
 
+/// The same note once it is a project, so that all its work has a topic.
+fn filed(body: &str) -> Report {
+    let mut team = TeamSnapshot::new(BOSS);
+    let kind = NoteKind::Project { major: false };
+    let document = Document::parse(body.to_string()).unwrap();
+    team.replace(NoteWork::read(TOPIC, kind, "w", &document), HashMap::new());
+    report(&team)
+}
+
 /// The words of the user by the line they are shown at, and what was found no work.
 fn words_at(body: &str, saved: &Changes) -> (Vec<String>, Vec<String>, Changes) {
     let arranged = apply(&loose(body), saved);
@@ -683,9 +692,9 @@ fn words_follow_work_that_is_named_afterwards() {
     let arranged = apply(&loose("- [ ] a ^t1\n- [ ] b"), &saved);
     let unchanged = arranged.entries(Section::Progress);
     assert!(unchanged.iter().all(|e| e.since == Since::Unchanged));
-    // From then on it is known by its name.
+    // From then on it is known by its name, whatever it says.
     assert_eq!(
-        words_at("x\n- [ ] b\n- [ ] new ^t9\n- [ ] a ^t1", &next).0,
+        words_at("x\n- [ ] b\n- [ ] new ^t9\n- [ ] a, reworded ^t1", &next).0,
         ["two", "one"]
     );
 
@@ -699,6 +708,29 @@ fn words_follow_work_that_is_named_afterwards() {
     assert!(found.is_empty());
     assert_eq!(unmatched, ["one", "two"]);
     assert!(next.0.iter().all(|c| c.text.is_none()));
+}
+
+#[test]
+fn words_are_handed_back_when_their_line_is_now_known_otherwise() {
+    let mut saved = worded("- [ ] a", &["mine"]);
+    saved.0[0].moved = Some(Section::Done);
+    // Under a topic, and as named work that has a record of its own.
+    let mut named = saved.clone();
+    named.0.extend(Changes::of(&loose("- [ ] a ^t1")).0);
+    for (now, before) in [(filed("- [ ] a"), &saved), (loose("- [ ] a ^t1"), &named)] {
+        let arranged = apply(&now, before);
+        let [change] = arranged.unmatched() else {
+            panic!("{:?}", arranged.unmatched());
+        };
+        assert_eq!(change.text.as_deref(), Some("mine"));
+        assert_eq!(change.moved, Some(Section::Done));
+        let next = arranged.changes();
+        assert!(next.0.iter().all(|c| c.text.is_none() && c.moved.is_none()));
+    }
+    // With no work on the line any more, they wait.
+    let next = apply(&filed("x"), &saved).changes();
+    assert!(next.1.is_empty());
+    assert!(next.0.iter().any(|c| c.text.as_deref() == Some("mine")));
 }
 
 #[test]

@@ -85,8 +85,8 @@ struct Lines<'a> {
     /// known by their line, and those named since, whose name no record of any
     /// section has.
     entries: HashMap<Said<'a>, Vec<usize>>,
-    /// What each line holds now.
-    held: HashMap<(Id, usize), &'a Written>,
+    /// The lines that hold work now.
+    held: HashSet<(Id, usize)>,
 }
 
 fn said(change: &Change) -> Option<&Written> {
@@ -108,7 +108,7 @@ impl<'a> Lines<'a> {
             for entry in report.entries(section) {
                 for item in &entry.items {
                     let at = (item.source.note, item.source.line);
-                    lines.held.insert(at, &item.written);
+                    lines.held.insert(at);
                 }
                 let (Some(key), Some(item)) = (key(entry), entry.items.first()) else {
                     continue;
@@ -150,13 +150,12 @@ impl<'a> Lines<'a> {
     }
 
     /// Whether there is work of its text that a record was not found to be,
-    /// which it would be taken for later, or its line now holds other work and
-    /// its own is not in another section either.
+    /// which it would be taken for later, or its line still holds work, other or
+    /// known in another way by now, and its own is not in another section.
     fn stale(&self, change: &Change) -> bool {
         let Key::Line(note, line) = change.key else {
             return false;
         };
-        let held = self.held.get(&(note, line));
         let there = |section| {
             said(change).is_some_and(|text| self.entries.contains_key(&(note, section, text)))
         };
@@ -165,7 +164,7 @@ impl<'a> Lines<'a> {
         }
         // Gone to another section, it waits as named work does.
         let elsewhere = Section::ALL.iter().any(|&section| there(section));
-        !elsewhere && held.is_some_and(|&text| said(change) != Some(text))
+        !elsewhere && self.held.contains(&(note, line))
     }
 }
 

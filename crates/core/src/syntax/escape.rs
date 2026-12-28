@@ -49,10 +49,11 @@ fn ends_in_attachment_target(line: &str) -> bool {
 /// trailing field, when inserted after `before` on the same line. `\r\n` and
 /// `\r` become `\n`.
 ///
-/// Only what is left of the insertion is looked at. Where `before` leaves an
-/// attachment mark half written (`[name](a:`) and a `)` already stands right
-/// of the insertion, an identifier in `text` completes it: the caller has to
-/// refuse that.
+/// Only what is left of the insertion is looked at. Where `before` leaves the
+/// mark of an attachment, link, tag or person half written (`[name](a:`,
+/// `[[n:`, `#[t:`, `@[n:`), its end already stands right of the insertion and
+/// `text` is an identifier, the mark is completed: the caller has to refuse
+/// that.
 ///
 /// Inside a code block or code span nothing should be escaped; the caller
 /// decides that.

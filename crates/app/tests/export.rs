@@ -446,8 +446,44 @@ fn a_cell_is_counted_as_excel_counts_it() {
         &write_table(table, TableFormat::Excel),
         "xl/worksheets/sheet1.xml",
     );
-    let units = sheet.matches('😀').count() * 2;
-    assert!(units < 32_767 && units > 32_700, "{units}");
+    let (_, rows) = sheet.split_once("</row>").unwrap();
+    let (_, cell) = rows.split_once("<t xml:space=\"preserve\">").unwrap();
+    let (cell, _) = cell.split_once("</t>").unwrap();
+    let units = cell.encode_utf16().count();
+    assert!(units <= 32_767 && units > 32_700, "{units}");
+    assert!(cell.ends_with("…（太長，未完整匯出）"), "{units}");
+}
+
+/// Whether the `![` that `rest` begins with leads to a note or to a file packed with it,
+/// judged by its own target only.
+fn local(rest: &str) -> bool {
+    if let Some(inner) = rest.strip_prefix("![[") {
+        return inner.find(['[', ']']).is_some_and(|at| {
+            let after = inner[at..].strip_prefix("]]");
+            after.is_some_and(|after| !after.starts_with(['(', '[']))
+        });
+    }
+    let mut depth = 0;
+    let mut skip = false;
+    let close = rest.char_indices().skip(1).find(|&(_, c)| {
+        if std::mem::take(&mut skip) {
+            return false;
+        }
+        match c {
+            '\\' => skip = true,
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ => {}
+        }
+        c == ']' && depth == 0
+    });
+    let name = close.and_then(|(at, _)| rest[at..].strip_prefix("](<附件/"));
+    name.and_then(|name| name.split_once('>'))
+        .is_some_and(|(name, after)| {
+            after.starts_with(')')
+                && !matches!(name, "" | "." | "..")
+                && !name.contains(['/', '\\'])
+        })
 }
 
 /// Whether a `<` that could begin HTML, or a `![` that leads elsewhere, is left without a
@@ -462,11 +498,22 @@ fn bare(text: &str) -> bool {
             let html = rest.strip_prefix('<').is_some_and(|next| {
                 next.starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c))
             });
-            let local = (rest.starts_with("![[") && rest.contains("]]"))
-                || (rest.contains("](<附件/") && rest.contains(">)"));
-            free && (html || (rest.starts_with("![") && !local))
+            free && (html || (rest.starts_with("![") && !local(rest)))
         })
     })
+}
+
+#[test]
+fn each_picture_is_judged_by_its_own_target() {
+    for text in [
+        "![a](http://x) ![b](<附件/y>)",
+        "![a](http://x) ![[n]]",
+        "![[a](http://x) [[n]]",
+        "![a](<附件/../x>)",
+    ] {
+        assert!(bare(text), "{text}");
+    }
+    assert!(!bare("![a](<附件/y>) ![[n]] ![\\[b\\]](<附件/(z).png>)"));
 }
 
 #[test]

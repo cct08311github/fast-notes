@@ -176,8 +176,39 @@ fn embedded(rest: &str) -> bool {
     // A link that does not end as one would leave `![…]` to a definition elsewhere.
     place.is_some_and(|place| {
         let end = place.find(['<', '>', '\\']);
-        end.is_some_and(|at| place.get(at..).is_some_and(|end| end.starts_with(">)")))
+        end.is_some_and(|at| {
+            let (name, end) = place.split_at(at);
+            end.starts_with(">)") && single_name(name)
+        })
     })
+}
+
+/// Whether this names one file in its folder, also to a program that decodes percent
+/// signs and entities in a target.
+fn single_name(name: &str) -> bool {
+    let hex = |byte: u8| char::from(byte).to_digit(16);
+    let mut decoded = Vec::with_capacity(name.len());
+    let mut rest = name.as_bytes();
+    while let Some((&first, mut more)) = rest.split_first() {
+        let mut byte = first;
+        if let (b'%', [high, low, after @ ..]) = (first, more) {
+            if let (Some(high), Some(low)) = (hex(*high), hex(*low)) {
+                byte = (high * 16 + low) as u8;
+                more = after;
+            }
+        }
+        decoded.push(byte);
+        rest = more;
+    }
+    let entity = name.split('&').skip(1).any(|after| {
+        after.split_once(';').is_some_and(|(word, _)| {
+            let word = word.strip_prefix('#').unwrap_or(word);
+            !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+    });
+    !entity
+        && !matches!(&decoded[..], b"" | b"." | b"..")
+        && !decoded.iter().any(|b| matches!(b, b'/' | b'\\'))
 }
 
 #[cfg(test)]
@@ -194,8 +225,40 @@ mod tests {
         inert(lines(text)).join("\n")
     }
 
-    /// Whether a `<` that could begin HTML, or a `![` that leads elsewhere, is left without
-    /// a backslash, wherever it is. It shares nothing with what it checks.
+    /// Whether the `![` that `rest` begins with leads to a note or to a file packed with it,
+    /// judged by its own target only.
+    fn local(rest: &str) -> bool {
+        if let Some(inner) = rest.strip_prefix("![[") {
+            return inner.find(['[', ']']).is_some_and(|at| {
+                let after = inner[at..].strip_prefix("]]");
+                after.is_some_and(|after| !after.starts_with(['(', '[']))
+            });
+        }
+        let mut depth = 0;
+        let mut skip = false;
+        let close = rest.char_indices().skip(1).find(|&(_, c)| {
+            if std::mem::take(&mut skip) {
+                return false;
+            }
+            match c {
+                '\\' => skip = true,
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            c == ']' && depth == 0
+        });
+        let name = close.and_then(|(at, _)| rest[at..].strip_prefix("](<附件/"));
+        name.and_then(|name| name.split_once('>'))
+            .is_some_and(|(name, after)| {
+                after.starts_with(')')
+                    && !matches!(name, "" | "." | "..")
+                    && !name.contains(['/', '\\'])
+            })
+    }
+
+    /// Whether a `<` that could begin HTML, or a `![` that leads elsewhere, is left without a
+    /// backslash, wherever it is. It shares nothing with what it checks.
     fn bare(text: &str) -> bool {
         text.split('\n').any(|line| {
             let mut slashes = 0;
@@ -206,11 +269,14 @@ mod tests {
                 let html = rest.strip_prefix('<').is_some_and(|next| {
                     next.starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c))
                 });
-                let local = (rest.starts_with("![[") && rest.contains("]]"))
-                    || (rest.contains("](<附件/") && rest.contains(">)"));
-                free && (html || (rest.starts_with("![") && !local))
+                free && (html || (rest.starts_with("![") && !local(rest)))
             })
         })
+    }
+
+    #[test]
+    fn each_picture_is_judged_by_its_own_target() {
+        assert!(bare("![a](http://x) ![b](<附件/y>)"));
     }
 
     fn check(cases: &[(&str, &str)]) {
@@ -237,6 +303,42 @@ mod tests {
             ("![a](<附件/x>y)", "!\\[a](<附件/x>y)"),
             ("![a](<附件/R&D.png>)", "![a](<附件/R&D.png>)"),
         ]);
+    }
+
+    #[test]
+    fn only_a_single_file_name_is_a_file_of_the_note() {
+        for name in [
+            "R&D.png",
+            "a & b;.png",
+            "(1) [x] #^.png",
+            "100%.png",
+            "50%20off %zz.png",
+            "a..b",
+            "照片 2.jpg",
+        ] {
+            let text = format!("![a](<附件/{name}>)");
+            check(&[(&text, &text)]);
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "../../x",
+            "a/b",
+            "%2e%2E",
+            "%2E",
+            "..%2Fx",
+            "a%2fb",
+            "a%5Cb",
+            "&period;&period;",
+            "..&sol;x",
+            "&#46;&#x2e;",
+        ] {
+            let text = format!("![a](<附件/{name}>)");
+            let want = format!("!\\[a](<附件/{name}>)");
+            check(&[(&text, &want)]);
+        }
     }
 
     #[test]
