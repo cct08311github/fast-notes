@@ -635,6 +635,41 @@ fn nothing_more_goes_into_a_space_that_another_took_the_place_of() {
 }
 
 #[test]
+fn a_space_seen_that_could_not_be_stored_counts_even_when_it_is_gone() {
+    use fastnotes_vault::disk::Fault;
+    let (folder, mut all) = team(1);
+    all[0].write(NOTE, "one\n");
+    everyone(&mut all);
+    let mut old = all.remove(0);
+    let mut new = build(&mut old, &seats(&all));
+    new.sync();
+    let mut member = all.remove(0);
+    let errand = member
+        .exchange
+        .errand(&mut member.library, false, Vec::new());
+    let found = errand
+        .unwrap()
+        .unwrap()
+        .run(&mut member.folder, &mut SystemRng);
+    member.disk.0.borrow_mut().fail_at(0, Fault::Once);
+    let env = (&SystemClock, &mut SystemRng);
+    let taken = member
+        .exchange
+        .take(&mut member.library, found, env.0, env.1);
+    assert!(taken.is_err());
+    member.disk.0.borrow_mut().heal();
+    remove_space(&folder, new.space);
+    assert!(!member.exchange.writes());
+    member.write(NOTE, "two\n");
+    let before = folder.names();
+    member.sync();
+    assert_eq!(folder.names(), before);
+    member.again();
+    assert!(!member.exchange.writes());
+    assert!(member.exchange.troubles().contains(&Trouble::Replaced));
+}
+
+#[test]
 fn an_owner_who_saw_the_space_that_is_gone_counts_past_it() {
     let (folder, mut all) = team(1);
     all[0].write(NOTE, "one\n");

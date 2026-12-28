@@ -147,7 +147,7 @@ impl PastPane {
         let Some(asked) = self.asked else {
             self.asked = Some(now);
             self.wipe.label = "確定永久刪除".into();
-            self.note = "會連同所有舊版本清掉，之後無法復原。先前的備份裡還會有，直到那些備份過期。要刪除請再按一次。".into();
+            self.note = "會連同所有舊版本清掉，之後無法復原。先前的備份裡還會有，直到那些備份過期；還原前保留的舊資料裡也還有。要刪除請再按一次。".into();
             return None;
         };
         (now.saturating_duration_since(asked) >= TWICE).then_some(Ask::Wipe)

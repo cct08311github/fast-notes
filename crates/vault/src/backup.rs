@@ -8,6 +8,8 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::attachment::{self, Check, Found, OtherKey};
+use crate::checkpoint::Listed;
+use crate::compact::read_listed_at;
 use crate::disk::{Disk, MemDisk};
 use crate::error::disk_failed;
 use crate::header::{self, Header, HeaderPaths, Kind, Unlocked, HEADER_LEN};
@@ -484,6 +486,12 @@ fn part<D: Disk>(
         there.append(&mut unlisted);
         done.damaged += known.needed.difference(&there).count();
     }
+    // What the Checkpoint says of the files of older versions.
+    let history: BTreeMap<Id, &Listed> = sound
+        .iter()
+        .flat_map(|o| &o.checkpoint.history)
+        .map(|listed| (listed.segment, listed))
+        .collect();
     for (kind, id, path, len) in files {
         // A vault that is copied as it is keeps old backups anyway.
         let mut check = (kind == FileKind::Attachment && sound.is_some())
@@ -499,6 +507,18 @@ fn part<D: Disk>(
             Some(Found::Damaged) => done.damaged += 1,
             Some(Found::Unknown) => done.unchecked += 1,
             Some(Found::Well) | None => {}
+        }
+        // Opening the vault does not read them. What is checked is the copy in the pool,
+        // which may have been there before.
+        if let Some(listed) = history.get(&id).filter(|_| kind == FileKind::History) {
+            let copy = pool_file(folder, &hash);
+            match read_listed_at(disk, &copy, source.unlocked, listed) {
+                Ok(_) => {}
+                Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::NewerVersion) => {
+                    done.damaged += 1;
+                }
+                Err(e) => return Err(Fail::Other(e)),
+            }
         }
         entries.push(Entry {
             kind,
@@ -1042,15 +1062,14 @@ fn bring_back<S: Disk, T: Disk>(
 
 /// A name next to `path` that no file has, to keep what is at `path`.
 fn unused<D: Disk>(disk: &mut D, path: &Path) -> Result<PathBuf> {
-    let mut aside = path.with_extension("bad");
-    let mut number = 1u32;
+    let mut number = 0u32;
     loop {
+        let aside = attachment::aside(path, number);
         match disk.open_to_read(&aside) {
             Ok(_) => {}
             Err(e) if e.kind == ErrorKind::NotFound => return Ok(aside),
             Err(e) => return Err(e),
         }
-        aside = path.with_extension(format!("bad{number}"));
         number = number.checked_add(1).ok_or(ErrorKind::Overflow)?;
     }
 }

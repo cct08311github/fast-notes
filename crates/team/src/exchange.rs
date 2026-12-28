@@ -5,6 +5,7 @@
 mod next;
 mod over;
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 
@@ -108,6 +109,8 @@ pub struct Exchange {
     received: Received,
     pub(crate) originals: HashMap<(Id, u64), Original>,
     state: State,
+    /// Whether the vault may have less than `state`, after something could not be stored.
+    unstored: bool,
     /// Whether the last errand saw the files of this seat end where they should.
     clear: bool,
     list: Option<Refused>,
@@ -256,6 +259,7 @@ impl Exchange {
             received,
             originals,
             state,
+            unstored: false,
             clear: false,
             list: None,
             waits: BTreeMap::new(),
@@ -850,6 +854,7 @@ impl Exchange {
         result: Result<T, SaveError>,
     ) -> Result<T, SaveError> {
         if result.is_err() {
+            self.unstored = true;
             let keys = SeatKeys {
                 signing: Signing::from_stored(self.keys.signing.stored()),
                 opening: crate::seat::Opening::from_stored(self.keys.opening.stored()),
@@ -867,6 +872,26 @@ impl Exchange {
     /// from before the vault was read again. What the vault has comes from there, and
     /// `forks` are looked at again, as what followed from them may not be stored.
     fn keep_seen(&mut self, old: Exchange) {
+        // What stops or narrows the exchange stays, even where it was not stored. How far
+        // something got comes from the vault, so that it is done again if in doubt.
+        self.state.halted |= old.state.halted;
+        self.state.retired |= old.state.retired;
+        self.state.passed |= old.state.passed;
+        for (seat, why) in old.received.stops() {
+            self.received.stop(seat, why);
+        }
+        match old.state.replaced.cmp(&self.state.replaced) {
+            Ordering::Greater => {
+                self.state.replaced = old.state.replaced;
+                self.state.replaced_by = old.state.replaced_by;
+            }
+            // Two of one count: which of them it is cannot be said.
+            Ordering::Equal if old.state.replaced_by != self.state.replaced_by => {
+                self.state.replaced_by = None;
+            }
+            Ordering::Equal | Ordering::Less => {}
+        }
+        self.unstored = true;
         self.clear = old.clear;
         self.list = old.list;
         self.waits = old.waits;
@@ -988,9 +1013,10 @@ impl Exchange {
         }
         self.state.stops = self.received.stops().collect();
         let built = self.see_to_copy();
-        if self.state != before {
+        if self.state != before || self.unstored {
             let state = write(Entry::State(self.state.clone()));
             library.receive(Vec::new(), vec![state], clock, rng)?;
+            self.unstored = false;
         }
         self.merge(library)?;
         // Nothing is put back into a space that another has taken the place of.

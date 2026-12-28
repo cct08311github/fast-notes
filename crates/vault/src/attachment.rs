@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::stream::{NewStream, Nonce, StreamBE32, StreamPrimitive};
 use chacha20poly1305::aead::{KeyInit, Payload};
@@ -513,14 +513,35 @@ fn trash(layout: &Layout) -> PathBuf {
     layout.attachments.join("trash")
 }
 
-/// The files holding an attachment, in its place and in the trash.
+/// The name under which what was at `path` is kept, the first being number 0.
+pub(crate) fn aside(path: &Path, number: u32) -> PathBuf {
+    match number {
+        0 => path.with_extension("bad"),
+        n => path.with_extension(format!("bad{n}")),
+    }
+}
+
+/// Whether `file` is a name that [`aside`] gives for `path`.
+fn is_aside(file: &Path, path: &Path) -> bool {
+    let number = file
+        .extension()
+        .and_then(|e| e.to_str()?.strip_prefix("bad"));
+    let number = number.and_then(|n| match n {
+        "" => Some(0),
+        n => n.parse().ok(),
+    });
+    number.is_some_and(|number| aside(path, number) == file)
+}
+
+/// The files holding an attachment: in its place, kept next to it under another name, and
+/// in the trash.
 pub(crate) fn copies<D: Disk>(disk: &mut D, layout: &Layout, id: &Id) -> Result<Vec<PathBuf>> {
     let place = path(layout, id);
     let name = place.file_name().unwrap_or_default().to_string_lossy();
     let mut out: Vec<PathBuf> = disk
         .list(place.parent().unwrap_or(&layout.attachments))?
         .into_iter()
-        .filter(|p| *p == place)
+        .filter(|p| *p == place || is_aside(p, &place))
         .collect();
     out.extend(disk.list(&trash(layout))?.into_iter().filter(|p| {
         p.file_name()

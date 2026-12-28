@@ -126,9 +126,20 @@ fn read_listed<D: Disk>(
     listed: &Listed,
 ) -> Result<Vec<Record>> {
     let path = layout.hist.join(file_name(&listed.segment));
+    read_listed_at(disk, &path, unlocked, listed)
+}
+
+/// The records of a history segment in the file at `path`, all of which has to be what
+/// the Checkpoint lists.
+pub(crate) fn read_listed_at<D: Disk>(
+    disk: &mut D,
+    path: &Path,
+    unlocked: &Unlocked,
+    listed: &Listed,
+) -> Result<Vec<Record>> {
     let content = read_segment(
         disk,
-        &path,
+        path,
         &unlocked.key,
         &unlocked.header.vault(),
         0,

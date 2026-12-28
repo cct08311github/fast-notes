@@ -5,6 +5,7 @@ use std::path::Path;
 
 use fastnotes_vault::attachment;
 use fastnotes_vault::backup::*;
+use fastnotes_vault::compact::{compact, Task};
 use fastnotes_vault::disk::{Disk, Fault, MemDisk};
 use fastnotes_vault::env::{Clock, SystemRng};
 use fastnotes_vault::header::{new_personal, new_team, Unlocked};
@@ -839,4 +840,45 @@ fn only_a_file_that_opens_takes_the_place_of_an_attachment() {
         (beside(&mut disk), disk.bytes(&path)),
         (2, Some(&whole[..]))
     );
+}
+
+fn compacted(disk: &mut MemDisk, v: &Vault) {
+    let at = open(disk, &v.l, &v.u).unwrap().position;
+    let task = Task {
+        purge: &[],
+        all_history: true,
+    };
+    compact(disk, &v.l, &v.u, &at, task, NOW, &mut SystemRng, &|| false).unwrap();
+}
+
+#[test]
+fn a_damaged_file_of_older_versions_is_copied_told_and_clears_nothing() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    v.put(&mut disk, 1, b"one", vec![], NOW);
+    v.put(&mut disk, 1, b"two", vec![], NOW);
+    compacted(&mut disk, &v);
+    let good = v.back_up(&mut disk, 20260101, NOW);
+    assert_eq!((good.damaged, good.cleared), (0, true));
+    let first = lists(&mut disk, &v.folder()).unwrap().remove(0);
+
+    let hist = disk.list(&v.l.hist).unwrap().remove(0);
+    let len = disk.bytes(&hist).unwrap().len();
+    // A record of the history, and the Commit after it.
+    for at in [8192 + 50, len - 1] {
+        let whole = disk.bytes(&hist).unwrap().to_vec();
+        flip(&mut disk, &hist, at);
+        // Also the next time, when the pool has it already.
+        for now in [NOW + 1, NOW + 2] {
+            let done = v.back_up(&mut disk, 20260101, now);
+            assert_eq!((done.damaged, done.cleared), (1, false), "{at}");
+        }
+        assert!(lists(&mut disk, &v.folder()).unwrap().contains(&first));
+        disk.put(&hist, whole);
+    }
+    // What follows the listed length is not part of it.
+    let mut longer = disk.bytes(&hist).unwrap().to_vec();
+    longer.extend([0; 10]);
+    disk.put(&hist, longer);
+    assert_eq!(v.back_up(&mut disk, 20260102, NOW + DAY).damaged, 0);
 }

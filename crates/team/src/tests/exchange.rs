@@ -885,6 +885,95 @@ fn two_lists_stop_everything() {
 }
 
 #[test]
+fn nothing_of_a_list_is_put_after_the_place_where_there_is_another() {
+    let (folder, mut all) = team(1);
+    let owner = all[0].owner.take().unwrap();
+    let mut twin = all[0].copied();
+    twin.owner = Some(Signing::from_stored(owner.stored()));
+    all[0].owner = Some(owner);
+    // One entry in the folder, and two here with the same numbers.
+    let _ = join(&folder, &mut twin, Role::Editor, Id([6; 16]));
+    let there = Spot::Member(twin.exchange.received().roster().len());
+    let theirs = folder.take(twin.space, there.clone());
+    let _ = join(&folder, &mut all[0], Role::Editor, Id([5; 16]));
+    let _ = join(&folder, &mut all[0], Role::Editor, Id([4; 16]));
+    let len = all[0].exchange.received().roster().len();
+    let (space, after) = (all[0].space, Spot::Member(len));
+    folder.take(space, after.clone());
+    folder.take(space, Spot::Member(len - 1));
+    folder.put(space, there.clone(), &theirs);
+    all[0].write(NOTE, "one\n");
+    let before = folder.names();
+    all[0].sync();
+    assert!(all[0].exchange.is_halted());
+    assert_eq!(folder.get(space, after), None);
+    assert_eq!(folder.names(), before);
+}
+
+#[test]
+fn a_repair_that_finds_another_list_puts_nothing_more() {
+    let (folder, mut all) = team(1);
+    let owner = all[0].owner.take().unwrap();
+    let mut twin = all[0].copied();
+    twin.owner = Some(Signing::from_stored(owner.stored()));
+    all[0].owner = Some(owner);
+    let _ = join(&folder, &mut twin, Role::Editor, Id([6; 16]));
+    let there = Spot::Member(twin.exchange.received().roster().len());
+    let theirs = folder.take(twin.space, there.clone());
+    let _ = join(&folder, &mut all[0], Role::Editor, Id([5; 16]));
+    let _ = join(&folder, &mut all[0], Role::Editor, Id([4; 16]));
+    all[0].write(NOTE, "one\n");
+    all[0].sync();
+    let space = all[0].space;
+    let len = all[0].exchange.received().roster().len();
+    // An entry in the middle and a file are gone, which the repair sees first.
+    folder.take(space, there.clone());
+    let change = Spot::Change(all[0].seat(), 1);
+    folder.take(space, change.clone());
+    assert!(folder.get(space, Spot::Member(len)).is_some());
+    all[0].exchange.repair();
+    all[0].trip();
+    assert!(!all[0].exchange.is_halted());
+    // The other list comes there before this computer puts its own back.
+    folder.put(space, there, &theirs);
+    all[0].sync();
+    assert!(all[0].exchange.is_halted());
+    assert_eq!(folder.get(space, change), None);
+}
+
+#[test]
+fn what_stops_the_exchange_is_not_forgotten_when_it_cannot_be_stored() {
+    use fastnotes_vault::disk::Fault;
+    for copied in [false, true] {
+        let (_, mut all) = team(1);
+        let one = &mut all[1];
+        let errand = one.exchange.errand(&mut one.library, false, Vec::new());
+        let mut found = errand
+            .unwrap()
+            .unwrap()
+            .run(&mut one.folder, &mut SystemRng);
+        match copied {
+            true => found.copied = true,
+            false => found.split = true,
+        }
+        one.disk.0.borrow_mut().fail_at(0, Fault::Once);
+        let env = (&SystemClock, &mut SystemRng);
+        let taken = one.exchange.take(&mut one.library, found, env.0, env.1);
+        assert!(taken.is_err());
+        one.disk.0.borrow_mut().heal();
+        let stopped = |exchange: &Exchange| match copied {
+            true => exchange.is_retired(),
+            false => exchange.is_halted(),
+        };
+        assert!(stopped(&one.exchange));
+        // The next trip brings nothing new of it, and stores it.
+        one.sync();
+        one.again();
+        assert!(stopped(&one.exchange));
+    }
+}
+
+#[test]
 fn much_at_once_is_asked_about() {
     let (_, mut all) = team(1);
     let seat = all[1].seat();

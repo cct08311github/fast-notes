@@ -166,6 +166,62 @@ fn waste_is_put_in_the_trash_and_purged() {
     assert!(disk.list(&trash).unwrap().is_empty());
 }
 
+/// What was kept under another name is part of what is purged.
+#[test]
+fn purging_takes_what_was_kept_under_another_name() {
+    let (u, l) = vault();
+    let mut disk = MemDisk::default();
+    create(&mut disk, &l, &u, 1000, &mut SystemRng).unwrap();
+    let mut store = || {
+        add(&mut disk, &l, &u, &mut &bytes(10)[..], &mut SystemRng)
+            .unwrap()
+            .id
+    };
+    let (gone, kept): (Id, Id) = (store(), store());
+    let mut opened = open(&mut disk, &l, &u).unwrap();
+    let mut w = opened.start_writing(&mut disk, &l, &u, false, 1).unwrap();
+    for (object, attachments) in [(1, vec![gone]), (2, vec![kept])] {
+        let record = Record {
+            kind: RecordKind::Put,
+            object: [object; 16],
+            object_generation: 1,
+            time_ms: 1000,
+            version: None,
+            attachments,
+            content: Zeroizing::new(vec![1]),
+        };
+        w.commit(&mut disk, &u.key, &[record], &SystemClock, &mut SystemRng)
+            .unwrap();
+    }
+    let at = w.position();
+    drop(w);
+    let named = |id, extension: &str| path(&l, &id).with_extension(extension);
+    let taken = ["bad", "bad1", "bad12"].map(|e| named(gone, e));
+    // Not names that this program gives, and those of another attachment.
+    let mut left = ["bad0", "bad01", "bad+1", "badx", "bak"]
+        .map(|e| named(gone, e))
+        .to_vec();
+    left.extend([named(kept, "bad"), named(kept, "bad1")]);
+    for file in taken.iter().chain(&left) {
+        disk.put(file, vec![1]);
+    }
+    let task = Task {
+        purge: &[[1; 16]],
+        all_history: true,
+    };
+    let done = compact(&mut disk, &l, &u, &at, task, 2000, &mut SystemRng, &|| {
+        false
+    })
+    .unwrap();
+    assert!(done.left_behind.is_empty());
+    for file in taken {
+        assert!(disk.bytes(&file).is_none(), "{file:?}");
+    }
+    for file in left {
+        assert!(disk.bytes(&file).is_some(), "{file:?}");
+    }
+}
+
 #[test]
 fn a_shared_one_is_read_with_its_own_key_only() {
     use fastnotes_vault::attachment::{file_len, Shared};

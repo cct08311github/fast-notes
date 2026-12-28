@@ -469,7 +469,12 @@ impl Errand {
             for (number, entry) in (1..).zip(std::mem::take(&mut self.entries)) {
                 let spot = Spot::Member(number);
                 match self.put(share, rng, &spot, &entry, found) {
-                    Ok(there) => found.split |= there == There::Other,
+                    Ok(There::It) => {}
+                    // Two lists: nothing after this place may go there.
+                    Ok(There::Other) => {
+                        found.split = true;
+                        break;
+                    }
                     Err(error) => {
                         *unwritten = Some(error.kind());
                         break;
@@ -654,15 +659,25 @@ impl Errand {
             // What is damaged here must not become that of all.
             let good = self.genuine(&spot, &bytes) == Some(hash);
             let path = spot.path(self.roster.space);
+            let member = matches!(spot, Spot::Member(_));
             // Anyone may see to it that an attachment is the right one.
             let instead = instead || matches!(spot, Spot::File(_));
             let filled = match good {
                 false => Filled::Lost,
                 true => match share.read(&path, spot.most())? {
                     Some(there) if self.genuine(&spot, &there) == Some(hash) => Filled::There,
+                    // As in `members`: two lists, and nothing more goes there.
+                    Some(there) if member && self.genuine(&spot, &there).is_some() => {
+                        found.split = true;
+                        break;
+                    }
                     Some(_) if !instead => Filled::Other,
                     _ => match self.put(share, rng, &spot, &bytes, found)? {
                         There::It => Filled::Back,
+                        There::Other if member => {
+                            found.split = true;
+                            break;
+                        }
                         // Another one that its writer signed cannot be replaced.
                         There::Other => Filled::Other,
                     },

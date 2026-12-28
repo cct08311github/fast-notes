@@ -319,6 +319,20 @@ fn purged_files_whose_folder_cannot_be_synced_are_reported() {
 }
 
 #[test]
+fn a_kept_file_that_cannot_be_purged_is_reported() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let file = with_history(&mut disk, &v);
+    let aside = attachment::path(&v.l, &file).with_extension("bad");
+    disk.put(&aside, vec![1]);
+    let mut disk = Faulty::new(disk);
+    let at = aside.clone();
+    disk.rule(move |_, op, path| (op == Op::Remove && path == at).then_some(ErrorKind::Io));
+    let done = v.compact(&mut disk, &[[1; 16]]);
+    assert_eq!(done.left_behind, [aside]);
+}
+
+#[test]
 fn only_damage_makes_the_history_incomplete() {
     let mut disk = MemDisk::default();
     let v = Vault::new(&mut disk, "v");
