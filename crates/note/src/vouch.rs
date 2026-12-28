@@ -122,6 +122,10 @@ fn print_of(line: &str) -> Print {
 const MAX_SIGNS: usize = 32;
 /// One more than the longest name of a line.
 const LONGEST_SIGN: usize = 17;
+/// Stands for names that are not kept one by one.
+const UNKEPT: &str = "";
+/// Stands for a sign that no name follows, which is no name of a line.
+const BARE: &str = "-";
 
 /// The lines in which something like the name of a line is, whatever else they are, by
 /// the name and with how often they are there.
@@ -138,11 +142,12 @@ fn named(text: &str) -> Lines {
             let name = rest.get(..end.unwrap_or(rest.len())).unwrap_or_default();
             // Longer than any name of a line: what is after that tells nothing.
             let name = name.get(..LONGEST_SIGN).unwrap_or(name);
-            // A line with too many signs, or one more name than is kept, counts as a sign
-            // without a name, which stands for all of them.
-            let full = found.len() >= MAX_VOUCHED && !found.contains_key(name);
-            let name = if crowded || full { "" } else { name };
             // Also with no name after the sign: the rest of it may be on another line.
+            let name = if name.is_empty() { BARE } else { name };
+            // A line with too many signs, or one more name than is kept, stands for all
+            // names, as they are not told apart.
+            let full = found.len() >= MAX_VOUCHED && !found.contains_key(name);
+            let name = if crowded || full { UNKEPT } else { name };
             let lines = found.entry(name.into()).or_default();
             *lines.entry(print).or_default() += 1;
         }
@@ -204,15 +209,17 @@ impl Mine {
                 *count = count.saturating_sub(1);
             }
         }
-        // Past the most names that are kept, one line stands for any of them, so that
-        // the user cannot have taken away any that were there.
-        let unnamed = lines
-            .get("")
-            .is_some_and(|lines| lines.values().any(|count| *count > 0));
+        // With such a sign one line may stand for any name, so that the user cannot
+        // have taken away any that were there.
+        let counts = |lines: &BTreeMap<Print, usize>| lines.values().any(|count| *count > 0);
+        let unnamed = [UNKEPT, BARE]
+            .iter()
+            .any(|name| lines.get(*name).is_some_and(counts));
         // What the user made adds no name, and takes one away only with its last line.
+        // But names that were not kept one by one may be any that are still there.
+        let unkept = self.foreign.contains(UNKEPT);
         let foreign = lines.iter().filter(|(name, lines)| {
-            let there = lines.values().any(|count| *count > 0);
-            there && (!own || self.foreign.contains(*name))
+            counts(lines) && (!own || unkept || self.foreign.contains(*name))
         });
         let mut foreign: BTreeSet<String> = foreign.map(|(name, _)| name.clone()).collect();
         if own && unnamed {
@@ -281,7 +288,8 @@ impl Mine {
         let mut after = self.foreign.range(name.to_string()..);
         let longer = after.next().is_some_and(|other| other.starts_with(name));
         let mut starts = (0..name.len()).filter_map(|end| name.get(..end));
-        longer || starts.any(|start| self.foreign.contains(start))
+        // `starts` has the empty one, which is `UNKEPT`.
+        self.foreign.contains(BARE) || longer || starts.any(|start| self.foreign.contains(start))
     }
 }
 
@@ -582,6 +590,66 @@ mod tests {
         let out = format!("{task}{log}");
         let next = mine.next(&logs(&out), ME, Cause::Written);
         assert_eq!(valid(&out, &next), []);
+    }
+
+    /// Nor when the names become few enough to be kept one by one after that.
+    #[test]
+    fn a_hidden_log_stays_unverified_when_fewer_names_are_left() {
+        let (_, text) = said();
+        let task = "- [ ] 選廠商 ^t\n";
+        let log = text.replace(task, "");
+        // With `t` as many names as are kept, so that `a` is not kept by itself.
+        let names: Vec<String> = (0..MAX_VOUCHED - 1).map(|n| format!("^n{n}")).collect();
+        let fill = |names: &[String]| -> String {
+            let lines = names.chunks(MAX_SIGNS).map(|some| some.join(" ") + "\n");
+            lines.collect()
+        };
+        let others = format!("{}{text}```\n{log}```\n", fill(&names));
+        // One line with more signs than are read, among them the name of my log.
+        let signs: String = (0..MAX_SIGNS).map(|n| format!("^x{n} ")).collect();
+        let among = log.replace("^a", &format!("{signs}^a"));
+        let crowded = format!("{text}```\n{among}```\n");
+        let fewer = format!("{task}{}```\n{log}```\n", fill(&names[..1]));
+        let thinned = format!("{task}```\n{}```\n", log.replace("^a", "^x0 ^a"));
+        for (others, without) in [(others, fewer), (crowded, thinned)] {
+            let (mut mine, _) = said();
+            let vouched = mine.vouched.clone();
+            show(&mut mine, &others, &vouched, false);
+            // I take out the line that shows, and most of the other names.
+            let next = mine.next(&logs(&without), ME, Cause::Written);
+            show(&mut mine, &without, &next, true);
+            let out = format!("{task}{log}");
+            let next = mine.next(&logs(&out), ME, Cause::Written);
+            assert_eq!(valid(&out, &next), []);
+        }
+    }
+
+    /// A sign with no name is not taken to stand for names that were not kept.
+    #[test]
+    fn a_sign_with_no_name_does_not_keep_what_i_write_from_being_mine() {
+        let (mut mine, text) = said();
+        let others = format!("好 ^_^\n{text}");
+        let vouched = mine.vouched.clone();
+        show(&mut mine, &others, &vouched, false);
+        // Until it is gone, no log counts as brought back.
+        assert!(mine.brought(Anchor::parse("b").unwrap()));
+        let new = format!("{others}  - [!log] 新的 k:note by:[n:{ME}] ^b\n");
+        let name = Cause::Said(Anchor::parse("b").unwrap());
+        let next = mine.next(&logs(&new), ME, name);
+        show(&mut mine, &new, &next, true);
+        // A line of my own with a name, which I then make into a log again.
+        let plain = new.replace("  - [!log] 新的", "  新的");
+        let next = mine.next(&logs(&plain), ME, Cause::Written);
+        show(&mut mine, &plain, &next, true);
+        let tidy = plain.replace("好 ^_^\n", "");
+        let next = mine.next(&logs(&tidy), ME, Cause::Written);
+        show(&mut mine, &tidy, &next, true);
+        let back = tidy.replace("  新的", "  - [!log] 新的");
+        let next = mine.next(&logs(&back), ME, Cause::Written);
+        assert_eq!(
+            valid(&back, &next),
+            [("a".into(), false), ("b".into(), false)]
+        );
     }
 
     #[test]

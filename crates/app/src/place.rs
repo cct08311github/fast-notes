@@ -796,8 +796,13 @@ impl Place {
         let old = Place::new(&self.root.join(old), self.memory);
         std::fs::create_dir_all(&old.root).map_err(|e| failed(e))?;
         let mut moves: Vec<(&PathBuf, &PathBuf)> = Vec::new();
+        // No run has moved anything: all that was restored still waits, and nothing is set
+        // aside. What cannot be told counts as moved.
+        let mut untouched = true;
         for ((new, here), old) in there.parts().into_iter().zip(self.parts()).zip(old.parts()) {
-            if new.try_exists().map_err(|e| failed(e))? {
+            let waits = new.try_exists().map_err(|e| failed(e))?;
+            untouched &= waits && matches!(old.try_exists(), Ok(false));
+            if waits {
                 if here.try_exists().map_err(|e| failed(e))? {
                     moves.insert(0, (here, old));
                 }
@@ -812,9 +817,9 @@ impl Place {
                 for (from, to) in moves.iter().take(at).rev() {
                     back &= rename(to, from).is_ok();
                 }
-                // The vault is the first to go, so nothing has moved if both are there.
-                // Otherwise the next start goes on with it.
-                if back && self.vault.exists() && there.vault.exists() {
+                // Only if nothing is moved now is there nothing to go on with. Undoing this
+                // run does not undo an earlier one.
+                if back && untouched {
                     let _ = std::fs::remove_file(&whole);
                 }
                 return Err(failed(error));
@@ -1305,6 +1310,59 @@ mod tests {
             assert_eq!(std::fs::read(part.join("x")).unwrap(), b"restored");
         }
         assert!(!place.next().root.exists());
+    }
+
+    #[test]
+    fn the_mark_stays_if_an_earlier_run_moved_something() {
+        let place = stopped("swap-again");
+        failing(&place, &[4, 5]);
+        failing(&place, &[0]);
+        assert!(place.next().root.join(WHOLE).exists());
+        assert!(place.settle().unwrap());
+        for part in place.parts() {
+            assert_eq!(std::fs::read(part.join("x")).unwrap(), b"restored");
+        }
+    }
+
+    #[test]
+    fn two_runs_that_fail_never_leave_a_mix() {
+        // Which renames fail in one run: none, one, or one and then a step back. A step
+        // back can only be one of those that follow the first failure.
+        let mut runs = vec![Vec::new()];
+        for first in 0..6 {
+            runs.push(vec![first]);
+            runs.extend((first + 1..=2 * first).map(|back| vec![first, back]));
+        }
+        for one in &runs {
+            for two in &runs {
+                let place = stopped("swap-every");
+                for at in [one, two] {
+                    if !place.unfinished() {
+                        break;
+                    }
+                    let mut number = 0;
+                    let rename = |from: &Path, to: &Path| {
+                        number += 1;
+                        match at.contains(&(number - 1)) {
+                            true => Err(std::io::ErrorKind::PermissionDenied.into()),
+                            false => std::fs::rename(from, to),
+                        }
+                    };
+                    let _ = place.swap_by(rename, |_| Ok(()));
+                }
+                let marked = place.unfinished();
+                place.settle().unwrap();
+                let found = place
+                    .parts()
+                    .map(|p| std::fs::read(p.join("x")).unwrap_or_default());
+                let all = |words: &str| found.iter().all(|f| f == words.as_bytes());
+                // Without a mark nothing goes on, so what is here is all of one kind.
+                assert!(
+                    all("restored") || (!marked && all("here")),
+                    "{one:?} {two:?} {found:?}"
+                );
+            }
+        }
     }
 
     #[test]
