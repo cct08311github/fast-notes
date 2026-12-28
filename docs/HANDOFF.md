@@ -7,7 +7,7 @@
 ## 接手第一件事：併回工作分支
 
 1. 錯誤日誌 PR 2 已合進工作分支（62e482c），也已併入 `claude/project-thread-g9lrw8`，並為審查修正新增的失敗補了日誌。
-2. 917add7 的審查意見與四輪複審（ddc3aff、128d320、2bd165c、4bcef3f）的意見都已處理。順序：這個分支先跑完 Windows 檢查並凍結，從 62e482c 起的差異整批送 ai-review，有收據後才併回工作分支；一輪的意見一次修完再送。
+2. 917add7 的審查意見與五輪複審（ddc3aff、128d320、2bd165c、4bcef3f、34f9445）的意見都已處理。順序：這個分支先跑完 Windows 檢查並凍結，從 62e482c 起的差異整批送 ai-review，有收據後才併回工作分支；一輪的意見一次修完再送。
    - 還沒有 PR 的分支這樣跑全部檢查（同 `check-release`）：`gh api -X POST repos/<擁有者>/fast-notes/actions/workflows/ci.yml/dispatches -f ref=<分支>`。
 3. 新增失敗時：在說明錯誤的地方用 `desk::note("階段", kind)` 記一次，不寫內容、檔名、路徑。`Io` 已由 vault 的 `disk_failed` 或 `place::failed` 記過。當機由 `win/crash.rs` 處理，不可呼叫 `fast_log::catch_crashes`。
 
@@ -17,7 +17,7 @@
 
 - 規則：`format.md`（加密）、`team.md` 與 `team-format.md`（同步）、`work.md`、`note-syntax.md`、`exports.md`。入口：`crates/app/src/desk.rs`（不含畫面）、`win/frame.rs`、`win/frame/`。
 - ad578e8：Windows 檢查全部通過（含 `crash`），圖看過。
-- 審查修正都在 `claude/project-thread-g9lrw8`。817a3c2：Linux 961 項測試、兩個目標的 clippy、不含測試功能的 clippy、加長隨機測試（每項 10,000 輪）與 Wine 主視窗 30 項都通過；之後只改這份文件。Windows 檢查以這個分支最新一次手動執行的 `ci` 為準（前一次 4bcef3f 全部通過）。Windows 全部檢查超過 20 分鐘，所以時限是 40 分鐘。
+- 審查修正都在 `claude/project-thread-g9lrw8`。af13762：Linux 966 項測試、兩個目標的 clippy、不含測試功能的 clippy、加長隨機測試（每項 10,000 輪）與 Wine 主視窗 31 項都通過；之後只改這份文件。Windows 檢查以這個分支最新一次手動執行的 `ci` 為準（前一次 34f9445 全部通過）。Windows 全部檢查超過 20 分鐘，所以時限是 40 分鐘。
 - Wine 的 `window` 測試有 5 項失敗，因為 Wine 沒有文字點選定位；真的 Windows 上都通過。
 - 貼 `check` 只跑測試；測試版程式要貼 `check-release` 才會產生。
 
@@ -28,7 +28,7 @@
 | 8ce5b08 以前的全部程式 | Fable 審過並複查，意見已修 |
 | core（73f8927） | 外部審查由 Claude 審完，意見已修 |
 | 917add7 的全部程式（不含測試檔、圖片、docx 範本） | ai-review 審完 20 份，沒有通過；意見已處理，待複審 |
-| 62e482c 到 4bcef3f 的修正 | ai-review 審了四輪（12、14、15、16 份），沒有通過；第四輪由 Gemini 審，只剩低風險，意見已修，和之後的修正一起待複審 |
+| 62e482c 到 34f9445 的修正 | ai-review 審了五輪（12、14、15、16、16 份），沒有通過；後兩輪只剩低風險，意見已修，和之後的修正一起待複審 |
 | 其他範圍 | 見 history.md「審查狀態」 |
 
 ## 下一步（併回之後）
