@@ -11,7 +11,7 @@
 - 物件內容（`crates/note`）：筆記、標籤、範本的存放格式，見 `docs/format.md` 15.9。`Library` 把筆記庫、搜尋、反向連結與工作管理接在一起，是畫面唯一要用的入口。開啟時要交給它 `vault.lock` 的鎖。
 - 團隊庫可以存同一物件的多個版本（`crates/note/src/team.rs`、合併規則 `merge.rs`，`format.md` 15.10）：頭、待送與各席位的作證清單分開存，自動合併顯示，有衝突的列在 `Library::open_choices()`，用 `Change::Choose` 選定。`Library::receive` 收下已驗過的版本。選擇畫面在 `crates/app/src/choice.rs` 與「舊版本」共用的面板（`win/frame/past.rs`）；規則見 `team.md` 第 6 節。還沒送審。
 - 團隊同步（`crates/team`）：名單、邀請碼與申請、異動檔的讀寫，以及「下一檔能不能收」的判斷（`receive.rs`，`team-format.md` 第 5 節）。`folder.rs` 只讀寫共用資料夾，可在背景執行；`exchange.rs` 把收到的寫進團隊庫、把待送的做成檔案。用法是輪流呼叫 `Exchange::errand` → `Errand::run`（背景）→ `Exchange::take` → `Exchange::send`。模擬的多台電腦在記憶體資料夾上測過：每一步資料夾或磁碟失敗、重開、缺檔、佔住檔名、複製的庫、兩份名單、隨機操作後內容一致（1,500 輪）。已接上畫面（見下一項），**Fable 審過 f7a7b6e，修正待複查；還沒送 Gemini，也未在 Windows 驗證**；Windows 的「不取代的改名」在 `crates/app/src/win/folder.rs`。固定樣本另用 Python 的 PyNaCl、cryptography、blake3 獨立解過一次，結果相同；四台電腦亂序收檔的模擬通過。
-- **同事共用**：「團隊」頁右下的「共用」或 Ctrl+4。主管輸入共用資料夾、再輸入姓名邀請（邀請碼自動複製）；同事在「團隊」頁貼上，兩邊核對六個字後由主管核准。流程在 `crates/app/src/share.rs`，畫面文字在 `share/page.rs`（一頁由哪些列組成的型別在 `page.rs`，和備份頁共用），視窗在 `win/frame/sheet.rs`。
+- **同事共用**：「團隊」頁右下的「共用」或 Ctrl+4。主管輸入共用資料夾、再輸入姓名邀請（邀請碼自動複製）；同事在「團隊」頁貼上，兩邊核對 16 個字的核對碼後由主管核准。流程在 `crates/app/src/share.rs`，畫面文字在 `share/page.rs`（一頁由哪些列組成的型別在 `page.rs`，和備份頁共用），視窗在 `win/frame/sheet.rs`。
   - 同步在背景執行緒讀寫資料夾（`Desk::trip` → `Trip::run`），結果回到視窗執行緒才寫入（`Desk::arrive`）；組字中或有未存檔的修改時先不收。間隔由 `Desk::pause` 決定：失敗 30 秒、有未送出 5 秒、使用中 10 秒、閒置 60 秒。
   - Linux 上測過邀請、核准、收送、離線、衝突選擇（`crates/app/tests/share.rs`），Wine 測過兩台電腦的整段操作。**網路磁碟與真正的 Windows 都還沒測。**
   - 「共用」頁最下面的「檢查共用資料夾」補回被刪掉的檔案（`crates/team/src/repair.rs`，規則在 `team.md` 第 7 節），Linux 測過。
