@@ -561,7 +561,7 @@ fn says(ask: Ask, about: &str) -> (&'static str, String) {
         ),
         Ask::Rescue | Ask::RescueKey => (
             "救援到新庫",
-            "原庫不變。新庫內容未驗證，可能不完整或含已刪除的筆記。".into(),
+            "原庫不變。請避開同步資料夾。新庫未驗證，可能不完整或含已刪除的筆記。".into(),
         ),
         Ask::Restore | Ask::RestoreKey => (
             "從備份還原",

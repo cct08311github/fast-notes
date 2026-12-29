@@ -51,7 +51,7 @@ impl Rescued {
     /// On a small screen leave room for the key. The full report is in the vault.
     pub fn brief(&self) -> String {
         format!(
-            "已另存到「{NAME}」。救出 {} 筆物件版本、{} 個附件。可能有缺損、舊版或已刪除的內容。詳見新庫的「救援說明」。",
+            "已另存到「{NAME}」。救出 {} 筆物件版本、{} 個附件。可能有缺損或舊版。不含未併入的速記，請保留原庫。詳見「救援說明」。",
             self.report.versions, self.report.files
         )
     }
@@ -147,6 +147,7 @@ impl Folders {
 
 /// No writable handle, including for vault.lock. Only known paths below
 /// the source root are read, and links in any component are refused.
+#[derive(Clone, Copy)]
 struct Source<'a> {
     root: &'a Path,
     stop: &'a AtomicBool,
@@ -164,7 +165,7 @@ impl Source<'_> {
     fn check(&self) -> Result<()> {
         check_stop(self.stop)?;
         if self.deadline.get().is_some_and(|end| Instant::now() >= end) {
-            return Err(ErrorKind::TooLarge.into());
+            return Err(ErrorKind::TimedOut.into());
         }
         Ok(())
     }
@@ -185,6 +186,14 @@ impl Source<'_> {
             folders.hold(&here)?;
         }
         Ok(folders)
+    }
+
+    fn recheck_lock(&mut self, path: &Path, held: &Option<File>) -> Result<()> {
+        self.check()?;
+        if held.is_none() && self.hold(path)?.is_some() {
+            return Err(ErrorKind::Locked.into());
+        }
+        Ok(())
     }
 
     fn hold(&mut self, path: &Path) -> Result<Option<File>> {
@@ -216,9 +225,12 @@ impl Disk for Source<'_> {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            use windows::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
             let file = fs::OpenOptions::new()
                 .read(true)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
                 .open(path)
                 .map_err(|e| failed(e))?;
@@ -320,11 +332,17 @@ impl Place {
     /// Read only the selected completed rescue. The marker is not a credential;
     /// the usual header checks still have to succeed for this exact vault id.
     pub fn rescued(&self, folder: &Path) -> Result<Place> {
+        self.select_rescue(folder, &AtomicBool::new(false))
+    }
+
+    /// Like rescued, but a window can cancel while the disk is busy.
+    pub fn select_rescue(&self, folder: &Path, stop: &AtomicBool) -> Result<Place> {
+        check_stop(stop)?;
         let root = self.separate(folder, true)?;
         let mut place = Place::new(&root, self.memory);
         let mut disk = Source {
             root: &root,
-            stop: &AtomicBool::new(false),
+            stop,
             deadline: &Cell::new(Some(Instant::now() + TIME_LIMIT)),
         };
         let file = disk.open_to_read(&root.join(COMPLETE))?;
@@ -332,7 +350,9 @@ impl Place {
         if disk.len(&file)? != 16 || disk.read_at(&file, 0, &mut id)? != 16 {
             return Err(ErrorKind::Damaged.into());
         }
-        let layout = Layout::find(&mut disk, &place.vault, &place.anchors)?;
+        let layout = Layout::find(&mut disk, &place.vault, &place.anchors);
+        disk.check()?;
+        let layout = layout?;
         if layout.mark != Layout::new(&place.vault, &place.anchors, &id).mark {
             return Err(ErrorKind::Damaged.into());
         }
@@ -368,10 +388,27 @@ impl Place {
         // Recheck with both locations held, before scanning or creating anything.
         let parent = self.separate(&parent, false)?;
         let root = parent.join(NAME);
-        let _restoring = source.hold(&self.root.join(RESTORES))?;
-        let _held = source.hold(&self.vault.join("vault.lock"))?;
-        let (layout, unlocked) = self.header(&mut source, secret, true)?;
+        // Check before asking the disk to scan. Exclusive creation below
+        // is still necessary if another process wins the race.
+        match fs::symlink_metadata(&root) {
+            Ok(_) => return Err(ErrorKind::Exists.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(failed(e)),
+        }
+        let mut locks = source;
+        let restore_path = self.root.join(RESTORES);
+        let vault_path = self.vault.join("vault.lock");
+        let restoring = locks.hold(&restore_path)?;
+        let held = locks.hold(&vault_path)?;
+        let mut recheck = || {
+            locks.recheck_lock(&restore_path, &restoring)?;
+            locks.recheck_lock(&vault_path, &held)
+        };
+        let header = self.header(&mut source, secret, true);
+        source.check()?;
+        let (layout, unlocked) = header?;
         let rescue = Rescue::read(&mut source, &layout, &unlocked)?;
+        recheck()?;
         // T23 bounds marker scanning. A long copy or verification after
         // that must not invalidate fully written data. Stop remains active.
         deadline.set(None);
@@ -397,7 +434,7 @@ impl Place {
         }
         let id = target.header().vault();
         let report = rescue.write(target, &SystemClock, &mut SystemRng)?;
-        source.check()?;
+        recheck()?;
 
         place.rescued_id = Some(id);
         // Use the same cancellable, read-only disk for the new vault.

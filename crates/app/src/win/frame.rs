@@ -165,6 +165,8 @@ enum Done {
     Restored(Notes, Restored),
     /// Wrote and checked a new vault without opening it for use.
     Rescued(Box<Rescued>),
+    /// Checked the marker of an existing rescue, without unlocking it.
+    Selected(std::result::Result<Place, Error>),
     /// Restored one, which then did not open.
     Shut(Restored, Error),
     /// Did not restore, after ending an earlier restore that had stopped half way. It
@@ -765,29 +767,28 @@ impl App {
         if !folder::local_vault(&path) {
             return self.folder_refused("請選這台電腦上的資料夾。");
         }
-        if which == Answer::OpenRescued {
-            return match self.place.rescued(&path) {
-                Ok(place) => {
-                    self.use_rescued(place);
-                    self.ask_rescued(false);
-                }
-                Err(error) => {
-                    note("OpenRescued", error.kind);
-                    self.folder_refused("無法開啟。請選救援完成的新庫資料夾。");
-                }
-            };
-        }
         let before = std::mem::replace(&mut self.screen, Screen::Busy(""));
         let ask = match &before {
             Screen::Ask(gate) if gate.ask == Ask::Recovery => Ask::RescueKey,
             _ => Ask::Rescue,
         };
-        self.rescue = Some(Box::new(Rescue {
+        let rescue = Box::new(Rescue {
             parent: path,
             before,
             stop: Arc::new(AtomicBool::new(false)),
-        }));
-        self.ask(ask, None);
+        });
+        if which == Answer::OpenRescued {
+            let place = self.place.clone();
+            let (path, stop) = (rescue.parent.clone(), rescue.stop.clone());
+            self.rescue = Some(rescue);
+            self.late = false;
+            self.screen = Screen::Busy("正在檢查救援庫，按 Esc 可停止…");
+            self.keyboard_here();
+            self.send(move || Ok(Done::Selected(place.select_rescue(&path, &stop))));
+        } else {
+            self.rescue = Some(rescue);
+            self.ask(ask, None);
+        }
     }
 
     /// Restore the screen, not the vault. In particular do not call `first` here.
@@ -804,14 +805,18 @@ impl App {
         }
     }
 
+    fn rescue_stopped(&self) -> bool {
+        self.late
+            || self
+                .rescue
+                .as_ref()
+                .is_some_and(|r| r.stop.load(Ordering::Relaxed))
+    }
+
     fn rescue_refused(&mut self, mut kind: ErrorKind) {
         // An error may already be waiting in the queue when Esc arrives.
         // Always leave the form on stop, so a retry gets a fresh flag.
-        let stopped = self
-            .rescue
-            .as_ref()
-            .is_some_and(|r| r.stop.load(Ordering::Relaxed));
-        if self.late || stopped {
+        if self.rescue_stopped() {
             kind = ErrorKind::Cancelled;
         } else if matches!(
             kind,
@@ -827,18 +832,21 @@ impl App {
             ErrorKind::Exists => "已有同名資料夾或位置與原庫重疊，請另選位置。",
             ErrorKind::Unusable => "找不到可救出的筆記，未完成救援。",
             ErrorKind::Damaged | ErrorKind::NotFound => {
-                "無法讀取原庫或驗證新庫，請檢查檔案與資料夾。"
+                "無法確認原庫或新庫。請檢查檔案，並選擇不含連結的本機資料夾。"
             }
             ErrorKind::Locked => "無法確認原庫已關閉。請關閉其他視窗並檢查原庫鎖定檔。",
             ErrorKind::Io => "救援讀寫失敗，請檢查磁碟空間、權限與目的地。",
             ErrorKind::OutOfMemory => "救援時記憶體不足，請關閉其他程式再試。",
             ErrorKind::NewerVersion => "有檔案標示較新版本，請先更新程式。",
             ErrorKind::TooLarge => "超出可安全處理的範圍，救援未完成。",
+            ErrorKind::TimedOut => "原庫掃描超過五分鐘，已停止。請檢查磁碟讀取狀況。",
             _ => "救援未完成，請檢查原庫或另選本機資料夾。",
         };
         let advice = match kind {
             ErrorKind::Exists
             | ErrorKind::Unusable
+            | ErrorKind::TimedOut
+            | ErrorKind::TooLarge
             | ErrorKind::Locked
             | ErrorKind::NewerVersion => "",
             _ => "若留下未完成的資料夾，請保留並另選位置重試。",
@@ -988,6 +996,19 @@ impl App {
         match done {
             Err(error) if self.rescue.is_some() => self.rescue_refused(error.kind),
             Err(error) => self.refused("", error),
+            Ok(Done::Selected(_)) if self.rescue_stopped() => {
+                self.leave_rescue(Some("已停止檢查救援庫。"));
+            }
+            Ok(Done::Selected(Ok(place))) => {
+                self.use_rescued(place);
+                self.ask_rescued(false);
+            }
+            Ok(Done::Selected(Err(error))) => {
+                note("OpenRescued", error.kind);
+                self.leave_rescue(Some(
+                    "無法開啟。請選救援完成的新庫資料夾，並確認與原庫位置分離。",
+                ));
+            }
             Ok(Done::Rescued(rescued)) => {
                 // The stop request may have arrived just after the new vault was finished.
                 let words = (!self.late).then(|| (rescued.words(), rescued.brief()));

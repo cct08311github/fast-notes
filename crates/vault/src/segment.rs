@@ -686,7 +686,7 @@ impl<D: Disk> Source<'_, D> {
     /// still authenticates. The bytes tried are at most four times the file; no
     /// file this program wrote needs that many, so running out counts as yes.
     fn later_record(&mut self, from: u64, current: u64) -> Result<bool> {
-        let scan = self.scan(from, 0, |parsed| Ok(parsed.number > current))?;
+        let scan = self.scan(from, 0, false, |parsed| Ok(parsed.number > current))?;
         Ok(scan.stopped || scan.limited)
     }
 
@@ -696,23 +696,49 @@ impl<D: Disk> Source<'_, D> {
         &mut self,
         from: u64,
         shift: u64,
+        rescue: bool,
         mut visit: impl FnMut(Parsed) -> Result<bool>,
     ) -> Result<Scan> {
         // A saved tail starts at a different offset in its original segment.
         self.end.checked_add(shift).ok_or(ErrorKind::Damaged)?;
         let mut scan = Scan::default();
         let budget = self.end.saturating_mul(4);
-        let mut chunk = vec![0u8; 64 * 1024];
+        const BLOCK: u64 = 64 * 1024;
+        const PAGE: u64 = 4096;
+        // Carry at most three bytes across adjacent reads. Never join
+        // fragments on opposite sides of an unreadable page.
+        let mut chunk = vec![0u8; BLOCK as usize + 3];
+        let mut carry = 0;
+        let mut small_until = from;
         let mut at = from;
         let mut next = from;
         while at < self.end {
-            let want = (self.end - at).min(chunk.len() as u64) as usize;
-            self.exact(at, &mut chunk[..want])?;
-            let found = chunk[..want]
+            let page = PAGE - at % PAGE;
+            let size = if at < small_until { page } else { BLOCK };
+            let want = (self.end - at).min(size);
+            let used = carry + want as usize;
+            match self.exact(at, &mut chunk[carry..used]) {
+                Ok(()) => {}
+                Err(e) if rescue && e.kind == ErrorKind::Io && want > page => {
+                    // Retry this block once in smaller aligned pieces.
+                    small_until = at + want;
+                    continue;
+                }
+                Err(e) if rescue && e.kind == ErrorKind::Io => {
+                    scan.read_failed = true;
+                    scan.damaged = true;
+                    carry = 0;
+                    at += want;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            let start = at - carry as u64;
+            let found = chunk[..used]
                 .windows(4)
                 .enumerate()
                 .filter(|(_, w)| w == RECORD_MAGIC)
-                .map(|(i, _)| at + i as u64);
+                .map(|(i, _)| start + i as u64);
             for offset in found {
                 if offset < next {
                     continue;
@@ -723,6 +749,11 @@ impl<D: Disk> Source<'_, D> {
                 }
                 let (prefix, len) = match self.length_at(offset) {
                     Ok(pair) => pair,
+                    Err(e) if rescue && e.kind == ErrorKind::Io => {
+                        scan.read_failed = true;
+                        scan.damaged = true;
+                        continue;
+                    }
                     Err(e) if e.kind == ErrorKind::Damaged => continue,
                     Err(e) => return Err(e),
                 };
@@ -738,15 +769,18 @@ impl<D: Disk> Source<'_, D> {
                             return Ok(scan);
                         }
                     }
+                    Err(e) if rescue && e.kind == ErrorKind::Io => {
+                        scan.read_failed = true;
+                        scan.damaged = true;
+                    }
                     Err(e) if e.kind == ErrorKind::Damaged => {}
                     Err(e) => return Err(e),
                 }
             }
-            if want < chunk.len() {
-                break;
-            }
-            // Overlap, so a marker across two chunks is seen once.
-            at = (at + (want - 3) as u64).max(next);
+            at += want;
+            carry = if at <= next { 0 } else { used.min(3) };
+            chunk.copy_within(used - carry..used, 0);
+            at = at.max(next);
         }
         scan.damaged |= next != self.end;
         Ok(scan)
@@ -762,6 +796,8 @@ pub struct Scan {
     pub damaged: bool,
     /// The work budget ran out before the end of this file.
     pub limited: bool,
+    /// A page or candidate could not be read, even though scanning continued.
+    pub read_failed: bool,
     stopped: bool,
 }
 
@@ -828,7 +864,7 @@ pub fn rescue_segment<D: Disk>(
         disk,
         file,
     };
-    source.scan(from, shift, |parsed| {
+    source.scan(from, shift, true, |parsed| {
         if parsed.kind != COMMIT
             && matches!(parsed.record.kind, RecordKind::Put | RecordKind::Delete)
         {

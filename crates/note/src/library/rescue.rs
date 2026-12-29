@@ -56,6 +56,17 @@ pub fn separate_roots(a: &Path, b: &Path) -> bool {
     }
 }
 
+// Layout::new places the outside header and rollback mark in the
+// same directory. Keep both target directories outside both sources.
+fn separate_layouts(target: &Layout, source: &Layout) -> bool {
+    let (Some(out), Some(original)) = (target.mark.parent(), source.mark.parent()) else {
+        return false;
+    };
+    [target.root.as_path(), out]
+        .iter()
+        .all(|dir| separate_roots(dir, &source.root) && separate_roots(dir, original))
+}
+
 // canonicalize() may return a verbatim drive prefix. Compare components,
 // never text prefixes, and reject ambiguous or non-local roots.
 #[cfg(windows)]
@@ -166,7 +177,7 @@ pub struct Report {
     pub no_live: bool,
     /// Directories that could not be listed. Their file counts are unknown.
     pub unreadable_dirs: usize,
-    /// Damaged segments where the scan budget ran out.
+    /// Segments that could not be fully scanned because of a read error or budget.
     pub limited: usize,
     /// Authenticated records whose object or metadata did not parse.
     pub rejected: usize,
@@ -180,7 +191,7 @@ impl Report {
     /// Also kept encrypted in the new vault, with no path or original content.
     pub fn summary(&self) -> String {
         let mut words = format!(
-            "救援結果未驗證，可能有舊版、已刪除或未存完的內容。不含尚未收進庫的速記與團隊資料。救出 {} 筆物件版本、{} 個附件。略過記錄 {}，缺附件 {}。",
+            "救援結果未驗證，可能有舊版、已刪除或未存完的內容。請保留原庫，不含尚未收進庫的速記與團隊資料。救出 {} 筆物件版本、{} 個附件。略過記錄 {}，缺附件 {}。",
             self.versions, self.files, self.rejected, self.missing_files
         );
         if self.no_live {
@@ -362,7 +373,10 @@ impl<'a, S: Disk> Rescue<'a, S> {
                             found.report.no_live = false;
                         }
                         found.report.damaged_segments += usize::from(scan.damaged);
-                        found.report.limited += usize::from(scan.limited);
+                        if scan.read_failed {
+                            read_error.get_or_insert(ErrorKind::Io.into());
+                        }
+                        found.report.limited += usize::from(scan.limited || scan.read_failed);
                     }
                     // Segment versions are read before authentication. One
                     // damaged version field must not hide unrelated records.
@@ -377,6 +391,7 @@ impl<'a, S: Disk> Rescue<'a, S> {
                     {
                         if e.kind == ErrorKind::Io {
                             read_error.get_or_insert(e);
+                            found.report.limited += 1;
                         }
                         found.report.damaged_segments += 1;
                     }
@@ -424,7 +439,7 @@ impl<'a, S: Disk> Rescue<'a, S> {
     ) -> Result<Report> {
         if target.header().kind() != Kind::Personal
             || target.header().vault() == self.unlocked.header.vault()
-            || !separate_roots(&target.layout.root, &self.layout.root)
+            || !separate_layouts(&target.layout, self.layout)
             || !target.places.is_empty()
             || target.opened.position.transaction != 1
             || target.writes()
