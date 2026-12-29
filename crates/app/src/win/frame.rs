@@ -672,6 +672,11 @@ impl App {
         let settled = self.place.settle();
         match settled.and_then(|ended| Ok((ended, self.place.is_empty()?))) {
             Ok((ended, empty)) => {
+                if ended {
+                    // These are of the notes that were here before.
+                    self.quick = None;
+                    self.inbox = None;
+                }
                 let ask = if empty { Ask::New } else { Ask::Password };
                 let words = ended.then(|| self.told_of_left("上次的還原中途停了，現在已經完成。"));
                 self.ask_telling(ask, &words.unwrap_or_default(), None);
@@ -1020,6 +1025,8 @@ impl App {
             Ok(Done::Restored(library, restored)) => {
                 self.quick = None;
                 self.found = None;
+                // It is of the notes that were here before, which may be another vault.
+                self.inbox = None;
                 let (done, _) = restored.words();
                 let work = new(library);
                 let told = self.told_of_left(&format!("{done}。"));

@@ -44,6 +44,8 @@ const WHOLE: &str = "whole";
 const MOST_RECORD: u64 = 64 * 1024;
 /// The longest name of the folder of a vault that a record may give.
 const MOST_FOLDER: usize = 64;
+/// The most restores that one record tells of.
+const MOST_SECTIONS: usize = 8;
 /// Said of a record that cannot be read.
 const UNREAD: &str = "上次還原的紀錄讀不出來，可能有內容沒有帶過來。請保留 FastNotes 資料夾裡的 before-restore- 開頭的資料夾，不要刪除";
 /// The folders of the notes, the vault first.
@@ -651,22 +653,38 @@ impl Place {
             Ok(text) => text?,
             Err(()) => return Some(UNREAD.into()),
         };
-        let words: Vec<String> = self
-            .sections(&text)
+        let Some(all) = self.sections(&text) else {
+            return Some(UNREAD.into());
+        };
+        let words: Vec<String> = all
             .iter()
             .filter_map(|restored| restored.words().1)
             .collect();
         (!words.is_empty()).then(|| words.join("。"))
     }
 
-    /// What a record says, the restores one by one.
-    fn sections(&self, text: &str) -> Vec<Restored> {
+    /// What a record says, the restores one by one. `None` if there are more of them
+    /// than are looked into.
+    fn sections(&self, text: &str) -> Option<Vec<Restored>> {
+        let named = text.lines().filter(|line| aside(line.as_bytes()).is_some());
+        if named.count() > MOST_SECTIONS {
+            return None;
+        }
         let mut all: Vec<Restored> = Vec::new();
+        // Each folder is looked into once.
+        let mut looked: Vec<(&str, bool)> = Vec::new();
         for line in text.lines() {
             if aside(line.as_bytes()).is_some() {
                 let old = self.root.join(line);
-                // What cannot be told is taken to be there.
-                let had = Place::of(&old, self.memory).has_notes().unwrap_or(true);
+                let had = match looked.iter().find(|(name, _)| *name == line) {
+                    Some(&(_, had)) => had,
+                    None => {
+                        // What cannot be told is taken to be there.
+                        let had = Place::of(&old, self.memory).has_notes().unwrap_or(true);
+                        looked.push((line, had));
+                        had
+                    }
+                };
                 all.push(Restored {
                     old: had.then_some(old),
                     jots_left: 0,
@@ -686,24 +704,24 @@ impl Place {
                 Some((word, rest)) => (word, Some(rest)),
                 None => (line, None),
             };
-            let folder = rest.filter(|name| {
-                let short = name.chars().count() <= MOST_FOLDER;
-                !name.is_empty() && short && !name.chars().any(char::is_control)
-            });
-            let folder = folder.map(str::to_owned);
+            let folder = rest.filter(|name| plain_name(name)).map(str::to_owned);
             match (word, rest) {
                 ("jots", Some(count)) => restored.jots_left = count.parse().unwrap_or(0),
                 ("jots-unread", None) => restored.jots_unread = true,
                 ("spaces-unread", None) => restored.spaces_unread = true,
                 ("unclear", None) => restored.unclear = true,
-                ("old", _) => restored.old_left.extend(folder),
-                ("newer", _) => restored.newer.extend(folder),
                 ("missing", None) => restored.missing.push(None),
-                ("missing", _) => restored.missing.extend(folder.map(Some)),
+                ("old" | "newer" | "missing", _) => match (word, folder) {
+                    ("old", Some(folder)) => restored.old_left.push(folder),
+                    ("newer", Some(folder)) => restored.newer.push(folder),
+                    (_, Some(folder)) => restored.missing.push(Some(folder)),
+                    // A name that is not shown still says that something may be left.
+                    (_, None) => restored.unclear = true,
+                },
                 _ => {}
             }
         }
-        all
+        Some(all)
     }
 
     /// The user has read [`Place::told`].
@@ -766,21 +784,47 @@ impl Place {
         if is_file(&there.root.join(RECORD)).map_err(|e| failed(e))? {
             // A mere move of an older layout says so itself.
             let text = read_record(&there.root.join(RECORD)).ok().flatten();
-            let moved = text.is_some_and(|text| {
-                let section = text.lines().skip(1);
-                let mut section = section.take_while(|line| aside(line.as_bytes()).is_none());
-                section.any(|line| line == "moved")
-            });
-            return Ok(self.swap(rename)? && !moved);
+            let text = text.unwrap_or_default();
+            let mut section = text.lines().skip(1);
+            let moved = section
+                .by_ref()
+                .take_while(|line| aside(line.as_bytes()).is_none())
+                .any(|line| line == "moved");
+            // With `data` there it is no mere move: what is there is set aside, and that
+            // has to be told, though nothing says what did not come along.
+            let had = present(&self.data).map_err(|e| failed(e))?;
+            if moved && had {
+                let told: String = text
+                    .lines()
+                    .map(|line| if line == "moved" { "unclear" } else { line })
+                    .flat_map(|line| [line, "\n"])
+                    .collect();
+                write_in(&there.root, RECORD, told.as_bytes(), rename)?;
+            }
+            return Ok(self.swap(rename)? && (had || !moved));
         }
         if present(&self.data).map_err(|e| failed(e))? {
             return Ok(false);
         }
         if is_file(&there.root.join(WHOLE)).map_err(|e| failed(e))? {
             if let Some(name) = self.old_name()? {
-                let was = self.gather(&name, false, rename)?;
+                // It may be that nothing has been moved yet.
+                let mut fresh = !present(&self.root.join(&name)).map_err(|e| failed(e))?;
+                for part in PARTS {
+                    fresh &= !present(&there.root.join(part)).map_err(|e| failed(e))?;
+                }
+                let was = self.gather(&name, false, fresh, rename)?;
                 self.swap(rename)?;
                 return Ok(was);
+            }
+            // With no vault anywhere else the copy is all there is, whatever the mark says.
+            if !is_folder(&self.root.join("vault")).map_err(|e| failed(e))?
+                && is_folder(&there.vault).map_err(|e| failed(e))?
+            {
+                let name = self.free_name()?;
+                self.gather(&name, true, false, rename)?;
+                self.swap(rename)?;
+                return Ok(true);
             }
         }
         if !self.has_old_layout().map_err(|e| failed(e))? {
@@ -798,7 +842,7 @@ impl Place {
         // this is half done.
         let name = self.free_name()?;
         write_in(&there.root, WHOLE, name.as_bytes(), rename)?;
-        let was = self.gather(&name, true, rename)?;
+        let was = self.gather(&name, false, true, rename)?;
         self.swap(rename)?;
         Ok(was)
     }
@@ -815,12 +859,22 @@ impl Place {
 
     /// Brings all that is to be used into `restoring`, and what was there before a restore
     /// into the folder `name`. That is right for every state an older version can leave,
-    /// and can be done again. True if something was there before, so it was a restore.
-    /// `fresh` is for a move of which nothing was done before.
-    fn gather(&self, name: &str, fresh: bool, rename: Rename<'_>) -> Result<bool, Error> {
+    /// and can be done again. True if something was there before, so it was a restore,
+    /// or if that is `known`.
+    /// `fresh` is for a move of which nothing was done before: if it cannot go through,
+    /// all is moved back.
+    fn gather(
+        &self,
+        name: &str,
+        known: bool,
+        fresh: bool,
+        rename: Rename<'_>,
+    ) -> Result<bool, Error> {
         let there = self.next();
         let old = self.root.join(name);
-        let mut moved = false;
+        let mut moved = Vec::new();
+        // Whether this run has left the word where the vault was.
+        let mut word = false;
         for part in PARTS {
             let here = self.root.join(part);
             if is_folder(&here).map_err(|e| failed(e))? {
@@ -832,19 +886,20 @@ impl Place {
                     new
                 };
                 if let Err(error) = rename(&here, &to) {
-                    if fresh && !moved {
-                        // Nothing was moved, so there is nothing to go on with.
-                        let _ = std::fs::remove_file(there.root.join(WHOLE));
+                    if fresh {
+                        if self.move_back(&moved, word, rename) {
+                            // All is as it was, so there is nothing to go on with.
+                            let _ = std::fs::remove_file(there.root.join(WHOLE));
+                        } else if word {
+                            self.leave_word();
+                        }
                     }
                     return Err(failed(error));
                 }
-                moved = true;
+                moved.push((here, to));
             }
             if part == "vault" {
-                // Without it the notes are as safe.
-                if let Ok(mut file) = File::create_new(&here) {
-                    let _ = file.write_all(MOVED.as_bytes());
-                }
+                word = self.leave_word();
             }
         }
         let was = present(&old).map_err(|e| failed(e))?;
@@ -853,12 +908,37 @@ impl Place {
             RealDisk.sync_dir(&old)?;
         }
         RealDisk.sync_dir(&self.root)?;
-        let what = if was { "unclear" } else { "moved" };
+        let what = if was || known { "unclear" } else { "moved" };
         let record = format!("{name}\n{what}\n");
         write_in(&there.root, RECORD, record.as_bytes(), rename)?;
         // The record goes before this mark, so one of them is always there.
         let _ = std::fs::remove_file(there.root.join(WHOLE));
-        Ok(was)
+        Ok(was || known)
+    }
+
+    /// Moves back what [`Place::gather`] moved, the word it left first. True if all of
+    /// that is on the disk.
+    fn move_back(&self, moved: &[(PathBuf, PathBuf)], word: bool, rename: Rename<'_>) -> bool {
+        if word && std::fs::remove_file(self.root.join("vault")).is_err() {
+            return false;
+        }
+        moved
+            .iter()
+            .rev()
+            .all(|(here, to)| rename(to, here).is_ok())
+            && RealDisk.sync_dir(&self.next().root).is_ok()
+            && RealDisk.sync_dir(&self.root).is_ok()
+    }
+
+    /// Leaves [`MOVED`] where the vault of an older version would be, if nothing is there,
+    /// so that such a version does not make new notes next to `data`. True if it did.
+    /// Without it the notes are as safe.
+    fn leave_word(&self) -> bool {
+        let file = File::create_new(self.root.join("vault"));
+        file.map(|mut file| {
+            let _ = file.write_all(MOVED.as_bytes());
+        })
+        .is_ok()
     }
 
     /// Puts the copy in the place of what is here, which is moved aside: two renames.
@@ -883,17 +963,28 @@ impl Place {
             // What is in the copy is all there is.
         }
         RealDisk.sync_dir(&self.root)?;
-        let old = name.filter(|_| has_data).map(|name| self.root.join(name));
+        let mut old = name.filter(|_| has_data).map(|name| self.root.join(name));
+        // Something has the name already: a run before this one moved the notes there,
+        // and `data` has appeared again since. It is set aside under another name.
+        let mut before = false;
+        if let Some(old) = &mut old {
+            if present(old).map_err(|e| failed(e))? {
+                before = true;
+                *old = self.root.join(self.free_name()?);
+            }
+        }
         if let Some(old) = &old {
             if let Err(error) = rename(&self.data, old) {
-                // Nothing has moved; the next start must not restore by surprise.
-                let _ = std::fs::remove_file(&mark);
+                // If nothing has moved, the next start must not restore by surprise.
+                if !before {
+                    let _ = std::fs::remove_file(&mark);
+                }
                 return Err(failed(error));
             }
         }
         if let Err(error) = rename(&there.root, &self.data) {
             // Only if nothing is moved now is there nothing to go on with.
-            if old.is_some_and(|old| rename(&old, &self.data).is_ok()) {
+            if old.is_some_and(|old| rename(&old, &self.data).is_ok()) && !before {
                 let _ = std::fs::remove_file(&mark);
             }
             return Err(failed(error));
@@ -904,6 +995,7 @@ impl Place {
         if RealDisk.sync_dir(&self.root).is_err() {
             fast_log::error("Restore", "Unsynced");
         }
+        self.leave_word();
         Ok(true)
     }
 
@@ -975,6 +1067,9 @@ impl Place {
     /// Makes a new vault. The recovery key is given out this once.
     pub fn create(&self, password: &str) -> Result<(Notes, Zeroizing<String>), Error> {
         let (library, key) = self.create_on(RealDisk, password)?;
+        if self.data != self.root {
+            self.leave_word();
+        }
         Ok((Vaults::alone(library), key))
     }
 
@@ -1397,38 +1492,40 @@ fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// A way of renaming, so that tests can make one fail.
 type Rename<'a> = &'a mut dyn FnMut(&Path, &Path) -> std::io::Result<()>;
 
+/// Whether a name of a folder may be in a record and be shown from it.
+fn plain_name(name: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    !name.is_empty() && name.len() <= MOST_FOLDER && name.bytes().all(plain)
+}
+
 /// What [`RECORD`] says of a restore. Only the names of folders that lie openly on this
 /// disk may be in it: it is not encrypted.
 fn record(name: &str, restored: &Restored) -> String {
-    let plain = |folder: &str| -> String {
-        let plain = |c: char| if c.is_control() { '?' } else { c };
-        folder.chars().map(plain).collect()
-    };
     let mut lines = vec![name.to_string()];
     if restored.jots_left > 0 {
         lines.push(format!("jots {}", restored.jots_left));
     }
+    let old = restored.old_left.iter().map(|folder| ("old", folder));
+    let newer = restored.newer.iter().map(|folder| ("newer", folder));
+    let missing = restored.missing.iter().flatten();
+    let missing = missing.map(|folder| ("missing", folder));
+    let folders: Vec<_> = old.chain(newer).chain(missing).collect();
+    // One with another name is not written, but it is not forgotten either.
+    let odd = folders.iter().any(|(_, folder)| !plain_name(folder));
     let said = [
         (restored.jots_unread, "jots-unread"),
         (restored.spaces_unread, "spaces-unread"),
-        (restored.unclear, "unclear"),
+        (restored.unclear || odd, "unclear"),
     ];
     lines.extend(
         said.iter()
             .filter(|(is, _)| *is)
             .map(|(_, word)| word.to_string()),
     );
-    lines.extend(
-        restored
-            .old_left
-            .iter()
-            .map(|f| format!("old {}", plain(f))),
-    );
-    lines.extend(restored.newer.iter().map(|f| format!("newer {}", plain(f))));
-    lines.extend(restored.missing.iter().map(|folder| match folder {
-        Some(folder) => format!("missing {}", plain(folder)),
-        None => "missing".into(),
-    }));
+    let folders = folders.iter().filter(|(_, folder)| plain_name(folder));
+    lines.extend(folders.map(|(word, folder)| format!("{word} {folder}")));
+    let unnamed = restored.missing.iter().filter(|folder| folder.is_none());
+    lines.extend(unnamed.map(|_| "missing".to_string()));
     lines.push(String::new());
     lines.join("\n")
 }
@@ -1695,6 +1792,186 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// As [`stopped`] between the two renames, with an empty `data` put there since.
+    fn stopped_with_data_again(name: &str) -> Place {
+        let place = stopped(name);
+        let old = place.root.join("before-restore-1");
+        std::fs::rename(&place.data, old).unwrap();
+        std::fs::create_dir(&place.data).unwrap();
+        place
+    }
+
+    #[test]
+    fn data_that_appeared_between_the_renames_is_set_aside_under_another_name() {
+        for at in [&[][..], &[0], &[1], &[1, 2]] {
+            let mut place = stopped_with_data_again(&format!("swap-again-{at:?}"));
+            let done = place.finish(&mut failing(at));
+            assert_eq!(done.is_ok(), at.is_empty(), "{at:?}");
+            // Something has been moved before, so the mark stays until it is done.
+            assert_eq!(place.unfinished(), !at.is_empty(), "{at:?}");
+            place.settle().unwrap();
+            assert!(!place.unfinished(), "{at:?}");
+            assert!(all(&place.data, "restored"), "{at:?}");
+            assert!(all(&place.root.join("before-restore-1"), "here"), "{at:?}");
+            assert_eq!(set_aside(&place.root).len(), 2, "{at:?}");
+            let told = place.told();
+            assert!(told.is_none(), "{told:?}");
+        }
+        for n in 0..2 {
+            let place = stopped_with_data_again(&format!("swap-again-cut-{n}"));
+            assert!(place.finish(&mut cut_at(n)).is_err());
+            assert!(place.unfinished(), "{n}");
+            let mut again = Place::new(&place.root, 0);
+            assert!(again.settle().unwrap(), "{n}");
+            assert!(all(&again.data, "restored"), "{n}");
+            assert!(all(&again.root.join("before-restore-1"), "here"), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_move_of_the_layout_beside_data_is_told_of_as_a_restore() {
+        for n in 0.. {
+            let mut place = stopped(&format!("moved-data-{n}"));
+            let mark = place.next().root.join(RECORD);
+            std::fs::write(mark, "before-restore-1\nmoved\n").unwrap();
+            let done = place.settle_by(&mut cut_at(n));
+            let ended = match done {
+                Ok(ended) => ended,
+                Err(_) => {
+                    let mut again = Place::new(&place.root, 0);
+                    // Unless nothing had moved, as then the mark is gone.
+                    if !again.settle().unwrap() {
+                        assert!(all(&again.data, "here"), "{n}");
+                        continue;
+                    }
+                    place = again;
+                    true
+                }
+            };
+            assert!(ended, "{n}");
+            assert!(all(&place.data, "restored"), "{n}");
+            assert!(all(&place.root.join("before-restore-1"), "here"), "{n}");
+            let told = place.told().unwrap();
+            assert!(told.contains("請保留整個 before-restore-1"), "{told}");
+            if n > 2 {
+                break;
+            }
+        }
+    }
+
+    /// An older layout, with something in every part.
+    fn flat(name: &str) -> PathBuf {
+        let root = fresh(name);
+        fill(&root, "here");
+        root
+    }
+
+    fn all_in_data(place: &Place, what: &str) {
+        assert!(all(&place.data, "here"), "{what}");
+        assert!(place.root.join("vault").is_file(), "{what}");
+        assert!(set_aside(&place.root).is_empty(), "{what}");
+        assert_eq!(place.told(), None, "{what}");
+    }
+
+    #[test]
+    fn a_move_of_the_layout_that_fails_half_way_is_moved_back() {
+        // The renames are the mark, the three parts, the record and the folder.
+        for n in 1..4 {
+            let root = flat(&format!("layout-undo-{n}"));
+            let mut place = Place::new(&root, 0);
+            assert!(!place.settle_by(&mut failing(&[n])).unwrap(), "{n}");
+            assert!(place.is_old_layout() && !place.unfinished(), "{n}");
+            assert!(all(&root, "here"), "{n} {:?}", found_in(&root));
+            assert!(!root.join("restoring/whole").exists(), "{n}");
+            assert!(!place.settle().unwrap());
+            all_in_data(&place, &format!("{n}"));
+        }
+        // Also with the step back failing, at every rename of it.
+        for n in 0..6 {
+            for m in n + 1..9 {
+                let what = format!("{n} {m}");
+                let root = flat(&format!("layout-undo-{n}-{m}"));
+                let mut place = Place::new(&root, 0);
+                let _ = place.settle_by(&mut failing(&[n, m]));
+                if place.is_old_layout() && !place.unfinished() {
+                    assert!(all(&root, "here"), "{what} {:?}", found_in(&root));
+                }
+                let mut again = Place::new(&root, 0);
+                assert!(!again.settle().unwrap(), "{what}");
+                all_in_data(&again, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn a_mark_with_nothing_moved_yet_leaves_the_notes_where_they_are() {
+        let root = flat("layout-marked");
+        std::fs::create_dir_all(root.join("restoring")).unwrap();
+        std::fs::write(root.join("restoring/whole"), "before-restore-1").unwrap();
+        let mut place = Place::new(&root, 0);
+        assert!(!place.settle_by(&mut failing(&[0])).unwrap());
+        assert!(place.is_old_layout() && !place.unfinished());
+        assert!(all(&root, "here") && !root.join("restoring/whole").exists());
+    }
+
+    #[test]
+    fn a_copy_that_is_all_there_is_is_used_whatever_the_mark_says() {
+        for beside in [false, true] {
+            for n in 0.. {
+                let what = format!("{beside} {n}");
+                let root = fresh(&format!("only-copy-{beside}-{n}"));
+                fill(&root.join("restoring"), "restored");
+                std::fs::write(root.join("restoring/whole"), "junk").unwrap();
+                if beside {
+                    // Some of the copy had been moved into place already.
+                    std::fs::rename(root.join("restoring/spaces"), root.join("spaces")).unwrap();
+                }
+                let mut place = Place::new(&root, 0);
+                let done = place.settle_by(&mut cut_at(n));
+                let (place, last) = match done {
+                    Ok(ended) => {
+                        assert!(ended, "{what}");
+                        (place, true)
+                    }
+                    Err(_) => {
+                        let mut again = Place::new(&root, 0);
+                        assert!(again.settle().unwrap(), "{what}");
+                        (again, false)
+                    }
+                };
+                assert!(all(&place.data, "restored"), "{what}");
+                assert!(!place.is_empty().unwrap(), "{what}");
+                if last {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn new_notes_leave_a_word_for_an_older_version() {
+        let root = fresh("word-new");
+        let place = Place::new(&root, 256 << 20);
+        drop(place.create(PASSWORD).unwrap());
+        assert_eq!(std::fs::read_to_string(root.join("vault")).unwrap(), MOVED);
+        let mut place = Place::new(&root, 256 << 20);
+        assert!(!place.settle().unwrap() && !place.is_old_layout());
+        assert!(!place.is_empty().unwrap() && !place.has_old_layout().unwrap());
+
+        // A folder that is not the program's own gets none.
+        let root = fresh("word-none");
+        drop(Place::of(&root, 256 << 20).create(PASSWORD).unwrap());
+        assert!(root.join("vault").is_dir());
+
+        // The same after a restore, where nothing is in the way.
+        let mut place = stopped("word-swap");
+        assert!(place.settle().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(place.root.join("vault")).unwrap(),
+            MOVED
+        );
     }
 
     #[test]
@@ -1989,10 +2266,10 @@ mod tests {
             old: Some(old.to_path_buf()),
             jots_left: 2,
             jots_unread: true,
-            newer: vec!["新".into()],
+            newer: vec!["new-1".into()],
             spaces_unread: true,
-            missing: vec![Some("缺 一".into()), None],
-            old_left: vec!["舊".into()],
+            missing: vec![Some("gone_1".into()), None],
+            old_left: vec!["old.1".into()],
             unclear: true,
         }
     }
@@ -2012,27 +2289,68 @@ mod tests {
         let old = place.root.join("before-restore-1");
         let restored = everything(&old);
         let text = record("before-restore-1", &restored);
-        assert_eq!(place.sections(&text), [restored]);
+        assert_eq!(place.sections(&text).unwrap(), [restored]);
         std::fs::write(place.data.join(RECORD), &text).unwrap();
         assert_eq!(place.told(), everything(&old).words().1);
 
-        // An unknown line is left out, and a name that no folder of a vault has.
-        let long = "長".repeat(MOST_FOLDER + 1);
-        let text = format!(
-            "before-restore-1\nsomething else\nold {long}\nnewer a\u{7}b\nmissing \njots many\n"
-        );
-        let read = place.sections(&text).remove(0);
-        assert!(read.old_left.is_empty() && read.newer.is_empty() && read.missing.is_empty());
-        assert_eq!(read.jots_left, 0);
+        // An unknown line is left out, and so is a number that is none.
+        let text = "before-restore-1\nsomething else\njots many\n";
+        assert_eq!(place.sections(text).unwrap()[0].jots_left, 0);
         std::fs::write(place.data.join(RECORD), text).unwrap();
         assert_eq!(place.told(), None);
+    }
 
-        let mut restored = everything(&old);
-        restored.old_left = vec!["a\nnewer b".into()];
-        let text = record("before-restore-1", &restored);
-        let read = place.sections(&text).remove(0);
-        assert_eq!(read.old_left, ["a?newer b"]);
-        assert_eq!(read.newer, restored.newer);
+    #[test]
+    fn a_name_that_is_not_plain_is_never_shown_and_never_forgotten() {
+        let place = with_record("record-names", b"");
+        let old = place.root.join("before-restore-1");
+        let long = "a".repeat(MOST_FOLDER + 1);
+        for name in [
+            "名稱",
+            "a b",
+            "a\\b",
+            "a/b",
+            "a\u{7}b",
+            "a\nnewer b",
+            "",
+            &long,
+        ] {
+            // Read.
+            for word in ["old", "newer", "missing"] {
+                if name.contains('\n') {
+                    continue;
+                }
+                let text = format!("before-restore-1\n{word} {name}\n");
+                let read = place.sections(&text).unwrap().remove(0);
+                assert!(read.unclear, "{word} {name}");
+                assert!(read.old_left.is_empty() && read.newer.is_empty());
+                assert!(read.missing.is_empty(), "{word} {name}");
+                std::fs::write(place.data.join(RECORD), text).unwrap();
+                let told = place.told().unwrap();
+                assert!(told.contains("請保留整個 before-restore-1"), "{told}");
+            }
+            // Written.
+            let mut restored = everything(&old);
+            restored.unclear = false;
+            restored.old_left = vec![name.into()];
+            let text = record("before-restore-1", &restored);
+            assert!(text.lines().any(|line| line == "unclear"), "{text}");
+            assert!(!text.lines().any(|line| line.starts_with("old ")), "{text}");
+            assert!(text.lines().any(|line| line == "newer new-1"), "{text}");
+            assert_eq!(text.lines().count(), 8, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_record_of_too_many_restores_is_told_of_as_one_that_cannot_be_read() {
+        let place = with_record("record-many", b"");
+        let mut text = "before-restore-1\njots 1\n".repeat(MOST_SECTIONS);
+        assert_eq!(place.sections(&text).unwrap().len(), MOST_SECTIONS);
+        std::fs::write(place.data.join(RECORD), &text).unwrap();
+        assert_ne!(place.told().as_deref(), Some(UNREAD));
+        text.push_str("before-restore-1\n");
+        std::fs::write(place.data.join(RECORD), &text).unwrap();
+        assert_eq!(place.told().as_deref(), Some(UNREAD));
     }
 
     #[test]

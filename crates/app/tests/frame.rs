@@ -1755,6 +1755,40 @@ fn what_a_restore_left_is_told_until_it_is_dismissed() {
 }
 
 #[test]
+fn what_is_jotted_down_after_restoring_another_vault_is_for_that_one() {
+    let root = folder("frame-told-other");
+    let notes = root.join("notes");
+    backed_up_by(
+        &root.join("other"),
+        PASSWORD,
+        &root.join("備份"),
+        "週會紀錄",
+    );
+    // The vault here has been open, so the window has the key to jot down with.
+    let frame = begun(&notes);
+    frame.lock();
+    let inbox = notes.join("data/vault/inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("00.fni"), vec![0; MAX_FILE + 1]).unwrap();
+    restore_out_of(&root.join("備份"));
+    frame.until_shown("restore");
+    answer_password(&frame);
+    frame.until_shown("left");
+    frame.send(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);
+    frame.to_jot();
+    frame.write(11, "記一下");
+    frame.focus(frame.control(11));
+    frame.key(VK_RETURN, false);
+    assert!(says("已經記下"), "{:?}", told());
+    answer_password(&frame);
+    frame.until_shown("left");
+    understood(&frame);
+    assert_eq!(stored(), Some(2), "{:?}", told());
+    let bad = notes.join("data/vault/inbox/bad");
+    assert!(std::fs::read_dir(bad).map_or(true, |mut all| all.next().is_none()));
+}
+
+#[test]
 fn a_restore_whose_notes_do_not_open_is_still_told_of() {
     let root = folder("frame-unopened");
     with_bad_jottings(&root);
