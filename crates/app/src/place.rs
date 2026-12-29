@@ -807,6 +807,7 @@ impl Place {
                             false => named,
                         };
                         rename(&self.data, &to).map_err(|e| failed(e))?;
+                        RealDisk.sync_dir(&self.root)?;
                     }
                     let told: String = text
                         .lines()
