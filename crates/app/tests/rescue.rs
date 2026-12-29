@@ -117,6 +117,8 @@ fn rescue_after_a_lost_checkpoint_and_a_hole_never_changes_the_source() {
     assert!(rescued.words().contains("未驗證"));
     assert!(rescued.words().contains(RESULT));
     assert_eq!(rescued.report.damaged_segments, 1);
+    assert!(rescued.words().contains("1 個缺損分段"));
+    assert!(!rescued.report.no_live);
     assert!(snapshot(&source) == before);
 
     let root = parent.join(RESULT);
@@ -314,17 +316,74 @@ fn outside_header_with_only_a_second_segment_header_in_history() {
     fs::write(hist.join("old.fns"), &bytes).unwrap();
     fs::write(hist.join("duplicate.fns"), &bytes).unwrap();
     fs::remove_file(live).unwrap();
+    fs::remove_dir(source.join("vault/live")).unwrap();
     for name in ["vault.hdr", "vault.hdr2"] {
         fs::write(source.join("vault").join(name), b"broken").unwrap();
     }
     let before = snapshot(&source);
     let rescued = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
     assert!(rescued.report.outside);
+    assert!(rescued.report.no_live);
+    assert!(rescued.words().contains("找不到現用分段"));
+    assert!(!rescued.words().contains("缺損分段 0"));
     assert_eq!(rescued.report.versions, 1);
     assert_eq!(rescued.report.conflicts, 0);
     let read = rescued.place.unlock(&password(NEW)).unwrap();
     assert_eq!(read.note(A).unwrap().text, TEXT);
     assert!(snapshot(&source) == before);
+}
+
+#[test]
+fn rescue_never_imports_team_keys_even_from_before_a_space_was_dropped() {
+    let (parent, place, mut notes, recovery) = fixture("spaces");
+    put(&mut notes, A, TEXT);
+    drop(place.found_space(&mut notes.mine).unwrap());
+    let id = notes.mine.spaces().next().unwrap().id();
+    notes
+        .mine
+        .drop_space(id, &SystemClock, &mut SystemRng)
+        .unwrap();
+    drop(place.found_space(&mut notes.mine).unwrap());
+    assert_eq!(notes.mine.spaces().count(), 1);
+    drop(notes);
+    let source = parent.join("source");
+    let before = snapshot(&source);
+    let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    assert_eq!((saved.report.versions, saved.report.conflicts), (1, 0));
+    let mut read = saved.place.unlock(&password(NEW)).unwrap();
+    assert_eq!(read.note(A).unwrap().text, TEXT);
+    assert_eq!(read.mine.spaces().count(), 0);
+    assert!(read.mine.deleted().unwrap().0.is_empty());
+    assert!(read.mine.older(id).unwrap().0.is_empty());
+    assert!(!parent.join(RESULT).join("spaces").exists());
+    assert!(snapshot(&source) == before);
+}
+
+#[test]
+fn rescue_reopens_with_all_objects_across_multiple_batches() {
+    let (parent, place, mut notes, recovery) = fixture("batches");
+    let text = "a".repeat(3 << 20);
+    for id in [A, B, C] {
+        let template = Object::Template {
+            name: "sample".into(),
+            text: text.clone(),
+        };
+        let changes = vec![Change::Put(id, template)];
+        notes
+            .mine
+            .save(changes, &SystemClock, &mut SystemRng)
+            .unwrap();
+    }
+    drop(notes);
+    let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    assert_eq!(saved.report.versions, 3);
+    let read = saved.place.unlock(&password(NEW)).unwrap();
+    for id in [A, B, C] {
+        let Some(Object::Template { text: body, .. }) = read.mine.object(id) else {
+            panic!("missing template");
+        };
+        assert!(body == &text);
+    }
 }
 
 #[test]

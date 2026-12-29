@@ -20,6 +20,8 @@ use crate::{Note, Object, Personal, Settings, Shelf};
 const MAX_BYTES: u64 = 512 << 20;
 const MAX_RECORDS: usize = 500_000;
 const MAX_FILES: usize = 100_000;
+// Flush after 8 MiB. Even adding a final 16 MiB sealed record plus framing
+// and Commit stays well below MAX_TRANSACTION (256 MiB).
 const BATCH: u64 = 8 << 20;
 
 fn check_capacity(bytes: u64, records: usize, files: usize) -> Result<()> {
@@ -52,7 +54,11 @@ pub struct Report {
     pub missing_files: usize,
     /// Segments with a gap, an unreadable header or a read failure.
     pub damaged_segments: usize,
-    /// Of those, the ones where the scan budget ran out.
+    /// Whether even the names of the current segments are missing.
+    pub no_live: bool,
+    /// Directories that could not be listed. Their file counts are unknown.
+    pub unreadable_dirs: usize,
+    /// Damaged segments where the scan budget ran out.
     pub limited: usize,
     /// Authenticated records whose object or metadata did not parse.
     pub rejected: usize,
@@ -66,9 +72,20 @@ impl Report {
     /// Also kept encrypted in the new vault, with no path or original content.
     pub fn summary(&self) -> String {
         let mut words = format!(
-            "救援結果未驗證，可能有舊版、已刪除或未存完的內容。救出 {} 筆物件版本、{} 個附件。缺損分段 {}，略過記錄 {}，缺附件 {}。",
-            self.versions, self.files, self.damaged_segments, self.rejected, self.missing_files
+            "救援結果未驗證，可能有舊版、已刪除或未存完的內容。救出 {} 筆物件版本、{} 個附件。略過記錄 {}，缺附件 {}。",
+            self.versions, self.files, self.rejected, self.missing_files
         );
+        if self.no_live {
+            words.push_str("找不到現用分段，缺損總數不明。");
+        }
+        let dirs = self.unreadable_dirs;
+        if dirs != 0 {
+            words.push_str(&format!("有 {dirs} 個資料夾無法讀取。"));
+        }
+        let damaged = self.damaged_segments;
+        if damaged != 0 {
+            words.push_str(&format!("掃描時發現 {damaged} 個缺損分段。"));
+        }
         if self.limited != 0 {
             words.push_str(&format!("有 {} 個分段未掃完。", self.limited));
         }
@@ -182,12 +199,13 @@ impl<'a, S: Disk> Rescue<'a, S> {
         let owner = Personal::new(Id(vault));
         let mut found = Gathered::default();
         found.report.outside = unlocked.copies.only_outside;
+        found.report.no_live = true;
         for folder in [&layout.live, &layout.hist, &layout.recovered] {
             let paths = match disk.list(folder) {
                 Ok(paths) => paths,
-                Err(e) if e.kind == ErrorKind::NotFound && folder != &layout.live => continue,
-                Err(e) if matches!(e.kind, ErrorKind::Io | ErrorKind::NotFound) => {
-                    found.report.damaged_segments += 1;
+                Err(e) if e.kind == ErrorKind::NotFound => continue,
+                Err(e) if e.kind == ErrorKind::Io => {
+                    found.report.unreadable_dirs += 1;
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -195,6 +213,9 @@ impl<'a, S: Disk> Rescue<'a, S> {
             for path in paths {
                 if !rescue_file(&path, folder == &layout.recovered) {
                     continue;
+                }
+                if folder == &layout.live {
+                    found.report.no_live = false;
                 }
                 let scan = rescue_segment(disk, &path, &unlocked.key, &vault, |r| {
                     found.keep(&owner, r)

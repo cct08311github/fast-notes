@@ -330,6 +330,20 @@ fn rescue_infers_inline_lengths_including_exact_chunk_boundaries() {
                 let result = Attachment::for_rescue(&mut disk, &original, &from, file.id);
                 assert!(matches!(result, Err(e) if e.kind == ErrorKind::Damaged));
             }
+            let mut short = good.clone();
+            short.truncate(file_len(0) as usize - 1);
+            disk.put(&old, short);
+            let result = Attachment::for_rescue(&mut disk, &original, &from, file.id);
+            assert!(matches!(result, Err(e) if e.kind == ErrorKind::Damaged));
+            // An extra byte and tag look like a real chunk by length alone.
+            let mut bad = good;
+            bad.resize(bad.len() + 17, 0);
+            disk.put(&old, bad);
+            let checked = Attachment::for_rescue(&mut disk, &original, &from, file.id).unwrap();
+            let mut empty = MemDisk::default();
+            let copy = checked.rescue_into(&mut disk, &mut empty, &target, &to, &mut SystemRng);
+            assert_eq!(copy.unwrap(), None);
+            assert!(empty.bytes(&path(&target, &file.id)).is_none());
         }
     }
 }

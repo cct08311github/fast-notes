@@ -139,14 +139,28 @@ pub fn unlock_for_rescue<D: Disk>(
     // Three directories of up to 10,000 files with two claims each, plus
     // the two local headers. Bound the set even for other Disk implementations.
     const MAX_HINTS: usize = 65_536;
-    let mut failure = Error::new(ErrorKind::NotFound);
+    let mut failure = None;
+    // Keep searching after an unreadable hint. If no header can be tried,
+    // distinguish a read failure from a vault with no hints at all.
+    let mut missing = Error::new(ErrorKind::NotFound);
+    let mut skip = |e: Error| -> Result<()> {
+        match e.kind {
+            ErrorKind::Io => missing = e,
+            ErrorKind::NotFound | ErrorKind::Damaged => {}
+            _ => return Err(e),
+        }
+        Ok(())
+    };
     let mut seen = BTreeSet::new();
     let mut tries = 0;
     for dir in [None, Some("live"), Some("hist"), Some("recovered")] {
         let paths = if let Some(dir) = dir {
             match disk.list(&root.join(dir)) {
                 Ok(paths) => paths,
-                Err(e) if matches!(e.kind, ErrorKind::NotFound | ErrorKind::Io) => continue,
+                Err(e) if matches!(e.kind, ErrorKind::NotFound | ErrorKind::Io) => {
+                    skip(e)?;
+                    continue;
+                }
                 Err(e) => return Err(e),
             }
         } else {
@@ -162,10 +176,10 @@ pub fn unlock_for_rescue<D: Disk>(
             for &offset in offsets {
                 let id = match claimed_at(disk, &path, magic, at, offset) {
                     Ok(id) => id,
-                    Err(e) if matches!(e.kind, ErrorKind::Cancelled | ErrorKind::TooLarge) => {
-                        return Err(e);
+                    Err(e) => {
+                        skip(e)?;
+                        continue;
                     }
-                    Err(_) => continue,
                 };
                 if !seen.insert(id) {
                     continue;
@@ -177,9 +191,7 @@ pub fn unlock_for_rescue<D: Disk>(
                 // A local header can open on its own. A segment alone cannot.
                 if dir.is_some() {
                     if let Err(e) = disk.open_to_read(&layout.header.outside) {
-                        if matches!(e.kind, ErrorKind::Cancelled | ErrorKind::TooLarge) {
-                            return Err(e);
-                        }
+                        skip(e)?;
                         continue;
                     }
                 }
@@ -189,8 +201,10 @@ pub fn unlock_for_rescue<D: Disk>(
                 tries += 1;
                 match unlock_at(disk, root, anchors, &layout, &mut with) {
                     Err(e) if may_be_misled(e.kind) => {
-                        if failure.kind == ErrorKind::NotFound || e.kind == ErrorKind::OutOfMemory {
-                            failure = e;
+                        if e.kind == ErrorKind::OutOfMemory
+                            || (failure.is_none() && e.kind != ErrorKind::NotFound)
+                        {
+                            failure = Some(e);
                         }
                     }
                     done => return done,
@@ -198,7 +212,7 @@ pub fn unlock_for_rescue<D: Disk>(
             }
         }
     }
-    Err(failure)
+    Err(failure.unwrap_or(missing))
 }
 
 /// Whether looking in the places of another vault id could end this failure. A changed

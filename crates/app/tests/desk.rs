@@ -285,6 +285,33 @@ fn a_note_that_was_taken_into_another_is_not_written_over() {
 }
 
 #[test]
+fn a_newer_header_calls_for_an_update_instead_of_rescue() {
+    use fastnotes_vault::segment::file_name;
+    use std::fs;
+
+    let root = folder("warning-rescue");
+    let place = Place::new(&root, 256 << 20);
+    let (_, key) = place.create("long enough password").unwrap();
+    let secret = Secret::Recovery(key);
+    let warning = || {
+        let notes = place.unlock(&secret).unwrap();
+        let desk = Desk::new(notes, fastnotes_vault::env::SystemClock, SystemRng, 0);
+        desk.warning().unwrap()
+    };
+    let dir = root.join("vault/live");
+    let part = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    fs::copy(part, dir.join(file_name(&[0xee; 16]))).unwrap();
+    assert!(warning().contains("救援到新庫"));
+
+    let header = root.join("vault/vault.hdr");
+    let mut bytes = fs::read(&header).unwrap();
+    bytes[4..6].copy_from_slice(&[255, 127]);
+    fs::write(header, bytes).unwrap();
+    let words = warning();
+    assert!(words.contains("更新程式") && !words.contains("救援到新庫"));
+}
+
+#[test]
 fn damaged_notes_offer_rescue_even_without_a_backup() {
     for kind in [ErrorKind::Unusable, ErrorKind::Damaged] {
         let words = fastnotes_app::desk::explain_store(kind);

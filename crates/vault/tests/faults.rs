@@ -1021,11 +1021,11 @@ fn a_tail_that_was_saved_is_synced_and_a_left_over_does_not_stop_writing() {
 }
 
 #[test]
-fn rescue_preserves_cancellation_and_time_limits_at_the_outside_header() {
+fn rescue_preserves_cancellation_limits_and_io_errors_at_the_outside_header() {
     let root = Path::new("vault");
     let anchors = Path::new("anchors");
     let layout = Layout::new(root, anchors, &[8; 16]);
-    for kind in [ErrorKind::Cancelled, ErrorKind::TooLarge] {
+    for kind in [ErrorKind::Cancelled, ErrorKind::TooLarge, ErrorKind::Io] {
         let mut disk = Faulty::new(MemDisk::default());
         let mut hint = b"FNSG\x01\x00\x01".to_vec();
         hint.extend_from_slice(&[8; 16]);
@@ -1102,7 +1102,10 @@ fn rescue_uses_the_outside_header_from_each_remaining_kind_of_hint() {
     let original = files(&mut disk, &v.l.live).pop().unwrap();
     let bytes = disk.bytes(&original).unwrap().to_vec();
     disk.remove(&original).unwrap();
-    disk.remove(&v.l.header.first).unwrap();
+    // The first header still names a vault, but not this one.
+    let mut wrong = disk.bytes(&v.l.header.first).unwrap().to_vec();
+    wrong[8] ^= 1;
+    disk.put(&v.l.header.first, wrong);
     disk.remove(&v.l.header.second).unwrap();
     for path in [
         v.l.live.join("only.fns"),
@@ -1127,17 +1130,49 @@ fn rescue_uses_the_outside_header_from_each_remaining_kind_of_hint() {
 }
 
 #[test]
-fn rescue_propagates_limits_while_finding_header_hints() {
+fn rescue_propagates_limits_and_io_errors_while_finding_header_hints() {
     let root = Path::new("vault");
     let anchors = Path::new("anchors");
     for at in [Op::List, Op::Read(0), Op::Read(SECOND_COPY)] {
-        for kind in [ErrorKind::Cancelled, ErrorKind::TooLarge] {
+        for kind in [ErrorKind::Cancelled, ErrorKind::TooLarge, ErrorKind::Io] {
             let mut disk = Faulty::new(MemDisk::default());
             disk.disk.put(&root.join("live/only.fns"), hint(1));
             disk.rule(move |_, op, _| (op == at).then_some(kind));
             let result = unlock_for_rescue(&mut disk, root, anchors, |_, _| panic!());
             assert!(matches!(result, Err(e) if e.kind == kind), "{at:?}");
         }
+    }
+}
+
+#[test]
+fn rescue_does_not_use_misplaced_tails_or_unrelated_files_as_hints() {
+    let root = Path::new("vault");
+    let anchors = Path::new("anchors");
+    let l = Layout::new(root, anchors, &[1; 16]);
+    let mut disk = MemDisk::default();
+    disk.put(&l.header.outside, vec![0]);
+    for dir in [l.live, l.hist] {
+        disk.put(&dir.join("only.tail"), hint(1));
+        disk.put(&dir.join("only.fns.new"), hint(1));
+    }
+    let result = unlock_for_rescue(&mut disk, root, anchors, |_, _| panic!());
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::NotFound));
+}
+
+#[test]
+fn rescue_propagates_source_attachment_stops_and_discards_incomplete_copies() {
+    let mut source = Faulty::new(MemDisk::default());
+    let v = Vault::new(&mut source.disk, "source");
+    let mut data = &b"example"[..];
+    let file = attachment::add(&mut source, &v.l, &v.u, &mut data, &mut SystemRng).unwrap();
+    let open = attachment::Attachment::for_rescue(&mut source, &v.l, &v.u, file.id).unwrap();
+    for kind in [ErrorKind::Cancelled, ErrorKind::TooLarge] {
+        let mut disk = MemDisk::default();
+        let to = Vault::new(&mut disk, "dest");
+        source.rule(move |_, op, _| matches!(op, Op::Read(_)).then_some(kind));
+        let copy = open.rescue_into(&mut source, &mut disk, &to.l, &to.u, &mut SystemRng);
+        assert!(matches!(copy, Err(e) if e.kind == kind));
+        assert!(disk.bytes(&attachment::path(&to.l, &file.id)).is_none());
     }
 }
 
