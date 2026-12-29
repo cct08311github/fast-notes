@@ -409,7 +409,23 @@ impl Place {
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
         let had = self.has_notes()?;
         let there = self.next();
-        let kept = self.clear_next(steps)?;
+        let kept = self.free_name()?;
+        // A copy that will be set aside is written down first, so that it is told of
+        // whatever fails after. Until it is there, nothing is said of it.
+        if present(&there.root.join(WHOLE)).map_err(|e| failed(e))? {
+            let mut told = match std::fs::read(self.data.join(RECORD)) {
+                Ok(told) => told,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => return Err(failed(error)),
+            };
+            if !told.is_empty() && !told.ends_with(b"\n") {
+                told.push(b'\n');
+            }
+            told.extend(format!("{kept}\nunclear\n").into_bytes());
+            write_in(&self.data, RECORD, &told, steps)?;
+            steps.sync(&self.data)?;
+        }
+        self.clear_next(&kept, steps)?;
         for folder in [&there.vault, &there.spaces, &there.anchors] {
             std::fs::create_dir_all(folder).map_err(|e| failed(e))?;
         }
@@ -476,10 +492,6 @@ impl Place {
             unclear: false,
         };
         let mut record = record(&name, &restored).into_bytes();
-        // What was set aside from `restoring` is told of like a restore of its own.
-        if let Some(kept) = kept {
-            record.extend(format!("{kept}\nunclear\n").into_bytes());
-        }
         // What an earlier restore still has to tell is not forgotten.
         if self.told().is_some() {
             match read_record(&self.data.join(RECORD)) {
@@ -922,7 +934,7 @@ impl Place {
         if !self.has_old_layout().map_err(|e| failed(e))? {
             return Ok(false);
         }
-        self.clear_next(steps)?;
+        self.clear_next(&self.free_name()?, steps)?;
         std::fs::create_dir_all(&there.root).map_err(|e| failed(e))?;
         // Marked as an older version does it, which moves all back if it is started while
         // this is half done.
@@ -940,18 +952,16 @@ impl Place {
 
     /// Makes way for a new copy in `restoring`. One with a mark of an older version, here
     /// of a kind that is not gone on with, may be the only copy of the notes: it is not
-    /// removed but set aside, and this gives the name it then has.
-    fn clear_next(&self, steps: &mut dyn Steps) -> Result<Option<String>, Error> {
+    /// removed but set aside under this name.
+    fn clear_next(&self, name: &str, steps: &mut dyn Steps) -> Result<(), Error> {
         let there = self.next().root;
         if !present(&there.join(WHOLE)).map_err(|e| failed(e))? {
-            remove_all(&there)?;
-            return Ok(None);
+            return remove_all(&there);
         }
-        let name = self.free_name()?;
-        let kept = self.root.join(&name);
+        let kept = self.root.join(name);
         steps.rename(&there, &kept).map_err(|e| failed(e))?;
         synced(steps, &self.root);
-        Ok(Some(name))
+        Ok(())
     }
 
     /// Whether there are folders of notes directly below the root.
@@ -2201,6 +2211,42 @@ mod tests {
         let kept = kept.file_name().unwrap().to_str().unwrap();
         let told = place.told().unwrap();
         assert!(told.contains(&format!("請保留整個 {kept}")), "{told}");
+    }
+
+    #[test]
+    fn what_was_set_aside_is_told_of_even_if_the_restore_then_fails() {
+        let (broken, secret) = backed("put-half-broken");
+        std::fs::remove_dir_all(broken.backup().1.join("pool")).unwrap();
+        let root = fresh("put-half-broken/notes");
+        let place = Place::new(&root, 256 << 20);
+        fill(&place.data, "since");
+        fill(&place.next().root, "only");
+        std::fs::write(place.next().root.join(WHOLE), "before-restore-1").unwrap();
+
+        // It cannot be moved: nothing is said of it.
+        assert!(place
+            .put_back(&broken, &secret, &mut failing(&[1]))
+            .is_err());
+        assert!(all(&place.next().root, "only"));
+        assert_eq!(place.told(), None);
+
+        // The copy fails right after it was set aside.
+        assert!(place.restore(&broken, &secret).is_err());
+        let aside = set_aside(&root);
+        let kept = aside.iter().find(|folder| all(folder, "only")).unwrap();
+        let kept = kept.file_name().unwrap().to_str().unwrap();
+        let once = |place: &Place| {
+            let told = place.told().unwrap();
+            let keep = format!("請保留整個 {kept}");
+            assert_eq!(told.matches(&keep).count(), 1, "{told}");
+        };
+        once(&place);
+        let mut again = Place::new(&root, 256 << 20);
+        assert!(!again.settle().unwrap());
+        once(&again);
+        let (found, secret) = backed("put-half-whole");
+        again.restore(&found, &secret).unwrap();
+        once(&again);
     }
 
     #[cfg(unix)]
