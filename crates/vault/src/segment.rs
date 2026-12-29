@@ -777,6 +777,19 @@ impl Scan {
     }
 }
 
+pub(crate) fn saved_tail(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tail"))
+}
+
+/// Which files to examine. Only the recovered directory holds saved tails.
+/// The extension decides what to try, never what to trust.
+pub fn rescue_file(path: &Path, recovered: bool) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("fns"))
+        || (recovered && saved_tail(path))
+}
+
 /// Reads a segment or a saved tail (§15). The latter contains one header
 /// and the original offset, which is authenticated with each recovered record.
 /// Reads individual Put and Delete records for a separate, unverified vault.
@@ -789,8 +802,9 @@ pub fn rescue_segment<D: Disk>(
     mut keep: impl FnMut(Record) -> Result<()>,
 ) -> Result<Scan> {
     let file = disk.open_to_read(path)?;
-    let (header, bytes, from, shift) = if path.extension().is_some_and(|ext| ext == "tail") {
+    let (header, bytes, from, shift) = if saved_tail(path) {
         let mut saved = [0u8; FILE_HEADER_LEN + 8];
+        // Disk::read_at fills the buffer unless it reaches EOF.
         if disk.read_at(&file, 0, &mut saved)? != saved.len() {
             return Err(ErrorKind::Damaged.into());
         }
@@ -822,8 +836,8 @@ pub fn rescue_segment<D: Disk>(
     })
 }
 
-/// The first copy of the file header that authenticates. A copy that claims a
-/// newer version only counts when neither does.
+/// Both copies are checked. They must agree if both authenticate. A copy
+/// that claims a newer version only counts when neither authenticates.
 fn read_header<D: Disk>(
     disk: &mut D,
     file: &D::File,

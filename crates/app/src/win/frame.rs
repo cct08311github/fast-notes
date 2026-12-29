@@ -750,8 +750,7 @@ impl App {
         if let Screen::Ask(gate) = &self.screen {
             gate.clear();
         }
-        let name = path.to_string_lossy();
-        if !folder::is_local(name.strip_prefix(r"\\?\").unwrap_or(&name)) {
+        if !folder::local_vault(&path) {
             return self.folder_refused("請選這台電腦上的資料夾。");
         }
         if which == Answer::OpenRescued {
@@ -793,10 +792,20 @@ impl App {
         }
     }
 
-    fn rescue_refused(&mut self, kind: ErrorKind) {
-        if !self.late && matches!(
+    fn rescue_refused(&mut self, mut kind: ErrorKind) {
+        // An error may already be waiting in the queue when Esc arrives.
+        // Always leave the form on stop, so a retry gets a fresh flag.
+        let stopped = self
+            .rescue
+            .as_ref()
+            .is_some_and(|r| r.stop.load(Ordering::Relaxed));
+        if self.late || stopped {
+            kind = ErrorKind::Cancelled;
+        } else if matches!(
             kind,
-            ErrorKind::WrongSecretOrDamaged | ErrorKind::BadRecoveryKey | ErrorKind::PasswordTooShort
+            ErrorKind::WrongSecretOrDamaged
+                | ErrorKind::BadRecoveryKey
+                | ErrorKind::PasswordTooShort
         ) {
             return self.ask(self.asked, Some(explain_store(kind)));
         }

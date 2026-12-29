@@ -90,10 +90,29 @@ pub fn is_local(path: &str) -> bool {
     unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) != REMOTE }
 }
 
+/// A rescue may use a canonical path with the Windows verbatim prefix.
+/// UNC paths (including verbatim UNC) do not have a local drive letter.
+pub(crate) fn local_vault(path: &Path) -> bool {
+    let name = path.to_string_lossy();
+    path.is_absolute() && is_local(name.strip_prefix(r"\\?\").unwrap_or(&name))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rescue_refuses_network_and_relative_names_without_opening_them() {
+        for path in [
+            r"\\example.invalid\share",
+            r"\\?\UNC\example.invalid\share",
+            r"C:relative",
+            "relative",
+        ] {
+            assert!(!local_vault(Path::new(path)));
+        }
+    }
 
     #[test]
     fn a_name_that_is_taken_is_not_replaced() {

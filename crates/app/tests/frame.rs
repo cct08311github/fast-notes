@@ -1337,6 +1337,39 @@ fn a_rescue_can_be_cancelled_and_needs_both_passwords() {
 }
 
 #[test]
+fn escape_wins_even_if_the_error_is_already_waiting_for_the_window() {
+    let root = folder("frame-rescue-escape");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    let _key = for_rescue(&root);
+    let before = originals(&notes);
+    let frame = Frame::new(&notes);
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, "not the password", NEW_PASSWORD, NEW_PASSWORD);
+    frame.press(VK_RETURN, false);
+    assert_eq!(showing(), "busy");
+    // Let the worker finish without dispatching its reply (frame::ARRIVED).
+    let reply = WM_APP + 2;
+    let start = Instant::now();
+    let mut msg = MSG::default();
+    // SAFETY: this thread owns the window, and msg outlives the call.
+    while !unsafe { PeekMessageW(&mut msg, Some(frame.0), reply, reply, PM_NOREMOVE) }.as_bool() {
+        assert!(start.elapsed() < Duration::from_secs(120));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    frame.key(VK_ESCAPE, false);
+    still_locked(&frame);
+    assert!(says("救援已停止"));
+    assert!(!out.join(RESCUED).exists());
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    frame.key(VK_RETURN, false);
+    frame.until_shown("rescued");
+    assert!(originals(&notes) == before);
+}
+
+#[test]
 fn a_rescue_needs_the_new_password_and_stays_unverified_after_reopening() {
     let root = folder("frame-rescue-open");
     let (notes, out) = (root.join("notes"), root.join("out"));

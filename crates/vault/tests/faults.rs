@@ -1019,3 +1019,22 @@ fn a_tail_that_was_saved_is_synced_and_a_left_over_does_not_stop_writing() {
         assert_eq!(tails.count(), 1, "{saved} {kept:?}");
     }
 }
+
+#[test]
+fn rescue_preserves_cancellation_and_time_limits_at_the_outside_header() {
+    use fastnotes_vault::open::unlock_for_rescue;
+
+    let root = Path::new("vault");
+    let anchors = Path::new("anchors");
+    let layout = Layout::new(root, anchors, &[8; 16]);
+    for kind in [ErrorKind::Cancelled, ErrorKind::TooLarge] {
+        let mut disk = Faulty::new(MemDisk::default());
+        let mut hint = b"FNSG\x01\x00\x01".to_vec();
+        hint.extend_from_slice(&[8; 16]);
+        disk.disk.put(&layout.recovered.join("last.tail"), hint);
+        let outside = layout.header.outside.clone();
+        disk.rule(move |_, op, path| (op == Op::OpenToRead && path == outside).then_some(kind));
+        let result = unlock_for_rescue(&mut disk, root, anchors, |_, _| panic!());
+        assert!(matches!(result, Err(e) if e.kind == kind));
+    }
+}

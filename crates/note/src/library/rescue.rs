@@ -9,7 +9,7 @@ use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::header::{Kind, Unlocked};
 use fastnotes_vault::open::Layout;
-use fastnotes_vault::segment::{rescue_segment, Record, RecordKind};
+use fastnotes_vault::segment::{rescue_file, rescue_segment, Record, RecordKind};
 use fastnotes_vault::{ErrorKind, Result};
 
 use super::{attachments, new_id, parsed, Library};
@@ -169,8 +169,7 @@ impl<'a, S: Disk> Rescue<'a, S> {
                 Err(e) => return Err(e),
             };
             for path in paths {
-                let tail = folder == &layout.recovered && path.extension().is_some_and(|ext| ext == "tail");
-                if !tail && path.extension().is_none_or(|ext| ext != "fns") {
+                if !rescue_file(&path, folder == &layout.recovered) {
                     continue;
                 }
                 let scan = rescue_segment(disk, &path, &unlocked.key, &vault, |r| found.keep(&owner, r));
@@ -250,6 +249,8 @@ impl<'a, S: Disk> Rescue<'a, S> {
                 }
                 generation = 0;
             }
+            // Replay accepts successive deletes, e.g. with intervening data
+            // missing. Keeping them preserves the last known deletion time.
             previous = Some((key.id, key.generation));
             generation += 1;
             record.object_generation = generation;

@@ -12,9 +12,9 @@ use crate::header::{self, HeaderPaths, Unlocked};
 use crate::keys::MasterKey;
 use crate::mark::{Mark, Stored};
 use crate::segment::{
-    chain_start, file_name, first_transaction, read_segment, read_segment_header, Chain, Record,
-    RecordKind, Segment, SegmentContent, SegmentHeader, SegmentKind, Tail, Transaction,
-    FILE_HEADER_LEN, RECORDS_START, SECOND_COPY,
+    chain_start, file_name, first_transaction, read_segment, read_segment_header, rescue_file,
+    saved_tail, Chain, Record, RecordKind, Segment, SegmentContent, SegmentHeader, SegmentKind, Tail,
+    Transaction, FILE_HEADER_LEN, RECORDS_START, SECOND_COPY,
 };
 use crate::writer::{Position, Writer};
 use crate::{Error, ErrorKind, Id, Result};
@@ -147,12 +147,11 @@ pub fn unlock_for_rescue<D: Disk>(
             Err(e) => return Err(e),
         };
         for path in paths {
-            let tail = dir == "recovered" && path.extension().is_some_and(|ext| ext == "tail");
-            if !tail && path.extension().is_none_or(|ext| ext != "fns") {
+            if !rescue_file(&path, dir == "recovered") {
                 continue;
             }
             for offset in [0, SECOND_COPY] {
-                if (dir == "live" && offset == 0) || (tail && offset != 0) {
+                if (dir == "live" && offset == 0) || (offset != 0 && saved_tail(&path)) {
                     continue; // Already tried by unlock, or no second copy.
                 }
                 let id = match claimed_at(disk, &path, b"FNSG", 7, offset) {
@@ -163,7 +162,13 @@ pub fn unlock_for_rescue<D: Disk>(
                     Err(_) => continue,
                 };
                 let layout = Layout::new(root, anchors, &id);
-                if tried.contains(&id) || disk.open_to_read(&layout.header.outside).is_err() {
+                if tried.contains(&id) {
+                    continue;
+                }
+                if let Err(e) = disk.open_to_read(&layout.header.outside) {
+                    if matches!(e.kind, ErrorKind::Cancelled | ErrorKind::TooLarge) {
+                        return Err(e);
+                    }
                     continue;
                 }
                 if tried.len() == CLAIMS {

@@ -284,6 +284,17 @@ fn rescue_does_not_report_destination_failures_as_source_loss() {
             assert_eq!(disk.bytes(&old).unwrap(), before);
             if dest.operations() > n {
                 assert!(result.is_err(), "destination failure at step {n}");
+                dest.heal();
+                if dest.bytes(&new).is_some() {
+                    // A failed read-back may leave a complete file. A failed
+                    // removal can leave an incomplete one, never readable.
+                    let check = read(&mut dest, &target, &to, &file);
+                    if corrupt {
+                        assert!(check.is_err());
+                    } else {
+                        assert!(check.unwrap() == data);
+                    }
+                }
                 continue;
             }
             assert_eq!(result.unwrap(), (!corrupt).then_some(file));

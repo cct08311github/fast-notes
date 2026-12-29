@@ -64,8 +64,7 @@ fn local(path: &Path) -> Result<PathBuf> {
     }
     #[cfg(windows)]
     let check = |path: &Path| {
-        let name = path.to_string_lossy();
-        if !crate::win::folder::is_local(name.strip_prefix(r"\\?\").unwrap_or(&name)) {
+        if !crate::win::folder::local_vault(path) {
             return Err(ErrorKind::Damaged);
         }
         Ok(())

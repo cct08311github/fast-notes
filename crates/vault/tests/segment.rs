@@ -373,6 +373,8 @@ fn records_and_headers_of_another_segment() {
     bad[4096..START].copy_from_slice(&foreign[4096..START]);
     disk.put(&path, bad);
     assert_eq!(read(&mut disk, &path).unwrap_err().kind, ErrorKind::Damaged);
+    let failed = rescue_segment(&mut disk, &path, &mk(), &VAULT, |_| panic!());
+    assert_eq!(failed.unwrap_err().kind, ErrorKind::Damaged);
     // Another key, another vault.
     disk.put(&path, good);
     let wrong = MasterKey::from_bytes_for_test([9; 32]);
@@ -564,10 +566,44 @@ fn rescue_reads_a_saved_tail_only_at_its_original_offset() {
     assert!(!scan.damaged);
     assert_eq!(disk.bytes(tail).unwrap(), bytes);
 
+    for n in [0, FILE_HEADER_LEN - 1, FILE_HEADER_LEN + 7] {
+        disk.put(tail, bytes[..n].to_vec());
+        let failed = rescue_segment(&mut disk, tail, &mk(), &VAULT, |_| panic!());
+        assert_eq!(failed.unwrap_err().kind, ErrorKind::Damaged);
+    }
+    let upper = tail.with_extension("TAIL");
+    disk.put(&upper, bytes.clone());
+    let mut count = 0;
+    rescue_segment(&mut disk, &upper, &mk(), &VAULT, |_| {
+        count += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(count, 3);
+
     for at in [0, start as u64 + 1, u64::MAX] {
         bytes[FILE_HEADER_LEN..FILE_HEADER_LEN + 8].copy_from_slice(&at.to_le_bytes());
         disk.put(tail, bytes.clone());
         let failed = rescue_segment(&mut disk, tail, &mk(), &VAULT, |_| panic!());
         assert!(failed.is_err() || failed.unwrap().damaged);
     }
+}
+
+#[test]
+fn rescue_never_treats_a_checkpoint_as_user_content() {
+    let mut disk = MemDisk::default();
+    let mut segment = Segment::create(
+        &mut disk,
+        Path::new("live"),
+        &mk(),
+        header([52; 16], [0; 16], 0, chain_start(&VAULT)),
+        0,
+    )
+    .unwrap();
+    let item = record(RecordKind::Checkpoint, [0; 16], 1, CLOCK, b"checkpoint");
+    segment
+        .append(&mut disk, &[item], CLOCK, &mut CountingRng(1))
+        .unwrap();
+    let scan = rescue_segment(&mut disk, segment.path(), &mk(), &VAULT, |_| panic!()).unwrap();
+    assert!(!scan.damaged);
 }

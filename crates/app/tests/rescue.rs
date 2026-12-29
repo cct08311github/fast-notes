@@ -349,7 +349,7 @@ fn rescue_finds_records_already_set_aside_by_a_previous_open() {
     let (_, live) = segments(&source);
     let aside = source.join("vault/recovered");
     fs::create_dir_all(&aside).unwrap();
-    fs::rename(live, aside.join("saved.fns")).unwrap();
+    fs::rename(live, aside.join("saved.FNS")).unwrap();
     let before = snapshot(&source);
     let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
     assert_eq!(saved.place.unlock(&password(NEW)).unwrap().note(A).unwrap().text, TEXT);
@@ -394,21 +394,33 @@ fn conflicting_versions_survive_but_an_unreadable_object_is_never_imported() {
         note.text = text.into();
         Object::Note(Box::new(note)).to_bytes().unwrap()
     };
+    let delete = |object_generation, time_ms| Record {
+        kind: RecordKind::Delete,
+        object_generation,
+        ..record(C, time_ms, Zeroizing::default())
+    };
     let rows = [
         record(A, 101, data("second")),
         record(B, 102, Zeroizing::new(vec![255])),
         record(A, 100, data("first")),
         record(A, 101, data("second")),
+        record(C, 102, data("gone")),
+        delete(8, 103),
+        delete(8, 104),
+        delete(12, 105),
     ];
     segment.append(&mut RealDisk, &rows, 200, &mut SystemRng).unwrap();
     drop(segment);
     let before = snapshot(&source);
     let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
     assert_eq!(saved.report.rejected, 1);
-    assert_eq!(saved.report.conflicts, 1);
-    assert_eq!(saved.report.versions, 2);
+    assert_eq!(saved.report.conflicts, 2);
+    assert_eq!(saved.report.versions, 3);
     assert!(saved.words().contains("衝突"));
     let mut read = saved.place.unlock(&password(NEW)).unwrap();
+    let (deleted, whole) = read.mine.deleted().unwrap();
+    assert!(whole && deleted.len() == 1);
+    assert_eq!((deleted[0].id, deleted[0].time_ms), (C, 105));
     assert!(read.note(B).is_none());
     assert_eq!(read.note(A).unwrap().text, "second");
     let (past, whole) = read.mine.older(A).unwrap();
@@ -455,5 +467,37 @@ fn a_link_is_not_a_segment_or_a_destination() {
     assert!(place.rescue(&parent, &recovery, NEW, stop()).is_err());
     assert!(!parent.join(RESULT).exists());
     assert!(live.is_symlink());
+    assert!(snapshot(&source) == before);
+}
+
+#[cfg(windows)]
+#[test]
+fn junctions_are_not_rescue_destinations_or_source_directories() {
+    let (parent, place, mut notes, recovery) = fixture("junction");
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    let source = parent.join("source");
+    let vault = source.join("vault");
+    let out = parent.join("out");
+    fs::create_dir(&out).unwrap();
+    // Fixed names relative to the isolated fixture. A junction needs no
+    // developer-mode setting or ability to make symbolic links.
+    let junction = |name: &str, target: &str| {
+        let made = std::process::Command::new("cmd.exe")
+            .current_dir(&parent)
+            .args(["/d", "/c", "mklink", "/j", name, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+    };
+    junction("alias", "out");
+    let alias = parent.join("alias");
+    assert!(place.rescue(&alias, &recovery, NEW, stop()).is_err());
+    assert!(!out.join(RESULT).exists());
+    fs::rename(vault.join("live"), parent.join("segments")).unwrap();
+    junction(r"source\vault\live", "segments");
+    let before = snapshot(&source);
+    assert!(place.rescue(&out, &recovery, NEW, stop()).is_err());
+    assert!(!out.join(RESULT).exists());
     assert!(snapshot(&source) == before);
 }
