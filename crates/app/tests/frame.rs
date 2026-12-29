@@ -1253,6 +1253,10 @@ fn rescue_is_offered_even_when_the_notes_cannot_be_opened() {
     frame.key(VK_ESCAPE, false);
     assert_eq!(showing(), "failed");
     assert_eq!(rescue_choices(), (true, true));
+    restore_out_of(&out);
+    assert_eq!(showing(), "busy");
+    frame.until_shown("failed");
+    assert_eq!(rescue_choices(), (true, true));
     assert!(originals(&notes) == before);
 }
 
@@ -1395,6 +1399,10 @@ fn escape_wins_even_if_the_error_is_already_waiting_for_the_window() {
     assert!(says("救援已停止"));
     assert!(says("另選位置"));
     assert!(!out.join(RESCUED).exists());
+    restore_out_of(&out);
+    assert_eq!(showing(), "busy");
+    frame.until_shown("password");
+    assert!(says("找不到可用或更早的備份"));
     rescue_into(&out);
     frame.until_shown("rescue");
     fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);

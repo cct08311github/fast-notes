@@ -13,6 +13,7 @@ use fastnotes_vault::disk::{Disk, Until};
 use fastnotes_vault::env::{SystemClock, SystemRng};
 use fastnotes_vault::open::{Layout, MarkCheck};
 use fastnotes_vault::real_disk::RealDisk;
+use fastnotes_vault::segment::rescue_file;
 use fastnotes_vault::{ErrorKind, Result};
 use zeroize::Zeroizing;
 
@@ -189,11 +190,12 @@ impl Disk for Source<'_> {
                 return Err(ErrorKind::TooLarge.into());
             }
             let entry = entry.map_err(|e| failed(e))?;
-            let kind = entry.file_type().map_err(|e| failed(e))?;
-            // Keep the name of a link so the scan counts its rejection.
-            // Only open() may read it, and inspect() refuses links there.
-            if kind.is_file() || kind.is_symlink() {
-                paths.push(entry.path());
+            let path = entry.path();
+            // Keep candidate names even for a directory or a junction.
+            // open() rejects those entries, so the scan can count them.
+            let candidate = rescue_file(&path, true);
+            if candidate || entry.file_type().map_err(|e| failed(e))?.is_file() {
+                paths.push(path);
             }
         }
         paths.sort();

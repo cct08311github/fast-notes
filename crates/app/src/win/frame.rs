@@ -830,7 +830,7 @@ impl App {
             ErrorKind::Locked => "原庫仍在使用中，請關閉其他視窗再試。",
             ErrorKind::Io => "救援讀寫失敗，請檢查磁碟空間、權限與目的地。",
             ErrorKind::OutOfMemory => "救援時記憶體不足，請關閉其他程式再試。",
-            ErrorKind::NewerVersion => "原庫由較新版本寫入，請先更新程式。",
+            ErrorKind::NewerVersion => "有檔案標示較新版本，請先更新程式。",
             ErrorKind::TooLarge => "超出可安全處理的範圍，救援未完成。",
             _ => "救援未完成，請檢查原庫或另選本機資料夾。",
         };

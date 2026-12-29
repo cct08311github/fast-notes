@@ -236,6 +236,116 @@ fn rescue_preserves_ids_and_reencrypts_only_readable_files() {
 }
 
 #[test]
+fn a_newer_tail_and_a_directory_named_like_a_segment_do_not_hide_other_notes() {
+    let (parent, place, mut notes, recovery) = fixture("local-damage");
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    let source = parent.join("source");
+    let (_, live) = segments(&source);
+    let mut bytes = fs::read(&live).unwrap();
+    bytes[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
+    let aside = source.join("vault/recovered");
+    fs::create_dir_all(&aside).unwrap();
+    fs::write(aside.join("unknown.tail"), bytes).unwrap();
+    fs::create_dir(source.join("vault/live/broken.fns")).unwrap();
+    let before = snapshot(&source);
+    let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    assert_eq!(saved.report.versions, 1);
+    assert_eq!(saved.report.damaged_segments, 1);
+    assert!(saved.words().contains("1 個標示新版"));
+    let read = saved.place.unlock(&password(NEW)).unwrap();
+    assert_eq!(read.note(A).unwrap().text, TEXT);
+    assert!(snapshot(&source) == before);
+}
+
+#[test]
+fn newer_segment_without_any_usable_records_requests_an_update_and_writes_nothing() {
+    let (parent, place, mut notes, recovery) = fixture("newer-segment");
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    let source = parent.join("source");
+    let (_, live) = segments(&source);
+    let mut bytes = fs::read(&live).unwrap();
+    for start in [0, fastnotes_vault::segment::SECOND_COPY as usize] {
+        bytes[start + 4..start + 6].copy_from_slice(&u16::MAX.to_le_bytes());
+    }
+    fs::write(live, bytes).unwrap();
+    let before = snapshot(&source);
+    let result = place.rescue(&parent, &recovery, NEW, stop());
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::NewerVersion));
+    assert!(!parent.join(RESULT).exists());
+    assert!(snapshot(&source) == before);
+}
+
+#[test]
+fn conflicting_file_lengths_do_not_hide_an_authenticated_attachment_in_either_order() {
+    let (parent, place, mut notes, recovery) = fixture("lengths");
+    let data = b"synthetic attachment";
+    let mut keep = || {
+        notes
+            .mine
+            .keep_file("sample.bin", &mut data.as_slice(), &mut SystemRng)
+            .unwrap()
+    };
+    let (first, last) = (keep(), keep());
+    for i in 0..3 {
+        let mut note = Note::new(10);
+        note.files = vec![first.clone(), last.clone()];
+        if i != 0 {
+            note.files[0].len += i;
+        }
+        if i != 2 {
+            note.files[1].len += 1;
+        }
+        notes
+            .mine
+            .save(
+                vec![Change::Put(A, Object::Note(Box::new(note)))],
+                &SystemClock,
+                &mut SystemRng,
+            )
+            .unwrap();
+    }
+    drop(notes);
+    let source = parent.join("source");
+    let before = snapshot(&source);
+    let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    assert_eq!((saved.report.files, saved.report.missing_files), (2, 0));
+    assert!(saved.words().contains("2 個附件的長度"));
+    let mut read = saved.place.unlock(&password(NEW)).unwrap();
+    for file in [first, last] {
+        assert_eq!(read.mine.read_file(&file).unwrap().as_slice(), data);
+    }
+    assert_eq!(read.mine.older(A).unwrap().0.len(), 2);
+    assert!(snapshot(&source) == before);
+}
+
+#[test]
+fn even_a_direct_rescue_write_rejects_an_empty_target_inside_the_source() {
+    use fastnotes_note::library::rescue::Rescue;
+    use fastnotes_vault::header::open_with_password;
+    use fastnotes_vault::real_disk::RealDisk;
+
+    let (parent, _place, mut notes, _recovery) = fixture("nested");
+    put(&mut notes, A, TEXT);
+    let vault = notes.mine.header().vault();
+    drop(notes);
+    let source = parent.join("source");
+    let layout = Layout::new(&source.join("vault"), &source.join("anchors"), &vault);
+    let unlocked = open_with_password(&mut RealDisk, &layout.header, ORIGINAL, 256 << 20).unwrap();
+    // The caller has already created an empty vault in the wrong place.
+    let nested = Place::new(&layout.root.join("nested"), 256 << 20);
+    drop(nested.create(NEW).unwrap());
+    let before = snapshot(&source);
+    let target = nested.unlock(&password(NEW)).unwrap().mine;
+    let mut disk = RealDisk;
+    let rescue = Rescue::read(&mut disk, &layout, &unlocked).unwrap();
+    let result = rescue.write(target, &SystemClock, &mut SystemRng);
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::Exists));
+    assert!(snapshot(&source) == before);
+}
+
+#[test]
 fn rescue_uses_the_outside_header_and_never_touches_a_conflicting_destination() {
     let (parent, place, mut notes, recovery) = fixture("safety");
     let source = parent.join("source");
@@ -419,6 +529,16 @@ fn completed_rescue_survives_loss_of_the_original_and_requires_its_own_marker() 
         fs::write(root.join("rescue.ok"), marker).unwrap();
         assert!(empty.rescued(&root).is_err());
     }
+    // The marker and the unauthenticated first claim agree. Only the
+    // second header authenticates, and it belongs to a different id.
+    let first = root.join("vault/vault.hdr");
+    let mut header = fs::read(&first).unwrap();
+    header[8] ^= 1;
+    fs::write(root.join("rescue.ok"), &header[8..24]).unwrap();
+    fs::write(first, header).unwrap();
+    let selected = empty.rescued(&root).unwrap();
+    let result = selected.unlock(&password(NEW));
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::Damaged));
     assert!(!parent.join("new-location").exists());
 }
 
@@ -632,6 +752,12 @@ fn junctions_are_not_rescue_destinations_or_source_directories() {
     let alias = parent.join("alias");
     assert!(place.rescue(&alias, &recovery, NEW, stop()).is_err());
     assert!(!out.join(RESULT).exists());
+    fs::create_dir(parent.join("empty")).unwrap();
+    junction(r"source\vault\live\alias.fns", "empty");
+    let before = snapshot(&source);
+    let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    assert_eq!(saved.report.damaged_segments, 1);
+    assert!(snapshot(&source) == before);
     fs::rename(vault.join("live"), parent.join("segments")).unwrap();
     junction(r"source\vault\live", "segments");
     let before = snapshot(&source);

@@ -2,6 +2,7 @@
 //! authenticate individually; their completeness and commit order are unknown.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path};
 
 use fastnotes_core::id::Id;
 use fastnotes_vault::attachment::{Attachment, Stored};
@@ -31,6 +32,33 @@ fn check_capacity(bytes: u64, records: usize, files: usize) -> Result<()> {
     Ok(())
 }
 
+// The filesystem caller resolves aliases before creating a destination.
+// Recheck the two logical roots here, even for an in-memory Disk.
+fn separate_roots(a: &Path, b: &Path) -> bool {
+    a.is_absolute() == b.is_absolute()
+        && !a.starts_with(b)
+        && !b.starts_with(a)
+        && !a
+            .components()
+            .chain(b.components())
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+}
+
+#[test]
+fn rescue_requires_disjoint_normalized_vault_roots() {
+    let root = Path::new("notes/vault");
+    assert!(separate_roots(root, Path::new("notes/vault-backup")));
+    for path in [
+        "notes",
+        "notes/vault",
+        "notes/vault/new",
+        "elsewhere/../notes/vault",
+    ] {
+        assert!(!separate_roots(root, Path::new(path)));
+        assert!(!separate_roots(Path::new(path), root));
+    }
+}
+
 #[test]
 fn rescue_capacity_includes_the_last_record_and_its_attachments() {
     assert!(check_capacity(MAX_BYTES, MAX_RECORDS, MAX_FILES).is_ok());
@@ -52,8 +80,12 @@ pub struct Report {
     pub files: usize,
     /// Referenced files that could not be brought across.
     pub missing_files: usize,
+    /// Attachment ids for which the surviving references disagree on length.
+    pub length_conflicts: usize,
     /// Segments with a gap, an unreadable header or a read failure.
     pub damaged_segments: usize,
+    /// Segment headers claiming a newer format, possibly due to damage.
+    pub newer_segments: usize,
     /// Whether even the names of the current segments are missing.
     pub no_live: bool,
     /// Directories that could not be listed. Their file counts are unknown.
@@ -86,6 +118,15 @@ impl Report {
         if damaged != 0 {
             words.push_str(&format!("掃描時發現 {damaged} 個缺損分段。"));
         }
+        let newer = self.newer_segments;
+        if newer != 0 {
+            words.push_str(&format!("略過 {newer} 個標示新版的分段。"));
+        }
+        let lengths = self.length_conflicts;
+        if lengths != 0 {
+            words.push_str(&format!("{lengths} 個附件的長度記載不一。"));
+            words.push_str("部分版本可能無法開啟。");
+        }
         if self.limited != 0 {
             words.push_str(&format!("有 {} 個分段未掃完。", self.limited));
         }
@@ -113,10 +154,30 @@ struct Version {
     content: [u8; 32],
 }
 
+// Once two versions disagree, a later one cannot settle the question.
+// In that case rely on the actual file and authenticate every chunk.
+#[derive(Default)]
+enum FileLength {
+    #[default]
+    Unknown,
+    Known(u64),
+    Conflict,
+}
+
+impl FileLength {
+    fn include(&mut self, len: u64) {
+        match self {
+            Self::Unknown => *self = Self::Known(len),
+            Self::Known(old) if *old != len => *self = Self::Conflict,
+            _ => {}
+        }
+    }
+}
+
 #[derive(Default)]
 struct Gathered {
     records: BTreeMap<Version, Record>,
-    files: BTreeMap<Id, Option<u64>>,
+    files: BTreeMap<Id, FileLength>,
     bytes: u64,
     report: Report,
 }
@@ -165,7 +226,7 @@ impl Gathered {
             }
             if let Object::Note(note) = &object {
                 for file in &note.files {
-                    self.files.insert(file.id, Some(file.len));
+                    self.files.entry(file.id).or_default().include(file.len);
                 }
             }
             self.report.versions += 1;
@@ -225,6 +286,11 @@ impl<'a, S: Disk> Rescue<'a, S> {
                         found.report.damaged_segments += usize::from(scan.damaged);
                         found.report.limited += usize::from(scan.limited);
                     }
+                    // Segment versions are read before authentication. One
+                    // damaged version field must not hide unrelated records.
+                    Err(e) if e.kind == ErrorKind::NewerVersion => {
+                        found.report.newer_segments += 1;
+                    }
                     Err(e)
                         if matches!(
                             e.kind,
@@ -238,6 +304,9 @@ impl<'a, S: Disk> Rescue<'a, S> {
             }
         }
         if found.report.versions == 0 {
+            if found.report.newer_segments != 0 {
+                return Err(ErrorKind::NewerVersion.into());
+            }
             return Err(ErrorKind::Unusable.into());
         }
         Ok(Self {
@@ -258,7 +327,7 @@ impl<'a, S: Disk> Rescue<'a, S> {
     ) -> Result<Report> {
         if target.header().kind() != Kind::Personal
             || target.header().vault() == self.unlocked.header.vault()
-            || target.layout.root == self.layout.root
+            || !separate_roots(&target.layout.root, &self.layout.root)
             || !target.places.is_empty()
             || target.opened.position.transaction != 1
             || target.writes()
@@ -273,14 +342,19 @@ impl<'a, S: Disk> Rescue<'a, S> {
             ..
         } = self.found;
         for (id, len) in files {
+            if matches!(len, FileLength::Conflict) {
+                report.length_conflicts += 1;
+            }
             let file = match len {
-                Some(len) => Attachment::open(
+                FileLength::Known(len) => Attachment::open(
                     self.disk,
                     self.layout,
                     self.unlocked,
                     &Stored { id: id.0, len },
                 ),
-                None => Attachment::for_rescue(self.disk, self.layout, self.unlocked, id.0),
+                FileLength::Unknown | FileLength::Conflict => {
+                    Attachment::for_rescue(self.disk, self.layout, self.unlocked, id.0)
+                }
             };
             let file = match file {
                 Ok(file) => file,
