@@ -8,9 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fastnotes_core::id::Id;
 use fastnotes_note::library::rescue::{separate_roots, Report, Rescue};
+use fastnotes_note::library::Library;
+use fastnotes_note::Personal;
 use fastnotes_vault::disk::{Disk, Until};
 use fastnotes_vault::env::{SystemClock, SystemRng};
+use fastnotes_vault::header::Unlocked;
 use fastnotes_vault::keys::Password;
 use fastnotes_vault::open::{Layout, MarkCheck};
 use fastnotes_vault::real_disk::RealDisk;
@@ -98,6 +102,49 @@ fn local(path: &Path) -> Result<PathBuf> {
     Ok(folder)
 }
 
+/// On Windows keep directory handles without delete sharing. A checked
+/// folder cannot be renamed out from under a listing, open or write.
+#[derive(Default)]
+struct Folders {
+    #[cfg(windows)]
+    held: Vec<File>,
+}
+
+impl Folders {
+    fn hold(&mut self, path: &Path) -> Result<()> {
+        if !ordinary(path)?.is_dir() {
+            return Err(ErrorKind::Damaged.into());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+                FILE_SHARE_WRITE,
+            };
+            let dir = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(path)
+                .map_err(|e| failed(e))?;
+            if !check_kind(dir.metadata().map_err(|e| failed(e))?)?.is_dir() {
+                return Err(ErrorKind::Damaged.into());
+            }
+            self.held.push(dir);
+        }
+        Ok(())
+    }
+
+    fn create(&mut self, path: &Path) -> Result<()> {
+        fs::create_dir(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => ErrorKind::Exists.into(),
+            _ => failed(e),
+        })?;
+        self.hold(path)
+    }
+}
+
 /// No writable handle, including for vault.lock. Only known paths below
 /// the source root are read, and links in any component are refused.
 struct Source<'a> {
@@ -106,38 +153,46 @@ struct Source<'a> {
     deadline: &'a Cell<Option<Instant>>,
 }
 
+fn check_stop(stop: &AtomicBool) -> Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(ErrorKind::Cancelled.into());
+    }
+    Ok(())
+}
+
 impl Source<'_> {
     fn check(&self) -> Result<()> {
-        if self.stop.load(Ordering::Relaxed) {
-            return Err(ErrorKind::Cancelled.into());
-        }
+        check_stop(self.stop)?;
         if self.deadline.get().is_some_and(|end| Instant::now() >= end) {
             return Err(ErrorKind::TooLarge.into());
         }
         Ok(())
     }
 
-    fn inspect(&self, path: &Path) -> Result<Metadata> {
+    fn folders(&self, path: &Path) -> Result<Folders> {
         self.check()?;
         let rest = path
             .strip_prefix(self.root)
             .map_err(|_| ErrorKind::Damaged)?;
         let mut here = self.root.to_path_buf();
-        let mut info = ordinary(&here)?;
+        let mut folders = Folders::default();
+        folders.hold(&here)?;
         for part in rest.components() {
             let Component::Normal(name) = part else {
                 return Err(ErrorKind::Damaged.into());
             };
             here.push(name);
-            info = ordinary(&here)?;
+            folders.hold(&here)?;
         }
-        Ok(info)
+        Ok(folders)
     }
 
     fn hold(&mut self, path: &Path) -> Result<Option<File>> {
         let file = match self.open_to_read(path) {
             Ok(file) => file,
             Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
+            // Never ignore or replace a lock whose state cannot be checked.
+            Err(e) if e.kind == ErrorKind::Damaged => return Err(ErrorKind::Locked.into()),
             Err(e) => return Err(e),
         };
         match file.try_lock_shared() {
@@ -153,7 +208,8 @@ impl Disk for Source<'_> {
     type Lock = ();
 
     fn open(&mut self, path: &Path) -> Result<File> {
-        if !self.inspect(path)?.is_file() {
+        let _held = self.folders(path.parent().ok_or(ErrorKind::Damaged)?)?;
+        if !ordinary(path)?.is_file() {
             return Err(ErrorKind::Damaged.into());
         }
         // Refuse a final component swapped for a link since inspection.
@@ -186,12 +242,11 @@ impl Disk for Source<'_> {
     }
 
     fn list(&mut self, folder: &Path) -> Result<Vec<PathBuf>> {
-        match self.inspect(folder) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Err(ErrorKind::Damaged.into()),
+        let _held = match self.folders(folder) {
+            Ok(held) => held,
             Err(e) if e.kind == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
-        }
+        };
         let mut paths = Vec::new();
         for (i, entry) in fs::read_dir(folder).map_err(|e| failed(e))?.enumerate() {
             self.check()?;
@@ -307,6 +362,11 @@ impl Place {
         // Check the same normalized length as create_on, before reserving a name.
         Password::new_master(password)?;
         let parent = self.separate(parent, false)?;
+        let mut folders = Folders::default();
+        folders.hold(&self.root)?;
+        folders.hold(&parent)?;
+        // Recheck with both locations held, before scanning or creating anything.
+        let parent = self.separate(&parent, false)?;
         let root = parent.join(NAME);
         let _restoring = source.hold(&self.root.join(RESTORES))?;
         let _held = source.hold(&self.vault.join("vault.lock"))?;
@@ -316,43 +376,67 @@ impl Place {
         // that must not invalidate fully written data. Stop remains active.
         deadline.set(None);
         let mut place = Place::new(&root, self.memory);
-        if stop.load(Ordering::Relaxed) {
-            return Err(ErrorKind::Cancelled.into());
+        check_stop(&stop)?;
+        // Reserve each folder exclusively before the ordinary vault writer
+        // can use it, and retain the handles through the completion marker.
+        folders.create(&root)?;
+        folders.create(&place.vault)?;
+        folders.create(&place.anchors)?;
+        for sub in ["live", "hist", "recovered", "att"] {
+            folders.create(&place.vault.join(sub))?;
         }
-        // Never rely on is_empty() or a prior existence test for exclusivity.
-        fs::create_dir(&root).map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => ErrorKind::Exists.into(),
-            _ => failed(e),
-        })?;
         let mut disk = Until {
             disk: RealDisk,
             stop: stop.clone(),
         };
         disk.sync_dir(&parent)?;
         let (target, key) = place.create_on(disk, password)?;
+        for folder in rescue.attachment_folders(&target) {
+            check_stop(&stop)?;
+            folders.create(&folder)?;
+        }
         let id = target.header().vault();
         let report = rescue.write(target, &SystemClock, &mut SystemRng)?;
         source.check()?;
 
         place.rescued_id = Some(id);
-        let check = place
-            .unlock(&Secret::Recovery(key.clone()))
-            .map_err(verification_error)?;
-        let findings = check.mine.findings();
-        if !findings.read_only.is_empty()
-            || findings.torn
-            || findings.history_incomplete
-            || findings.mark != MarkCheck::Same
-            || !check.mine.unreadable().is_empty()
-        {
-            return Err(ErrorKind::Damaged.into());
-        }
-        source.check()?;
-        // Commit the marker as a single, non-cancellable step. From here on
-        // a late lock may suppress the key but cannot interrupt the flush.
-        complete(&mut RealDisk, &root, &id)?;
+        // Use the same cancellable, read-only disk for the new vault.
+        // Nothing in the original's team spaces or settings is opened.
+        let mut check = Source {
+            root: &root,
+            stop: &stop,
+            deadline: &deadline,
+        };
+        let _new_lock = check
+            .hold(&place.vault.join("vault.lock"))
+            .map_err(verification_error)?
+            .ok_or(ErrorKind::Damaged)?;
+        let opened = place.header(&mut check, &Secret::Recovery(key.clone()), false);
+        check.check()?;
+        let (layout, unlocked) = opened.map_err(verification_error)?;
+        verify_and_complete(check, layout, unlocked)?;
         Ok(Rescued { place, key, report })
     }
+}
+
+fn verify_and_complete(disk: Source<'_>, layout: Layout, unlocked: Unlocked) -> Result<()> {
+    let (root, stop) = (disk.root, disk.stop);
+    let id = unlocked.header.vault();
+    let opened = Library::open(disk, (), layout, unlocked, Personal::new(Id(id)));
+    check_stop(stop)?;
+    let check = opened.map_err(verification_error)?;
+    let findings = check.findings();
+    if !findings.read_only.is_empty()
+        || findings.torn
+        || findings.history_incomplete
+        || findings.mark != MarkCheck::Same
+        || !check.unreadable().is_empty()
+    {
+        return Err(ErrorKind::Damaged.into());
+    }
+    // Commit the marker as a single, non-cancellable step. From here on
+    // a late lock may suppress the key but cannot interrupt the flush.
+    complete(&mut RealDisk, root, &id)
 }
 
 // The key used here came from the new vault. Asking again for the original

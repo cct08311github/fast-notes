@@ -219,6 +219,8 @@ struct App {
     /// The notes were to be locked while a thread was unlocking them.
     late: bool,
     /// What the running thread was asked for, to ask again if it fails.
+    /// Only meaningful while handling its reply. Form submissions and
+    /// restore_from set it before each job, including after a cancelled rescue.
     asked: Ask,
     sender: Sender<Arrived>,
     arrived: Receiver<Arrived>,
@@ -827,7 +829,7 @@ impl App {
             ErrorKind::Damaged | ErrorKind::NotFound => {
                 "無法讀取原庫或驗證新庫，請檢查檔案與資料夾。"
             }
-            ErrorKind::Locked => "原庫仍在使用中，請關閉其他視窗再試。",
+            ErrorKind::Locked => "無法確認原庫已關閉。請關閉其他視窗並檢查原庫鎖定檔。",
             ErrorKind::Io => "救援讀寫失敗，請檢查磁碟空間、權限與目的地。",
             ErrorKind::OutOfMemory => "救援時記憶體不足，請關閉其他程式再試。",
             ErrorKind::NewerVersion => "有檔案標示較新版本，請先更新程式。",

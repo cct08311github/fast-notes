@@ -143,10 +143,11 @@ pub fn unlock_for_rescue<D: Disk>(
     // A damaged first hint may tell us nothing about the actual outside
     // header. Keep the first actionable failure unless memory ran short.
     let priority = |e: Error| match e.kind {
-        ErrorKind::OutOfMemory => 3,
+        ErrorKind::OutOfMemory => 4,
         ErrorKind::NotFound => 0,
         ErrorKind::Damaged => 1,
-        _ => 2,
+        ErrorKind::Io => 2,
+        _ => 3,
     };
     // Keep searching after an unreadable hint. If no header can be tried,
     // distinguish a read failure from a vault with no hints at all.
@@ -208,6 +209,7 @@ pub fn unlock_for_rescue<D: Disk>(
                 }
                 tries += 1;
                 match unlock_at(disk, root, anchors, &layout, &mut with) {
+                    Err(e) if e.kind == ErrorKind::Io => skip(e)?,
                     Err(e) if may_be_misled(e.kind) => {
                         if priority(e) > failure.map_or(0, priority) {
                             failure = Some(e);
@@ -218,7 +220,10 @@ pub fn unlock_for_rescue<D: Disk>(
             }
         }
     }
-    Err(failure.unwrap_or(missing))
+    // A broken local header must not mask a failure reading a later hint.
+    Err(failure
+        .filter(|&e| priority(e) > priority(missing))
+        .unwrap_or(missing))
 }
 
 /// Whether looking in the places of another vault id could end this failure. A changed

@@ -1047,6 +1047,8 @@ fn hint(n: u8) -> Vec<u8> {
 
 #[test]
 fn a_damaged_hint_does_not_mask_a_more_specific_header_failure() {
+    use ErrorKind::{Damaged, Io, NewerVersion, OutOfMemory, WrongSecretOrDamaged};
+
     let root = Path::new("vault");
     let anchors = Path::new("anchors");
     let layout = Layout::new(root, anchors, &[8; 16]);
@@ -1056,16 +1058,12 @@ fn a_damaged_hint_does_not_mask_a_more_specific_header_failure() {
     disk.put(&layout.header.first, broken);
     disk.put(&layout.live.join("a.fns"), hint(8));
     disk.put(&layout.header.outside, vec![0]);
-    for kind in [
-        ErrorKind::WrongSecretOrDamaged,
-        ErrorKind::NewerVersion,
-        ErrorKind::OutOfMemory,
-    ] {
+    for kind in [WrongSecretOrDamaged, NewerVersion, OutOfMemory] {
         let result = unlock_for_rescue(&mut disk, root, anchors, |_, paths| {
             if paths.outside == layout.header.outside {
                 Err(kind.into())
             } else {
-                Err(ErrorKind::Damaged.into())
+                Err(Damaged.into())
             }
         });
         assert!(matches!(result, Err(e) if e.kind == kind));
@@ -1076,12 +1074,12 @@ fn a_damaged_hint_does_not_mask_a_more_specific_header_failure() {
         (Op::OpenToRead, layout.header.outside.clone()),
     ] {
         let mut faulty = Faulty::new(disk.clone());
-        faulty.rule(move |_, at, name| (at == op && name == path).then_some(ErrorKind::Io));
+        faulty.rule(move |_, at, name| (at == op && name == path).then_some(Io));
         for (local, expected) in [
-            (ErrorKind::Damaged, ErrorKind::Io),
-            (ErrorKind::WrongSecretOrDamaged, ErrorKind::WrongSecretOrDamaged),
-            (ErrorKind::NewerVersion, ErrorKind::NewerVersion),
-            (ErrorKind::OutOfMemory, ErrorKind::OutOfMemory),
+            (Damaged, Io),
+            (WrongSecretOrDamaged, WrongSecretOrDamaged),
+            (NewerVersion, NewerVersion),
+            (OutOfMemory, OutOfMemory),
         ] {
             let result = unlock_for_rescue(&mut faulty, root, anchors, |_, _| Err(local.into()));
             assert_eq!(result.err().unwrap().kind, expected, "{op:?}");

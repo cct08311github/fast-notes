@@ -1,8 +1,8 @@
 //! Salvage for a personal vault that cannot be replayed normally. Records
 //! authenticate individually; their completeness and commit order are unknown.
 
-use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 
 use fastnotes_core::id::Id;
 use fastnotes_vault::attachment::{Attachment, Stored};
@@ -33,7 +33,8 @@ fn check_capacity(bytes: u64, records: usize, files: usize) -> Result<()> {
 }
 
 /// Compare resolved roots before creating the destination and again before
-/// writing. Disk callers are responsible for resolving filesystem aliases.
+/// writing. Disk callers must resolve filesystem aliases first. Outside
+/// Windows, components of these resolved paths are compared case-sensitively.
 pub fn separate_roots(a: &Path, b: &Path) -> bool {
     if a.is_absolute() != b.is_absolute()
         || a.components()
@@ -398,6 +399,19 @@ impl<'a, S: Disk> Rescue<'a, S> {
             unlocked,
             found,
         })
+    }
+
+    /// The caller can reserve and hold these directories before any copy.
+    /// The first byte of each id selects one of at most 256 folders.
+    pub fn attachment_folders<D: Disk>(&self, target: &Library<D>) -> BTreeSet<PathBuf> {
+        self.found
+            .files
+            .keys()
+            .filter_map(|id| {
+                let file = fastnotes_vault::attachment::path(&target.layout, &id.0);
+                file.parent().map(Path::to_path_buf)
+            })
+            .collect()
     }
 
     /// Consume a freshly created library. The caller must reopen it before
