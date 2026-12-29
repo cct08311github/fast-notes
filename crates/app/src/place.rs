@@ -138,6 +138,8 @@ pub struct Unrestored {
     /// Set if an earlier restore that had stopped half way was ended on the way. The
     /// notes are then other ones than before.
     pub ended: bool,
+    /// It was refused only because an older layout could not be moved yet.
+    pub old_layout: bool,
 }
 
 impl From<Error> for Unrestored {
@@ -145,6 +147,7 @@ impl From<Error> for Unrestored {
         Unrestored {
             kind: error.kind,
             ended: false,
+            old_layout: false,
         }
     }
 }
@@ -206,9 +209,7 @@ impl Restored {
         if !self.newer.is_empty() {
             left.push("打開備份之後才有的團隊資料，金鑰只在還原前的筆記裡".into());
         }
-        if old_teams || !self.newer.is_empty() || self.spaces_unread {
-            left.push(format!("請保留整個 {kept}，不要刪除"));
-        }
+        let mut keep = old_teams || !self.newer.is_empty() || self.spaces_unread;
         if self.jots_unread {
             left.push(format!(
                 "鎖定時記下的內容讀不到，可能沒有帶過來，原檔在 {kept} 的 vault\\inbox"
@@ -220,9 +221,12 @@ impl Restored {
                 "有 {count} 則鎖定時記下的內容沒有帶過來，還在原來的資料夾裡"
             ));
         }
-        if let (true, Some(old)) = (self.unclear, &old) {
+        if self.unclear && old.is_some() {
             left.push("還原前的團隊資料或鎖定時記下的內容可能有沒帶過來的".into());
-            left.push(format!("請保留整個 {old}，不要刪除"));
+            keep = true;
+        }
+        if keep {
+            left.push(format!("請保留整個 {kept}，不要刪除"));
         }
         (done, (!left.is_empty()).then(|| left.join("。")))
     }
@@ -354,40 +358,43 @@ impl Place {
     /// Puts what is in a backup in the place of what is here. Until all of it is copied and
     /// checked, nothing changes.
     pub fn restore(&self, found: &Found, secret: &Secret) -> Result<Restored, Unrestored> {
-        self.put_back(found, secret, &mut |from, to| std::fs::rename(from, to))
+        self.put_back(found, secret, &mut real)
             .inspect_err(|error| lost(&Error::new(error.kind)))
     }
 
-    /// What [`Place::restore`] does, with this way of renaming.
+    /// What [`Place::restore`] does, with these steps.
     fn put_back(
         &self,
         found: &Found,
         secret: &Secret,
-        rename: Rename<'_>,
+        steps: &mut dyn Steps,
     ) -> Result<Restored, Unrestored> {
         let (backup, from) = found.backup();
         // Nothing here changes for a wrong secret.
         let own = found.unlock(secret, self.memory)?;
         // An older layout is moved when the program starts, before anything else.
         if self.data == self.root {
-            return Err(Error::new(ErrorKind::Io).into());
+            return Err(Unrestored {
+                kind: ErrorKind::Io,
+                ended: false,
+                old_layout: true,
+            });
         }
         std::fs::create_dir_all(&self.root).map_err(|e| failed(e))?;
         let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
         // One that stopped half way is ended first, as its copy is about to be removed.
-        let ended = self.finish(rename)?;
-        // Still marked: nothing of it may be removed.
-        if self.unfinished() {
-            return Err(Unrestored {
-                kind: ErrorKind::Io,
-                ended,
-            });
+        let ended = self.finish(steps)?;
+        let refused = |kind| Unrestored {
+            kind,
+            ended,
+            old_layout: false,
+        };
+        // Still marked, or that cannot be told: nothing of it may be removed.
+        if self.marked().map_err(|e| refused(failed(e).kind))? {
+            return Err(refused(ErrorKind::Io));
         }
-        self.put_over(backup, from, own, rename)
-            .map_err(|error| Unrestored {
-                kind: error.kind,
-                ended,
-            })
+        self.put_over(backup, from, own, steps)
+            .map_err(|error| refused(error.kind))
     }
 
     /// The rest of [`Place::put_back`], once no restore is left half done.
@@ -396,7 +403,7 @@ impl Place {
         backup: &Backup,
         from: &Path,
         own: Unlocked,
-        rename: Rename<'_>,
+        steps: &mut dyn Steps,
     ) -> Result<Restored, Error> {
         std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
@@ -477,8 +484,16 @@ impl Place {
                 Err(()) => record.push(0xff),
             }
         }
-        write_in(&there.root, RECORD, &record, rename)?;
-        self.swap(rename)?;
+        let done = write_in(&there.root, RECORD, &record, steps)
+            .and_then(|()| steps.sync(&there.root))
+            .and_then(|()| self.swap(steps));
+        if let Err(error) = done {
+            // With nothing set aside, the next start must not restore by surprise.
+            if matches!(present(&self.root.join(&name)), Ok(false)) {
+                let _ = std::fs::remove_file(there.root.join(RECORD));
+            }
+            return Err(error);
+        }
         Ok(restored)
     }
 
@@ -706,7 +721,11 @@ impl Place {
             };
             let folder = rest.filter(|name| plain_name(name)).map(str::to_owned);
             match (word, rest) {
-                ("jots", Some(count)) => restored.jots_left = count.parse().unwrap_or(0),
+                ("jots", Some(count)) => match count.parse() {
+                    Ok(count) => restored.jots_left = count,
+                    // There were some, however many.
+                    Err(_) => restored.jots_unread = true,
+                },
                 ("jots-unread", None) => restored.jots_unread = true,
                 ("spaces-unread", None) => restored.spaces_unread = true,
                 ("unclear", None) => restored.unclear = true,
@@ -739,11 +758,11 @@ impl Place {
     /// older layout into `data`. Goes before all else at start. True if a restore that
     /// had stopped was ended.
     pub fn settle(&mut self) -> Result<bool, Error> {
-        self.settle_by(&mut |from, to| std::fs::rename(from, to))
+        self.settle_by(&mut real)
     }
 
-    /// [`Place::settle`] with this way of renaming.
-    fn settle_by(&mut self, rename: Rename<'_>) -> Result<bool, Error> {
+    /// [`Place::settle`] with these steps.
+    fn settle_by(&mut self, steps: &mut dyn Steps) -> Result<bool, Error> {
         if self.data == self.root {
             // Only the folders of the program are settled.
             if !self.stayed {
@@ -751,14 +770,15 @@ impl Place {
             }
             *self = Place::new(&self.root, self.memory);
         }
-        self.finish_alone(rename).or_else(|error| {
-            let marked = self.marked().unwrap_or(true);
+        self.finish_alone(steps).or_else(|error| {
+            // A mark with nothing left in `restoring` keeps nothing from being opened.
+            let waiting = self.marked().unwrap_or(true) && self.waiting().unwrap_or(true);
             let data = present(&self.data);
             if matches!(data, Ok(false)) && self.root.join("vault").is_dir() {
                 // The notes are still where they were, and are opened there, or rescued.
                 *self = Place::of(&self.root, self.memory);
                 self.stayed = true;
-                if !marked {
+                if !waiting {
                     return Ok(false);
                 }
             }
@@ -766,72 +786,123 @@ impl Place {
         })
     }
 
+    /// Whether anything of the notes is in `restoring`.
+    fn waiting(&self) -> std::io::Result<bool> {
+        for part in PARTS {
+            if present(&self.next().root.join(part))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// [`Place::finish`] with [`RESTORES`] held, if there is anything to do.
-    fn finish_alone(&self, rename: Rename<'_>) -> Result<bool, Error> {
+    fn finish_alone(&self, steps: &mut dyn Steps) -> Result<bool, Error> {
         // Nothing is made for a start with nothing to do.
         let old = || Ok::<_, std::io::Error>(!present(&self.data)? && self.has_old_layout()?);
         if !self.marked().map_err(|e| failed(e))? && !old().map_err(|e| failed(e))? {
             return Ok(false);
         }
         let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
-        self.finish(rename)
+        self.finish(steps)
     }
 
     /// Goes on with what is half done. [`RESTORES`] must be held: only then does it stay
-    /// as it is seen. True if that was a restore.
-    fn finish(&self, rename: Rename<'_>) -> Result<bool, Error> {
-        let there = self.next();
-        if is_file(&there.root.join(RECORD)).map_err(|e| failed(e))? {
-            // A mere move of an older layout says so itself.
-            let text = read_record(&there.root.join(RECORD)).ok().flatten();
-            let text = text.unwrap_or_default();
-            let mut section = text.lines().skip(1);
-            let moved = section
-                .by_ref()
-                .take_while(|line| aside(line.as_bytes()).is_none())
-                .any(|line| line == "moved");
-            if moved {
-                // With `data` there, or set aside by a run before this one, it is no
-                // mere move. That has to be told, though nothing says what did not come
-                // along.
-                let had = present(&self.data).map_err(|e| failed(e))?;
-                let named = self.root.join(text.lines().next().unwrap_or_default());
-                let set = present(&named).map_err(|e| failed(e))?;
-                if had || set {
-                    // The copy is all there is of the notes, so its mark must stay
-                    // whatever fails: `data` goes first, so that [`Place::swap`] finds
-                    // none.
-                    if had {
-                        let to = match set {
-                            true => self.root.join(self.free_name()?),
-                            false => named,
-                        };
-                        rename(&self.data, &to).map_err(|e| failed(e))?;
-                        RealDisk.sync_dir(&self.root)?;
-                    }
-                    let told: String = text
-                        .lines()
-                        .map(|line| if line == "moved" { "unclear" } else { line })
-                        .flat_map(|line| [line, "\n"])
-                        .collect();
-                    write_in(&there.root, RECORD, told.as_bytes(), rename)?;
-                    return self.swap(rename);
-                }
+    /// as it is seen. True if that was a restore. A mere move of an older layout that
+    /// cannot go through is moved back, and a restore that has set nothing aside is given
+    /// up, so that it does not keep the notes shut at every start.
+    fn finish(&self, steps: &mut dyn Steps) -> Result<bool, Error> {
+        self.go_on_with(steps).inspect_err(|_| {
+            if self.mere_move() {
+                self.move_back(steps);
+            } else if self.nothing_set_aside() {
+                // `data` is used again from the next start on.
+                let _ = std::fs::remove_file(self.next().root.join(RECORD));
             }
-            return Ok(self.swap(rename)? && !moved);
+        })
+    }
+
+    /// Whether it is certain that a restore is waiting which has moved nothing: `data` is
+    /// there, and the folder for what was in it is not. A record of a move of an older
+    /// layout is none of these.
+    fn nothing_set_aside(&self) -> bool {
+        let mark = self.next().root.join(RECORD);
+        let Some(text) = read_record(&mark).ok().flatten() else {
+            return false;
+        };
+        let mut lines = text.lines();
+        let name = lines.next().unwrap_or_default();
+        !matches!(lines.collect::<Vec<_>>()[..], ["moved"] | ["unclear"])
+            && matches!(present(&self.data), Ok(true))
+            && matches!(present(&self.root.join(name)), Ok(false))
+    }
+
+    /// Whether what is half done is a mere move of an older layout: there is no `data`,
+    /// nothing was set aside, and no part is both at the root and in `restoring`, as it is
+    /// with the copy of a backup.
+    fn mere_move(&self) -> bool {
+        let there = self.next().root;
+        let name = if matches!(is_file(&there.join(RECORD)), Ok(true)) {
+            let text = read_record(&there.join(RECORD)).ok().flatten();
+            text.filter(|text| says_moved(text))
+                .and_then(|text| text.lines().next().map(str::to_owned))
+        } else if matches!(is_file(&there.join(WHOLE)), Ok(true)) {
+            self.old_name().ok().flatten()
+        } else {
+            None
+        };
+        let apart = PARTS.iter().all(|part| {
+            matches!(is_folder(&self.root.join(part)), Ok(false))
+                || matches!(present(&there.join(part)), Ok(false))
+        });
+        name.is_some_and(|name| {
+            apart
+                && matches!(present(&self.data), Ok(false))
+                && matches!(present(&self.root.join(name)), Ok(false))
+        })
+    }
+
+    /// [`Place::finish`] as far as it gets.
+    fn go_on_with(&self, steps: &mut dyn Steps) -> Result<bool, Error> {
+        let there = self.next();
+        let mark = there.root.join(RECORD);
+        if is_file(&mark).map_err(|e| failed(e))? {
+            let read = || read_record(&mark).ok().flatten().unwrap_or_default();
+            let mut text = read();
+            // A move lost by a power cut, or moving back that stopped half way, leaves a
+            // folder at the root. It goes along before the copy is used.
+            let rest: Vec<&str> = text.lines().skip(1).collect();
+            if matches!(rest[..], ["moved"] | ["unclear"])
+                && !present(&self.data).map_err(|e| failed(e))?
+                && self.has_old_layout().map_err(|e| failed(e))?
+            {
+                let name = text.lines().next().unwrap_or_default();
+                self.gather(name, rest == ["unclear"], steps)?;
+                text = read();
+            }
+            // A mere move of an older layout says so itself.
+            let mut moved = says_moved(&text);
+            if moved && present(&self.data).map_err(|e| failed(e))? {
+                // With `data` there it is no mere move: that is set aside, which has to
+                // be told, though nothing says what did not come along.
+                let told: String = text
+                    .lines()
+                    .map(|line| if line == "moved" { "unclear" } else { line })
+                    .flat_map(|line| [line, "\n"])
+                    .collect();
+                write_in(&there.root, RECORD, told.as_bytes(), steps)?;
+                synced(steps, &there.root);
+                moved = false;
+            }
+            return Ok(self.swap(steps)? && !moved);
         }
         if present(&self.data).map_err(|e| failed(e))? {
             return Ok(false);
         }
         if is_file(&there.root.join(WHOLE)).map_err(|e| failed(e))? {
             if let Some(name) = self.old_name()? {
-                // It may be that nothing has been moved yet.
-                let mut fresh = !present(&self.root.join(&name)).map_err(|e| failed(e))?;
-                for part in PARTS {
-                    fresh &= !present(&there.root.join(part)).map_err(|e| failed(e))?;
-                }
-                let was = self.gather(&name, false, fresh, rename)?;
-                self.swap(rename)?;
+                let was = self.gather(&name, false, steps)?;
+                self.swap(steps)?;
                 return Ok(was);
             }
             // With no vault anywhere else the copy is all there is, whatever the mark says.
@@ -839,8 +910,8 @@ impl Place {
                 && is_folder(&there.vault).map_err(|e| failed(e))?
             {
                 let name = self.free_name()?;
-                self.gather(&name, true, false, rename)?;
-                self.swap(rename)?;
+                self.gather(&name, true, steps)?;
+                self.swap(steps)?;
                 return Ok(true);
             }
         }
@@ -850,7 +921,7 @@ impl Place {
         // What is in a copy under a mark of another kind is not known, so it is kept.
         if present(&there.root.join(WHOLE)).map_err(|e| failed(e))? {
             let kept = self.root.join(self.free_name()?);
-            rename(&there.root, &kept).map_err(|e| failed(e))?;
+            steps.rename(&there.root, &kept).map_err(|e| failed(e))?;
         } else {
             remove_all(&there.root)?;
         }
@@ -858,9 +929,14 @@ impl Place {
         // Marked as an older version does it, which moves all back if it is started while
         // this is half done.
         let name = self.free_name()?;
-        write_in(&there.root, WHOLE, name.as_bytes(), rename)?;
-        let was = self.gather(&name, false, true, rename)?;
-        self.swap(rename)?;
+        write_in(&there.root, WHOLE, name.as_bytes(), steps)?;
+        if let Err(error) = steps.sync(&there.root) {
+            // Nothing has moved yet.
+            let _ = std::fs::remove_file(there.root.join(WHOLE));
+            return Err(error);
+        }
+        let was = self.gather(&name, false, steps)?;
+        self.swap(steps)?;
         Ok(was)
     }
 
@@ -878,20 +954,9 @@ impl Place {
     /// into the folder `name`. That is right for every state an older version can leave,
     /// and can be done again. True if something was there before, so it was a restore,
     /// or if that is `known`.
-    /// `fresh` is for a move of which nothing was done before: if it cannot go through,
-    /// all is moved back.
-    fn gather(
-        &self,
-        name: &str,
-        known: bool,
-        fresh: bool,
-        rename: Rename<'_>,
-    ) -> Result<bool, Error> {
+    fn gather(&self, name: &str, known: bool, steps: &mut dyn Steps) -> Result<bool, Error> {
         let there = self.next();
         let old = self.root.join(name);
-        let mut moved = Vec::new();
-        // Whether this run has left the word where the vault was.
-        let mut word = false;
         for part in PARTS {
             let here = self.root.join(part);
             if is_folder(&here).map_err(|e| failed(e))? {
@@ -902,75 +967,79 @@ impl Place {
                 } else {
                     new
                 };
-                if let Err(error) = rename(&here, &to) {
-                    if fresh {
-                        if self.move_back(&moved, word, rename) {
-                            // All is as it was, so there is nothing to go on with.
-                            let _ = std::fs::remove_file(there.root.join(WHOLE));
-                        } else if word {
-                            self.leave_word();
-                        }
-                    }
-                    return Err(failed(error));
-                }
-                moved.push((here, to));
+                steps.rename(&here, &to).map_err(|e| failed(e))?;
             }
             if part == "vault" {
-                word = self.leave_word();
+                self.leave_word();
             }
         }
         let was = present(&old).map_err(|e| failed(e))?;
-        RealDisk.sync_dir(&there.root)?;
+        synced(steps, &there.root);
         if was {
-            RealDisk.sync_dir(&old)?;
+            synced(steps, &old);
         }
-        RealDisk.sync_dir(&self.root)?;
+        synced(steps, &self.root);
         let what = if was || known { "unclear" } else { "moved" };
         let record = format!("{name}\n{what}\n");
-        write_in(&there.root, RECORD, record.as_bytes(), rename)?;
-        // The record goes before this mark, so one of them is always there.
-        let _ = std::fs::remove_file(there.root.join(WHOLE));
+        write_in(&there.root, RECORD, record.as_bytes(), steps)?;
+        // The record is on the disk before this mark goes, so one of them is always
+        // there. If that cannot be told, the mark travels along.
+        if synced(steps, &there.root) {
+            let _ = std::fs::remove_file(there.root.join(WHOLE));
+        }
         Ok(was || known)
     }
 
-    /// Moves back what [`Place::gather`] moved, the word it left first. True if all of
-    /// that is on the disk.
-    fn move_back(&self, moved: &[(PathBuf, PathBuf)], word: bool, rename: Rename<'_>) -> bool {
-        if word && std::fs::remove_file(self.root.join("vault")).is_err() {
-            return false;
+    /// Undoes a mere move: what is in `restoring` and not at the root goes back, the vault
+    /// last, and then the marks go. What cannot be moved back keeps them.
+    fn move_back(&self, steps: &mut dyn Steps) {
+        // The word is where the vault goes back to.
+        let word = self.root.join("vault");
+        if matches!(is_file(&word), Ok(true)) && std::fs::remove_file(&word).is_err() {
+            return;
         }
-        moved
-            .iter()
-            .rev()
-            .all(|(here, to)| rename(to, here).is_ok())
-            && RealDisk.sync_dir(&self.next().root).is_ok()
-            && RealDisk.sync_dir(&self.root).is_ok()
+        let there = self.next().root;
+        for part in PARTS.iter().rev() {
+            let (here, back) = (self.root.join(part), there.join(part));
+            let waits = matches!(is_folder(&back), Ok(true)) && matches!(present(&here), Ok(false));
+            if waits && steps.rename(&back, &here).is_err() {
+                self.leave_word();
+                return;
+            }
+        }
+        // Not before the moves are on the disk: without a mark, the copy is removed.
+        let lasts = synced(steps, &self.root) && synced(steps, &there);
+        if lasts {
+            for mark in [RECORD, WHOLE] {
+                let _ = std::fs::remove_file(there.join(mark));
+            }
+        }
     }
 
     /// Leaves [`MOVED`] where the vault of an older version would be, if nothing is there,
-    /// so that such a version does not make new notes next to `data`. True if it did.
-    /// Without it the notes are as safe.
-    fn leave_word(&self) -> bool {
-        let file = File::create_new(self.root.join("vault"));
-        file.map(|mut file| {
+    /// so that such a version does not make new notes next to `data`. Without it the notes
+    /// are as safe.
+    fn leave_word(&self) {
+        if let Ok(mut file) = File::create_new(self.root.join("vault")) {
             let _ = file.write_all(MOVED.as_bytes());
-        })
-        .is_ok()
+        }
     }
 
     /// Puts the copy in the place of what is here, which is moved aside: two renames.
-    /// False if the mark is not one of this program.
-    fn swap(&self, rename: Rename<'_>) -> Result<bool, Error> {
+    /// False if the mark is not one of this program. A failure leaves the mark.
+    fn swap(&self, steps: &mut dyn Steps) -> Result<bool, Error> {
         let there = self.next();
         let mark = there.root.join(RECORD);
         let mut record = Vec::new();
         let file = File::open(&mark).map_err(|e| failed(e))?;
-        file.take(MOST_RECORD)
+        // One byte more, so that one that is too long stays so when it is written again.
+        file.take(MOST_RECORD + 1)
             .read_to_end(&mut record)
             .map_err(|e| failed(e))?;
         let name = record.split(|&byte| byte == b'\n').next().and_then(aside);
+        let mut old = name.map(|name| self.root.join(name));
         let has_data = present(&self.data).map_err(|e| failed(e))?;
-        if name.is_none() {
+        if old.is_none() {
             note("Restore", ErrorKind::Damaged);
             if has_data {
                 // It must not keep the program from starting.
@@ -979,39 +1048,38 @@ impl Place {
             }
             // What is in the copy is all there is.
         }
-        RealDisk.sync_dir(&self.root)?;
-        let mut old = name.filter(|_| has_data).map(|name| self.root.join(name));
+        synced(steps, &self.root);
+        old = old.filter(|_| has_data);
         // Something has the name already: a run before this one moved the notes there,
-        // and `data` has appeared again since. It is set aside under another name.
-        let mut before = false;
+        // and `data` has appeared again since. It is set aside under another name, which
+        // is written down first, so that it is told of.
         if let Some(old) = &mut old {
             if present(old).map_err(|e| failed(e))? {
-                before = true;
-                *old = self.root.join(self.free_name()?);
+                let name = self.free_name()?;
+                if !record.ends_with(b"\n") {
+                    record.push(b'\n');
+                }
+                record.extend(format!("{name}\nunclear\n").into_bytes());
+                write_in(&there.root, RECORD, &record, steps)?;
+                synced(steps, &there.root);
+                *old = self.root.join(name);
             }
         }
         if let Some(old) = &old {
-            if let Err(error) = rename(&self.data, old) {
-                // If nothing has moved, the next start must not restore by surprise.
-                if !before {
-                    let _ = std::fs::remove_file(&mark);
-                }
-                return Err(failed(error));
-            }
+            steps.rename(&self.data, old).map_err(|e| failed(e))?;
         }
-        if let Err(error) = rename(&there.root, &self.data) {
-            // Only if nothing is moved now is there nothing to go on with.
-            if old.is_some_and(|old| rename(&old, &self.data).is_ok()) && !before {
-                let _ = std::fs::remove_file(&mark);
+        if let Err(error) = steps.rename(&there.root, &self.data) {
+            if old.is_some_and(|old| steps.rename(&old, &self.data).is_ok()) {
+                synced(steps, &self.root);
             }
             return Err(failed(error));
         }
         // A power cut may lose either rename. Without the second one the copy and its mark
         // are still in `restoring`, with or without `data`; without the first one `data` is
         // as it was. [`Place::finish`] goes on from all of these.
-        if RealDisk.sync_dir(&self.root).is_err() {
-            fast_log::error("Restore", "Unsynced");
-        }
+        synced(steps, &self.root);
+        // It came along if the record could not be put on the disk before.
+        let _ = std::fs::remove_file(self.data.join(WHOLE));
         self.leave_word();
         Ok(true)
     }
@@ -1506,8 +1574,43 @@ fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
     to.sync_all()
 }
 
-/// A way of renaming, so that tests can make one fail.
-type Rename<'a> = &'a mut dyn FnMut(&Path, &Path) -> std::io::Result<()>;
+/// The steps on the disk at which what is half done can stop, so that tests can make
+/// them fail.
+trait Steps {
+    fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()>;
+
+    /// Puts the names in a folder on the disk.
+    fn sync(&mut self, folder: &Path) -> Result<(), Error> {
+        RealDisk.sync_dir(folder)
+    }
+}
+
+impl<F: FnMut(&Path, &Path) -> std::io::Result<()>> Steps for F {
+    fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self(from, to)
+    }
+}
+
+fn real(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+/// Syncs a folder where going on is right even if that fails: a folder that never syncs
+/// must not keep the notes shut. True if it is on the disk.
+fn synced(steps: &mut dyn Steps, folder: &Path) -> bool {
+    let synced = steps.sync(folder).is_ok();
+    if !synced {
+        fast_log::error("Restore", "Unsynced");
+    }
+    synced
+}
+
+/// Whether the first section of a record says that it is of a mere move.
+fn says_moved(text: &str) -> bool {
+    let section = text.lines().skip(1);
+    let mut section = section.take_while(|line| aside(line.as_bytes()).is_none());
+    section.any(|line| line == "moved")
+}
 
 /// Whether a name of a folder may be in a record and be shown from it.
 fn plain_name(name: &str) -> bool {
@@ -1574,15 +1677,16 @@ fn read_record(path: &Path) -> Result<Option<String>, ()> {
     }
 }
 
-/// Writes a file that is there under its name only once all of it is on the disk.
-fn write_in(folder: &Path, name: &str, bytes: &[u8], rename: Rename<'_>) -> Result<(), Error> {
+/// Writes a file that is there under its name only once all of it is on the disk. That
+/// the name is on the disk too takes a sync of the folder, which is left to the caller.
+fn write_in(folder: &Path, name: &str, bytes: &[u8], steps: &mut dyn Steps) -> Result<(), Error> {
     let part = folder.join(format!("{name}.tmp"));
     let mut file = File::create(&part).map_err(|e| failed(e))?;
     file.write_all(bytes).map_err(|e| failed(e))?;
     file.sync_all().map_err(|e| failed(e))?;
     drop(file);
-    rename(&part, &folder.join(name)).map_err(|e| failed(e))?;
-    RealDisk.sync_dir(folder)
+    let named = steps.rename(&part, &folder.join(name));
+    named.map_err(|e| failed(e))
 }
 
 /// What is under this name, a link not followed.
@@ -1751,13 +1855,202 @@ mod tests {
         }
     }
 
+    /// Fails the steps, renames and syncs counted as one, for which this says so.
+    struct Broken<F: FnMut(usize, &Path) -> bool> {
+        number: usize,
+        fails: F,
+    }
+
+    fn broken<F: FnMut(usize, &Path) -> bool>(fails: F) -> Broken<F> {
+        Broken { number: 0, fails }
+    }
+
+    impl<F: FnMut(usize, &Path) -> bool> Broken<F> {
+        /// `target` is what a rename makes, or the folder that is synced.
+        fn step(&mut self, target: &Path) -> bool {
+            self.number += 1;
+            (self.fails)(self.number - 1, target)
+        }
+    }
+
+    impl<F: FnMut(usize, &Path) -> bool> Steps for Broken<F> {
+        fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+            match self.step(to) {
+                true => Err(std::io::ErrorKind::PermissionDenied.into()),
+                false => std::fs::rename(from, to),
+            }
+        }
+
+        fn sync(&mut self, folder: &Path) -> Result<(), Error> {
+            match self.step(folder) {
+                true => Err(ErrorKind::Io.into()),
+                false => RealDisk.sync_dir(folder),
+            }
+        }
+    }
+
+    /// Every rename works, and no folder is ever synced.
+    struct Unsyncable;
+
+    impl Steps for Unsyncable {
+        fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+            std::fs::rename(from, to)
+        }
+
+        fn sync(&mut self, _: &Path) -> Result<(), Error> {
+            Err(ErrorKind::Io.into())
+        }
+    }
+
+    /// The notes in the old place or in `data` are all of these words.
+    fn readable(place: &Place, words: &str, what: &str) {
+        assert!(
+            all(&place.data, words),
+            "{what} {:?}",
+            found_in(&place.data)
+        );
+    }
+
+    #[test]
+    fn folders_that_never_sync_do_not_keep_the_notes_shut() {
+        // An older layout stays where it is.
+        let root = flat("unsynced-layout");
+        let mut place = Place::new(&root, 0);
+        for start in 0..3 {
+            assert!(!place.settle_by(&mut Unsyncable).unwrap(), "{start}");
+            assert!(place.is_old_layout() && !place.unfinished(), "{start}");
+            readable(&place, "here", "layout");
+        }
+        let (root, id) = old_layout("unsynced-notes");
+        let mut place = Place::new(&root, 256 << 20);
+        assert!(!place.settle_by(&mut Unsyncable).unwrap());
+        opens_with(&place, id);
+
+        // A move of the layout that stopped anywhere.
+        for n in 0..6 {
+            let root = flat(&format!("unsynced-move-{n}"));
+            let _ = Place::new(&root, 0).settle_by(&mut cut_at(n));
+            for start in 0..3 {
+                let mut place = Place::new(&root, 0);
+                let what = format!("{n} {start}");
+                assert!(!place.settle_by(&mut Unsyncable).unwrap(), "{what}");
+                readable(&place, "here", &what);
+                assert!(set_aside(&root).is_empty(), "{what}");
+            }
+        }
+
+        // A restore of an older version, stopped after each of its moves.
+        for moves in 0..=OLD_MOVES.len() {
+            let root = old_stopped(&format!("unsynced-old-{moves}"), moves);
+            for start in 0..3 {
+                let mut place = Place::new(&root, 0);
+                let ended = place.settle_by(&mut Unsyncable).unwrap();
+                assert_eq!(ended, start == 0, "{moves} {start}");
+                ended_as_restored(&place, &format!("{moves} {start}"));
+                assert!(!place.data.join(WHOLE).exists());
+            }
+        }
+
+        // A restore of this version, stopped at each rename.
+        for n in 0..2 {
+            let place = stopped(&format!("unsynced-swap-{n}"));
+            assert!(place.finish(&mut cut_at(n)).is_err());
+            for start in 0..3 {
+                let mut again = Place::new(&place.root, 0);
+                again.settle_by(&mut Unsyncable).unwrap();
+                // With nothing moved, the restore was given up.
+                let words = if n == 1 { "restored" } else { "here" };
+                readable(&again, words, &format!("{n} {start}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_move_of_the_layout_that_fails_at_any_step_leaves_the_notes_open() {
+        const STEPS: usize = 14;
+        let mut plans: Vec<(String, Vec<usize>, usize)> = Vec::new();
+        for n in 0..STEPS {
+            plans.push((format!("one-{n}"), vec![n], usize::MAX));
+            plans.push((format!("from-{n}"), Vec::new(), n));
+            for m in n + 1..STEPS {
+                plans.push((format!("two-{n}-{m}"), vec![n, m], usize::MAX));
+            }
+        }
+        for (what, at, from) in &plans {
+            let root = flat(&format!("layout-steps-{what}"));
+            let mut place = Place::new(&root, 0);
+            let done = place.settle_by(&mut broken(|n, _| at.contains(&n) || n >= *from));
+            match done {
+                Ok(ended) => {
+                    assert!(!ended, "{what}");
+                    readable(&place, "here", what);
+                }
+                // Only if moving back failed too.
+                Err(_) => assert!(!what.starts_with("one-"), "{what}"),
+            }
+            assert!(set_aside(&root).is_empty(), "{what}");
+            let mut again = Place::new(&root, 0);
+            assert!(!again.settle().unwrap(), "{what}");
+            all_in_data(&again, what);
+        }
+    }
+
+    #[test]
+    fn a_step_that_always_fails_leaves_the_notes_open_at_every_start() {
+        let targets = [
+            "restoring/whole",
+            "restoring/vault",
+            "restoring/spaces",
+            "restoring/anchors",
+            "restoring/restored",
+            "data",
+        ];
+        for (at, target) in targets.iter().enumerate() {
+            // From a fresh start, and going on with a move that stopped anywhere.
+            for stopped_at in 0..=6 {
+                let what = format!("{target} {stopped_at}");
+                let root = flat(&format!("layout-always-{at}-{stopped_at}"));
+                if stopped_at > 0 {
+                    let _ = Place::new(&root, 0).settle_by(&mut cut_at(stopped_at - 1));
+                }
+                let lasting = root.join(target);
+                for start in 0..3 {
+                    let mut place = Place::new(&root, 0);
+                    let mut steps = broken(|_, to: &Path| to == lasting);
+                    let ended = place.settle_by(&mut steps).unwrap();
+                    assert!(!ended, "{what} {start}");
+                    readable(&place, "here", &what);
+                    assert!(set_aside(&root).is_empty(), "{what}");
+                }
+                let mut again = Place::new(&root, 0);
+                assert!(!again.settle().unwrap(), "{what}");
+                all_in_data(&again, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_left_at_the_root_goes_along_before_the_copy_is_used() {
+        for part in PARTS {
+            let root = fresh(&format!("layout-left-{part}"));
+            // The record says that all was moved, and the move of one part was lost.
+            fill(&root.join("restoring"), "here");
+            std::fs::rename(root.join("restoring").join(part), root.join(part)).unwrap();
+            let record = root.join("restoring").join(RECORD);
+            std::fs::write(record, "before-restore-1\nmoved\n").unwrap();
+            let mut place = Place::new(&root, 0);
+            assert!(!place.settle().unwrap(), "{part}");
+            all_in_data(&place, part);
+        }
+    }
+
     #[test]
     fn a_power_cut_between_the_two_renames_is_gone_on_from() {
         for n in 0..2 {
             let place = stopped(&format!("swap-cut-{n}"));
             assert!(place.finish(&mut cut_at(n)).is_err());
             let mut again = Place::new(&place.root, 0);
-            // Unless nothing had moved, as then the mark is gone.
+            // Unless nothing had moved, as then the restore is given up.
             assert_eq!(again.settle().unwrap(), n == 1, "{n}");
             let words = if n == 1 { "restored" } else { "here" };
             assert!(all(&again.data, words), "{n}");
@@ -1767,19 +2060,96 @@ mod tests {
     }
 
     #[test]
-    fn the_mark_goes_only_if_the_step_back_worked() {
-        let place = stopped("swap-back");
-        assert!(place.finish(&mut failing(&[1])).is_err());
-        assert!(!place.unfinished());
-        assert!(all(&place.data, "here"));
+    fn the_mark_of_a_restore_goes_only_if_nothing_is_set_aside() {
+        let (found, secret) = backed("put-marks");
+        // The record, the move aside, the copy into place and the step back.
+        for (at, gone) in [
+            (&[0][..], true),
+            (&[1], true),
+            (&[2], true),
+            (&[2, 3], false),
+        ] {
+            let root = fresh(&format!("put-marks/notes-{at:?}"));
+            let mut place = Place::new(&root, 256 << 20);
+            fill(&place.data, "here");
+            assert!(place.put_back(&found, &secret, &mut failing(at)).is_err());
+            assert_eq!(!place.unfinished(), gone, "{at:?}");
+            place.settle().unwrap();
+            assert_eq!(all(&place.data, "here"), gone, "{at:?}");
+        }
+        // The record cannot be put on the disk.
+        let root = fresh("put-marks/notes-unsynced");
+        let place = Place::new(&root, 256 << 20);
+        fill(&place.data, "here");
+        assert!(place.put_back(&found, &secret, &mut Unsyncable).is_err());
+        assert!(!place.unfinished() && all(&place.data, "here"));
+        assert!(set_aside(&root).is_empty());
+    }
 
+    #[test]
+    fn a_stopped_restore_that_has_moved_nothing_does_not_keep_the_notes_shut() {
+        // Every rename fails, or the second one after which the step back works.
+        for (at, fails) in [&[0, 1, 2][..], &[1]].iter().enumerate() {
+            let mut place = stopped(&format!("swap-given-up-{at}"));
+            assert!(place.settle_by(&mut failing(fails)).is_err());
+            assert!(!place.unfinished(), "{at}");
+            assert!(!place.settle_by(&mut cut_at(0)).unwrap(), "{at}");
+            assert!(all(&place.data, "here"), "{at}");
+            assert!(set_aside(&place.root).is_empty(), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_restore_that_has_set_something_aside_keeps_its_mark() {
         // The step back fails too.
         let mut place = stopped("swap-stuck");
-        assert!(place.finish(&mut failing(&[1, 2])).is_err());
-        assert!(place.unfinished());
+        assert!(place.settle_by(&mut failing(&[1, 2])).is_err());
+        assert!(place.unfinished() && !place.data.exists());
         assert!(place.settle().unwrap());
         assert!(all(&place.data, "restored"));
-        assert!(!place.next().root.exists());
+        assert!(all(&place.root.join("before-restore-1"), "here"));
+    }
+
+    #[test]
+    fn a_move_of_the_layout_beside_data_keeps_its_mark() {
+        for record in ["moved", "unclear"] {
+            let mut place = stopped(&format!("swap-kept-{record}"));
+            let mark = place.next().root.join(RECORD);
+            std::fs::write(mark, format!("before-restore-1\n{record}\n")).unwrap();
+            for start in 0..2 {
+                assert!(place.settle_by(&mut cut_at(0)).is_err());
+                assert!(place.unfinished(), "{record} {start}");
+                assert!(all(&place.data, "here"), "{record} {start}");
+            }
+            assert!(place.settle().unwrap());
+            assert!(all(&place.data, "restored"), "{record}");
+        }
+    }
+
+    #[test]
+    fn the_copy_of_a_backup_is_never_moved_in_beside_the_original_folders() {
+        // An older version stopped before it had set anything aside.
+        let root = fresh("layout-copy-apart");
+        std::fs::create_dir_all(root.join("vault")).unwrap();
+        std::fs::write(root.join("vault/x"), "here").unwrap();
+        fill(&root.join("restoring"), "restored");
+        std::fs::write(root.join("restoring/whole"), "before-restore-1").unwrap();
+        let mut place = Place::new(&root, 0);
+        assert!(!place.mere_move());
+        // As if the folder for what is here could not be made.
+        let old = root.join("before-restore-1");
+        let mut steps = |_: &Path, _: &Path| -> std::io::Result<()> {
+            let _ = std::fs::remove_dir(&old);
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        };
+        assert!(place.settle_by(&mut steps).is_err());
+        assert!(!old.exists() && place.unfinished());
+        assert!(!root.join("spaces").exists() && !root.join("anchors").exists());
+
+        let mut again = Place::new(&root, 0);
+        assert!(again.settle().unwrap());
+        assert!(all(&again.data, "restored"));
+        assert_eq!(found_in(&old)[0], "here");
     }
 
     #[test]
@@ -1822,17 +2192,19 @@ mod tests {
 
     #[test]
     fn data_that_appeared_between_the_renames_is_set_aside_under_another_name() {
-        for at in [&[][..], &[0], &[1], &[1, 2]] {
+        // The record, the two moves and the step back.
+        for at in [&[][..], &[0], &[1], &[2], &[2, 3]] {
             let mut place = stopped_with_data_again(&format!("swap-again-{at:?}"));
             let done = place.finish(&mut failing(at));
             assert_eq!(done.is_ok(), at.is_empty(), "{at:?}");
-            // Something has been moved before, so the mark stays until it is done.
+            // The mark stays until it is done.
             assert_eq!(place.unfinished(), !at.is_empty(), "{at:?}");
             place.settle().unwrap();
             assert!(!place.unfinished(), "{at:?}");
             assert!(all(&place.data, "restored"), "{at:?}");
             assert!(all(&place.root.join("before-restore-1"), "here"), "{at:?}");
             assert_eq!(set_aside(&place.root).len(), 2, "{at:?}");
+            // Nothing was in it, so there is nothing to tell.
             let told = place.told();
             assert!(told.is_none(), "{told:?}");
         }
@@ -1844,6 +2216,27 @@ mod tests {
             assert!(again.settle().unwrap(), "{n}");
             assert!(all(&again.data, "restored"), "{n}");
             assert!(all(&again.root.join("before-restore-1"), "here"), "{n}");
+        }
+    }
+
+    #[test]
+    fn data_that_is_set_aside_under_another_name_is_told_of() {
+        for n in 0.. {
+            let place = stopped_with_data_again(&format!("swap-named-{n}"));
+            fill(&place.data, "since");
+            let done = place.finish(&mut cut_at(n));
+            let through = done.is_ok();
+            let mut again = Place::new(&place.root, 0);
+            again.settle().unwrap();
+            assert!(all(&again.data, "restored"), "{n}");
+            let aside = set_aside(&again.root);
+            let new = aside.iter().find(|folder| all(folder, "since")).unwrap();
+            let new = new.file_name().unwrap().to_str().unwrap();
+            let told = again.told().unwrap();
+            assert!(told.contains(&format!("請保留整個 {new}")), "{n} {told}");
+            if through {
+                break;
+            }
         }
     }
 
@@ -2179,6 +2572,9 @@ mod tests {
         opens_with(&place, id);
         let refused = place.restore(&found, &secret).unwrap_err();
         assert_eq!((refused.kind, refused.ended), (ErrorKind::Io, false));
+        assert!(refused.old_layout);
+        let wrong = Secret::Password(Zeroizing::new("另一個夠長的主密碼 六五四三二一".into()));
+        assert!(!place.restore(&found, &wrong).unwrap_err().old_layout);
         assert!(!root.join("data").exists() && set_aside(&root).is_empty());
         opens_with(&place, id);
         // It is tried again, also by the same start.
@@ -2313,9 +2709,22 @@ mod tests {
 
         // An unknown line is left out, and so is a number that is none.
         let text = "before-restore-1\nsomething else\njots many\n";
-        assert_eq!(place.sections(text).unwrap()[0].jots_left, 0);
+        let read = place.sections(text).unwrap().remove(0);
+        assert_eq!((read.jots_left, read.jots_unread), (0, true));
         std::fs::write(place.data.join(RECORD), text).unwrap();
+        assert!(place.told().unwrap().contains("鎖定時記下的內容讀不到"));
+        std::fs::write(
+            place.data.join(RECORD),
+            "before-restore-1\nsomething else\n",
+        )
+        .unwrap();
         assert_eq!(place.told(), None);
+
+        // It is said once which folder to keep.
+        let mut restored = everything(&old);
+        restored.unclear = true;
+        let words = restored.words().1.unwrap();
+        assert_eq!(words.matches("請保留整個").count(), 1, "{words}");
     }
 
     #[test]

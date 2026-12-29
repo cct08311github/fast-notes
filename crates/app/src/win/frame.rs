@@ -171,6 +171,8 @@ enum Done {
     Shut(Restored, Error),
     /// Did not restore, after ending an earlier restore that had stopped half way.
     Ended(Error),
+    /// It was not restored, as an older layout could not be moved yet.
+    Stayed(Error),
     /// Found that the secret opens the backup of another vault than the one shown.
     Another(Found),
     /// Changed the master password, and then opened the notes or not.
@@ -594,6 +596,9 @@ impl App {
                     Err(refused) if refused.kind == ErrorKind::WrongSecretOrDamaged => {
                         return place.another(&found, &secret).map(Done::Another);
                     }
+                    Err(refused) if refused.old_layout => {
+                        return Ok(Done::Stayed(refused.kind.into()));
+                    }
                     Err(refused) => return Err(refused.kind.into()),
                 };
                 let notes = place.unlock(&secret);
@@ -671,17 +676,17 @@ impl App {
     fn first(&mut self) {
         let old_layout = self.place.is_old_layout();
         let settled = self.place.settle();
+        if matches!(settled, Ok(true)) {
+            // These are of the notes that were here before.
+            self.quick = None;
+            self.inbox = None;
+        }
         if old_layout != self.place.is_old_layout() {
             // The notes are elsewhere now, and so is where to jot down for them.
             self.inbox = None;
         }
         match settled.and_then(|ended| Ok((ended, self.place.is_empty()?))) {
             Ok((ended, empty)) => {
-                if ended {
-                    // These are of the notes that were here before.
-                    self.quick = None;
-                    self.inbox = None;
-                }
                 let ask = if empty { Ask::New } else { Ask::Password };
                 let words = ended.then(|| self.told_of_left("上次的還原中途停了，現在已經完成。"));
                 self.ask_telling(ask, &words.unwrap_or_default(), None);
@@ -994,7 +999,7 @@ impl App {
         };
         match done {
             Err(error) if self.rescue.is_some() => self.rescue_refused(error.kind),
-            Err(error) => self.refused("", error),
+            Err(error) => self.refused("", error, false),
             Ok(Done::Selected(_)) if self.rescue_stopped() => {
                 self.leave_rescue(Some("已停止檢查救援庫。"));
             }
@@ -1051,12 +1056,13 @@ impl App {
                 let done = self.told_of_left(&format!("{done}。"));
                 self.ask_telling(Ask::Password, &done, Some(&why));
             }
+            Ok(Done::Stayed(error)) => self.refused("", error, true),
             Ok(Done::Ended(error)) => {
                 // These are of the notes that were here before.
                 self.quick = None;
                 self.inbox = None;
                 let done = self.told_of_left("上次的還原中途停了，現在已經完成。");
-                self.refused(&done, error);
+                self.refused(&done, error, false);
             }
             Ok(Done::Another(found)) => {
                 let words = self.found.as_ref().map(|shown| shown.tell_switched(&found));
@@ -1123,7 +1129,7 @@ impl App {
             // them open. It is shown the next time.
             Some(_) if std::mem::take(&mut self.late) => {
                 drop(work);
-                self.ask_again(None);
+                self.ask_saying(said);
             }
             Some(which) => self.screen = Screen::Notice(Notice::older(which, said, work)),
             None => self.enter(work, true, false, said.map(str::to_owned)),
@@ -1137,7 +1143,7 @@ impl App {
             // As above: it is shown the next time.
             Some(_) if std::mem::take(&mut self.late) => {
                 drop(work);
-                self.ask_again(None);
+                self.ask_saying(said.as_deref());
             }
             Some(words) => {
                 let notice = Notice::left(&words, work, write, confirmed, said);
@@ -1155,10 +1161,10 @@ impl App {
         }
     }
 
-    /// `done` is what to say first of a restore.
-    fn refused(&mut self, done: &str, error: Error) {
+    /// `done` is what to say first of a restore. `old_layout` if it was refused only
+    /// because an older layout could not be moved yet.
+    fn refused(&mut self, done: &str, error: Error, old_layout: bool) {
         if self.asked.restores() {
-            let old_layout = self.place.is_old_layout();
             let why = match self.found.as_deref() {
                 Some(found) => found.why(error.kind),
                 None => explain_refused(error.kind, false),
@@ -1299,9 +1305,13 @@ impl App {
                 ..
             }) => self.ask_rescued(true),
             Screen::Notice(Notice {
-                then: Then::Older(_) | Then::Left { .. },
+                then: Then::Older(_),
                 ..
             }) => self.ask_again(None),
+            Screen::Notice(Notice {
+                then: Then::Left { said, .. },
+                ..
+            }) => self.ask_saying(said.as_deref()),
             other => {
                 self.late = matches!(other, Screen::Busy(_));
                 self.screen = other;
@@ -1332,6 +1342,12 @@ impl App {
     /// Asks for what the locked notes are unlocked with.
     fn ask_again(&mut self, words: Option<&str>) {
         self.ask_locked("", words);
+    }
+
+    /// Asks again, saying what was done and has not been seen.
+    fn ask_saying(&mut self, said: Option<&str>) {
+        let done = said.map(|said| format!("{said}。")).unwrap_or_default();
+        self.ask_locked(&done, None);
     }
 
     fn ask_locked(&mut self, done: &str, words: Option<&str>) {

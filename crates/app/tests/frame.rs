@@ -1789,6 +1789,27 @@ fn what_is_jotted_down_after_restoring_another_vault_is_for_that_one() {
 }
 
 #[test]
+fn what_was_done_is_still_said_if_the_notice_is_locked_away() {
+    let root = folder("frame-told-change");
+    let frame = begun(&root);
+    frame.lock();
+    let record = root.join("data/restored");
+    std::fs::write(record, "before-restore-1\njots 1\n").unwrap();
+    (0..5).for_each(|_| frame.key(VK_TAB, false));
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "change");
+    frame.write(0, PASSWORD);
+    frame.write(1, "another long password");
+    frame.write(10, "another long password");
+    frame.focus(frame.control(10));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("left");
+    frame.send(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);
+    assert_eq!(showing(), "password");
+    assert!(says("主密碼已更改。"), "{:?}", told());
+}
+
+#[test]
 fn a_restore_whose_notes_do_not_open_is_still_told_of() {
     let root = folder("frame-unopened");
     with_bad_jottings(&root);
