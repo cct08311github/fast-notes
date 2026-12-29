@@ -72,7 +72,7 @@ impl Report {
     /// Also kept encrypted in the new vault, with no path or original content.
     pub fn summary(&self) -> String {
         let mut words = format!(
-            "救援結果未驗證，可能有舊版、已刪除或未存完的內容。救出 {} 筆物件版本、{} 個附件。略過記錄 {}，缺附件 {}。",
+            "救援結果未驗證，可能有舊版、已刪除或未存完的內容。不含尚未收進庫的速記與團隊資料。救出 {} 筆物件版本、{} 個附件。略過記錄 {}，缺附件 {}。",
             self.versions, self.files, self.rejected, self.missing_files
         );
         if self.no_live {

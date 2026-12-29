@@ -301,7 +301,8 @@ fn a_newer_header_calls_for_an_update_instead_of_rescue() {
     let dir = root.join("vault/live");
     let part = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
     fs::copy(part, dir.join(file_name(&[0xee; 16]))).unwrap();
-    assert!(warning().contains("救援到新庫"));
+    let words = warning();
+    assert!(words.contains("主密碼") && words.contains("救援到新庫"));
 
     let header = root.join("vault/vault.hdr");
     let mut bytes = fs::read(&header).unwrap();

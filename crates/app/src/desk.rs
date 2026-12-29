@@ -180,7 +180,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         } else if !mine.findings().read_only.is_empty()
             && !mine.findings().read_only.contains(&Reason::NewerHeader)
         {
-            said.push("沒有合適備份時，可鎖定後選「救援到新庫」".into());
+            said.push("若無合適備份，請鎖定後到主密碼頁選「救援到新庫」".into());
         }
         let told = trouble(mine.findings(), mine.copies(), self.renewed);
         said.extend(told.map(String::from));

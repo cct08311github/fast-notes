@@ -1365,6 +1365,18 @@ fn after_cancelling_the_form_or_closing_a_busy_rescue_the_original_unlocks() {
     }
 }
 
+/// Let the worker finish without dispatching its reply (frame::ARRIVED).
+fn queued_rescue(frame: &Frame) {
+    let reply = WM_APP + 2;
+    let start = Instant::now();
+    let mut msg = MSG::default();
+    // SAFETY: this thread owns the window, and msg outlives the call.
+    while !unsafe { PeekMessageW(&mut msg, Some(frame.0), reply, reply, PM_NOREMOVE) }.as_bool() {
+        assert!(start.elapsed() < Duration::from_secs(120));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn escape_wins_even_if_the_error_is_already_waiting_for_the_window() {
     let root = folder("frame-rescue-escape");
@@ -1377,18 +1389,11 @@ fn escape_wins_even_if_the_error_is_already_waiting_for_the_window() {
     fill_rescue(&frame, "not the password", NEW_PASSWORD, NEW_PASSWORD);
     frame.press(VK_RETURN, false);
     assert_eq!(showing(), "busy");
-    // Let the worker finish without dispatching its reply (frame::ARRIVED).
-    let reply = WM_APP + 2;
-    let start = Instant::now();
-    let mut msg = MSG::default();
-    // SAFETY: this thread owns the window, and msg outlives the call.
-    while !unsafe { PeekMessageW(&mut msg, Some(frame.0), reply, reply, PM_NOREMOVE) }.as_bool() {
-        assert!(start.elapsed() < Duration::from_secs(120));
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    queued_rescue(&frame);
     frame.key(VK_ESCAPE, false);
     still_locked(&frame);
     assert!(says("救援已停止"));
+    assert!(says("另選位置"));
     assert!(!out.join(RESCUED).exists());
     rescue_into(&out);
     frame.until_shown("rescue");
@@ -1396,6 +1401,27 @@ fn escape_wins_even_if_the_error_is_already_waiting_for_the_window() {
     frame.key(VK_RETURN, false);
     frame.until_shown("rescued");
     assert!(originals(&notes) == before);
+}
+
+#[test]
+fn locking_just_as_rescue_finishes_explains_how_to_get_another_key() {
+    let root = folder("frame-rescue-late");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    let _key = for_rescue(&root);
+    let frame = Frame::new(&notes);
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    frame.press(VK_RETURN, false);
+    queued_rescue(&frame);
+    frame.send(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);
+    frame.until_shown("password");
+    still_locked(&frame);
+    assert!(says("不再顯示") && says("另選位置"));
+    frame.write(0, NEW_PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
 }
 
 #[test]
@@ -1460,6 +1486,21 @@ fn a_rescue_needs_the_new_password_and_stays_unverified_after_reopening() {
     assert_eq!(rescue_choices(), (false, false));
     read(&frame);
     drop(frame);
+
+    // A damaged rescue cannot itself offer either operation on the original.
+    let live = out.join(RESCUED).join("vault/live");
+    std::fs::rename(live, out.join("aside")).unwrap();
+    let frame = Frame::new(&notes);
+    open_rescued(&out.join(RESCUED));
+    frame.until_shown("password");
+    frame.write(0, NEW_PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("failed");
+    assert!(says("救援庫") && says("重新啟動"));
+    assert!(!says("救援到新庫") && !says("從備份還原"));
+    assert_eq!(rescue_choices(), (false, false));
+    drop(frame);
     assert!(originals(&notes) == before);
 }
 
@@ -1493,6 +1534,7 @@ fn a_lock_during_rescue_and_sleep_after_it_leave_no_key_or_notes_on_screen() {
     assert!(key_visible());
     frame.send(WM_POWERBROADCAST, PBT_APMSUSPEND as usize, 0);
     still_locked(&frame);
+    assert!(says("不再顯示") && says("另選位置"));
     drop(frame);
     assert!(originals(&notes) == before);
 }

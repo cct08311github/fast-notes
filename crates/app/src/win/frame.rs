@@ -767,7 +767,7 @@ impl App {
             return match self.place.rescued(&path) {
                 Ok(place) => {
                     self.use_rescued(place);
-                    self.ask_rescued();
+                    self.ask_rescued(false);
                 }
                 Err(error) => {
                     note("OpenRescued", error.kind);
@@ -821,11 +821,11 @@ impl App {
         }
         note("Rescue", kind);
         let why = match kind {
-            ErrorKind::Cancelled => "救援已停止。若已建立資料夾，請另選位置重試。",
+            ErrorKind::Cancelled => "救援已停止。",
             ErrorKind::Exists => "已有同名資料夾或位置與原庫重疊，請另選位置。",
             ErrorKind::Unusable => "找不到可救出的筆記，未完成救援。",
             ErrorKind::Damaged | ErrorKind::NotFound => {
-                "無法讀取原庫或目的地，請檢查檔案與資料夾。"
+                "無法讀取原庫或驗證新庫，請檢查檔案與資料夾。"
             }
             ErrorKind::Locked => "原庫仍在使用中，請關閉其他視窗再試。",
             ErrorKind::Io => "救援讀寫失敗，請檢查磁碟空間、權限與目的地。",
@@ -834,7 +834,14 @@ impl App {
             ErrorKind::TooLarge => "超出可安全處理的範圍，救援未完成。",
             _ => "救援未完成，請檢查原庫或另選本機資料夾。",
         };
-        self.leave_rescue(Some(why));
+        let advice = match kind {
+            ErrorKind::Exists
+            | ErrorKind::Unusable
+            | ErrorKind::Locked
+            | ErrorKind::NewerVersion => "",
+            _ => "若留下未完成的資料夾，請保留並另選位置重試。",
+        };
+        self.leave_rescue(Some(&format!("{why}{advice}")));
     }
 
     /// Old jobs still hold their own senders. None can reach this vault.
@@ -855,13 +862,14 @@ impl App {
         self.renderer.clear_cache();
     }
 
-    fn ask_rescued(&mut self) {
+    fn ask_rescued(&mut self, key_hidden: bool) {
         self.renderer.clear_cache();
-        self.ask_telling(
-            Ask::Password,
-            "救援庫（未驗證）。請輸入新庫的主密碼。",
-            None,
-        );
+        let about = if key_hidden {
+            "救援庫（未驗證）。鎖定後復原金鑰不再顯示。仍可用新主密碼開啟。若未抄下金鑰，請重新啟動後從原庫另選位置救援。"
+        } else {
+            "救援庫（未驗證）。請輸入新庫的主密碼。"
+        };
+        self.ask_telling(Ask::Password, about, None);
     }
 
     fn keyboard_here(&self) {
@@ -986,7 +994,7 @@ impl App {
                     Some(words) => {
                         self.screen = Screen::Notice(Notice::rescued(&words, rescued.key))
                     }
-                    None => self.ask_rescued(),
+                    None => self.ask_rescued(true),
                 }
             }
             Ok(Done::Made(library, key)) => {
@@ -1141,6 +1149,13 @@ impl App {
             let words = format!("短密碼不對，還可以試 {left} 次。");
             return self.ask(Ask::Quick, Some(&words));
         }
+        if self.place.is_rescue()
+            && self.kept.is_none()
+            && matches!(error.kind, ErrorKind::Unusable | ErrorKind::Damaged)
+        {
+            note("Store", error.kind);
+            return self.failed("這份救援庫已損壞，無法開啟。");
+        }
         let why = explain_store(error.kind);
         match error.kind {
             // Something that another try can put right.
@@ -1176,7 +1191,7 @@ impl App {
         match std::mem::replace(&mut self.screen, busy) {
             Screen::Notice(notice) => match notice.then {
                 Then::Key(work) => self.work(work, true, false),
-                Then::Rescued => self.ask_rescued(),
+                Then::Rescued => self.ask_rescued(false),
                 Then::Older(work) => self.work(work, button == 1, true),
                 Then::Close { .. } => {
                     let dialog = match button {
@@ -1224,7 +1239,7 @@ impl App {
             Screen::Notice(Notice {
                 then: Then::Rescued,
                 ..
-            }) => self.ask_rescued(),
+            }) => self.ask_rescued(true),
             Screen::Notice(Notice {
                 then: Then::Older(_),
                 ..

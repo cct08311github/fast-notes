@@ -1,6 +1,7 @@
 //! Read a damaged personal vault without starting a normal writing session.
 //! Only a directory reserved by this operation can receive a new vault.
 
+use std::cell::Cell;
 use std::fs::{self, File, Metadata};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,7 +93,7 @@ fn local(path: &Path) -> Result<PathBuf> {
 struct Source<'a> {
     root: &'a Path,
     stop: &'a AtomicBool,
-    started: Instant,
+    deadline: &'a Cell<Option<Instant>>,
 }
 
 impl Source<'_> {
@@ -100,7 +101,7 @@ impl Source<'_> {
         if self.stop.load(Ordering::Relaxed) {
             return Err(ErrorKind::Cancelled.into());
         }
-        if self.started.elapsed() >= TIME_LIMIT {
+        if self.deadline.get().is_some_and(|end| Instant::now() >= end) {
             return Err(ErrorKind::TooLarge.into());
         }
         Ok(())
@@ -188,7 +189,10 @@ impl Disk for Source<'_> {
                 return Err(ErrorKind::TooLarge.into());
             }
             let entry = entry.map_err(|e| failed(e))?;
-            if entry.file_type().map_err(|e| failed(e))?.is_file() {
+            let kind = entry.file_type().map_err(|e| failed(e))?;
+            // Keep the name of a link so the scan counts its rejection.
+            // Only open() may read it, and inspect() refuses links there.
+            if kind.is_file() || kind.is_symlink() {
                 paths.push(entry.path());
             }
         }
@@ -252,7 +256,7 @@ impl Place {
         let mut disk = Source {
             root: &root,
             stop: &AtomicBool::new(false),
-            started: Instant::now(),
+            deadline: &Cell::new(Some(Instant::now() + TIME_LIMIT)),
         };
         let file = disk.open_to_read(&root.join(COMPLETE))?;
         let mut id = [0; 16];
@@ -276,10 +280,11 @@ impl Place {
         password: &str,
         stop: Arc<AtomicBool>,
     ) -> Result<Rescued> {
+        let deadline = Cell::new(Some(Instant::now() + TIME_LIMIT));
         let mut source = Source {
             root: &self.root,
             stop: &stop,
-            started: Instant::now(),
+            deadline: &deadline,
         };
         source.check()?;
         if matches!(secret, Secret::Quick(..)) {
@@ -294,6 +299,9 @@ impl Place {
         let _held = source.hold(&self.vault.join("vault.lock"))?;
         let (layout, unlocked) = self.header(&mut source, secret, true)?;
         let rescue = Rescue::read(&mut source, &layout, &unlocked)?;
+        // T23 bounds marker scanning. A long copy or verification after
+        // that must not invalidate fully written data. Stop remains active.
+        deadline.set(None);
         let mut place = Place::new(&root, self.memory);
         if stop.load(Ordering::Relaxed) {
             return Err(ErrorKind::Cancelled.into());
@@ -327,19 +335,67 @@ impl Place {
         source.check()?;
         // Commit the marker as a single, non-cancellable step. From here on
         // a late lock may suppress the key but cannot interrupt the flush.
-        let path = root.join(COMPLETE);
-        let marker = RealDisk.create_new(&path)?;
-        let finish = RealDisk
-            .write_at(&marker, 0, &id)
-            .and_then(|()| RealDisk.sync_file(&marker))
-            .and_then(|()| RealDisk.sync_dir(&root));
-        if let Err(e) = finish {
-            drop(marker);
-            let _ = RealDisk
-                .remove(&path)
-                .and_then(|()| RealDisk.sync_dir(&root));
-            return Err(e);
-        }
+        complete(&mut RealDisk, &root, &id)?;
         Ok(Rescued { place, key, report })
+    }
+}
+
+fn complete(disk: &mut impl Disk, root: &Path, id: &[u8; 16]) -> Result<()> {
+    let path = root.join(COMPLETE);
+    let marker = disk.create_new(&path)?;
+    let finish = disk
+        .write_at(&marker, 0, id)
+        .and_then(|()| disk.sync_file(&marker))
+        .and_then(|()| disk.sync_dir(root));
+    if let Err(e) = finish {
+        drop(marker);
+        let _ = disk.remove(&path).and_then(|()| disk.sync_dir(root));
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fastnotes_vault::disk::{Fault, MemDisk};
+
+    #[test]
+    fn rescue_deadline_only_bounds_scanning_but_stop_still_interrupts_output() {
+        let deadline = Cell::new(Some(Instant::now()));
+        let stop = AtomicBool::new(false);
+        let source = Source {
+            root: Path::new("source"),
+            stop: &stop,
+            deadline: &deadline,
+        };
+        assert!(matches!(source.check(), Err(e) if e.kind == ErrorKind::TooLarge));
+        deadline.set(None);
+        assert!(source.check().is_ok());
+        stop.store(true, Ordering::Relaxed);
+        assert!(matches!(source.check(), Err(e) if e.kind == ErrorKind::Cancelled));
+    }
+
+    #[test]
+    fn rescue_marker_errors_are_reported_and_only_a_new_marker_is_removed() {
+        let root = Path::new("output");
+        let marker = root.join(COMPLETE);
+        let mut disk = MemDisk::default();
+        disk.put(&marker, vec![2; 16]);
+        let result = complete(&mut disk, root, &[1; 16]);
+        assert!(matches!(result, Err(e) if e.kind == ErrorKind::Exists));
+        assert_eq!(disk.bytes(&marker), Some(&[2; 16][..]));
+        for n in 0.. {
+            let mut disk = MemDisk::default();
+            disk.fail_at(n, Fault::Once);
+            let result = complete(&mut disk, root, &[1; 16]);
+            if disk.operations() <= n {
+                assert!(result.is_ok());
+                assert_eq!(disk.bytes(&marker), Some(&[1; 16][..]));
+                break;
+            }
+            assert!(result.is_err());
+            assert!(disk.bytes(&marker).is_none());
+        }
     }
 }

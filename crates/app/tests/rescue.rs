@@ -115,6 +115,7 @@ fn rescue_after_a_lost_checkpoint_and_a_hole_never_changes_the_source() {
     let before = snapshot(&source);
     let rescued = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
     assert!(rescued.words().contains("未驗證"));
+    assert!(rescued.words().contains("速記"));
     assert!(rescued.words().contains(RESULT));
     assert_eq!(rescued.report.damaged_segments, 1);
     assert!(rescued.words().contains("1 個缺損分段"));
@@ -562,6 +563,24 @@ fn short_unlock_and_short_new_password_cannot_rescue() {
     assert!(place.rescue(&parent, &quick, NEW, stop()).is_err());
     assert!(place.rescue(&parent, &recovery, "short", stop()).is_err());
     assert!(!parent.join(RESULT).exists());
+    assert!(snapshot(&source) == before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_among_readable_segments_is_reported_without_following_it() {
+    let (parent, place, mut notes, recovery) = fixture("part-link");
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    let source = parent.join("source");
+    let (_, live) = segments(&source);
+    let link = source.join("vault/live/alias.fns");
+    std::os::unix::fs::symlink(&live, &link).unwrap();
+    let before = snapshot(&source);
+    let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    assert_eq!(saved.report.versions, 1);
+    assert_eq!(saved.report.damaged_segments, 1);
+    assert!(link.is_symlink());
     assert!(snapshot(&source) == before);
 }
 
