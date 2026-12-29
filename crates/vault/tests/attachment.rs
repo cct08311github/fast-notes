@@ -315,9 +315,8 @@ fn rescue_infers_inline_lengths_including_exact_chunk_boundaries() {
         let data = bytes(len);
         let file = add(&mut disk, &original, &from, &mut &data[..], &mut SystemRng).unwrap();
         let open = Attachment::for_rescue(&mut disk, &original, &from, file.id).unwrap();
-        let mut write = |dest: &mut MemDisk| {
-            open.rescue_into(&mut disk, dest, &target, &to, &mut SystemRng)
-        };
+        let mut write =
+            |dest: &mut MemDisk| open.rescue_into(&mut disk, dest, &target, &to, &mut SystemRng);
         assert_eq!(write(&mut dest).unwrap(), Some(file));
         assert_eq!(write(&mut dest).unwrap_err().kind, ErrorKind::Exists);
         assert!(read(&mut dest, &target, &to, &file).unwrap() == data);

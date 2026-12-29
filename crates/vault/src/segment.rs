@@ -829,7 +829,9 @@ pub fn rescue_segment<D: Disk>(
         file,
     };
     source.scan(from, shift, |parsed| {
-        if parsed.kind != COMMIT && matches!(parsed.record.kind, RecordKind::Put | RecordKind::Delete) {
+        if parsed.kind != COMMIT
+            && matches!(parsed.record.kind, RecordKind::Put | RecordKind::Delete)
+        {
             keep(parsed.record)?;
         }
         Ok(false)

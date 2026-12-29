@@ -35,7 +35,10 @@ pub struct Rescued {
 impl Rescued {
     /// Suitable for display, never for the log.
     pub fn words(&self) -> String {
-        format!("已另存到所選資料夾下的「{NAME}」。{}", self.report.summary())
+        format!(
+            "已另存到所選資料夾下的「{NAME}」。{}",
+            self.report.summary()
+        )
     }
 }
 
@@ -105,7 +108,9 @@ impl Source<'_> {
 
     fn inspect(&self, path: &Path) -> Result<Metadata> {
         self.check()?;
-        let rest = path.strip_prefix(self.root).map_err(|_| ErrorKind::Damaged)?;
+        let rest = path
+            .strip_prefix(self.root)
+            .map_err(|_| ErrorKind::Damaged)?;
         let mut here = self.root.to_path_buf();
         let mut info = ordinary(&here)?;
         for part in rest.components() {
@@ -330,7 +335,9 @@ impl Place {
             .and_then(|()| RealDisk.sync_dir(&root));
         if let Err(e) = finish {
             drop(marker);
-            let _ = RealDisk.remove(&path).and_then(|()| RealDisk.sync_dir(&root));
+            let _ = RealDisk
+                .remove(&path)
+                .and_then(|()| RealDisk.sync_dir(&root));
             return Err(e);
         }
         Ok(Rescued { place, key, report })

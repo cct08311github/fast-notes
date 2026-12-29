@@ -951,7 +951,10 @@ impl Place {
         } else {
             open::unlock(disk, &self.vault, &self.anchors, open)?
         };
-        if self.rescued_id.is_some_and(|id| id != unlocked.header.vault()) {
+        if self
+            .rescued_id
+            .is_some_and(|id| id != unlocked.header.vault())
+        {
             return Err(ErrorKind::Damaged.into());
         }
         Ok((layout, unlocked))

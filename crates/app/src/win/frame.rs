@@ -557,8 +557,15 @@ impl App {
         self.keyboard_here();
         let (place, asked, found) = (self.place.clone(), self.asked, self.found.clone());
         let kept = self.kept.as_ref().map(|work| work.header().clone());
-        let quick = self.quick.as_ref().filter(|_| asked == Ask::Quick).and_then(Held::key);
-        let rescue = self.rescue.as_ref().map(|r| (r.parent.clone(), r.stop.clone()));
+        let quick = self
+            .quick
+            .as_ref()
+            .filter(|_| asked == Ask::Quick)
+            .and_then(Held::key);
+        let rescue = self
+            .rescue
+            .as_ref()
+            .map(|r| (r.parent.clone(), r.stop.clone()));
         self.send(move || {
             let open = |secret, short: Option<Zeroizing<String>>| {
                 if let Some(header) = &kept {
@@ -723,7 +730,10 @@ impl App {
         self.kept.is_none()
             && self.rescue.is_none()
             && !self.place.is_rescue()
-            && matches!(which, Answer::Restore | Answer::Rescue | Answer::OpenRescued)
+            && matches!(
+                which,
+                Answer::Restore | Answer::Rescue | Answer::OpenRescued
+            )
             && match &self.screen {
                 Screen::Ask(gate) => gate.offers(which),
                 Screen::Notice(notice) => notice.offers_rescue(),
@@ -814,7 +824,9 @@ impl App {
             ErrorKind::Cancelled => "救援已停止。若已建立資料夾，請另選位置重試。",
             ErrorKind::Exists => "已有同名資料夾或位置與原庫重疊，請另選位置。",
             ErrorKind::Unusable => "找不到可救出的筆記，未完成救援。",
-            ErrorKind::Damaged | ErrorKind::NotFound => "無法讀取原庫或目的地，請檢查檔案與資料夾。",
+            ErrorKind::Damaged | ErrorKind::NotFound => {
+                "無法讀取原庫或目的地，請檢查檔案與資料夾。"
+            }
             ErrorKind::Locked => "原庫仍在使用中，請關閉其他視窗再試。",
             ErrorKind::Io => "救援讀寫失敗，請檢查磁碟空間、權限與目的地。",
             ErrorKind::OutOfMemory => "救援時記憶體不足，請關閉其他程式再試。",
@@ -845,7 +857,11 @@ impl App {
 
     fn ask_rescued(&mut self) {
         self.renderer.clear_cache();
-        self.ask_telling(Ask::Password, "救援庫（未驗證）。請輸入新庫的主密碼。", None);
+        self.ask_telling(
+            Ask::Password,
+            "救援庫（未驗證）。請輸入新庫的主密碼。",
+            None,
+        );
     }
 
     fn keyboard_here(&self) {
@@ -967,7 +983,9 @@ impl App {
                 let words = (!self.late).then(|| rescued.words());
                 self.use_rescued(rescued.place);
                 match words {
-                    Some(words) => self.screen = Screen::Notice(Notice::rescued(&words, rescued.key)),
+                    Some(words) => {
+                        self.screen = Screen::Notice(Notice::rescued(&words, rescued.key))
+                    }
                     None => self.ask_rescued(),
                 }
             }
@@ -1291,8 +1309,11 @@ impl App {
     fn key(&mut self, code: u16, ctrl: bool, shift: bool) -> (bool, bool) {
         let now = Instant::now();
         let hwnd = self.hwnd;
-        if ctrl && VIRTUAL_KEY(code) == VK_L && (self.rescue.is_some()
-            || matches!(&self.screen, Screen::Notice(notice) if matches!(notice.then, Then::Rescued))) {
+        if ctrl
+            && VIRTUAL_KEY(code) == VK_L
+            && (self.rescue.is_some()
+                || matches!(&self.screen, Screen::Notice(notice) if matches!(notice.then, Then::Rescued)))
+        {
             self.lock();
             return (true, false);
         }
@@ -2391,8 +2412,13 @@ pub fn restore_out_of(path: &Path) {
 /// Whether the two rescue buttons are offered, for tests.
 #[cfg(feature = "test-hooks")]
 pub fn rescue_choices() -> (bool, bool) {
-    with(|app| (app.offers_folder(Answer::Rescue), app.offers_folder(Answer::OpenRescued)))
-        .unwrap_or_default()
+    with(|app| {
+        (
+            app.offers_folder(Answer::Rescue),
+            app.offers_folder(Answer::OpenRescued),
+        )
+    })
+    .unwrap_or_default()
 }
 
 /// Whether the key is on screen, for tests. Never copies its contents.

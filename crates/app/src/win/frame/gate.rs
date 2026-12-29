@@ -699,7 +699,11 @@ impl Notice {
     /// Places it in the middle.
     pub fn layout(&mut self, bounds: Rect, m: &Renderer) {
         let rescued = matches!(self.then, Then::Rescued);
-        let wide = if rescued || self.offers_rescue() { 600.0 } else { WIDTH + 60.0 };
+        let wide = if rescued || self.offers_rescue() {
+            600.0
+        } else {
+            WIDTH + 60.0
+        };
         let w = wide.min(bounds.w - 8.0 * GAP).max(1.0);
         let x = bounds.x + ((bounds.w - w) / 2.0).floor();
         let y = (bounds.h * if rescued { 0.08 } else { 0.18 }).floor();

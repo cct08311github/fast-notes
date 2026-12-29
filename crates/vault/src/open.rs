@@ -13,8 +13,8 @@ use crate::keys::MasterKey;
 use crate::mark::{Mark, Stored};
 use crate::segment::{
     chain_start, file_name, first_transaction, read_segment, read_segment_header, rescue_file,
-    saved_tail, Chain, Record, RecordKind, Segment, SegmentContent, SegmentHeader, SegmentKind, Tail,
-    Transaction, FILE_HEADER_LEN, RECORDS_START, SECOND_COPY,
+    saved_tail, Chain, Record, RecordKind, Segment, SegmentContent, SegmentHeader, SegmentKind,
+    Tail, Transaction, FILE_HEADER_LEN, RECORDS_START, SECOND_COPY,
 };
 use crate::writer::{Position, Writer};
 use crate::{Error, ErrorKind, Id, Result};

@@ -236,9 +236,14 @@ impl<F> Attachment<F> {
         id: Id,
     ) -> Result<Self> {
         let file = disk.open_to_read(&path(layout, &id))?;
-        let body = disk.len(&file)?.checked_sub(HEADER as u64).ok_or(ErrorKind::Damaged)?;
+        let body = disk
+            .len(&file)?
+            .checked_sub(HEADER as u64)
+            .ok_or(ErrorKind::Damaged)?;
         let chunks = body.div_ceil((CHUNK + TAG) as u64).max(1);
-        let len = body.checked_sub(chunks * TAG as u64).ok_or(ErrorKind::Damaged)?;
+        let len = body
+            .checked_sub(chunks * TAG as u64)
+            .ok_or(ErrorKind::Damaged)?;
         Self::from_file(disk, file, unlocked, &Stored { id, len })
     }
 
@@ -293,7 +298,12 @@ impl<F> Attachment<F> {
             }
             let clear = match self.chunk(source, index) {
                 Ok(clear) => clear,
-                Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::Io | ErrorKind::NotFound) => {
+                Err(e)
+                    if matches!(
+                        e.kind,
+                        ErrorKind::Damaged | ErrorKind::Io | ErrorKind::NotFound
+                    ) =>
+                {
                     return Ok(None);
                 }
                 Err(e) => return Err(e),

@@ -179,7 +179,10 @@ fn rescue_preserves_ids_and_reencrypts_only_readable_files() {
     notes
         .mine
         .save(
-            vec![Change::Put(TAG, tag.clone()), Change::Put(A, Object::Note(Box::new(note.clone())))],
+            vec![
+                Change::Put(TAG, tag.clone()),
+                Change::Put(A, Object::Note(Box::new(note.clone()))),
+            ],
             &SystemClock,
             &mut SystemRng,
         )
@@ -187,7 +190,9 @@ fn rescue_preserves_ids_and_reencrypts_only_readable_files() {
     notes
         .mine
         .set(
-            Settings { backups: "do-not-follow".into() },
+            Settings {
+                backups: "do-not-follow".into(),
+            },
             &SystemClock,
             &mut SystemRng,
         )
@@ -199,7 +204,9 @@ fn rescue_preserves_ids_and_reencrypts_only_readable_files() {
     *bytes.last_mut().unwrap() ^= 1;
     fs::write(wrong, bytes).unwrap();
     let before = snapshot(&source);
-    let rescued = place.rescue(&parent, &password(ORIGINAL), NEW, stop()).unwrap();
+    let rescued = place
+        .rescue(&parent, &password(ORIGINAL), NEW, stop())
+        .unwrap();
     assert_eq!(rescued.report.files, 2);
     assert_eq!(rescued.report.missing_files, 1);
     let mut library = rescued.place.unlock(&password(NEW)).unwrap().mine;
@@ -241,7 +248,9 @@ fn rescue_uses_the_outside_header_and_never_touches_a_conflicting_destination() 
     assert_eq!(failed.err().unwrap().kind, ErrorKind::Cancelled);
     assert!(place.rescue(&parent, &password(NEW), NEW, stop()).is_err());
     assert!(place.rescue(&source, &recovery, NEW, stop()).is_err());
-    assert!(place.rescue(&source.join("vault"), &recovery, NEW, stop()).is_err());
+    assert!(place
+        .rescue(&source.join("vault"), &recovery, NEW, stop())
+        .is_err());
     assert!(!dest.exists());
     fs::create_dir(&dest).unwrap();
     assert!(place.rescued(&dest).is_err());
@@ -255,7 +264,16 @@ fn rescue_uses_the_outside_header_and_never_touches_a_conflicting_destination() 
     fs::create_dir(&other).unwrap();
     let rescued = place.rescue(&other, &recovery, NEW, stop()).unwrap();
     assert!(rescued.words().contains("標頭"));
-    assert_eq!(rescued.place.unlock(&password(NEW)).unwrap().note(A).unwrap().text, TEXT);
+    assert_eq!(
+        rescued
+            .place
+            .unlock(&password(NEW))
+            .unwrap()
+            .note(A)
+            .unwrap()
+            .text,
+        TEXT
+    );
     assert!(snapshot(&source) == before);
 }
 
@@ -268,7 +286,8 @@ fn no_data_or_no_authentic_header_means_no_output() {
     assert!(place.rescue(&parent, &recovery, NEW, stop()).is_err());
     assert!(snapshot(&source) == before);
     for path in before.keys().filter(|path| {
-        path.extension().is_some_and(|ext| ext == "hdr" || ext == "hdr2")
+        path.extension()
+            .is_some_and(|ext| ext == "hdr" || ext == "hdr2")
     }) {
         fs::write(path, b"broken").unwrap();
     }
@@ -352,7 +371,16 @@ fn rescue_finds_records_already_set_aside_by_a_previous_open() {
     fs::rename(live, aside.join("saved.FNS")).unwrap();
     let before = snapshot(&source);
     let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
-    assert_eq!(saved.place.unlock(&password(NEW)).unwrap().note(A).unwrap().text, TEXT);
+    assert_eq!(
+        saved
+            .place
+            .unlock(&password(NEW))
+            .unwrap()
+            .note(A)
+            .unwrap()
+            .text,
+        TEXT
+    );
     assert!(snapshot(&source) == before);
 }
 
@@ -376,7 +404,9 @@ fn rescue_stops_at_the_directory_limit_before_creating_any_output() {
 fn conflicting_versions_survive_but_an_unreadable_object_is_never_imported() {
     use fastnotes_vault::header::open_with_password;
     use fastnotes_vault::real_disk::RealDisk;
-    use fastnotes_vault::segment::{chain_start, Record, RecordKind, Segment, SegmentHeader, SegmentKind};
+    use fastnotes_vault::segment::{
+        chain_start, Record, RecordKind, Segment, SegmentHeader, SegmentKind,
+    };
 
     let (parent, place, notes, recovery) = fixture("conflicts");
     let source = parent.join("source");
@@ -395,7 +425,8 @@ fn conflicting_versions_survive_but_an_unreadable_object_is_never_imported() {
         previous_chain: chain_start(&vault),
     };
     fs::create_dir_all(&layout.hist).unwrap();
-    let mut segment = Segment::create(&mut RealDisk, &layout.hist, &unlocked.key, header, 0).unwrap();
+    let mut segment =
+        Segment::create(&mut RealDisk, &layout.hist, &unlocked.key, header, 0).unwrap();
     let record = |id: Id, time_ms, content| Record {
         kind: RecordKind::Put,
         object: id.0,
@@ -433,7 +464,9 @@ fn conflicting_versions_survive_but_an_unreadable_object_is_never_imported() {
             ..delete(7, 101)
         },
     ];
-    segment.append(&mut RealDisk, &rows, 200, &mut SystemRng).unwrap();
+    segment
+        .append(&mut RealDisk, &rows, 200, &mut SystemRng)
+        .unwrap();
     drop(segment);
     let before = snapshot(&source);
     let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();

@@ -1275,7 +1275,8 @@ fn cancelling_a_rescue_by_key_masks_the_password_without_resuming_a_restore() {
     }
     frame.key(VK_RETURN, false);
     // SAFETY: a window of this thread, and no pointers.
-    let masked = || unsafe { SendMessageW(frame.control(0), EM_GETPASSWORDCHAR, None, None).0 != 0 };
+    let masked =
+        || unsafe { SendMessageW(frame.control(0), EM_GETPASSWORDCHAR, None, None).0 != 0 };
     assert!(!masked());
     fill_rescue(&frame, "half a key", NEW_PASSWORD, NEW_PASSWORD);
     frame.send(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);

@@ -73,7 +73,10 @@ impl Report {
             words.push_str(&format!("有 {} 個分段未掃完。", self.limited));
         }
         if self.conflicts != 0 {
-            words.push_str(&format!("同一世代有 {} 筆衝突，請核對舊版本。", self.conflicts));
+            words.push_str(&format!(
+                "同一世代有 {} 筆衝突，請核對舊版本。",
+                self.conflicts
+            ));
         }
         if self.outside {
             words.push_str("使用庫外標頭，原庫密碼可能較舊。");
@@ -193,13 +196,20 @@ impl<'a, S: Disk> Rescue<'a, S> {
                 if !rescue_file(&path, folder == &layout.recovered) {
                     continue;
                 }
-                let scan = rescue_segment(disk, &path, &unlocked.key, &vault, |r| found.keep(&owner, r));
+                let scan = rescue_segment(disk, &path, &unlocked.key, &vault, |r| {
+                    found.keep(&owner, r)
+                });
                 match scan {
                     Ok(scan) => {
                         found.report.damaged_segments += usize::from(scan.damaged);
                         found.report.limited += usize::from(scan.limited);
                     }
-                    Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::Io | ErrorKind::NotFound) => {
+                    Err(e)
+                        if matches!(
+                            e.kind,
+                            ErrorKind::Damaged | ErrorKind::Io | ErrorKind::NotFound
+                        ) =>
+                    {
                         found.report.damaged_segments += 1;
                     }
                     Err(e) => return Err(e),
@@ -209,7 +219,12 @@ impl<'a, S: Disk> Rescue<'a, S> {
         if found.report.versions == 0 {
             return Err(ErrorKind::Unusable.into());
         }
-        Ok(Self { disk, layout, unlocked, found })
+        Ok(Self {
+            disk,
+            layout,
+            unlocked,
+            found,
+        })
     }
 
     /// Consume a freshly created library. The caller must reopen it before
@@ -230,21 +245,45 @@ impl<'a, S: Disk> Rescue<'a, S> {
             return Err(ErrorKind::Exists.into());
         }
         target.start_writing(false, clock)?;
-        let Gathered { records, files, mut report, .. } = self.found;
+        let Gathered {
+            records,
+            files,
+            mut report,
+            ..
+        } = self.found;
         for (id, len) in files {
             let file = match len {
-                Some(len) => Attachment::open(self.disk, self.layout, self.unlocked, &Stored { id: id.0, len }),
+                Some(len) => Attachment::open(
+                    self.disk,
+                    self.layout,
+                    self.unlocked,
+                    &Stored { id: id.0, len },
+                ),
                 None => Attachment::for_rescue(self.disk, self.layout, self.unlocked, id.0),
             };
             let file = match file {
                 Ok(file) => file,
-                Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::NotFound | ErrorKind::Io | ErrorKind::NewerVersion) => {
+                Err(e)
+                    if matches!(
+                        e.kind,
+                        ErrorKind::Damaged
+                            | ErrorKind::NotFound
+                            | ErrorKind::Io
+                            | ErrorKind::NewerVersion
+                    ) =>
+                {
                     report.missing_files += 1;
                     continue;
                 }
                 Err(e) => return Err(e),
             };
-            let stored = file.rescue_into(self.disk, &mut target.disk, &target.layout, &target.unlocked, rng)?;
+            let stored = file.rescue_into(
+                self.disk,
+                &mut target.disk,
+                &target.layout,
+                &target.unlocked,
+                rng,
+            )?;
             if stored.is_some() {
                 report.files += 1;
             } else {
@@ -294,7 +333,9 @@ impl<'a, S: Disk> Rescue<'a, S> {
             time_ms: note.created_ms,
             version: None,
             attachments: Vec::new(),
-            content: Object::Note(Box::new(note)).to_bytes().map_err(|_| ErrorKind::TooLarge)?,
+            content: Object::Note(Box::new(note))
+                .to_bytes()
+                .map_err(|_| ErrorKind::TooLarge)?,
         });
         writer.commit(&mut target.disk, &target.unlocked.key, &batch, clock, rng)?;
         target.save_mark()?;
