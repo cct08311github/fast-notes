@@ -18,9 +18,9 @@ use fastnotes_app::vaults::Home;
 use fastnotes_app::win::clipboard;
 use fastnotes_app::win::frame::{
     back_up_into, backing, backup_stop, controls, create, dispatch, drop_files, end, export_file,
-    export_listed, export_open, export_tasks, gate_places, import_files, noticed, past_note,
-    refuse_next_opening, restore_out_of, say, settled, sharing, showing, stored, told, told_box,
-    Choice,
+    export_listed, export_open, export_tasks, gate_places, import_files, key_visible, noticed,
+    open_rescued, past_note, refuse_next_opening, rescue_choices, rescue_into, restore_out_of, say,
+    settled, sharing, showing, stored, told, told_box, Choice,
 };
 use fastnotes_app::win::window::with_view;
 use fastnotes_core::id::Id;
@@ -1092,6 +1092,7 @@ fn what_cannot_be_stored_is_locked_all_the_same() {
     }
     frame.picture("15-kept");
     assert_eq!(settled(), Some(false));
+    assert_eq!(rescue_choices(), (false, false));
     for password in ["not the password", PASSWORD] {
         frame.write(0, password);
         frame.focus(frame.control(0));
@@ -1171,6 +1172,205 @@ fn answer_password(frame: &Frame) {
 
 fn says(words: &str) -> bool {
     told().is_some_and(|told| told.contains(words))
+}
+
+const RESCUED: &str = "FastNotes-救援-未驗證";
+const NEW_PASSWORD: &str = "another long password";
+
+/// One saved note and a damaged copy of the header. Even that copy must stay as it is.
+fn for_rescue(root: &Path) -> zeroize::Zeroizing<String> {
+    std::fs::create_dir_all(root.join("out")).unwrap();
+    let place = Place::new(&root.join("notes"), 256 << 20);
+    let (made, key) = place.create(PASSWORD).unwrap();
+    let mut desk = Desk::new(made, SystemClock, SystemRng, 0);
+    desk.start_writing(false).unwrap();
+    desk.begin(Home::Mine).unwrap();
+    let now = Instant::now();
+    desk.touched(now);
+    desk.save("花園", "種下向日葵", now).unwrap();
+    desk.mark(now).unwrap();
+    drop(desk);
+    std::fs::write(root.join("notes/vault/vault.hdr2"), "x").unwrap();
+    key
+}
+
+/// Keep empty directories too. Compare without printing the contents on failure.
+fn originals(folder: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(originals(&path));
+            all.push((path, None));
+        } else {
+            let bytes = std::fs::read(&path).unwrap();
+            all.push((path, Some(bytes)));
+        }
+    }
+    all.sort();
+    all
+}
+
+fn fill_rescue(frame: &Frame, original: &str, new: &str, again: &str) {
+    assert_eq!(showing(), "rescue");
+    frame.write(0, original);
+    frame.write(1, new);
+    frame.write(10, again);
+    frame.focus(frame.control(10));
+}
+
+fn still_locked(frame: &Frame) {
+    assert_eq!(showing(), "password");
+    assert!(!key_visible());
+    for field in [0, 1, 10, 3] {
+        assert!(frame.read(field).is_empty());
+    }
+    assert!(shown_text().is_empty());
+    assert!(!says("種下向日葵"));
+}
+
+#[test]
+fn rescue_is_offered_even_when_the_notes_cannot_be_opened() {
+    let root = folder("frame-rescue-failed");
+    let notes = root.join("notes");
+    let out = root.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(notes.join("vault"), "x").unwrap();
+    let frame = Frame::new(&notes);
+    assert_eq!(showing(), "failed");
+    assert_eq!(rescue_choices(), (true, true));
+    rescue_into(&out);
+    frame.until_shown("rescue");
+}
+
+#[test]
+fn a_rescue_can_be_cancelled_and_needs_both_passwords() {
+    let root = folder("frame-rescue-form");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    let _key = for_rescue(&root);
+    let before = originals(&notes);
+    let frame = Frame::new(&notes);
+    assert_eq!(rescue_choices(), (true, true));
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    assert!(says("未驗證"));
+    frame.resize(300, 200);
+    let (wide, high) = frame.inside();
+    let (words, needed, around) = gate_places().unwrap();
+    assert!(within(around, [0.0, 0.0, wide, high]));
+    assert!(words[3] >= needed);
+    for (new, again) in [("short", "short"), (NEW_PASSWORD, "different")] {
+        fill_rescue(&frame, PASSWORD, new, again);
+        frame.press(VK_RETURN, false);
+        assert_eq!(showing(), "rescue");
+    }
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    // From the last field past the primary action and the other way of unlocking.
+    for _ in 0..3 {
+        frame.key(VK_TAB, false);
+    }
+    frame.key(VK_RETURN, false);
+    still_locked(&frame);
+    assert!(originals(&notes) == before);
+    assert!(!out.join(RESCUED).exists());
+
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, "wrong original", NEW_PASSWORD, NEW_PASSWORD);
+    frame.press(VK_RETURN, false);
+    assert_eq!((showing(), settled()), ("busy", Some(false)));
+    frame.until_shown("rescue");
+    assert!(!key_visible());
+    assert!(originals(&notes) == before);
+    assert!(!out.join(RESCUED).exists());
+}
+
+#[test]
+fn a_rescue_needs_the_new_password_and_stays_unverified_after_reopening() {
+    let root = folder("frame-rescue-open");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    let _key = for_rescue(&root);
+    let before = originals(&notes);
+    let frame = Frame::new(&notes);
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    frame.press(VK_RETURN, false);
+    assert_eq!((showing(), settled()), ("busy", Some(false)));
+    frame.until_shown("rescued");
+    assert!(key_visible());
+    assert!(says(RESCUED) && says("復原金鑰") && says("缺"));
+    // A held Enter from the form must not dismiss the key.
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "rescued");
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    still_locked(&frame);
+    frame.write(0, PASSWORD);
+    frame.focus(frame.control(0));
+    frame.press(VK_RETURN, false);
+    assert_eq!(showing(), "busy");
+    frame.until_shown("password");
+    let read = |frame: &Frame| {
+        frame.write(0, NEW_PASSWORD);
+        frame.focus(frame.control(0));
+        frame.key(VK_RETURN, false);
+        frame.until_shown("notes");
+        assert!(says("未驗證"));
+        frame.key(VK_F, true);
+        frame.write(2, "向日葵");
+        frame.key(VK_RETURN, false);
+        assert_eq!(frame.read(3), "花園");
+        assert_eq!(shown_text(), "種下向日葵");
+        assert!(says("未驗證"));
+    };
+    read(&frame);
+    frame.lock();
+    still_locked(&frame);
+    drop(frame);
+
+    let frame = Frame::new(&notes);
+    assert_eq!(showing(), "password");
+    open_rescued(&out.join(RESCUED));
+    frame.until_shown("password");
+    read(&frame);
+    drop(frame);
+    assert!(originals(&notes) == before);
+}
+
+#[test]
+fn a_lock_during_rescue_and_sleep_after_it_leave_no_key_or_notes_on_screen() {
+    let root = folder("frame-rescue-lock");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    let key = for_rescue(&root);
+    let before = originals(&notes);
+    let frame = Frame::new(&notes);
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    answered_and_locked(&frame, 10);
+    still_locked(&frame);
+    drop(frame);
+
+    let frame = Frame::new(&notes);
+    let other = root.join("another");
+    std::fs::create_dir_all(&other).unwrap();
+    rescue_into(&other);
+    frame.until_shown("rescue");
+    // From the first field to the button for the original recovery key.
+    for _ in 0..4 {
+        frame.key(VK_TAB, false);
+    }
+    frame.key(VK_RETURN, false);
+    fill_rescue(&frame, &key, NEW_PASSWORD, NEW_PASSWORD);
+    frame.key(VK_RETURN, false);
+    frame.until_shown("rescued");
+    assert!(key_visible());
+    frame.send(WM_POWERBROADCAST, PBT_APMSUSPEND as usize, 0);
+    still_locked(&frame);
+    drop(frame);
+    assert!(originals(&notes) == before);
 }
 
 #[test]

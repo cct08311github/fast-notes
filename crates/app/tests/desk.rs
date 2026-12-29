@@ -283,3 +283,11 @@ fn a_note_that_was_taken_into_another_is_not_written_over() {
     assert_eq!(desk.open_note(), Some(id));
     assert_eq!(kept(&desk), merged);
 }
+
+#[test]
+fn damaged_notes_offer_rescue_even_without_a_backup() {
+    for kind in [ErrorKind::Unusable, ErrorKind::Damaged] {
+        let words = fastnotes_app::desk::explain_store(kind);
+        assert!(words.contains("備份") && words.contains("救援到新庫"), "{words}");
+    }
+}

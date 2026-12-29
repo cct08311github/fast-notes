@@ -458,3 +458,88 @@ fn a_segment_is_dropped_after_a_failure() {
         .is_err());
     assert_eq!(disk.operations(), writes, "nothing more was touched");
 }
+
+#[test]
+fn rescue_crosses_a_hole_without_trusting_the_commit_or_taking_a_bad_record() {
+    let (mut disk, path, _) = sample();
+    let mut bytes = disk.bytes(&path).unwrap().to_vec();
+    let positions = records(&bytes);
+    bytes[positions[1].0 + 40] ^= 1; // The first Commit.
+    bytes[positions[2].0 + 4..positions[2].0 + 8].fill(0xff); // The next Put.
+    disk.put(&path, bytes.clone());
+    let mut kept = Vec::new();
+    let scan = rescue_segment(&mut disk, &path, &mk(), &VAULT, |r| {
+        kept.push((r.object, r.kind, r.content.to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    assert!(scan.damaged && !scan.limited);
+    assert_eq!(
+        kept,
+        [
+            ([1; 16], RecordKind::Put, b"alpha".to_vec()),
+            ([1; 16], RecordKind::Delete, Vec::new()),
+            ([3; 16], RecordKind::Put, b"delta".to_vec()),
+        ]
+    );
+    assert_eq!(disk.bytes(&path).unwrap(), bytes);
+    assert!(read(&mut disk, &path).unwrap().transactions.is_empty());
+}
+
+#[test]
+fn rescue_budgets_each_marker_even_when_its_length_is_invalid() {
+    let (mut disk, path, _) = sample();
+    let mut bytes = disk.bytes(&path).unwrap()[..START].to_vec();
+    bytes.extend(b"FNR1".repeat(32_768));
+    let budget = bytes.len() as u64 * 4;
+    disk.put(&path, bytes);
+    let scan = rescue_segment(&mut disk, &path, &mk(), &VAULT, |_| panic!()).unwrap();
+    assert!(scan.limited && scan.damaged);
+    assert!((budget - 39..=budget).contains(&scan.tried));
+    assert!(disk.operations() < 16_000);
+}
+
+#[test]
+fn rescue_reads_a_marker_straddling_two_blocks_once_and_checks_the_vault() {
+    let mut disk = MemDisk::default();
+    let mut segment = Segment::create(
+        &mut disk,
+        Path::new("live"),
+        &mk(),
+        header([81; 16], [0; 16], 0, chain_start(&VAULT)),
+        0,
+    )
+    .unwrap();
+    let mut large = record(RecordKind::Put, [1; 16], 1, CLOCK, b"");
+    let len = 65_534 - large.stored_len() as usize;
+    large.content.resize(len, 1);
+    let next = record(RecordKind::Put, [2; 16], 1, CLOCK, b"kept");
+    segment
+        .append(&mut disk, &[large, next], CLOCK, &mut CountingRng(1))
+        .unwrap();
+    let path = segment.path();
+    let mut bytes = disk.bytes(path).unwrap().to_vec();
+    bytes[0] ^= 1; // The second header still holds.
+    bytes[START] ^= 1;
+    disk.put(path, bytes);
+    let mut kept = Vec::new();
+    rescue_segment(&mut disk, path, &mk(), &VAULT, |r| {
+        kept.push(r.content.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(kept, [b"kept"]);
+    assert!(rescue_segment(&mut disk, path, &mk(), &[7; 16], |_| panic!()).is_err());
+}
+
+#[test]
+fn rescue_reports_cancellation_and_never_carries_on_after_it() {
+    let (mut disk, path, _) = sample();
+    let mut calls = 0;
+    let stopped = rescue_segment(&mut disk, &path, &mk(), &VAULT, |_| {
+        calls += 1;
+        Err(ErrorKind::Cancelled.into())
+    });
+    assert_eq!(stopped.unwrap_err().kind, ErrorKind::Cancelled);
+    assert_eq!(calls, 1);
+}
