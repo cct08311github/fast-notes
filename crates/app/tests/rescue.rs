@@ -143,6 +143,8 @@ fn rescue_after_a_lost_checkpoint_and_a_hole_never_changes_the_source() {
     drop(desk);
     let read = again.unlock(&password(NEW)).unwrap();
     assert_eq!(read.note(A).unwrap().text, TEXT);
+    // Windows enforces the exclusive lock even for a read of vault.lock.
+    drop(read);
     for bytes in snapshot(&root).values() {
         for plain in [TEXT, NEW, ORIGINAL, "未驗證"] {
             assert!(!bytes.windows(plain.len()).any(|s| s == plain.as_bytes()));
@@ -332,11 +334,12 @@ fn restore_in_progress_blocks_rescue_without_resuming_it() {
     drop(notes);
     let source = parent.join("source");
     let lock = fs::File::create(source.join("restore.lock")).unwrap();
-    lock.try_lock().unwrap();
     let before = snapshot(&source);
+    lock.try_lock().unwrap();
     let result = place.rescue(&parent, &recovery, NEW, stop());
     assert!(matches!(result, Err(e) if e.kind == ErrorKind::Locked));
     assert!(!parent.join(RESULT).exists());
+    drop(lock);
     assert!(snapshot(&source) == before);
 }
 
