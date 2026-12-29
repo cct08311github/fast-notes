@@ -748,3 +748,62 @@ impl Notice {
         buttons.get_mut(at)?.event(&Event::Key(key)).then_some(at)
     }
 }
+
+#[test]
+fn rescue_notices_keep_the_key_and_buttons_in_view() -> windows::core::Result<()> {
+    use fastnotes_note::library::rescue::Report;
+
+    let renderer = Renderer::with_locale("zh-TW")?;
+    let report = Report {
+        versions: 12_345,
+        files: 4200,
+        missing_files: 818,
+        length_conflicts: 320,
+        damaged_segments: 150,
+        newer_segments: 7,
+        no_live: true,
+        unreadable_dirs: 1,
+        limited: 3,
+        rejected: 621,
+        conflicts: 2400,
+        outside: true,
+    };
+    let saved = crate::place::Rescued {
+        place: crate::place::Place::new(std::path::Path::new("example"), 256 << 20),
+        key: Zeroizing::new("X".repeat(44)),
+        report,
+    };
+    let full = saved.words();
+    let mut result = Notice::rescued(&full, saved.key);
+    let mut failed = Notice::failed(&"字".repeat(80), true);
+    assert_eq!(failed.card.buttons.len(), 4);
+
+    // The smallest size is the client area on a 1024 x 768 display at 200%.
+    // Grow again to check that fitting a short window did not discard details.
+    for (w, h) in [(960., 600.), (624., 440.), (496., 325.), (960., 600.)] {
+        let bounds = Rect::new(0., 0., w, h);
+        let fits = |r: Rect| r.x >= 0. && r.y >= 0. && r.right() <= w && r.bottom() <= h;
+        for notice in [&mut failed, &mut result] {
+            notice.layout(bounds, &renderer);
+            let card = notice.card.rect();
+            assert!(fits(card), "{card:?} in {bounds:?}");
+            for button in &notice.card.buttons {
+                let r = button.rect;
+                assert!(fits(r) && r.x >= card.x && r.y >= card.y);
+                assert!(r.right() <= card.right() && r.bottom() <= card.bottom());
+            }
+        }
+        assert!(result.key.is_some() && fits(result.place));
+        assert!(result.place.bottom() <= result.card.rect().y);
+        let words = &result.card.reason;
+        for part in ["FastNotes-救援-未驗證", "12345", "4200", "缺"] {
+            assert!(words.contains(part));
+        }
+        if h == 325. {
+            assert!(words.contains("救援說明"));
+        } else {
+            assert_eq!(words, &full);
+        }
+    }
+    Ok(())
+}

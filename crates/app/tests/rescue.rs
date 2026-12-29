@@ -119,6 +119,10 @@ fn rescue_after_a_lost_checkpoint_and_a_hole_never_changes_the_source() {
     assert!(rescued.words().contains(RESULT));
     assert_eq!(rescued.report.damaged_segments, 1);
     assert!(rescued.words().contains("1 個缺損分段"));
+    let brief = rescued.brief();
+    assert!(brief.contains(RESULT) && brief.contains("救援說明"));
+    assert!(brief.contains("個附件") && brief.contains("缺損"));
+    assert!(brief.len() < rescued.words().len());
     assert!(!rescued.report.no_live);
     assert!(snapshot(&source) == before);
 

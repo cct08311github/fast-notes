@@ -1,6 +1,6 @@
 # FastNotes 交接
 
-**接力棒：** 可接手（Codex 主責，2026-12-29）。Issue #4 工作分支 `codex/4-damaged-vault-rescue`，目標 `main`。試用回報優先。
+**接力棒：** 進行中：Codex（2026-12-29 07:46 UTC+8）。Issue #4 工作分支 `codex/4-damaged-vault-rescue`，目標 `main`。試用回報優先。
 
 **禁止發佈。** PR #1、#3 已合併，舊分支已刪。主線 `0a4320b` 尚未審完全版。發佈前須補審全部程式碼及安全，修正後複查通過。合併前核對最新提交的 ai-review 變更收據、`check (windows-latest)` 和 `public-check`。
 
