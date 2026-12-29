@@ -1,6 +1,6 @@
 # FastNotes 交接
 
-**接力棒：** 可接手（Codex 主責，2026-12-29）。Issue #4 工作分支 `codex/4-damaged-vault-rescue`，目標 `main`。試用回報優先。
+**接力棒：** 進行中（Claude，2026-12-30，使用者指定的單項修改）。從救援分支 `codex/4-damaged-vault-rescue` 開 `claude/project-thread-1slg9k`，把整庫還原改成單一 `data/` 資料夾、改名兩次，並保存還原結果。完成後併回救援分支。在這之前請不要在救援分支開工，兩邊會改到 `place.rs`、`win/frame.rs`。
 
 **禁止發佈。** PR #1、#3 已合併，舊分支已刪。主線 `0a4320b` 尚未審完全版。發佈前須補審全部程式碼及安全，修正後複查通過。合併前核對最新提交的 ai-review 變更收據、`check (windows-latest)` 和 `public-check`。
 
