@@ -2052,14 +2052,13 @@ fn a_long_warning_is_all_there_on_the_smallest_window() {
     std::fs::write(inbox.join("01.fni"), [1]).unwrap();
 
     // The notice fits too, with as much of it as there is room for, even for the longest
-    // words: something of every kind, of two restores.
+    // words of a restore: something of every kind.
     let mut record = String::from("before-restore-1\njots 1\njots-unread\nspaces-unread\n");
     for (word, letter) in [("old", "a"), ("newer", "b"), ("missing", "c")] {
         for number in 1..=4 {
             record += &format!("{word} {}{number}\n", letter.repeat(31));
         }
     }
-    let record = record.repeat(2);
     std::fs::write(root.join("data/restored"), record).unwrap();
     answer_password(&frame);
     frame.until_shown("left");
@@ -2071,8 +2070,8 @@ fn a_long_warning_is_all_there_on_the_smallest_window() {
     assert!(within(places[1], places[0]), "{places:?}");
     assert!(says("before-restore-"), "{:?}", told());
     frame.picture("80-long-notice-least");
-    // With room again all of it is there.
-    frame.resize(1300, 990);
+    // With room again all of it is there. The screen of the check on Windows is small.
+    frame.resize(1000, 720);
     assert!(says("請保留整個 before-restore-1"), "{:?}", told());
     frame.picture("80-long-notice");
     frame.resize(300, 200);

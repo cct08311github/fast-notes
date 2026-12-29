@@ -669,7 +669,12 @@ impl App {
 
     /// Asks for a password, or for a new one if there are no notes yet.
     fn first(&mut self) {
+        let old_layout = self.place.is_old_layout();
         let settled = self.place.settle();
+        if old_layout != self.place.is_old_layout() {
+            // The notes are elsewhere now, and so is where to jot down for them.
+            self.inbox = None;
+        }
         match settled.and_then(|ended| Ok((ended, self.place.is_empty()?))) {
             Ok((ended, empty)) => {
                 if ended {

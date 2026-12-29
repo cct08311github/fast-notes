@@ -960,13 +960,13 @@ fn junctions_are_not_rescue_destinations_or_source_directories() {
     assert!(snapshot(&source) == before);
     fs::remove_dir(out.join(RESULT)).unwrap();
     fs::create_dir(parent.join("empty")).unwrap();
-    junction(r"source\vault\live\alias.fns", "empty");
+    junction(r"source\data\vault\live\alias.fns", "empty");
     let before = snapshot(&source);
     let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
     assert_eq!(saved.report.damaged_segments, 1);
     assert!(snapshot(&source) == before);
     fs::rename(vault.join("live"), parent.join("segments")).unwrap();
-    junction(r"source\vault\live", "segments");
+    junction(r"source\data\vault\live", "segments");
     let before = snapshot(&source);
     assert!(place.rescue(&out, &recovery, NEW, stop()).is_err());
     assert!(!out.join(RESULT).exists());

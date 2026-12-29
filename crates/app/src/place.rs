@@ -790,18 +790,34 @@ impl Place {
                 .by_ref()
                 .take_while(|line| aside(line.as_bytes()).is_none())
                 .any(|line| line == "moved");
-            // With `data` there it is no mere move: what is there is set aside, and that
-            // has to be told, though nothing says what did not come along.
-            let had = present(&self.data).map_err(|e| failed(e))?;
-            if moved && had {
-                let told: String = text
-                    .lines()
-                    .map(|line| if line == "moved" { "unclear" } else { line })
-                    .flat_map(|line| [line, "\n"])
-                    .collect();
-                write_in(&there.root, RECORD, told.as_bytes(), rename)?;
+            if moved {
+                // With `data` there, or set aside by a run before this one, it is no
+                // mere move. That has to be told, though nothing says what did not come
+                // along.
+                let had = present(&self.data).map_err(|e| failed(e))?;
+                let named = self.root.join(text.lines().next().unwrap_or_default());
+                let set = present(&named).map_err(|e| failed(e))?;
+                if had || set {
+                    // The copy is all there is of the notes, so its mark must stay
+                    // whatever fails: `data` goes first, so that [`Place::swap`] finds
+                    // none.
+                    if had {
+                        let to = match set {
+                            true => self.root.join(self.free_name()?),
+                            false => named,
+                        };
+                        rename(&self.data, &to).map_err(|e| failed(e))?;
+                    }
+                    let told: String = text
+                        .lines()
+                        .map(|line| if line == "moved" { "unclear" } else { line })
+                        .flat_map(|line| [line, "\n"])
+                        .collect();
+                    write_in(&there.root, RECORD, told.as_bytes(), rename)?;
+                    return self.swap(rename);
+                }
             }
-            return Ok(self.swap(rename)? && (had || !moved));
+            return Ok(self.swap(rename)? && !moved);
         }
         if present(&self.data).map_err(|e| failed(e))? {
             return Ok(false);
@@ -1832,31 +1848,32 @@ mod tests {
 
     #[test]
     fn a_move_of_the_layout_beside_data_is_told_of_as_a_restore() {
-        for n in 0.. {
-            let mut place = stopped(&format!("moved-data-{n}"));
-            let mark = place.next().root.join(RECORD);
-            std::fs::write(mark, "before-restore-1\nmoved\n").unwrap();
-            let done = place.settle_by(&mut cut_at(n));
-            let ended = match done {
-                Ok(ended) => ended,
-                Err(_) => {
-                    let mut again = Place::new(&place.root, 0);
-                    // Unless nothing had moved, as then the mark is gone.
-                    if !again.settle().unwrap() {
-                        assert!(all(&again.data, "here"), "{n}");
-                        continue;
-                    }
-                    place = again;
-                    true
+        // One rename fails, or all from there on.
+        for for_good in [false, true] {
+            for n in 0.. {
+                let what = format!("{for_good} {n}");
+                let mut place = stopped(&format!("moved-data-{for_good}-{n}"));
+                let mark = place.next().root.join(RECORD);
+                std::fs::write(mark, "before-restore-1\nmoved\n").unwrap();
+                let done = match for_good {
+                    true => place.settle_by(&mut cut_at(n)),
+                    false => place.settle_by(&mut failing(&[n])),
+                };
+                let through = done.is_ok();
+                if !through {
+                    // The mark of the only copy of the notes stays.
+                    assert!(place.unfinished(), "{what}");
+                    place = Place::new(&place.root, 0);
+                    assert!(place.settle().unwrap(), "{what}");
                 }
-            };
-            assert!(ended, "{n}");
-            assert!(all(&place.data, "restored"), "{n}");
-            assert!(all(&place.root.join("before-restore-1"), "here"), "{n}");
-            let told = place.told().unwrap();
-            assert!(told.contains("請保留整個 before-restore-1"), "{told}");
-            if n > 2 {
-                break;
+                assert!(all(&place.data, "restored"), "{what}");
+                assert!(all(&place.root.join("before-restore-1"), "here"), "{what}");
+                let told = place.told().unwrap();
+                assert!(told.contains("請保留整個 before-restore-1"), "{told}");
+                if through {
+                    assert_eq!(n, 3, "{what}");
+                    break;
+                }
             }
         }
     }
