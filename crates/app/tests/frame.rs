@@ -1337,6 +1337,34 @@ fn a_rescue_can_be_cancelled_and_needs_both_passwords() {
 }
 
 #[test]
+fn after_cancelling_the_form_or_closing_a_busy_rescue_the_original_unlocks() {
+    let root = folder("frame-rescue-back");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    let _key = for_rescue(&root);
+    for busy in [false, true] {
+        let before = originals(&notes);
+        let frame = Frame::new(&notes);
+        rescue_into(&out);
+        frame.until_shown("rescue");
+        if busy {
+            fill_rescue(&frame, "wrong original", NEW_PASSWORD, NEW_PASSWORD);
+            frame.press(VK_RETURN, false);
+            assert_eq!(showing(), "busy");
+            frame.send(WM_CLOSE, 0, 0);
+        } else {
+            frame.key(VK_ESCAPE, false);
+        }
+        frame.until_shown("password");
+        still_locked(&frame);
+        assert!(originals(&notes) == before);
+        frame.write(0, PASSWORD);
+        frame.focus(frame.control(0));
+        frame.key(VK_RETURN, false);
+        frame.until_shown("notes");
+    }
+}
+
+#[test]
 fn escape_wins_even_if_the_error_is_already_waiting_for_the_window() {
     let root = folder("frame-rescue-escape");
     let (notes, out) = (root.join("notes"), root.join("out"));
@@ -1384,6 +1412,10 @@ fn a_rescue_needs_the_new_password_and_stays_unverified_after_reopening() {
     frame.until_shown("rescued");
     assert!(key_visible());
     assert!(says(RESCUED) && says("復原金鑰") && says("缺"));
+    let asked = answer_dialog("FastNotes", IDNO);
+    frame.send(WM_CLOSE, 0, 0);
+    assert!(asked.join().unwrap());
+    assert!(key_visible());
     restore_out_of(&out);
     assert_eq!(showing(), "rescued");
     // A held Enter from the form must not dismiss the key.

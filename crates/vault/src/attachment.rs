@@ -136,11 +136,13 @@ fn add_as<D: Disk>(
         Ok(Some(Stored { id, len }))
     });
     if !matches!(written, Ok(Some(_))) {
-        // Only the file created above. A cleanup failure is a destination
-        // failure even if the original could not be read.
+        // Clean up only the file created above. Preserve the first write
+        // error. On source loss alone the destination must still be clean.
         drop(file);
-        disk.remove(&path)?;
-        disk.sync_dir(&folder)?;
+        let cleaned = disk.remove(&path).and_then(|()| disk.sync_dir(&folder));
+        if written.is_ok() {
+            cleaned?;
+        }
     }
     written
 }

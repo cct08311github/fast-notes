@@ -128,53 +128,65 @@ pub fn unlock<D: Disk>(
 
 /// In a damaged vault only a history segment, or the second copy of a file
 /// header, may still name the outside header. These are hints, never proof.
-/// Keep the normal checks and a bounded number of additional candidates.
+/// Use one budget for all directories. Only an authenticated header can
+/// select a vault, with the same identity check as a normal unlock.
 pub fn unlock_for_rescue<D: Disk>(
     disk: &mut D,
     root: &Path,
     anchors: &Path,
     mut with: impl FnMut(&mut D, &HeaderPaths) -> Result<Unlocked>,
 ) -> Result<(Layout, Unlocked)> {
-    let mut failure = match unlock(disk, root, anchors, &mut with) {
-        Err(e) if may_be_misled(e.kind) => e,
-        done => return done,
-    };
-    let mut tried = BTreeSet::new();
-    for dir in ["live", "hist", "recovered"] {
-        let paths = match disk.list(&root.join(dir)) {
-            Ok(paths) => paths,
-            Err(e) if matches!(e.kind, ErrorKind::NotFound | ErrorKind::Io) => continue,
-            Err(e) => return Err(e),
+    // Three directories of up to 10,000 files with two claims each, plus
+    // the two local headers. Bound the set even for other Disk implementations.
+    const MAX_HINTS: usize = 65_536;
+    let mut failure = Error::new(ErrorKind::NotFound);
+    let mut seen = BTreeSet::new();
+    let mut tries = 0;
+    for dir in [None, Some("live"), Some("hist"), Some("recovered")] {
+        let paths = if let Some(dir) = dir {
+            match disk.list(&root.join(dir)) {
+                Ok(paths) => paths,
+                Err(e) if matches!(e.kind, ErrorKind::NotFound | ErrorKind::Io) => continue,
+                Err(e) => return Err(e),
+            }
+        } else {
+            vec![root.join("vault.hdr"), root.join("vault.hdr2")]
         };
         for path in paths {
-            if !rescue_file(&path, dir == "recovered") {
-                continue;
-            }
-            for offset in [0, SECOND_COPY] {
-                if (dir == "live" && offset == 0) || (offset != 0 && saved_tail(&path)) {
-                    continue; // Already tried by unlock, or no second copy.
-                }
-                let id = match claimed_at(disk, &path, b"FNSG", 7, offset) {
+            let (magic, at, offsets): (_, _, &[u64]) = match dir {
+                None => (b"FNVH", 8, &[0]),
+                Some(dir) if !rescue_file(&path, dir == "recovered") => continue,
+                Some(_) if saved_tail(&path) => (b"FNSG", 7, &[0]),
+                Some(_) => (b"FNSG", 7, &[0, SECOND_COPY]),
+            };
+            for &offset in offsets {
+                let id = match claimed_at(disk, &path, magic, at, offset) {
                     Ok(id) => id,
                     Err(e) if matches!(e.kind, ErrorKind::Cancelled | ErrorKind::TooLarge) => {
                         return Err(e);
                     }
                     Err(_) => continue,
                 };
-                let layout = Layout::new(root, anchors, &id);
-                if tried.contains(&id) {
+                if !seen.insert(id) {
                     continue;
                 }
-                if let Err(e) = disk.open_to_read(&layout.header.outside) {
-                    if matches!(e.kind, ErrorKind::Cancelled | ErrorKind::TooLarge) {
-                        return Err(e);
-                    }
-                    continue;
-                }
-                if tried.len() == CLAIMS {
+                if seen.len() > MAX_HINTS {
                     return Err(ErrorKind::TooLarge.into());
                 }
-                tried.insert(id);
+                let layout = Layout::new(root, anchors, &id);
+                // A local header can open on its own. A segment alone cannot.
+                if dir.is_some() {
+                    if let Err(e) = disk.open_to_read(&layout.header.outside) {
+                        if matches!(e.kind, ErrorKind::Cancelled | ErrorKind::TooLarge) {
+                            return Err(e);
+                        }
+                        continue;
+                    }
+                }
+                if tries == CLAIMS {
+                    return Err(ErrorKind::TooLarge.into());
+                }
+                tries += 1;
                 match unlock_at(disk, root, anchors, &layout, &mut with) {
                     Err(e) if may_be_misled(e.kind) => {
                         if failure.kind == ErrorKind::NotFound || e.kind == ErrorKind::OutOfMemory {

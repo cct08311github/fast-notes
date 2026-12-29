@@ -44,11 +44,15 @@ fn ordinary(path: &Path) -> Result<Metadata> {
         std::io::ErrorKind::NotFound => ErrorKind::NotFound.into(),
         _ => failed(e),
     })?;
+    check_kind(meta)
+}
+
+fn check_kind(meta: Metadata) -> Result<Metadata> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        const REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & REPARSE_POINT != 0 {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
             return Err(ErrorKind::Damaged.into());
         }
     }
@@ -136,6 +140,22 @@ impl Disk for Source<'_> {
         if !self.inspect(path)?.is_file() {
             return Err(ErrorKind::Damaged.into());
         }
+        // Refuse a final component swapped for a link since inspection.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(path)
+                .map_err(|e| failed(e))?;
+            if !check_kind(file.metadata().map_err(|e| failed(e))?)?.is_file() {
+                return Err(ErrorKind::Damaged.into());
+            }
+            Ok(file)
+        }
+        #[cfg(not(windows))]
         RealDisk.open_to_read(path)
     }
 
@@ -310,8 +330,7 @@ impl Place {
             .and_then(|()| RealDisk.sync_dir(&root));
         if let Err(e) = finish {
             drop(marker);
-            RealDisk.remove(&path)?;
-            RealDisk.sync_dir(&root)?;
+            let _ = RealDisk.remove(&path).and_then(|()| RealDisk.sync_dir(&root));
             return Err(e);
         }
         Ok(Rescued { place, key, report })

@@ -22,6 +22,25 @@ const MAX_RECORDS: usize = 500_000;
 const MAX_FILES: usize = 100_000;
 const BATCH: u64 = 8 << 20;
 
+fn check_capacity(bytes: u64, records: usize, files: usize) -> Result<()> {
+    if bytes > MAX_BYTES || records > MAX_RECORDS || files > MAX_FILES {
+        return Err(ErrorKind::TooLarge.into());
+    }
+    Ok(())
+}
+
+#[test]
+fn rescue_capacity_includes_the_last_record_and_its_attachments() {
+    assert!(check_capacity(MAX_BYTES, MAX_RECORDS, MAX_FILES).is_ok());
+    for result in [
+        check_capacity(MAX_BYTES + 1, 1, 0),
+        check_capacity(1, MAX_RECORDS + 1, 0),
+        check_capacity(1, 1, MAX_FILES + 1),
+    ] {
+        assert!(matches!(result, Err(e) if e.kind == ErrorKind::TooLarge));
+    }
+}
+
 /// Counts describe the material that survived, never the amount lost.
 #[derive(Debug, Default)]
 pub struct Report {
@@ -85,6 +104,9 @@ struct Gathered {
 impl Gathered {
     fn keep(&mut self, owner: &Personal, mut record: Record) -> Result<()> {
         let id = Id(record.object);
+        if id == Settings::id() {
+            return Ok(());
+        }
         let deleted = record.kind == RecordKind::Delete;
         if record.version.is_some()
             || record.object_generation == 0
@@ -109,7 +131,7 @@ impl Gathered {
                 return Ok(());
             };
             // Never reinstate previous backup locations or team credentials.
-            if object.is_inner() || id == Settings::id() {
+            if object.is_inner() {
                 return Ok(());
             }
             let Ok(document) = parsed(&object) else {
@@ -129,9 +151,7 @@ impl Gathered {
             self.report.versions += 1;
         }
         self.bytes = self.bytes.saturating_add(record.stored_len());
-        if self.bytes > MAX_BYTES || self.records.len() >= MAX_RECORDS || self.files.len() > MAX_FILES {
-            return Err(ErrorKind::TooLarge.into());
-        }
+        check_capacity(self.bytes, self.records.len() + 1, self.files.len())?;
         self.records.insert(key, record);
         Ok(())
     }
@@ -162,6 +182,7 @@ impl<'a, S: Disk> Rescue<'a, S> {
         for folder in [&layout.live, &layout.hist, &layout.recovered] {
             let paths = match disk.list(folder) {
                 Ok(paths) => paths,
+                Err(e) if e.kind == ErrorKind::NotFound && folder != &layout.live => continue,
                 Err(e) if matches!(e.kind, ErrorKind::Io | ErrorKind::NotFound) => {
                     found.report.damaged_segments += 1;
                     continue;

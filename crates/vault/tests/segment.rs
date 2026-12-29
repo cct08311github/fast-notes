@@ -462,6 +462,18 @@ fn a_segment_is_dropped_after_a_failure() {
 }
 
 #[test]
+fn rescue_limits_tails_to_recovered_and_reports_a_truncated_header_area() {
+    let tail = Path::new("only.TAIL");
+    assert!(!rescue_file(tail, false));
+    assert!(rescue_file(tail, true));
+    let (mut disk, path, _) = sample();
+    let bytes = disk.bytes(&path).unwrap()[..FILE_HEADER_LEN].to_vec();
+    disk.put(&path, bytes);
+    let scan = rescue_segment(&mut disk, &path, &mk(), &VAULT, |_| panic!()).unwrap();
+    assert!(scan.damaged && !scan.limited);
+}
+
+#[test]
 fn rescue_crosses_a_hole_without_trusting_the_commit_or_taking_a_bad_record() {
     let (mut disk, path, _) = sample();
     let mut bytes = disk.bytes(&path).unwrap().to_vec();

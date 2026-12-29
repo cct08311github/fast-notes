@@ -357,6 +357,22 @@ fn rescue_finds_records_already_set_aside_by_a_previous_open() {
 }
 
 #[test]
+fn rescue_stops_at_the_directory_limit_before_creating_any_output() {
+    let (parent, place, mut notes, recovery) = fixture("limit");
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    let dir = parent.join("source/vault/hist");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..=10_000 {
+        fs::File::create_new(dir.join(i.to_string())).unwrap();
+    }
+    let result = place.rescue(&parent, &recovery, NEW, stop());
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::TooLarge));
+    assert!(!parent.join(RESULT).exists());
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 10_001);
+}
+
+#[test]
 fn conflicting_versions_survive_but_an_unreadable_object_is_never_imported() {
     use fastnotes_vault::header::open_with_password;
     use fastnotes_vault::real_disk::RealDisk;
@@ -408,6 +424,14 @@ fn conflicting_versions_survive_but_an_unreadable_object_is_never_imported() {
         delete(8, 103),
         delete(8, 104),
         delete(12, 105),
+        Record {
+            object: Settings::id().0,
+            ..delete(7, 100)
+        },
+        Record {
+            object: Settings::id().0,
+            ..delete(7, 101)
+        },
     ];
     segment.append(&mut RealDisk, &rows, 200, &mut SystemRng).unwrap();
     drop(segment);

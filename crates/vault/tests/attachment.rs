@@ -321,5 +321,16 @@ fn rescue_infers_inline_lengths_including_exact_chunk_boundaries() {
         assert_eq!(write(&mut dest).unwrap(), Some(file));
         assert_eq!(write(&mut dest).unwrap_err().kind, ErrorKind::Exists);
         assert!(read(&mut dest, &target, &to, &file).unwrap() == data);
+        if len == CHUNK || len == 2 * CHUNK {
+            let old = path(&original, &file.id);
+            let good = disk.bytes(&old).unwrap().to_vec();
+            for extra in [1, 16] {
+                let mut bad = good.clone();
+                bad.resize(bad.len() + extra, 0);
+                disk.put(&old, bad);
+                let result = Attachment::for_rescue(&mut disk, &original, &from, file.id);
+                assert!(matches!(result, Err(e) if e.kind == ErrorKind::Damaged));
+            }
+        }
     }
 }
