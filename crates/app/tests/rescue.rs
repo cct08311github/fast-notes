@@ -117,7 +117,7 @@ fn rescue_after_a_lost_checkpoint_and_a_hole_never_changes_the_source() {
     assert!(rescued.words().contains("未驗證"));
     assert!(rescued.words().contains(RESULT));
     assert_eq!(rescued.report.damaged_segments, 1);
-    assert_eq!(snapshot(&source), before);
+    assert!(snapshot(&source) == before);
 
     let root = parent.join(RESULT);
     let again = place.rescued(&root).unwrap();
@@ -148,7 +148,7 @@ fn rescue_after_a_lost_checkpoint_and_a_hole_never_changes_the_source() {
             assert!(!bytes.windows(plain.len()).any(|s| s == plain.as_bytes()));
         }
     }
-    assert_eq!(snapshot(&source), before);
+    assert!(snapshot(&source) == before);
 }
 
 #[test]
@@ -216,11 +216,11 @@ fn rescue_preserves_ids_and_reencrypts_only_readable_files() {
         &library.header().vault(),
     );
     assert!(!attachment::path(&to, &bad.id.0).exists());
-    assert_ne!(
-        fs::read(attachment::path(&layout, &good.id.0)).unwrap(),
-        fs::read(attachment::path(&to, &good.id.0)).unwrap()
+    assert!(
+        fs::read(attachment::path(&layout, &good.id.0)).unwrap()
+            != fs::read(attachment::path(&to, &good.id.0)).unwrap()
     );
-    assert_eq!(snapshot(&source), before);
+    assert!(snapshot(&source) == before);
 }
 
 #[test]
@@ -250,13 +250,13 @@ fn rescue_uses_the_outside_header_and_never_touches_a_conflicting_destination() 
     fs::write(dest.join("keep"), b"leave this alone").unwrap();
     let occupied = snapshot(&dest);
     assert!(place.rescue(&parent, &recovery, NEW, stop()).is_err());
-    assert_eq!(snapshot(&dest), occupied);
+    assert!(snapshot(&dest) == occupied);
     let other = parent.join("separate");
     fs::create_dir(&other).unwrap();
     let rescued = place.rescue(&other, &recovery, NEW, stop()).unwrap();
     assert!(rescued.words().contains("標頭"));
     assert_eq!(rescued.place.unlock(&password(NEW)).unwrap().note(A).unwrap().text, TEXT);
-    assert_eq!(snapshot(&source), before);
+    assert!(snapshot(&source) == before);
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn no_data_or_no_authentic_header_means_no_output() {
     let source = parent.join("source");
     let before = snapshot(&source);
     assert!(place.rescue(&parent, &recovery, NEW, stop()).is_err());
-    assert_eq!(snapshot(&source), before);
+    assert!(snapshot(&source) == before);
     for path in before.keys().filter(|path| {
         path.extension().is_some_and(|ext| ext == "hdr" || ext == "hdr2")
     }) {
@@ -275,5 +275,185 @@ fn no_data_or_no_authentic_header_means_no_output() {
     let before = snapshot(&source);
     assert!(place.rescue(&parent, &recovery, NEW, stop()).is_err());
     assert!(!parent.join(RESULT).exists());
-    assert_eq!(snapshot(&source), before);
+    assert!(snapshot(&source) == before);
+}
+
+#[test]
+fn outside_header_with_only_a_second_segment_header_in_history() {
+    let (parent, place, mut notes, recovery) = fixture("history");
+    put(&mut notes, A, TEXT);
+    let source = parent.join("source");
+    drop(notes);
+    let (first, live) = segments(&source);
+    fs::remove_file(first).unwrap();
+    let hist = source.join("vault/hist");
+    fs::create_dir_all(&hist).unwrap();
+    let mut bytes = fs::read(&live).unwrap();
+    bytes[0] ^= 1;
+    fs::write(hist.join("old.fns"), &bytes).unwrap();
+    fs::write(hist.join("duplicate.fns"), &bytes).unwrap();
+    fs::remove_file(live).unwrap();
+    for name in ["vault.hdr", "vault.hdr2"] {
+        fs::write(source.join("vault").join(name), b"broken").unwrap();
+    }
+    let before = snapshot(&source);
+    let rescued = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    assert!(rescued.report.outside);
+    assert_eq!(rescued.report.versions, 1);
+    assert_eq!(rescued.report.conflicts, 0);
+    let read = rescued.place.unlock(&password(NEW)).unwrap();
+    assert_eq!(read.note(A).unwrap().text, TEXT);
+    assert!(snapshot(&source) == before);
+}
+
+#[test]
+fn restore_in_progress_blocks_rescue_without_resuming_it() {
+    let (parent, place, mut notes, recovery) = fixture("restoring");
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    let source = parent.join("source");
+    let lock = fs::File::create(source.join("restore.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let before = snapshot(&source);
+    let result = place.rescue(&parent, &recovery, NEW, stop());
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::Locked));
+    assert!(!parent.join(RESULT).exists());
+    assert!(snapshot(&source) == before);
+}
+
+#[test]
+fn completed_rescue_survives_loss_of_the_original_and_requires_its_own_marker() {
+    let (parent, place, mut notes, recovery) = fixture("independent");
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    let root = parent.join(RESULT);
+    let empty = Place::new(&parent.join("new-location"), 256 << 20);
+    let again = empty.rescued(&root).unwrap();
+    let read = again.unlock(&Secret::Recovery(saved.key)).unwrap();
+    assert_eq!(read.note(A).unwrap().text, TEXT);
+    drop(read);
+    for marker in [&[0; 16][..], &[0; 4]] {
+        fs::write(root.join("rescue.ok"), marker).unwrap();
+        assert!(empty.rescued(&root).is_err());
+    }
+    assert!(!parent.join("new-location").exists());
+}
+
+#[test]
+fn rescue_finds_records_already_set_aside_by_a_previous_open() {
+    let (parent, place, mut notes, recovery) = fixture("aside");
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    let source = parent.join("source");
+    let (_, live) = segments(&source);
+    let aside = source.join("vault/recovered");
+    fs::create_dir_all(&aside).unwrap();
+    fs::rename(live, aside.join("saved.fns")).unwrap();
+    let before = snapshot(&source);
+    let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    assert_eq!(saved.place.unlock(&password(NEW)).unwrap().note(A).unwrap().text, TEXT);
+    assert!(snapshot(&source) == before);
+}
+
+#[test]
+fn conflicting_versions_survive_but_an_unreadable_object_is_never_imported() {
+    use fastnotes_vault::header::open_with_password;
+    use fastnotes_vault::real_disk::RealDisk;
+    use fastnotes_vault::segment::{chain_start, Record, RecordKind, Segment, SegmentHeader, SegmentKind};
+
+    let (parent, place, notes, recovery) = fixture("conflicts");
+    let source = parent.join("source");
+    let vault = notes.mine.header().vault();
+    drop(notes);
+    let layout = Layout::new(&source.join("vault"), &source.join("anchors"), &vault);
+    let unlocked = open_with_password(&mut RealDisk, &layout.header, ORIGINAL, 256 << 20).unwrap();
+    let header = SegmentHeader {
+        kind: SegmentKind::History,
+        vault,
+        segment: [31; 16],
+        generation: 1,
+        attempt: 0,
+        previous: [0; 16],
+        previous_len: 0,
+        previous_chain: chain_start(&vault),
+    };
+    fs::create_dir_all(&layout.hist).unwrap();
+    let mut segment = Segment::create(&mut RealDisk, &layout.hist, &unlocked.key, header, 0).unwrap();
+    let record = |id: Id, time_ms, content| Record {
+        kind: RecordKind::Put,
+        object: id.0,
+        object_generation: 7,
+        time_ms,
+        version: None,
+        attachments: Vec::new(),
+        content,
+    };
+    let data = |text: &str| {
+        let mut note = Note::new(2);
+        note.text = text.into();
+        Object::Note(Box::new(note)).to_bytes().unwrap()
+    };
+    let rows = [
+        record(A, 101, data("second")),
+        record(B, 102, Zeroizing::new(vec![255])),
+        record(A, 100, data("first")),
+        record(A, 101, data("second")),
+    ];
+    segment.append(&mut RealDisk, &rows, 200, &mut SystemRng).unwrap();
+    drop(segment);
+    let before = snapshot(&source);
+    let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    assert_eq!(saved.report.rejected, 1);
+    assert_eq!(saved.report.conflicts, 1);
+    assert_eq!(saved.report.versions, 2);
+    assert!(saved.words().contains("衝突"));
+    let mut read = saved.place.unlock(&password(NEW)).unwrap();
+    assert!(read.note(B).is_none());
+    assert_eq!(read.note(A).unwrap().text, "second");
+    let (past, whole) = read.mine.older(A).unwrap();
+    assert!(whole && past.len() == 1);
+    assert!(matches!(&past[0].object, Object::Note(n) if n.text == "first"));
+    assert!(snapshot(&source) == before);
+}
+
+#[test]
+fn short_unlock_and_short_new_password_cannot_rescue() {
+    let (parent, place, mut notes, recovery) = fixture("quick");
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    let opened = place.open(&recovery).unwrap();
+    let short = Zeroizing::new("six or more".to_string());
+    let quick = Secret::Quick(place.quick(&opened, &short).unwrap(), short);
+    drop(opened);
+    let source = parent.join("source");
+    let before = snapshot(&source);
+    assert!(place.rescue(&parent, &quick, NEW, stop()).is_err());
+    assert!(place.rescue(&parent, &recovery, "short", stop()).is_err());
+    assert!(!parent.join(RESULT).exists());
+    assert!(snapshot(&source) == before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_is_not_a_segment_or_a_destination() {
+    use std::os::unix::fs::symlink;
+
+    let (parent, place, mut notes, recovery) = fixture("link");
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    let source = parent.join("source");
+    let alias = parent.join("alias");
+    symlink(&source, &alias).unwrap();
+    assert!(place.rescue(&alias, &recovery, NEW, stop()).is_err());
+    assert!(!source.join(RESULT).exists());
+    let (_, live) = segments(&source);
+    let other = parent.join("elsewhere");
+    fs::rename(&live, &other).unwrap();
+    symlink(&other, &live).unwrap();
+    let before = snapshot(&source);
+    assert!(place.rescue(&parent, &recovery, NEW, stop()).is_err());
+    assert!(!parent.join(RESULT).exists());
+    assert!(live.is_symlink());
+    assert!(snapshot(&source) == before);
 }

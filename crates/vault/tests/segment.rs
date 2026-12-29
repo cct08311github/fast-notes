@@ -543,3 +543,31 @@ fn rescue_reports_cancellation_and_never_carries_on_after_it() {
     assert_eq!(stopped.unwrap_err().kind, ErrorKind::Cancelled);
     assert_eq!(calls, 1);
 }
+
+#[test]
+fn rescue_reads_a_saved_tail_only_at_its_original_offset() {
+    let (mut disk, path, ends) = sample();
+    let file = disk.bytes(&path).unwrap().to_vec();
+    let tail = Path::new("recovered/saved.tail");
+    let start = ends[1];
+    let mut bytes = file[..FILE_HEADER_LEN].to_vec();
+    bytes.extend((start as u64).to_le_bytes());
+    bytes.extend(&file[start..]);
+    disk.put(tail, bytes.clone());
+    let mut kept = Vec::new();
+    let scan = rescue_segment(&mut disk, tail, &mk(), &VAULT, |r| {
+        kept.push(r.object);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(kept, [[2; 16], [1; 16], [3; 16]]);
+    assert!(!scan.damaged);
+    assert_eq!(disk.bytes(tail).unwrap(), bytes);
+
+    for at in [0, start as u64 + 1, u64::MAX] {
+        bytes[FILE_HEADER_LEN..FILE_HEADER_LEN + 8].copy_from_slice(&at.to_le_bytes());
+        disk.put(tail, bytes.clone());
+        let failed = rescue_segment(&mut disk, tail, &mk(), &VAULT, |_| panic!());
+        assert!(failed.is_err() || failed.unwrap().damaged);
+    }
+}

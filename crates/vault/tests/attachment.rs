@@ -258,3 +258,57 @@ fn a_shared_one_is_read_with_its_own_key_only() {
         }
     }
 }
+
+#[test]
+fn rescue_does_not_report_destination_failures_as_source_loss() {
+    let (from, original) = vault();
+    let to = new_team(&mut CountingRng(87)).unwrap();
+    let target = Layout::new(Path::new("new"), Path::new("a"), &to.header.vault());
+    let mut disk = MemDisk::default();
+    let data = bytes(81);
+    let file = add(&mut disk, &original, &from, &mut &data[..], &mut SystemRng).unwrap();
+    let old = path(&original, &file.id);
+    let new = path(&target, &file.id);
+    for corrupt in [false, true] {
+        if corrupt {
+            let mut bad = disk.bytes(&old).unwrap().to_vec();
+            *bad.last_mut().unwrap() ^= 1;
+            disk.put(&old, bad);
+        }
+        let before = disk.bytes(&old).unwrap().to_vec();
+        let open = Attachment::for_rescue(&mut disk, &original, &from, file.id).unwrap();
+        for n in 0.. {
+            let mut dest = MemDisk::default();
+            dest.fail_at(n, Fault::Once);
+            let result = open.rescue_into(&mut disk, &mut dest, &target, &to, &mut SystemRng);
+            assert_eq!(disk.bytes(&old).unwrap(), before);
+            if dest.operations() > n {
+                assert!(result.is_err(), "destination failure at step {n}");
+                continue;
+            }
+            assert_eq!(result.unwrap(), (!corrupt).then_some(file));
+            assert_eq!(dest.bytes(&new).is_none(), corrupt);
+            break;
+        }
+    }
+}
+
+#[test]
+fn rescue_infers_inline_lengths_including_exact_chunk_boundaries() {
+    let (from, original) = vault();
+    let to = new_team(&mut CountingRng(87)).unwrap();
+    let target = Layout::new(Path::new("new"), Path::new("a"), &to.header.vault());
+    let mut disk = MemDisk::default();
+    let mut dest = MemDisk::default();
+    for len in [0, CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK] {
+        let data = bytes(len);
+        let file = add(&mut disk, &original, &from, &mut &data[..], &mut SystemRng).unwrap();
+        let open = Attachment::for_rescue(&mut disk, &original, &from, file.id).unwrap();
+        let mut write = |dest: &mut MemDisk| {
+            open.rescue_into(&mut disk, dest, &target, &to, &mut SystemRng)
+        };
+        assert_eq!(write(&mut dest).unwrap(), Some(file));
+        assert_eq!(write(&mut dest).unwrap_err().kind, ErrorKind::Exists);
+        assert!(read(&mut dest, &target, &to, &file).unwrap() == data);
+    }
+}

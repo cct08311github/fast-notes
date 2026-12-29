@@ -31,7 +31,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Controls::EM_GETIMESTATUS;
+use windows::Win32::UI::Controls::{EM_GETIMESTATUS, EM_GETPASSWORDCHAR};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -1093,6 +1093,10 @@ fn what_cannot_be_stored_is_locked_all_the_same() {
     frame.picture("15-kept");
     assert_eq!(settled(), Some(false));
     assert_eq!(rescue_choices(), (false, false));
+    // A previously opened folder picker cannot replace the unsaved note either.
+    rescue_into(&root);
+    open_rescued(&root);
+    assert_eq!((showing(), settled()), ("password", Some(false)));
     for password in ["not the password", PASSWORD] {
         frame.write(0, password);
         frame.focus(frame.control(0));
@@ -1235,13 +1239,57 @@ fn rescue_is_offered_even_when_the_notes_cannot_be_opened() {
     let notes = root.join("notes");
     let out = root.join("out");
     std::fs::create_dir_all(&out).unwrap();
-    std::fs::create_dir_all(&notes).unwrap();
-    std::fs::write(notes.join("vault"), "x").unwrap();
+    // A restore was interrupted and its lock cannot be opened.
+    std::fs::create_dir_all(notes.join("restoring")).unwrap();
+    std::fs::write(notes.join("restoring/whole"), "before-restore-1").unwrap();
+    std::fs::create_dir_all(notes.join("restore.lock")).unwrap();
+    let before = originals(&notes);
     let frame = Frame::new(&notes);
     assert_eq!(showing(), "failed");
     assert_eq!(rescue_choices(), (true, true));
+    frame.picture("rescue-choices");
     rescue_into(&out);
     frame.until_shown("rescue");
+    frame.key(VK_ESCAPE, false);
+    assert_eq!(showing(), "failed");
+    assert_eq!(rescue_choices(), (true, true));
+    assert!(originals(&notes) == before);
+}
+
+#[test]
+fn cancelling_a_rescue_by_key_masks_the_password_without_resuming_a_restore() {
+    let root = folder("frame-rescue-return");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(notes.join("vault")).unwrap();
+    std::fs::write(notes.join("vault/vault.hdr"), "damaged").unwrap();
+    let frame = Frame::new(&notes);
+    assert_eq!(showing(), "password");
+    open_rescued(&out);
+    assert!(says("請選救援完成"));
+    assert_eq!(rescue_choices(), (true, true));
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    for _ in 0..4 {
+        frame.key(VK_TAB, false);
+    }
+    frame.key(VK_RETURN, false);
+    // SAFETY: a window of this thread, and no pointers.
+    let masked = || unsafe { SendMessageW(frame.control(0), EM_GETPASSWORDCHAR, None, None).0 != 0 };
+    assert!(!masked());
+    fill_rescue(&frame, "half a key", NEW_PASSWORD, NEW_PASSWORD);
+    frame.send(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);
+    for field in [0, 1, 10] {
+        assert!(frame.read(field).is_empty());
+    }
+    // A pending restore appeared after the window had been opened.
+    std::fs::create_dir_all(notes.join("restoring")).unwrap();
+    std::fs::write(notes.join("restoring/whole"), "before-restore-1").unwrap();
+    let before = originals(&notes);
+    frame.key(VK_ESCAPE, false);
+    still_locked(&frame);
+    assert!(masked());
+    assert!(originals(&notes) == before);
 }
 
 #[test]
@@ -1255,7 +1303,9 @@ fn a_rescue_can_be_cancelled_and_needs_both_passwords() {
     rescue_into(&out);
     frame.until_shown("rescue");
     assert!(says("未驗證"));
+    frame.picture("rescue-form");
     frame.resize(300, 200);
+    frame.picture("rescue-small");
     let (wide, high) = frame.inside();
     let (words, needed, around) = gate_places().unwrap();
     assert!(within(around, [0.0, 0.0, wide, high]));
@@ -1301,12 +1351,18 @@ fn a_rescue_needs_the_new_password_and_stays_unverified_after_reopening() {
     frame.until_shown("rescued");
     assert!(key_visible());
     assert!(says(RESCUED) && says("復原金鑰") && says("缺"));
+    restore_out_of(&out);
+    assert_eq!(showing(), "rescued");
     // A held Enter from the form must not dismiss the key.
     frame.key(VK_RETURN, false);
     assert_eq!(showing(), "rescued");
     frame.key(VK_TAB, false);
     frame.key(VK_RETURN, false);
     still_locked(&frame);
+    assert_eq!(rescue_choices(), (false, false));
+    restore_out_of(&out);
+    rescue_into(&out);
+    assert_eq!(showing(), "password");
     frame.write(0, PASSWORD);
     frame.focus(frame.control(0));
     frame.press(VK_RETURN, false);
@@ -1332,8 +1388,10 @@ fn a_rescue_needs_the_new_password_and_stays_unverified_after_reopening() {
 
     let frame = Frame::new(&notes);
     assert_eq!(showing(), "password");
+    assert_eq!(rescue_choices(), (true, true));
     open_rescued(&out.join(RESCUED));
     frame.until_shown("password");
+    assert_eq!(rescue_choices(), (false, false));
     read(&frame);
     drop(frame);
     assert!(originals(&notes) == before);
