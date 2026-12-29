@@ -313,11 +313,11 @@ fn a_newer_header_calls_for_an_update_instead_of_rescue() {
 }
 
 #[test]
-fn damaged_notes_offer_rescue_even_without_a_backup() {
+fn generic_store_errors_do_not_suggest_unavailable_rescue_buttons() {
     for kind in [ErrorKind::Unusable, ErrorKind::Damaged] {
         let words = fastnotes_app::desk::explain_store(kind);
         assert!(
-            words.contains("備份") && words.contains("救援到新庫"),
+            words.contains("保留") && !words.contains("救援到新庫"),
             "{words}"
         );
     }

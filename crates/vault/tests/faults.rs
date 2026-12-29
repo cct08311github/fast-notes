@@ -288,6 +288,65 @@ fn a_file_header_copy_that_cannot_be_read_leaves_the_other() {
 }
 
 #[test]
+fn rescue_skips_bad_reads_but_ordinary_replay_reports_them() {
+    use fastnotes_vault::segment::{file_name, read_segment, rescue_segment, RECORDS_START};
+
+    let mut disk = MemDisk::default();
+    let v = Vault::personal(&mut disk, "source");
+    let (_, mut writer) = v.writer(&mut disk);
+    let put = [
+        record(1, &[7; 12 * 1024], Vec::new()),
+        record(2, b"survivor", Vec::new()),
+    ];
+    writer
+        .commit(&mut disk, &v.u.key, &put, &At(NOW), &mut SystemRng)
+        .unwrap();
+    let path = v.l.live.join(file_name(&writer.position().segment));
+    let original = disk.bytes(&path).unwrap().to_vec();
+    let id = v.u.header.vault();
+    // Fail the large read and its first smaller block, just the prefix,
+    // or just the first body. All must allow a later authenticated record.
+    for (offset, skip) in [
+        (RECORDS_START, 0),
+        (RECORDS_START, 1),
+        (RECORDS_START + 40, 0),
+    ] {
+        let mut source = Faulty::new(disk.clone());
+        let mut calls = 0;
+        source.rule(move |_, op, _| {
+            if op == Op::Read(offset) {
+                calls += 1;
+                return (calls > skip).then_some(ErrorKind::Io);
+            }
+            None
+        });
+        let mut ids = Vec::new();
+        let scan = rescue_segment(&mut source, &path, &v.u.key, &id, |r| {
+            ids.push(r.object);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids, [[2; 16]]);
+        assert!(scan.damaged && scan.tried <= 4 * original.len() as u64);
+        assert_eq!(source.disk.bytes(&path), Some(original.as_slice()));
+    }
+    let mut bad = original;
+    bad[RECORDS_START as usize] ^= 1;
+    disk.put(&path, bad);
+    let mut source = Faulty::new(disk);
+    let mut calls = 0;
+    source.rule(move |_, op, _| {
+        if op == Op::Read(RECORDS_START) {
+            calls += 1;
+            return (calls == 2).then_some(ErrorKind::Io);
+        }
+        None
+    });
+    let result = read_segment(&mut source, &path, &v.u.key, &id, 0, None);
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::Io));
+}
+
+#[test]
 fn many_candidates_after_damage_use_up_the_search() {
     let mut disk = MemDisk::default();
     let v = Vault::new(&mut disk, "v");

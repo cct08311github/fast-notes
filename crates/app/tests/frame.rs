@@ -1296,6 +1296,13 @@ fn a_released_restore_lock_allows_rescue_and_reopening_from_the_failure_notice()
     drop(frame);
     let frame = failed();
     open_rescued(&out.join(RESCUED));
+    assert_eq!(showing(), "busy");
+    queued_rescue(&frame);
+    frame.key(VK_ESCAPE, false);
+    frame.until_shown("failed");
+    assert_eq!(rescue_choices(), (true, true));
+    open_rescued(&out.join(RESCUED));
+    assert_eq!(showing(), "busy");
     frame.until_shown("password");
     assert_eq!(rescue_choices(), (false, false));
     assert!(originals(&notes) == before);
@@ -1311,6 +1318,8 @@ fn cancelling_a_rescue_by_key_masks_the_password_without_resuming_a_restore() {
     let frame = Frame::new(&notes);
     assert_eq!(showing(), "password");
     open_rescued(&out);
+    assert_eq!(showing(), "busy");
+    frame.until_shown("password");
     assert!(says("請選救援完成"));
     assert_eq!(rescue_choices(), (true, true));
     rescue_into(&out);

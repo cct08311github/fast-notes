@@ -115,6 +115,9 @@ fn rescue_after_a_lost_checkpoint_and_a_hole_never_changes_the_source() {
     let before = snapshot(&source);
     let rescued = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
     assert!(rescued.words().contains("未驗證"));
+    for words in [rescued.words(), rescued.brief()] {
+        assert!(words.contains("保留原庫") && words.contains("速記"));
+    }
     assert!(rescued.words().contains("速記"));
     assert!(rescued.words().contains(RESULT));
     assert_eq!(rescued.report.damaged_segments, 1);
@@ -343,15 +346,17 @@ fn even_a_direct_rescue_write_rejects_an_empty_target_inside_the_source() {
     let layout = Layout::new(&source.join("vault"), &source.join("anchors"), &vault);
     let unlocked = open_with_password(&mut RealDisk, &layout.header, ORIGINAL, 256 << 20).unwrap();
     // The caller has already created an empty vault in the wrong place.
-    let nested = Place::new(&layout.root.join("nested"), 256 << 20);
-    drop(nested.create(NEW).unwrap());
-    let before = snapshot(&source);
-    let target = nested.unlock(&password(NEW)).unwrap().mine;
-    let mut disk = RealDisk;
-    let rescue = Rescue::read(&mut disk, &layout, &unlocked).unwrap();
-    let result = rescue.write(target, &SystemClock, &mut SystemRng);
-    assert!(matches!(result, Err(e) if e.kind == ErrorKind::Exists));
-    assert!(snapshot(&source) == before);
+    for folder in [&layout.root, layout.mark.parent().unwrap()] {
+        let nested = Place::new(&folder.join("nested"), 256 << 20);
+        drop(nested.create(NEW).unwrap());
+        let before = snapshot(&source);
+        let target = nested.unlock(&password(NEW)).unwrap().mine;
+        let mut disk = RealDisk;
+        let rescue = Rescue::read(&mut disk, &layout, &unlocked).unwrap();
+        let result = rescue.write(target, &SystemClock, &mut SystemRng);
+        assert!(matches!(result, Err(e) if e.kind == ErrorKind::Exists));
+        assert!(snapshot(&source) == before);
+    }
 }
 
 #[test]
@@ -384,6 +389,9 @@ fn rescue_uses_the_outside_header_and_never_touches_a_conflicting_destination() 
     assert!(!dest.exists());
     fs::create_dir(&dest).unwrap();
     assert!(place.rescued(&dest).is_err());
+    // Reject even before trying to open the original with this wrong password.
+    let blocked = place.rescue(&parent, &password(NEW), NEW, stop());
+    assert!(matches!(blocked, Err(e) if e.kind == ErrorKind::Exists));
     let occupied = place.rescue(&parent, &recovery, NEW, stop()).err().unwrap();
     assert_eq!(occupied.kind, ErrorKind::Exists);
     fs::write(dest.join("keep"), b"leave this alone").unwrap();
@@ -507,7 +515,8 @@ fn outside_header_with_only_a_second_segment_header_in_history() {
     assert!(rescued.report.outside);
     assert!(rescued.report.no_live);
     assert!(rescued.words().contains("找不到現用分段"));
-    assert!(!rescued.words().contains("缺損分段 0"));
+    assert_eq!(rescued.report.damaged_segments, 0);
+    assert!(!rescued.words().contains("個缺損分段"));
     assert_eq!(rescued.report.versions, 1);
     assert_eq!(rescued.report.conflicts, 0);
     let read = rescued.place.unlock(&password(NEW)).unwrap();
@@ -587,6 +596,29 @@ fn a_team_or_newer_vault_is_rejected_before_scanning_personal_records() {
     let result = Rescue::read(&mut disk, &layout, &unlocked);
     assert!(matches!(result, Err(e) if e.kind == ErrorKind::NewerVersion));
     assert!(snapshot(&parent) == before);
+}
+
+#[test]
+fn even_one_newer_vault_header_stops_rescue_before_output() {
+    let (parent, place, mut notes, recovery) = fixture("newer-copy");
+    put(&mut notes, A, TEXT);
+    let source = parent.join("source");
+    let id = notes.mine.header().vault();
+    drop(notes);
+    let layout = Layout::new(&source.join("vault"), &source.join("anchors"), &id);
+    for path in [
+        layout.header.first,
+        layout.header.second,
+        layout.header.outside,
+    ] {
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[4..6].copy_from_slice(&[255, 127]);
+        fs::write(path, bytes).unwrap();
+        let before = snapshot(&source);
+        let result = place.rescue(&parent, &recovery, NEW, stop());
+        assert!(matches!(result, Err(e) if e.kind == ErrorKind::NewerVersion));
+        assert!(snapshot(&source) == before && !parent.join(RESULT).exists());
+    }
 }
 
 #[test]

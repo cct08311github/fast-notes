@@ -493,11 +493,41 @@ mod tests {
             stop: &stop,
             deadline: &deadline,
         };
-        assert!(matches!(source.check(), Err(e) if e.kind == ErrorKind::TooLarge));
+        assert!(matches!(source.check(), Err(e) if e.kind == ErrorKind::TimedOut));
         deadline.set(None);
         assert!(source.check().is_ok());
         stop.store(true, Ordering::Relaxed);
         assert!(matches!(source.check(), Err(e) if e.kind == ErrorKind::Cancelled));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_missing_lock_that_appears_during_a_scan_stops_it() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/rescue-race");
+        if root.exists() {
+            fs::remove_dir_all(&root).unwrap();
+        }
+        fs::create_dir_all(&root).unwrap();
+        let mut source = Source {
+            root: &root,
+            stop: &AtomicBool::new(false),
+            deadline: &Cell::new(None),
+        };
+        for name in ["restore.lock", "vault.lock"] {
+            let path = root.join(name);
+            let held = source.hold(&path).unwrap();
+            assert!(held.is_none());
+            assert!(source.recheck_lock(&path, &held).is_ok());
+            let file = File::create_new(&path).unwrap();
+            file.try_lock().unwrap();
+            for released in [false, true] {
+                if released {
+                    file.unlock().unwrap();
+                }
+                let result = source.recheck_lock(&path, &held);
+                assert!(matches!(result, Err(e) if e.kind == ErrorKind::Locked));
+            }
+        }
     }
 
     #[test]
