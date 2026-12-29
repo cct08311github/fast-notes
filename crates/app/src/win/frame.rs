@@ -19,7 +19,6 @@ mod work;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-#[cfg(feature = "test-hooks")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -73,7 +72,7 @@ use crate::files::{self, Picked};
 use crate::import;
 use crate::jot::Carried;
 use crate::paragraph::Names;
-use crate::place::{Notes, Place, Restored, Secret};
+use crate::place::{Notes, Place, Rescued, Restored, Secret};
 use crate::share::Brought;
 use crate::vaults::Home;
 #[cfg(feature = "test-hooks")]
@@ -123,6 +122,10 @@ enum Dialog {
     Backups,
     /// The folder of the backup that all is to be restored from.
     Restore,
+    /// A parent folder for a separate, unverified vault.
+    Rescue,
+    /// A vault made by an earlier rescue.
+    OpenRescued,
 }
 
 /// What files are read for.
@@ -160,6 +163,8 @@ enum Done {
     Found(Found),
     /// Restored one.
     Restored(Notes, Restored),
+    /// Wrote and checked a new vault without opening it for use.
+    Rescued(Box<Rescued>),
     /// Restored one, which then did not open.
     Shut(Restored, Error),
     /// Did not restore, after ending an earlier restore that had stopped half way. It
@@ -179,6 +184,14 @@ type Arrived = std::result::Result<Done, Error>;
 type Gathered = (u64, Taken);
 type Landed = (u64, Brought);
 type Backed = (u64, Report);
+
+/// The choice made before entering credentials. Cancelling returns to the original
+/// screen without starting up again, which could resume an interrupted restore.
+struct Rescue {
+    parent: PathBuf,
+    before: Screen,
+    stop: Arc<AtomicBool>,
+}
 
 struct App {
     hwnd: HWND,
@@ -220,6 +233,8 @@ struct App {
     backing: (Sender<Backed>, Receiver<Backed>),
     /// The backup that is to be restored.
     found: Option<Arc<Found>>,
+    /// Present from picking a destination until cancelling or switching to the new vault.
+    rescue: Option<Box<Rescue>>,
     /// Counts how often notes were unlocked, so that files that were read for notes that
     /// were locked meanwhile are not taken.
     count: u64,
@@ -415,7 +430,8 @@ impl App {
         let offers = Offers {
             // What could not be stored would be lost.
             closed: found.is_some() || self.kept.is_none(),
-            jots: self.inbox().is_some(),
+            original: !self.place.is_rescue(),
+            jots: (ask.shortens() || ask == Ask::Quick) && self.inbox().is_some(),
         };
         let about = about.as_deref().unwrap_or(done);
         let gate = Gate::new(ask, self.secrets, self.jot, about, offers, error);
@@ -495,7 +511,9 @@ impl App {
                 let other = gate.ask.other();
                 return self.ask(other, None);
             }
-            Answer::Restore => return self.ask_restore(),
+            Answer::Restore => return self.ask_folder(Dialog::Restore),
+            Answer::Rescue => return self.ask_folder(Dialog::Rescue),
+            Answer::OpenRescued => return self.ask_folder(Dialog::OpenRescued),
             Answer::Change => {
                 gate.clear();
                 let ask = match gate.ask {
@@ -511,6 +529,10 @@ impl App {
                     self.look(move || found.earlier());
                 }
                 return;
+            }
+            Answer::Leave if gate.ask.rescues() => {
+                gate.clear();
+                return self.leave_rescue(None);
             }
             Answer::Leave => {
                 gate.clear();
@@ -528,13 +550,15 @@ impl App {
             Ask::New => "正在建立筆記庫…",
             Ask::Password | Ask::Recovery | Ask::Quick => "正在解鎖…",
             Ask::Restore | Ask::RestoreKey => "正在還原，請不要關機…",
+            Ask::Rescue | Ask::RescueKey => "正在救援到新庫，按 Esc 可停止…",
             Ask::Change | Ask::ChangeByKey => "正在更改主密碼，請不要關機…",
             Ask::Jot => "",
         });
         self.keyboard_here();
         let (place, asked, found) = (self.place.clone(), self.asked, self.found.clone());
         let kept = self.kept.as_ref().map(|work| work.header().clone());
-        let quick = self.quick.as_ref().and_then(Held::key);
+        let quick = self.quick.as_ref().filter(|_| asked == Ask::Quick).and_then(Held::key);
+        let rescue = self.rescue.as_ref().map(|r| (r.parent.clone(), r.stop.clone()));
         self.send(move || {
             let open = |secret, short: Option<Zeroizing<String>>| {
                 if let Some(header) = &kept {
@@ -605,6 +629,16 @@ impl App {
                 }
                 Ask::Restore => restore(Secret::Password(secret)),
                 Ask::RestoreKey => restore(Secret::Recovery(secret)),
+                Ask::Rescue | Ask::RescueKey => {
+                    let (parent, stop) = rescue.ok_or(ErrorKind::Cancelled)?;
+                    let new = new.ok_or(ErrorKind::PasswordTooShort)?;
+                    let secret = match asked {
+                        Ask::RescueKey => Secret::Recovery(secret),
+                        _ => Secret::Password(secret),
+                    };
+                    let rescued = place.rescue(&parent, &secret, &new, stop)?;
+                    Ok(Done::Rescued(Box::new(rescued)))
+                }
             }
         });
     }
@@ -637,7 +671,7 @@ impl App {
                 });
                 self.ask_telling(ask, &words.unwrap_or_default(), None);
             }
-            Err(error) => self.screen = Screen::Notice(Notice::failed(explain_store(error.kind))),
+            Err(error) => self.failed(explain_store(error.kind)),
         }
     }
 
@@ -654,9 +688,9 @@ impl App {
         words
     }
 
-    /// Asks which folder the backups are in, once the state is free.
-    fn ask_restore(&self) {
-        let what = WPARAM(Dialog::Restore as usize);
+    /// Asks for a folder once the state is free.
+    fn ask_folder(&self, dialog: Dialog) {
+        let what = WPARAM(dialog as usize);
         // SAFETY: a window of this thread, and no pointers.
         let _ = unsafe { PostMessageW(Some(self.hwnd), DIALOG, what, LPARAM(0)) };
     }
@@ -671,13 +705,138 @@ impl App {
     /// The folder that was picked to restore from.
     fn restore_from(&mut self, folder: PathBuf) {
         // The notes may have been opened meanwhile.
-        if self.kept.is_none() && matches!(self.screen, Screen::Ask(_) | Screen::Notice(_)) {
+        if self.offers_folder(Answer::Restore) {
             if let Screen::Ask(gate) = &self.screen {
                 gate.clear();
             }
             self.asked = Ask::Restore;
             self.look(move || Found::look(&folder));
         }
+    }
+
+    fn failed(&mut self, why: &str) {
+        self.screen = Screen::Notice(Notice::failed(why, !self.place.is_rescue()));
+    }
+
+    /// Check the actual buttons again. Other messages can arrive while choosing a folder.
+    fn offers_folder(&self, which: Answer) -> bool {
+        self.kept.is_none()
+            && self.rescue.is_none()
+            && !self.place.is_rescue()
+            && matches!(which, Answer::Restore | Answer::Rescue | Answer::OpenRescued)
+            && match &self.screen {
+                Screen::Ask(gate) => gate.offers(which),
+                Screen::Notice(notice) => notice.offers_rescue(),
+                _ => false,
+            }
+    }
+
+    fn folder_refused(&mut self, why: &str) {
+        match &mut self.screen {
+            Screen::Ask(gate) => {
+                gate.refuse(why);
+                gate.resume();
+            }
+            Screen::Notice(notice) if notice.offers_rescue() => self.failed(why),
+            _ => {}
+        }
+    }
+
+    /// Only a completed rescue can be selected. Making a new one takes a separate form.
+    fn rescue_folder(&mut self, which: Answer, path: PathBuf) {
+        if !self.offers_folder(which) {
+            return;
+        }
+        if let Screen::Ask(gate) = &self.screen {
+            gate.clear();
+        }
+        let name = path.to_string_lossy();
+        if !folder::is_local(name.strip_prefix(r"\\?\").unwrap_or(&name)) {
+            return self.folder_refused("請選這台電腦上的資料夾。");
+        }
+        if which == Answer::OpenRescued {
+            return match self.place.rescued(&path) {
+                Ok(place) => {
+                    self.use_rescued(place);
+                    self.ask_rescued();
+                }
+                Err(error) => {
+                    note("OpenRescued", error.kind);
+                    self.folder_refused("無法開啟。請選救援完成的新庫資料夾。");
+                }
+            };
+        }
+        let before = std::mem::replace(&mut self.screen, Screen::Busy(""));
+        let ask = match &before {
+            Screen::Ask(gate) if gate.ask == Ask::Recovery => Ask::RescueKey,
+            _ => Ask::Rescue,
+        };
+        self.rescue = Some(Box::new(Rescue {
+            parent: path,
+            before,
+            stop: Arc::new(AtomicBool::new(false)),
+        }));
+        self.ask(ask, None);
+    }
+
+    /// Restore the screen, not the vault. In particular do not call `first` here.
+    fn leave_rescue(&mut self, why: Option<&str>) {
+        let Some(rescue) = self.rescue.take() else {
+            return;
+        };
+        self.late = false;
+        self.screen = rescue.before;
+        if let Some(why) = why {
+            self.folder_refused(why);
+        } else if let Screen::Ask(gate) = &mut self.screen {
+            gate.resume();
+        }
+    }
+
+    fn rescue_refused(&mut self, kind: ErrorKind) {
+        if !self.late && matches!(
+            kind,
+            ErrorKind::WrongSecretOrDamaged | ErrorKind::BadRecoveryKey | ErrorKind::PasswordTooShort
+        ) {
+            return self.ask(self.asked, Some(explain_store(kind)));
+        }
+        note("Rescue", kind);
+        let why = match kind {
+            ErrorKind::Cancelled => "救援已停止。若已建立資料夾，請另選位置重試。",
+            ErrorKind::Exists => "已有同名資料夾或位置與原庫重疊，請另選位置。",
+            ErrorKind::Unusable => "找不到可救出的筆記，未完成救援。",
+            ErrorKind::Damaged | ErrorKind::NotFound => "無法讀取原庫或目的地，請檢查檔案與資料夾。",
+            ErrorKind::Locked => "原庫仍在使用中，請關閉其他視窗再試。",
+            ErrorKind::Io => "救援讀寫失敗，請檢查磁碟空間、權限與目的地。",
+            ErrorKind::OutOfMemory => "救援時記憶體不足，請關閉其他程式再試。",
+            ErrorKind::NewerVersion => "原庫由較新版本寫入，請先更新程式。",
+            ErrorKind::TooLarge => "超出可安全處理的範圍，救援未完成。",
+            _ => "救援未完成，請檢查原庫或另選本機資料夾。",
+        };
+        self.leave_rescue(Some(why));
+    }
+
+    /// Old jobs still hold their own senders. None can reach this vault.
+    fn use_rescued(&mut self, place: Place) {
+        self.place = place;
+        self.quick = None;
+        self.inbox = None;
+        self.found = None;
+        self.rescue = None;
+        self.late = false;
+        self.asked = Ask::Password;
+        self.carried = Rc::default();
+        self.gathering = channel();
+        self.landing = channel();
+        self.away = false;
+        self.backing = channel();
+        self.tidied = false;
+        self.renderer.clear_cache();
+    }
+
+    fn ask_rescued(&mut self) {
+        self.renderer.clear_cache();
+        self.ask_telling(Ask::Password, "救援庫（未驗證）。請輸入新庫的主密碼。", None);
     }
 
     fn keyboard_here(&self) {
@@ -792,7 +951,17 @@ impl App {
             Box::new(Work::new(notes, place, panes, zone_ms(), carried))
         };
         match done {
+            Err(error) if self.asked.rescues() => self.rescue_refused(error.kind),
             Err(error) => self.refused("", error),
+            Ok(Done::Rescued(rescued)) => {
+                // The stop request may have arrived just after the new vault was finished.
+                let words = (!self.late).then(|| rescued.words());
+                self.use_rescued(rescued.place);
+                match words {
+                    Some(words) => self.screen = Screen::Notice(Notice::rescued(&words, rescued.key)),
+                    None => self.ask_rescued(),
+                }
+            }
             Ok(Done::Made(library, key)) => {
                 self.screen = Screen::Notice(Notice::key(key, new(library)));
             }
@@ -955,7 +1124,7 @@ impl App {
             | ErrorKind::OutOfMemory
             | ErrorKind::Io => self.ask(self.asked, Some(why)),
             _ if self.kept.is_some() => self.ask(self.asked, Some(why)),
-            _ => self.screen = Screen::Notice(Notice::failed(why)),
+            _ => self.failed(why),
         }
     }
 
@@ -980,12 +1149,18 @@ impl App {
         match std::mem::replace(&mut self.screen, busy) {
             Screen::Notice(notice) => match notice.then {
                 Then::Key(work) => self.work(work, true, false),
+                Then::Rescued => self.ask_rescued(),
                 Then::Older(work) => self.work(work, button == 1, true),
-                Then::Close if button == 1 => {
+                Then::Close { .. } => {
+                    let dialog = match button {
+                        1 => Dialog::Restore,
+                        2 => Dialog::Rescue,
+                        3 => Dialog::OpenRescued,
+                        _ => return true,
+                    };
                     self.screen = Screen::Notice(notice);
-                    self.ask_restore();
+                    self.ask_folder(dialog);
                 }
-                Then::Close => return true,
             },
             other => self.screen = other,
         }
@@ -998,11 +1173,31 @@ impl App {
         self.kept.is_none() && !self.jotted() && !matches!(self.screen, Screen::Busy(_))
     }
 
+    /// The thread still has to finish before the window can be closed.
+    fn stop_rescue(&mut self) {
+        if let Some(rescue) = &self.rescue {
+            rescue.stop.store(true, Ordering::Relaxed);
+            self.screen = Screen::Busy("正在停止救援…");
+        }
+    }
+
     /// Stores and closes the notes. If they cannot be stored they are kept behind the
-    /// password. Nothing is locked while the recovery key is shown, which would be lost.
+    /// password. A rescue never leaves its new key on the locked screen.
     fn lock(&mut self) {
         match std::mem::replace(&mut self.screen, Screen::Busy("")) {
             Screen::Work(work) => self.put_away(work),
+            Screen::Busy(_) if self.rescue.is_some() => {
+                self.late = true;
+                self.stop_rescue();
+            }
+            Screen::Ask(gate) if gate.ask.rescues() => {
+                gate.empty();
+                self.screen = Screen::Ask(gate);
+            }
+            Screen::Notice(Notice {
+                then: Then::Rescued,
+                ..
+            }) => self.ask_rescued(),
             Screen::Notice(Notice {
                 then: Then::Older(_),
                 ..
@@ -1087,17 +1282,30 @@ impl App {
     fn key(&mut self, code: u16, ctrl: bool, shift: bool) -> (bool, bool) {
         let now = Instant::now();
         let hwnd = self.hwnd;
+        if ctrl && VIRTUAL_KEY(code) == VK_L && (self.rescue.is_some()
+            || matches!(&self.screen, Screen::Notice(notice) if matches!(notice.then, Then::Rescued))) {
+            self.lock();
+            return (true, false);
+        }
         match &mut self.screen {
             Screen::Ask(gate) => {
                 let Some(key) = key_of(code).filter(|_| !ctrl) else {
                     return (false, false);
                 };
+                if gate.ask.rescues() && key == Key::Escape {
+                    self.answered(Answer::Leave);
+                    return (true, false);
+                }
                 // SAFETY: a window of this thread.
                 let leave = || drop(unsafe { SetFocus(Some(hwnd)) });
                 if let Some(answer) = gate.key(key, shift, leave) {
                     self.answered(answer);
                 }
                 (matches!(key, Key::Tab | Key::Enter), false)
+            }
+            Screen::Busy(_) if self.rescue.is_some() && VIRTUAL_KEY(code) == VK_ESCAPE => {
+                self.stop_rescue();
+                (true, false)
             }
             Screen::Busy(_) => (false, false),
             Screen::Notice(notice) => {
@@ -1355,6 +1563,10 @@ fn close(hwnd: HWND) {
         }
     }
     let then = update(|app| match &mut app.screen {
+        Screen::Busy(_) if app.rescue.is_some() => {
+            app.stop_rescue();
+            Then::Stay
+        }
         // The vault that is being made has a recovery key that nobody has seen.
         // One that is being restored is moved to its place at the end. A new password
         // is written to several files.
@@ -1371,7 +1583,7 @@ fn close(hwnd: HWND) {
             Then::Shut
         }
         Screen::Notice(Notice {
-            then: gate::Then::Key(_),
+            then: gate::Then::Key(_) | gate::Then::Rescued,
             ..
         }) => Then::Ask(w!("復原金鑰只會顯示這一次。確定已經抄下，要關閉嗎？")),
         _ => Then::Shut,
@@ -1477,10 +1689,37 @@ fn back_up_to(path: &Path) {
 
 /// Asks for the folder with the backup that all is to be restored from.
 fn restore_in(hwnd: HWND) {
+    if with(|app| app.offers_folder(Answer::Restore)) != Some(true) {
+        return;
+    }
     match open::ask_folder(hwnd, w!("放備份的資料夾")) {
         Ok(Some(path)) => drop(update(|app| app.restore_from(path))),
         Ok(None) => {}
         Err(error) => no_dialog(&error),
+    }
+}
+
+/// Asking for a parent and choosing a completed vault are separate operations.
+fn rescue_in(hwnd: HWND, which: Answer) {
+    if with(|app| app.offers_folder(which)) != Some(true) {
+        return;
+    }
+    let title = match which {
+        Answer::Rescue => w!("選擇本機資料夾，將在其中另建「FastNotes-救援-未驗證」"),
+        Answer::OpenRescued => w!("選擇已完成的救援庫資料夾"),
+        _ => return,
+    };
+    match open::ask_folder(hwnd, title) {
+        Ok(Some(path)) => drop(update(|app| app.rescue_folder(which, path))),
+        Ok(None) => {}
+        Err(error) => {
+            fast_log::error("Dialog", error.code().0);
+            update(|app| {
+                if app.offers_folder(which) {
+                    app.folder_refused("無法開啟選擇資料夾的視窗。");
+                }
+            });
+        }
     }
 }
 
@@ -1680,6 +1919,8 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         DIALOG if wparam.0 == Dialog::Folder as usize => share_in(hwnd),
         DIALOG if wparam.0 == Dialog::Backups as usize => back_up_in(hwnd),
         DIALOG if wparam.0 == Dialog::Restore as usize => restore_in(hwnd),
+        DIALOG if wparam.0 == Dialog::Rescue as usize => rescue_in(hwnd, Answer::Rescue),
+        DIALOG if wparam.0 == Dialog::OpenRescued as usize => rescue_in(hwnd, Answer::OpenRescued),
         LANDED => drop(update(App::landed)),
         BACKED => drop(update(App::backed)),
         GATHERED => drop(update(App::gathered)),
@@ -1863,6 +2104,7 @@ pub fn create(root: &Path) -> Result<HWND> {
         away: false,
         backing: channel(),
         found: None,
+        rescue: None,
         count: 0,
         unlocked: Instant::now(),
         tidied: false,
@@ -1936,14 +2178,16 @@ pub fn showing() -> &'static str {
             Ask::Recovery => "recovery",
             Ask::Quick => "quick",
             Ask::Restore | Ask::RestoreKey => "restore",
+            Ask::Rescue | Ask::RescueKey => "rescue",
             Ask::Change | Ask::ChangeByKey => "change",
             Ask::Jot => "jot",
         },
         Screen::Busy(_) => "busy",
         Screen::Notice(notice) => match notice.then {
             Then::Key(_) => "key",
+            Then::Rescued => "rescued",
             Then::Older(_) => "older",
-            Then::Close => "failed",
+            Then::Close { .. } => "failed",
         },
         Screen::Work(_) => "notes",
     };
@@ -2133,6 +2377,32 @@ pub fn past_note() -> Option<(String, [f32; 4], f32)> {
 #[cfg(feature = "test-hooks")]
 pub fn restore_out_of(path: &Path) {
     update(|app| app.restore_from(path.to_path_buf()));
+}
+
+/// Whether the two rescue buttons are offered, for tests.
+#[cfg(feature = "test-hooks")]
+pub fn rescue_choices() -> (bool, bool) {
+    with(|app| (app.offers_folder(Answer::Rescue), app.offers_folder(Answer::OpenRescued)))
+        .unwrap_or_default()
+}
+
+/// Whether the key is on screen, for tests. Never copies its contents.
+#[cfg(feature = "test-hooks")]
+pub fn key_visible() -> bool {
+    with(|app| matches!(&app.screen, Screen::Notice(notice) if notice.key_visible()))
+        .unwrap_or(false)
+}
+
+/// Takes the parent chosen for a rescue, for tests, without the dialog.
+#[cfg(feature = "test-hooks")]
+pub fn rescue_into(path: &Path) {
+    update(|app| app.rescue_folder(Answer::Rescue, path.to_path_buf()));
+}
+
+/// Takes an earlier rescue to open, for tests, without the dialog.
+#[cfg(feature = "test-hooks")]
+pub fn open_rescued(path: &Path) {
+    update(|app| app.rescue_folder(Answer::OpenRescued, path.to_path_buf()));
 }
 
 /// Brings in files, for tests, without the dialog.

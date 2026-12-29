@@ -29,6 +29,9 @@ use crate::backup::{lost, Found};
 use crate::desk::{explain_store, note, Desk};
 use crate::vaults::{is_archived, Vaults};
 
+mod rescue;
+pub use rescue::Rescued;
+
 /// Held while a backup is restored.
 const RESTORES: &str = "restore.lock";
 /// Written once all of a backup is there. In it is the name of the folder for what was
@@ -71,6 +74,8 @@ pub struct Opened {
 #[derive(Clone, Debug)]
 pub struct Place {
     root: PathBuf,
+    /// A completed rescue chosen explicitly, only for this session.
+    rescued_id: Option<[u8; 16]>,
     vault: PathBuf,
     /// One folder for each team space, named like its vault.
     spaces: PathBuf,
@@ -266,6 +271,7 @@ impl Place {
     pub fn new(root: &Path, memory: u64) -> Self {
         Place {
             root: root.to_path_buf(),
+            rescued_id: None,
             vault: root.join("vault"),
             spaces: root.join("spaces"),
             anchors: root.join("anchors"),
@@ -864,8 +870,17 @@ impl Place {
 
     /// Makes a new vault. The recovery key is given out this once.
     pub fn create(&self, password: &str) -> Result<(Notes, Zeroizing<String>), Error> {
+        let (library, key) = self.create_on(RealDisk, password)?;
+        Ok((Vaults::alone(library), key))
+    }
+
+    fn create_on<D: Disk>(
+        &self,
+        mut disk: D,
+        password: &str,
+    ) -> Result<(Library<D>, Zeroizing<String>), Error> {
         std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
-        let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
+        let lock = disk.lock(&self.vault.join("vault.lock"))?;
         if !self.is_empty()? {
             return Err(ErrorKind::Exists.into());
         }
@@ -874,9 +889,9 @@ impl Place {
         let vault = unlocked.header.vault();
         let layout = Layout::new(&self.vault, &self.anchors, &vault);
         let now = SystemClock.now_ms();
-        create(&mut RealDisk, &layout, &unlocked, now, &mut SystemRng)?;
-        let library = Library::open(RealDisk, lock, layout, unlocked, Personal::new(Id(vault)))?;
-        Ok((Vaults::alone(library), recovery.text()))
+        create(&mut disk, &layout, &unlocked, now, &mut SystemRng)?;
+        let library = Library::open(disk, lock, layout, unlocked, Personal::new(Id(vault)))?;
+        Ok((library, recovery.text()))
     }
 
     /// Where something can be jotted down while the notes are locked. `header` is that of
@@ -906,9 +921,23 @@ impl Place {
     /// Opens the vault, of which nothing is read yet.
     pub fn open(&self, secret: &Secret) -> Result<Opened, Error> {
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
+        let (layout, unlocked) = self.header(&mut RealDisk, secret, false)?;
+        Ok(Opened {
+            lock,
+            layout,
+            unlocked,
+        })
+    }
+
+    fn header<D: Disk>(
+        &self,
+        disk: &mut D,
+        secret: &Secret,
+        rescue: bool,
+    ) -> Result<(Layout, Unlocked), Error> {
         // Dropped, and so cleared, when this returns.
         let mut derived = Derived::default();
-        let open = |disk: &mut RealDisk, paths: &HeaderPaths| match secret {
+        let open = |disk: &mut D, paths: &HeaderPaths| match secret {
             Secret::Password(password) => {
                 open_with_password_again(disk, paths, password, self.memory, &mut derived)
             }
@@ -917,12 +946,15 @@ impl Place {
                 open_with_quick_again(disk, paths, quick, short, self.memory, &mut derived)
             }
         };
-        let (layout, unlocked) = open::unlock(&mut RealDisk, &self.vault, &self.anchors, open)?;
-        Ok(Opened {
-            lock,
-            layout,
-            unlocked,
-        })
+        let (layout, unlocked) = if rescue {
+            open::unlock_for_rescue(disk, &self.vault, &self.anchors, open)?
+        } else {
+            open::unlock(disk, &self.vault, &self.anchors, open)?
+        };
+        if self.rescued_id.is_some_and(|id| id != unlocked.header.vault()) {
+            return Err(ErrorKind::Damaged.into());
+        }
+        Ok((layout, unlocked))
     }
 
     /// Gives an open vault another master password. If that fails the old one, the new
@@ -954,6 +986,7 @@ impl Place {
         let me = Id(unlocked.header.vault());
         let mine = Library::open(RealDisk, lock, layout, unlocked, Personal::new(me))?;
         let mut vaults = Vaults::alone(mine);
+        vaults.rescued = self.is_rescue();
         let known: Vec<Space> = vaults.mine.spaces().cloned().collect();
         let lost = self.displaced(&known);
         vaults.lost = lost.iter().map(|space| space.vault).collect();

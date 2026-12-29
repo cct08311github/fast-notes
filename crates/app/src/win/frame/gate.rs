@@ -28,6 +28,10 @@ pub enum Ask {
     Restore,
     /// The recovery key of a backup.
     RestoreKey,
+    /// The original master password and a new one for a separate vault.
+    Rescue,
+    /// The original recovery key and a new master password for that vault.
+    RescueKey,
     /// The short password that was chosen when the notes were last unlocked in full.
     Quick,
     /// The master password and a new one, twice.
@@ -44,13 +48,21 @@ impl Ask {
         matches!(self, Ask::Restore | Ask::RestoreKey)
     }
 
+    /// Whether the original notes are only to be read.
+    pub fn rescues(self) -> bool {
+        matches!(self, Ask::Rescue | Ask::RescueKey)
+    }
+
     /// Whether it is for a new master password.
     pub fn changes(self) -> bool {
         matches!(self, Ask::Change | Ask::ChangeByKey)
     }
 
     fn by_key(self) -> bool {
-        matches!(self, Ask::Recovery | Ask::RestoreKey | Ask::ChangeByKey)
+        matches!(
+            self,
+            Ask::Recovery | Ask::RestoreKey | Ask::RescueKey | Ask::ChangeByKey
+        )
     }
 
     /// Whether a short password can be chosen with it.
@@ -66,6 +78,8 @@ impl Ask {
             Ask::Recovery | Ask::Quick => Ask::Password,
             Ask::Restore => Ask::RestoreKey,
             Ask::RestoreKey => Ask::Restore,
+            Ask::Rescue => Ask::RescueKey,
+            Ask::RescueKey => Ask::Rescue,
             Ask::Change => Ask::ChangeByKey,
             Ask::ChangeByKey => Ask::Change,
             Ask::Jot => Ask::Jot,
@@ -82,6 +96,10 @@ pub enum Answer {
     Other,
     /// The notes are to come from a backup.
     Restore,
+    /// Read what can be read into a new vault.
+    Rescue,
+    /// Open a vault made by an earlier rescue.
+    OpenRescued,
     /// Another master password is wanted.
     Change,
     /// Something is to be jotted down, without unlocking.
@@ -98,6 +116,8 @@ pub struct Offers {
     /// No notes are kept in memory, so that others can be restored in their place or the
     /// password changed.
     pub closed: bool,
+    /// Only the original vault offers to rescue or switch vaults.
+    pub original: bool,
     /// Something can be jotted down while the notes are locked.
     pub jots: bool,
 }
@@ -141,6 +161,8 @@ impl Gate {
             Ask::Quick => &["短密碼"],
             Ask::Restore => &["備份當時的主密碼"],
             Ask::Recovery | Ask::RestoreKey => &[KEY],
+            Ask::Rescue => &["原庫的主密碼", NEW, "再輸入一次新的"],
+            Ask::RescueKey => &["原庫的復原金鑰（九組，每組四個字）", NEW, "再輸入一次新的"],
             Ask::Change => &["目前的主密碼", NEW, "再輸入一次新的"],
             Ask::ChangeByKey => &[KEY, NEW, "再輸入一次新的"],
             Ask::Jot => &["要記的事"],
@@ -173,6 +195,7 @@ impl Gate {
             Ask::New => "建立筆記庫",
             Ask::Password | Ask::Recovery | Ask::Quick => "解鎖",
             Ask::Restore | Ask::RestoreKey => "還原",
+            Ask::Rescue | Ask::RescueKey => "開始救援",
             Ask::Change | Ask::ChangeByKey => "更改主密碼",
             Ask::Jot => "記下",
         };
@@ -185,6 +208,7 @@ impl Gate {
             _ => "更改主密碼",
         };
         let unlocks = ask.shortens();
+        let original = offers.original && closed;
         let more = [
             (!matches!(ask, Ask::New | Ask::Jot), Answer::Other, other),
             (
@@ -194,13 +218,19 @@ impl Gate {
             ),
             (unlocks && closed, Answer::Change, change),
             (
-                (unlocks || ask == Ask::New) && closed,
+                (unlocks || ask == Ask::New) && original,
                 Answer::Restore,
                 "從備份還原",
             ),
+            (unlocks && original, Answer::Rescue, "救援到新庫"),
+            (
+                (unlocks || ask == Ask::New) && original,
+                Answer::OpenRescued,
+                "開啟救援庫",
+            ),
             (ask.restores(), Answer::Earlier, "更早的一份"),
             (
-                ask.restores() || ask.changes() || ask == Ask::Jot,
+                ask.restores() || ask.rescues() || ask.changes() || ask == Ask::Jot,
                 Answer::Leave,
                 "取消",
             ),
@@ -222,6 +252,11 @@ impl Gate {
             #[cfg(feature = "test-hooks")]
             needed: 0.0,
         }
+    }
+
+    /// Which folder choices are still available after a dialog.
+    pub fn offers(&self, answer: Answer) -> bool {
+        self.answers.contains(&answer)
     }
 
     /// What is under the title and what went wrong, for tests.
@@ -349,6 +384,15 @@ impl Gate {
         if let Some((_, edit)) = self.fields.first() {
             edit.focus();
         }
+    }
+
+    /// A cancelled form borrowed these same controls and may have unmasked the first.
+    pub fn resume(&mut self) {
+        self.focus_button(None);
+        for (field, edit) in &self.fields {
+            edit.hide_text(field.masked);
+        }
+        self.start();
     }
 
     /// Follows the mouse.
@@ -515,6 +559,10 @@ fn says(ask: Ask, about: &str) -> (&'static str, String) {
             if ask == Ask::Change { "更改主密碼" } else { "設定新的主密碼" },
             "復原金鑰不變，原來抄下的仍然有效。更改前做的備份，還是要用當時的主密碼或復原金鑰開啟。".into(),
         ),
+        Ask::Rescue | Ask::RescueKey => (
+            "救援到新庫",
+            "原庫不變。新庫內容未驗證，可能不完整或含已刪除的筆記。".into(),
+        ),
         Ask::Restore | Ask::RestoreKey => (
             "從備份還原",
             format!("{about}。這台電腦上原來的筆記會整份移到旁邊保留，不會刪除。只想找回幾則時，請取消，解鎖後用「今天」頁的「備份」。"),
@@ -526,10 +574,12 @@ fn says(ask: Ask, about: &str) -> (&'static str, String) {
 pub enum Then {
     /// The recovery key was shown once; the notes come next.
     Key(Box<Work>),
+    /// The new vault still needs to be unlocked.
+    Rescued,
     /// The vault is older than it was: go on with it, or only look.
     Older(Box<Work>),
-    /// Nothing can be done here; the window closes.
-    Close,
+    /// Close, with the option of choosing a folder only at the original vault.
+    Close { original: bool },
 }
 
 /// Something that has to be read before going on.
@@ -551,7 +601,23 @@ impl Notice {
             "抄在紙上，和電腦分開放。不要拍照上傳，也不要存在這台電腦。",
             vec![Button::new("已經抄好，開始使用", ButtonKind::Primary)],
         );
-        let mut notice = Notice::new(card, Some(key), Then::Key(work));
+        Notice::show_key(card, key, Then::Key(work))
+    }
+
+    /// Shows the result before asking for the new master password.
+    pub fn rescued(words: &str, key: Zeroizing<String>) -> Notice {
+        let card = Card::new(
+            CardKind::Warning,
+            "救援完成，請抄下新庫的復原金鑰",
+            words,
+            "金鑰只顯示這一次。抄好後，請用新主密碼開啟救援庫。",
+            vec![Button::new("已抄好，前往解鎖", ButtonKind::Primary)],
+        );
+        Notice::show_key(card, key, Then::Rescued)
+    }
+
+    fn show_key(card: Card, key: Zeroizing<String>, then: Then) -> Notice {
+        let mut notice = Notice::new(card, Some(key), then);
         // Enter is still down from the form, and must not take the key away unseen.
         for button in &mut notice.card.buttons {
             button.focus = Focus::None;
@@ -577,18 +643,25 @@ impl Notice {
     }
 
     /// Tells why there is nothing to open.
-    pub fn failed(reason: &str) -> Notice {
+    pub fn failed(reason: &str, original: bool) -> Notice {
+        let mut buttons = vec![Button::new("關閉", ButtonKind::Primary)];
+        if original {
+            buttons.push(Button::new("從備份還原", ButtonKind::Normal));
+            buttons.push(Button::new("救援到新庫", ButtonKind::Normal));
+            buttons.push(Button::new("開啟救援庫", ButtonKind::Normal));
+        }
         let card = Card::new(
             CardKind::Error,
             "無法開啟筆記",
             reason,
-            "沒有更動任何檔案。",
-            vec![
-                Button::new("關閉", ButtonKind::Primary),
-                Button::new("從備份還原", ButtonKind::Normal),
-            ],
+            if original {
+                "可從備份還原，或將能讀到的內容救援到新庫。"
+            } else {
+                "請重新啟動程式，選擇已完成的救援庫。"
+            },
+            buttons,
         );
-        Notice::new(card, None, Then::Close)
+        Notice::new(card, None, Then::Close { original })
     }
 
     fn new(mut card: Card, key: Option<Zeroizing<String>>, then: Then) -> Notice {
@@ -603,6 +676,17 @@ impl Notice {
         }
     }
 
+    /// Whether the buttons for a rescue are on this notice.
+    pub fn offers_rescue(&self) -> bool {
+        matches!(self.then, Then::Close { original: true })
+    }
+
+    /// Whether the key itself is on screen, without giving it out.
+    #[cfg(feature = "test-hooks")]
+    pub fn key_visible(&self) -> bool {
+        self.key.is_some()
+    }
+
     /// What it says, for tests.
     #[cfg(feature = "test-hooks")]
     pub fn told(&self) -> String {
@@ -614,9 +698,11 @@ impl Notice {
 
     /// Places it in the middle.
     pub fn layout(&mut self, bounds: Rect, m: &Renderer) {
-        let w = (WIDTH + 60.0).min(bounds.w - 8.0 * GAP).max(1.0);
+        let rescued = matches!(self.then, Then::Rescued);
+        let wide = if rescued || self.offers_rescue() { 600.0 } else { WIDTH + 60.0 };
+        let w = wide.min(bounds.w - 8.0 * GAP).max(1.0);
         let x = bounds.x + ((bounds.w - w) / 2.0).floor();
-        let y = (bounds.h * 0.18).floor();
+        let y = (bounds.h * if rescued { 0.08 } else { 0.18 }).floor();
         let above = if self.key.is_some() { 64.0 } else { 0.0 };
         self.place = Rect::new(x, y, w, 48.0);
         self.card.place(x, y + above, w, m);

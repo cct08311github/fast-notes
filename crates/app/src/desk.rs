@@ -175,6 +175,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     pub fn warning(&self) -> Option<String> {
         let mine = &self.vaults.mine;
         let mut said: Vec<String> = Vec::new();
+        if self.vaults.rescued {
+            said.push("救援庫未驗證，內容可能不完整或不是最新版".into());
+        } else if !mine.findings().read_only.is_empty()
+            && !mine.findings().read_only.contains(&Reason::NewerHeader)
+        {
+            said.push("沒有合適備份時，可鎖定後選「救援到新庫」".into());
+        }
         let told = trouble(mine.findings(), mine.copies(), self.renewed);
         said.extend(told.map(String::from));
         if let Some(team) = &self.vaults.team {
@@ -847,7 +854,7 @@ fn store_words(kind: ErrorKind) -> &'static str {
         ErrorKind::NewerVersion => "筆記庫是較新的版本寫的，請先更新程式。",
         ErrorKind::OutOfMemory => "記憶體不足，請先關閉其他程式。",
         ErrorKind::Unusable | ErrorKind::Damaged => {
-            "筆記庫損壞，無法開啟。檔案都保留著，請從備份還原。"
+            "筆記庫損壞，無法開啟。檔案都保留著，請從備份還原，或選「救援到新庫」。"
         }
         ErrorKind::Exists => "這裡已經有筆記庫的檔案，沒有更動。",
         ErrorKind::NotFound => {
