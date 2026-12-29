@@ -43,6 +43,14 @@ impl Rescued {
             self.report.summary()
         )
     }
+
+    /// On a small screen leave room for the key. The full report is in the vault.
+    pub fn brief(&self) -> String {
+        format!(
+            "已另存到「{NAME}」。救出 {} 筆物件版本、{} 個附件。可能有缺損、舊版或已刪除的內容。詳見新庫的「救援說明」。",
+            self.report.versions, self.report.files
+        )
+    }
 }
 
 fn ordinary(path: &Path) -> Result<Metadata> {

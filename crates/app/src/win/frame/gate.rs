@@ -574,8 +574,8 @@ fn says(ask: Ask, about: &str) -> (&'static str, String) {
 pub enum Then {
     /// The recovery key was shown once; the notes come next.
     Key(Box<Work>),
-    /// The new vault still needs to be unlocked.
-    Rescued,
+    /// Both versions of the notice survive resizing, without a copy of the key.
+    Rescued { full: String, brief: String },
     /// The vault is older than it was: go on with it, or only look.
     Older(Box<Work>),
     /// Close, with the option of choosing a folder only at the original vault.
@@ -605,15 +605,15 @@ impl Notice {
     }
 
     /// Shows the result before asking for the new master password.
-    pub fn rescued(words: &str, key: Zeroizing<String>) -> Notice {
+    pub fn rescued(full: String, brief: String, key: Zeroizing<String>) -> Notice {
         let card = Card::new(
             CardKind::Warning,
             "救援完成，請抄下新庫的復原金鑰",
-            words,
+            &full,
             "金鑰只顯示這一次。抄好後，請用新主密碼開啟救援庫。",
             vec![Button::new("已抄好，前往解鎖", ButtonKind::Primary)],
         );
-        Notice::show_key(card, key, Then::Rescued)
+        Notice::show_key(card, key, Then::Rescued { full, brief })
     }
 
     fn show_key(card: Card, key: Zeroizing<String>, then: Then) -> Notice {
@@ -698,7 +698,7 @@ impl Notice {
 
     /// Places it in the middle.
     pub fn layout(&mut self, bounds: Rect, m: &Renderer) {
-        let rescued = matches!(self.then, Then::Rescued);
+        let rescued = matches!(self.then, Then::Rescued { .. });
         let wide = if rescued || self.offers_rescue() {
             600.0
         } else {
@@ -706,8 +706,18 @@ impl Notice {
         };
         let w = wide.min(bounds.w - 8.0 * GAP).max(1.0);
         let x = bounds.x + ((bounds.w - w) / 2.0).floor();
-        let y = (bounds.h * if rescued { 0.08 } else { 0.18 }).floor();
+        let mut y = (bounds.h * if rescued { 0.08 } else { 0.18 }).floor();
         let above = if self.key.is_some() { 64.0 } else { 0.0 };
+        if let Then::Rescued { full, brief } = &self.then {
+            self.card.reason.clone_from(full);
+            let mut height = self.card.place(x, 0.0, w, m);
+            if height + above + 4.0 * GAP > bounds.h {
+                self.card.reason.clone_from(brief);
+                height = self.card.place(x, 0.0, w, m);
+            }
+            let room = bounds.h - above - height - 2.0 * GAP;
+            y = y.min(room.floor()).max(0.0);
+        }
         self.place = Rect::new(x, y, w, 48.0);
         self.card.place(x, y + above, w, m);
     }
@@ -751,6 +761,7 @@ impl Notice {
 
 #[test]
 fn rescue_notices_keep_the_key_and_buttons_in_view() -> windows::core::Result<()> {
+    use fast_ui::paint::Measure;
     use fastnotes_note::library::rescue::Report;
 
     let renderer = Renderer::with_locale("zh-TW")?;
@@ -774,7 +785,8 @@ fn rescue_notices_keep_the_key_and_buttons_in_view() -> windows::core::Result<()
         report,
     };
     let full = saved.words();
-    let mut result = Notice::rescued(&full, saved.key);
+    let key_size = renderer.measure_sensitive(&saved.key, Font::Mono, None);
+    let mut result = Notice::rescued(full.clone(), saved.brief(), saved.key);
     let mut failed = Notice::failed(&"字".repeat(80), true);
     assert_eq!(failed.card.buttons.len(), 4);
 
@@ -794,6 +806,7 @@ fn rescue_notices_keep_the_key_and_buttons_in_view() -> windows::core::Result<()
             }
         }
         assert!(result.key.is_some() && fits(result.place));
+        assert!(key_size.0 <= result.place.w && key_size.1 <= result.place.h);
         assert!(result.place.bottom() <= result.card.rect().y);
         let words = &result.card.reason;
         for part in ["FastNotes-救援-未驗證", "12345", "4200", "缺"] {

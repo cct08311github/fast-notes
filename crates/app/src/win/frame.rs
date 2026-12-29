@@ -988,11 +988,11 @@ impl App {
             Err(error) => self.refused("", error),
             Ok(Done::Rescued(rescued)) => {
                 // The stop request may have arrived just after the new vault was finished.
-                let words = (!self.late).then(|| rescued.words());
+                let words = (!self.late).then(|| (rescued.words(), rescued.brief()));
                 self.use_rescued(rescued.place);
                 match words {
-                    Some(words) => {
-                        self.screen = Screen::Notice(Notice::rescued(&words, rescued.key))
+                    Some((full, brief)) => {
+                        self.screen = Screen::Notice(Notice::rescued(full, brief, rescued.key))
                     }
                     None => self.ask_rescued(true),
                 }
@@ -1191,7 +1191,7 @@ impl App {
         match std::mem::replace(&mut self.screen, busy) {
             Screen::Notice(notice) => match notice.then {
                 Then::Key(work) => self.work(work, true, false),
-                Then::Rescued => self.ask_rescued(false),
+                Then::Rescued { .. } => self.ask_rescued(false),
                 Then::Older(work) => self.work(work, button == 1, true),
                 Then::Close { .. } => {
                     let dialog = match button {
@@ -1237,7 +1237,7 @@ impl App {
                 self.screen = Screen::Ask(gate);
             }
             Screen::Notice(Notice {
-                then: Then::Rescued,
+                then: Then::Rescued { .. },
                 ..
             }) => self.ask_rescued(true),
             Screen::Notice(Notice {
@@ -1327,7 +1327,13 @@ impl App {
         if ctrl
             && VIRTUAL_KEY(code) == VK_L
             && (self.rescue.is_some()
-                || matches!(&self.screen, Screen::Notice(notice) if matches!(notice.then, Then::Rescued)))
+                || matches!(
+                    &self.screen,
+                    Screen::Notice(Notice {
+                        then: Then::Rescued { .. },
+                        ..
+                    })
+                ))
         {
             self.lock();
             return (true, false);
@@ -1628,7 +1634,7 @@ fn close(hwnd: HWND) {
             Then::Shut
         }
         Screen::Notice(Notice {
-            then: gate::Then::Key(_) | gate::Then::Rescued,
+            then: gate::Then::Key(_) | gate::Then::Rescued { .. },
             ..
         }) => Then::Ask(w!("復原金鑰只會顯示這一次。確定已經抄下，要關閉嗎？")),
         _ => Then::Shut,
@@ -2230,7 +2236,7 @@ pub fn showing() -> &'static str {
         Screen::Busy(_) => "busy",
         Screen::Notice(notice) => match notice.then {
             Then::Key(_) => "key",
-            Then::Rescued => "rescued",
+            Then::Rescued { .. } => "rescued",
             Then::Older(_) => "older",
             Then::Close { .. } => "failed",
         },
