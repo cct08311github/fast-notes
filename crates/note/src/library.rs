@@ -34,6 +34,8 @@ use crate::{
     Stored as Part, Taken, Team, VersionId, Write,
 };
 
+pub mod rescue;
+
 /// Why nothing was saved. What is shown stays as it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveError {

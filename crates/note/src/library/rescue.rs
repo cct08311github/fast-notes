@@ -1,0 +1,281 @@
+//! Salvage for a personal vault that cannot be replayed normally. Records
+//! authenticate individually; their completeness and commit order are unknown.
+
+use std::collections::BTreeMap;
+
+use fastnotes_core::id::Id;
+use fastnotes_vault::attachment::{Attachment, Stored};
+use fastnotes_vault::disk::Disk;
+use fastnotes_vault::env::{Clock, Rng};
+use fastnotes_vault::header::{Kind, Unlocked};
+use fastnotes_vault::open::Layout;
+use fastnotes_vault::segment::{rescue_segment, Record, RecordKind};
+use fastnotes_vault::{ErrorKind, Result};
+
+use super::{attachments, new_id, parsed, Library};
+use crate::{Note, Object, Personal, Settings, Shelf};
+
+// The source may contain several copies of an entire vault. Cap both payload
+// and bookkeeping. A refusal is preferable to silently dropping later versions.
+const MAX_BYTES: u64 = 512 << 20;
+const MAX_RECORDS: usize = 500_000;
+const MAX_FILES: usize = 100_000;
+const BATCH: u64 = 8 << 20;
+
+/// Counts describe the material that survived, never the amount lost.
+#[derive(Debug, Default)]
+pub struct Report {
+    /// Distinct readable object versions, including history, excluding deletes.
+    pub versions: usize,
+    /// Files copied and verified in the new vault.
+    pub files: usize,
+    /// Referenced files that could not be brought across.
+    pub missing_files: usize,
+    /// Segments with a gap, an unreadable header or a read failure.
+    pub damaged_segments: usize,
+    /// Of those, the ones where the scan budget ran out.
+    pub limited: usize,
+    /// Authenticated records whose object or metadata did not parse.
+    pub rejected: usize,
+    /// Additional distinct records for the same object and generation.
+    pub conflicts: usize,
+    /// The only usable vault header was the external copy.
+    pub outside: bool,
+}
+
+impl Report {
+    /// Also kept encrypted in the new vault, with no path or original content.
+    pub fn summary(&self) -> String {
+        let mut words = format!(
+            "救援結果未驗證，可能有舊版、已刪除或未存完的內容。救出 {} 筆物件版本、{} 個附件。缺損分段 {}，略過記錄 {}，缺附件 {}。",
+            self.versions, self.files, self.damaged_segments, self.rejected, self.missing_files
+        );
+        if self.limited != 0 {
+            words.push_str(&format!("有 {} 個分段未掃完。", self.limited));
+        }
+        if self.conflicts != 0 {
+            words.push_str(&format!("同一世代有 {} 筆衝突，請核對舊版本。", self.conflicts));
+        }
+        if self.outside {
+            words.push_str("使用庫外標頭，原庫密碼可能較舊。");
+        }
+        words
+    }
+}
+
+// A Delete follows any Put of the same generation. Ties among different
+// copies are stable across directory order, without claiming to know a winner.
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct Version {
+    id: Id,
+    generation: u64,
+    deleted: bool,
+    time_ms: u64,
+    content: [u8; 32],
+}
+
+#[derive(Default)]
+struct Gathered {
+    records: BTreeMap<Version, Record>,
+    files: BTreeMap<Id, Option<u64>>,
+    bytes: u64,
+    report: Report,
+}
+
+impl Gathered {
+    fn keep(&mut self, owner: &Personal, mut record: Record) -> Result<()> {
+        let id = Id(record.object);
+        let deleted = record.kind == RecordKind::Delete;
+        if record.version.is_some()
+            || record.object_generation == 0
+            || (deleted && (!record.content.is_empty() || !record.attachments.is_empty()))
+        {
+            self.report.rejected += 1;
+            return Ok(());
+        }
+        let key = Version {
+            id,
+            generation: record.object_generation,
+            deleted,
+            time_ms: record.time_ms,
+            content: *blake3::hash(&record.content).as_bytes(),
+        };
+        if self.records.contains_key(&key) {
+            return Ok(());
+        }
+        if !deleted {
+            let Ok((_, Some(object))) = owner.read(id, &record.content) else {
+                self.report.rejected += 1;
+                return Ok(());
+            };
+            // Never reinstate previous backup locations or team credentials.
+            if object.is_inner() || id == Settings::id() {
+                return Ok(());
+            }
+            let Ok(document) = parsed(&object) else {
+                self.report.rejected += 1;
+                return Ok(());
+            };
+            let ids = attachments(Some(&object), document.as_ref());
+            record.attachments = ids.iter().map(|id| id.0).collect();
+            for id in ids {
+                self.files.entry(id).or_default();
+            }
+            if let Object::Note(note) = &object {
+                for file in &note.files {
+                    self.files.insert(file.id, Some(file.len));
+                }
+            }
+            self.report.versions += 1;
+        }
+        self.bytes = self.bytes.saturating_add(record.stored_len());
+        if self.bytes > MAX_BYTES || self.records.len() >= MAX_RECORDS || self.files.len() > MAX_FILES {
+            return Err(ErrorKind::TooLarge.into());
+        }
+        self.records.insert(key, record);
+        Ok(())
+    }
+}
+
+/// An authenticated source and the versions that could be read. No ordinary
+/// opening, repair, cleanup or write operation is performed on the source.
+pub struct Rescue<'a, S> {
+    disk: &'a mut S,
+    layout: &'a Layout,
+    unlocked: &'a Unlocked,
+    found: Gathered,
+}
+
+impl<'a, S: Disk> Rescue<'a, S> {
+    /// Scan before creating any destination. A delete alone cannot recover data.
+    pub fn read(disk: &'a mut S, layout: &'a Layout, unlocked: &'a Unlocked) -> Result<Self> {
+        if unlocked.header.kind() != Kind::Personal {
+            return Err(ErrorKind::Damaged.into());
+        }
+        if unlocked.copies.newer_version {
+            return Err(ErrorKind::NewerVersion.into());
+        }
+        let vault = unlocked.header.vault();
+        let owner = Personal::new(Id(vault));
+        let mut found = Gathered::default();
+        found.report.outside = unlocked.copies.only_outside;
+        for folder in [&layout.live, &layout.hist, &layout.recovered] {
+            let paths = match disk.list(folder) {
+                Ok(paths) => paths,
+                Err(e) if matches!(e.kind, ErrorKind::Io | ErrorKind::NotFound) => {
+                    found.report.damaged_segments += 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            for path in paths {
+                let tail = folder == &layout.recovered && path.extension().is_some_and(|ext| ext == "tail");
+                if !tail && path.extension().is_none_or(|ext| ext != "fns") {
+                    continue;
+                }
+                let scan = rescue_segment(disk, &path, &unlocked.key, &vault, |r| found.keep(&owner, r));
+                match scan {
+                    Ok(scan) => {
+                        found.report.damaged_segments += usize::from(scan.damaged);
+                        found.report.limited += usize::from(scan.limited);
+                    }
+                    Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::Io | ErrorKind::NotFound) => {
+                        found.report.damaged_segments += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if found.report.versions == 0 {
+            return Err(ErrorKind::Unusable.into());
+        }
+        Ok(Self { disk, layout, unlocked, found })
+    }
+
+    /// Consume a freshly created library. The caller must reopen it before
+    /// reporting success: its in-memory index is deliberately never published.
+    pub fn write<D: Disk>(
+        self,
+        mut target: Library<D>,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+    ) -> Result<Report> {
+        if target.header().kind() != Kind::Personal
+            || target.header().vault() == self.unlocked.header.vault()
+            || target.layout.root == self.layout.root
+            || !target.places.is_empty()
+            || target.opened.position.transaction != 1
+            || target.writes()
+        {
+            return Err(ErrorKind::Exists.into());
+        }
+        target.start_writing(false, clock)?;
+        let Gathered { records, files, mut report, .. } = self.found;
+        for (id, len) in files {
+            let file = match len {
+                Some(len) => Attachment::open(self.disk, self.layout, self.unlocked, &Stored { id: id.0, len }),
+                None => Attachment::for_rescue(self.disk, self.layout, self.unlocked, id.0),
+            };
+            let file = match file {
+                Ok(file) => file,
+                Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::NotFound | ErrorKind::Io | ErrorKind::NewerVersion) => {
+                    report.missing_files += 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let stored = file.rescue_into(self.disk, &mut target.disk, &target.layout, &target.unlocked, rng)?;
+            if stored.is_some() {
+                report.files += 1;
+            } else {
+                report.missing_files += 1;
+            }
+        }
+        let writer = target.writer.as_mut().ok_or(ErrorKind::ReadOnly)?;
+        let mut batch = Vec::new();
+        let mut size = 0;
+        let mut previous = None;
+        let mut generation = 0;
+        let report_id = new_id(rng)?;
+        for (key, mut record) in records {
+            if key.id == report_id {
+                return Err(ErrorKind::Exists.into());
+            }
+            if previous == Some((key.id, key.generation)) {
+                report.conflicts += 1;
+            }
+            if previous.is_none_or(|(id, _)| id != key.id) {
+                if key.deleted {
+                    continue; // No earlier state to keep in the recycle bin.
+                }
+                generation = 0;
+            }
+            previous = Some((key.id, key.generation));
+            generation += 1;
+            record.object_generation = generation;
+            size += record.stored_len();
+            batch.push(record);
+            if size >= BATCH {
+                writer.commit(&mut target.disk, &target.unlocked.key, &batch, clock, rng)?;
+                batch.clear();
+                size = 0;
+            }
+        }
+        let mut note = Note::new(clock.now_ms());
+        note.title = "救援說明（未驗證）".into();
+        note.text = report.summary();
+        note.sensitive = true;
+        batch.push(Record {
+            kind: RecordKind::Put,
+            object: report_id.0,
+            object_generation: 1,
+            time_ms: note.created_ms,
+            version: None,
+            attachments: Vec::new(),
+            content: Object::Note(Box::new(note)).to_bytes().map_err(|_| ErrorKind::TooLarge)?,
+        });
+        writer.commit(&mut target.disk, &target.unlocked.key, &batch, clock, rng)?;
+        target.save_mark()?;
+        Ok(report)
+    }
+}

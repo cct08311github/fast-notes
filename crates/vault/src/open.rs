@@ -14,7 +14,7 @@ use crate::mark::{Mark, Stored};
 use crate::segment::{
     chain_start, file_name, first_transaction, read_segment, read_segment_header, Chain, Record,
     RecordKind, Segment, SegmentContent, SegmentHeader, SegmentKind, Tail, Transaction,
-    FILE_HEADER_LEN, RECORDS_START,
+    FILE_HEADER_LEN, RECORDS_START, SECOND_COPY,
 };
 use crate::writer::{Position, Writer};
 use crate::{Error, ErrorKind, Id, Result};
@@ -126,6 +126,64 @@ pub fn unlock<D: Disk>(
     Err(short.unwrap_or(first))
 }
 
+/// In a damaged vault only a history segment, or the second copy of a file
+/// header, may still name the outside header. These are hints, never proof.
+/// Keep the normal checks and a bounded number of additional candidates.
+pub fn unlock_for_rescue<D: Disk>(
+    disk: &mut D,
+    root: &Path,
+    anchors: &Path,
+    mut with: impl FnMut(&mut D, &HeaderPaths) -> Result<Unlocked>,
+) -> Result<(Layout, Unlocked)> {
+    let mut failure = match unlock(disk, root, anchors, &mut with) {
+        Err(e) if may_be_misled(e.kind) => e,
+        done => return done,
+    };
+    let mut tried = BTreeSet::new();
+    for dir in ["live", "hist", "recovered"] {
+        let paths = match disk.list(&root.join(dir)) {
+            Ok(paths) => paths,
+            Err(e) if matches!(e.kind, ErrorKind::NotFound | ErrorKind::Io) => continue,
+            Err(e) => return Err(e),
+        };
+        for path in paths {
+            let tail = dir == "recovered" && path.extension().is_some_and(|ext| ext == "tail");
+            if !tail && path.extension().is_none_or(|ext| ext != "fns") {
+                continue;
+            }
+            for offset in [0, SECOND_COPY] {
+                if (dir == "live" && offset == 0) || (tail && offset != 0) {
+                    continue; // Already tried by unlock, or no second copy.
+                }
+                let id = match claimed_at(disk, &path, b"FNSG", 7, offset) {
+                    Ok(id) => id,
+                    Err(e) if matches!(e.kind, ErrorKind::Cancelled | ErrorKind::TooLarge) => {
+                        return Err(e);
+                    }
+                    Err(_) => continue,
+                };
+                let layout = Layout::new(root, anchors, &id);
+                if tried.contains(&id) || disk.open_to_read(&layout.header.outside).is_err() {
+                    continue;
+                }
+                if tried.len() == CLAIMS {
+                    return Err(ErrorKind::TooLarge.into());
+                }
+                tried.insert(id);
+                match unlock_at(disk, root, anchors, &layout, &mut with) {
+                    Err(e) if may_be_misled(e.kind) => {
+                        if failure.kind == ErrorKind::NotFound || e.kind == ErrorKind::OutOfMemory {
+                            failure = e;
+                        }
+                    }
+                    done => return done,
+                }
+            }
+        }
+    }
+    Err(failure)
+}
+
 /// Whether looking in the places of another vault id could end this failure. A changed
 /// copy can claim a newer version too, or ask for more memory than there is.
 fn may_be_misled(kind: ErrorKind) -> bool {
@@ -186,9 +244,19 @@ fn unlock_at<D: Disk>(
 
 /// The vault id a file claims at this offset.
 fn claimed<D: Disk>(disk: &mut D, path: &Path, magic: &[u8; 4], at: usize) -> Result<Id> {
+    claimed_at(disk, path, magic, at, 0)
+}
+
+fn claimed_at<D: Disk>(
+    disk: &mut D,
+    path: &Path,
+    magic: &[u8; 4],
+    at: usize,
+    offset: u64,
+) -> Result<Id> {
     let file = disk.open_to_read(path)?;
     let mut bytes = [0u8; 32];
-    let n = disk.read_at(&file, 0, &mut bytes)?;
+    let n = disk.read_at(&file, offset, &mut bytes)?;
     let read = bytes.get(..n).unwrap_or_default();
     read.get(at..)
         .and_then(|b| b.first_chunk())

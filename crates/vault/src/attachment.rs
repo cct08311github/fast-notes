@@ -109,19 +109,38 @@ pub fn add<D: Disk>(
 ) -> Result<Stored> {
     let mut id = Id::default();
     rng.fill(&mut id)?;
+    let read = |out: &mut [u8]| fill(source, out).map(Some);
+    add_as(disk, layout, unlocked, id, read, rng)?.ok_or(ErrorKind::Io.into())
+}
+
+/// A new file, even when rescue must keep the id that the text refers to.
+fn add_as<D: Disk>(
+    disk: &mut D,
+    layout: &Layout,
+    unlocked: &Unlocked,
+    id: Id,
+    read: impl FnMut(&mut [u8]) -> Result<Option<usize>>,
+    rng: &mut impl Rng,
+) -> Result<Option<Stored>> {
     let path = path(layout, &id);
     let folder = path.parent().unwrap_or(&layout.attachments).to_path_buf();
     disk.create_dir(&folder)?;
     let file = disk.create_new(&path)?;
-    let written = write(disk, &file, unlocked, &id, source, rng).and_then(|len| {
+    let written = write(disk, &file, unlocked, &id, read, rng).and_then(|len| {
+        let Some(len) = len else {
+            return Ok(None);
+        };
         disk.sync_file(&file)?;
         disk.sync_dir(&folder)?;
         disk.sync_dir(&layout.attachments)?;
-        Ok(Stored { id, len })
+        Ok(Some(Stored { id, len }))
     });
-    if written.is_err() {
+    if !matches!(written, Ok(Some(_))) {
+        // Only the file created above. A cleanup failure is a destination
+        // failure even if the original could not be read.
         drop(file);
-        let _ = disk.remove(&path);
+        disk.remove(&path)?;
+        disk.sync_dir(&folder)?;
     }
     written
 }
@@ -131,9 +150,9 @@ fn write<D: Disk>(
     file: &D::File,
     unlocked: &Unlocked,
     id: &Id,
-    source: &mut dyn Read,
+    mut read: impl FnMut(&mut [u8]) -> Result<Option<usize>>,
     rng: &mut impl Rng,
-) -> Result<u64> {
+) -> Result<Option<u64>> {
     let mut prefix = [0u8; PREFIX];
     rng.fill(&mut prefix)?;
     let aad = header(&unlocked.header.vault(), id, &prefix);
@@ -142,11 +161,17 @@ fn write<D: Disk>(
     let mut now = Zeroizing::new(vec![0u8; CHUNK]);
     let mut next = Zeroizing::new(vec![0u8; CHUNK]);
     let (mut at, mut len) = (HEADER as u64, 0u64);
-    let mut have = fill(source, &mut now)?;
+    // None is a damaged source, Some(0) is an authenticated end of file.
+    let Some(mut have) = read(&mut now)? else {
+        return Ok(None);
+    };
     // The last chunk is marked, so one is read ahead.
     for position in 0u32.. {
         let following = if have == CHUNK {
-            fill(source, &mut next)?
+            let Some(n) = read(&mut next)? else {
+                return Ok(None);
+            };
+            n
         } else {
             0
         };
@@ -169,12 +194,13 @@ fn write<D: Disk>(
         std::mem::swap(&mut now, &mut next);
         have = following;
     }
-    Ok(len)
+    Ok(Some(len))
 }
 
 /// An attachment open for reading, chunk by chunk.
 pub struct Attachment<F> {
     file: F,
+    id: Id,
     aad: Vec<u8>,
     stream: Stream,
     len: u64,
@@ -194,8 +220,33 @@ impl<F> Attachment<F> {
         unlocked: &Unlocked,
         stored: &Stored,
     ) -> Result<Self> {
-        let damaged = || Error::new(ErrorKind::Damaged);
         let file = disk.open_to_read(&path(layout, &stored.id))?;
+        Self::from_file(disk, file, unlocked, stored)
+    }
+
+    /// For rescue, where the only surviving reference may be an inline id.
+    /// A length inferred from the file is only a hint: every chunk, including
+    /// the final one, must still authenticate.
+    pub fn for_rescue<D: Disk<File = F>>(
+        disk: &mut D,
+        layout: &Layout,
+        unlocked: &Unlocked,
+        id: Id,
+    ) -> Result<Self> {
+        let file = disk.open_to_read(&path(layout, &id))?;
+        let body = disk.len(&file)?.checked_sub(HEADER as u64).ok_or(ErrorKind::Damaged)?;
+        let chunks = body.div_ceil((CHUNK + TAG) as u64).max(1);
+        let len = body.checked_sub(chunks * TAG as u64).ok_or(ErrorKind::Damaged)?;
+        Self::from_file(disk, file, unlocked, &Stored { id, len })
+    }
+
+    fn from_file<D: Disk<File = F>>(
+        disk: &mut D,
+        file: F,
+        unlocked: &Unlocked,
+        stored: &Stored,
+    ) -> Result<Self> {
+        let damaged = || Error::new(ErrorKind::Damaged);
         let mut bytes = [0u8; HEADER];
         if disk.read_at(&file, 0, &mut bytes)? != HEADER {
             return Err(damaged());
@@ -216,9 +267,61 @@ impl<F> Attachment<F> {
         Ok(Attachment {
             stream: stream(unlocked, &stored.id, prefix)?,
             file,
+            id: stored.id,
             aad,
             len: stored.len,
         })
+    }
+
+    /// Re-encrypts a file into a fresh vault, without a plaintext file or a
+    /// whole-file allocation. None means the source could not be read in full.
+    /// Destination errors must not be mistaken for missing source data.
+    pub fn rescue_into<S: Disk<File = F>, D: Disk>(
+        &self,
+        source: &mut S,
+        disk: &mut D,
+        layout: &Layout,
+        unlocked: &Unlocked,
+        rng: &mut impl Rng,
+    ) -> Result<Option<Stored>> {
+        let mut index = 0;
+        let read = |out: &mut [u8]| {
+            if index == self.chunks() {
+                return Ok(Some(0));
+            }
+            let clear = match self.chunk(source, index) {
+                Ok(clear) => clear,
+                Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::Io | ErrorKind::NotFound) => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
+            index += 1;
+            out[..clear.len()].copy_from_slice(&clear);
+            Ok(Some(clear.len()))
+        };
+        let Some(stored) = add_as(disk, layout, unlocked, self.id, read, rng)? else {
+            return Ok(None);
+        };
+        let check = Self::check_copy(disk, layout, unlocked, &stored)?;
+        if check != self.len {
+            return Err(ErrorKind::Damaged.into());
+        }
+        Ok(Some(stored))
+    }
+
+    fn check_copy<D: Disk>(
+        disk: &mut D,
+        layout: &Layout,
+        unlocked: &Unlocked,
+        stored: &Stored,
+    ) -> Result<u64> {
+        let check = Attachment::open(disk, layout, unlocked, stored)?;
+        let mut read = 0;
+        for i in 0..check.chunks() {
+            read += check.chunk(disk, i)?.len() as u64;
+        }
+        Ok(read)
     }
 
     fn count(len: u64) -> u64 {

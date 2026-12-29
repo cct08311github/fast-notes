@@ -622,7 +622,7 @@ impl<D: Disk> Source<'_, D> {
     fn length_at(&mut self, offset: u64) -> Result<([u8; PREFIX], u32)> {
         let damaged = || Error::at(ErrorKind::Damaged, offset);
         let mut prefix = [0u8; PREFIX];
-        if offset.saturating_add(PREFIX as u64) > self.end {
+        if self.end.saturating_sub(offset) < PREFIX as u64 {
             return Err(damaged());
         }
         self.exact(offset, &mut prefix)?;
@@ -633,7 +633,7 @@ impl<D: Disk> Source<'_, D> {
         let len = u32::from_le_bytes(r.take()?);
         let sealed = len as usize;
         if !(TAG..=MAX_SEALED).contains(&sealed)
-            || offset.saturating_add((PREFIX + sealed) as u64) > self.end
+            || self.end.saturating_sub(offset) < (PREFIX + sealed) as u64
         {
             return Err(damaged());
         }
@@ -642,8 +642,19 @@ impl<D: Disk> Source<'_, D> {
 
     /// Reads and authenticates the record at `offset`.
     fn record(&mut self, offset: u64) -> Result<Opened> {
-        let damaged = || Error::at(ErrorKind::Damaged, offset);
         let (prefix, len) = self.length_at(offset)?;
+        self.open_body(offset, offset, prefix, len)
+    }
+
+    /// Use exactly the prefix that was checked and charged to the scan.
+    fn open_body(
+        &mut self,
+        offset: u64,
+        original: u64,
+        prefix: [u8; PREFIX],
+        len: u32,
+    ) -> Result<Opened> {
+        let damaged = || Error::at(ErrorKind::Damaged, offset);
         let mut r = Reader(&prefix);
         r.take::<8>()?;
         let sequence = u64::from_le_bytes(r.take()?);
@@ -657,7 +668,7 @@ impl<D: Disk> Source<'_, D> {
         XChaCha20Poly1305::new((&*self.key).into())
             .decrypt_in_place_detached(
                 XNonce::from_slice(&nonce),
-                &aad(&self.header, len, sequence, offset),
+                &aad(&self.header, len, sequence, original),
                 text,
                 Tag::from_slice(&tag),
             )
@@ -675,52 +686,140 @@ impl<D: Disk> Source<'_, D> {
     /// still authenticates. The bytes tried are at most four times the file; no
     /// file this program wrote needs that many, so running out counts as yes.
     fn later_record(&mut self, from: u64, current: u64) -> Result<bool> {
-        let mut budget = self.end.saturating_mul(4);
+        let scan = self.scan(from, 0, |parsed| Ok(parsed.number > current))?;
+        Ok(scan.stopped || scan.limited)
+    }
+
+    /// Visits only records that authenticate at their actual file offset. The
+    /// visitor may stop early. A bad length must never hide the following marker.
+    fn scan(
+        &mut self,
+        from: u64,
+        shift: u64,
+        mut visit: impl FnMut(Parsed) -> Result<bool>,
+    ) -> Result<Scan> {
+        // A saved tail starts at a different offset in its original segment.
+        self.end.checked_add(shift).ok_or(ErrorKind::Damaged)?;
+        let mut scan = Scan::default();
+        let budget = self.end.saturating_mul(4);
         let mut chunk = vec![0u8; 64 * 1024];
         let mut at = from;
+        let mut next = from;
         while at < self.end {
             let want = (self.end - at).min(chunk.len() as u64) as usize;
-            let got =
-                self.disk
-                    .read_at(&self.file, at, chunk.get_mut(..want).unwrap_or_default())?;
-            let found: Vec<u64> = chunk
-                .get(..got)
-                .unwrap_or_default()
+            self.exact(at, &mut chunk[..want])?;
+            let found = chunk[..want]
                 .windows(4)
                 .enumerate()
                 .filter(|(_, w)| w == RECORD_MAGIC)
-                .map(|(i, _)| at + i as u64)
-                .collect();
+                .map(|(i, _)| at + i as u64);
             for offset in found {
+                if offset < next {
+                    continue;
+                }
                 // Trying a candidate costs its prefix even when the length is wrong.
-                let Some(left) = budget.checked_sub(PREFIX as u64) else {
-                    return Ok(true);
-                };
-                budget = left;
-                let len = match self.length_at(offset) {
-                    Ok((_, len)) => len,
+                if !scan.charge(PREFIX as u64, budget) {
+                    return Ok(scan);
+                }
+                let (prefix, len) = match self.length_at(offset) {
+                    Ok(pair) => pair,
                     Err(e) if e.kind == ErrorKind::Damaged => continue,
                     Err(e) => return Err(e),
                 };
-                let Some(left) = budget.checked_sub(u64::from(len)) else {
-                    return Ok(true);
-                };
-                budget = left;
-                match self.record(offset) {
-                    Ok(o) if o.parsed.number > current => return Ok(true),
-                    Ok(_) => {}
+                if !scan.charge(u64::from(len), budget) {
+                    return Ok(scan);
+                }
+                match self.open_body(offset, offset + shift, prefix, len) {
+                    Ok(o) => {
+                        scan.damaged |= offset != next;
+                        next = o.next;
+                        if visit(o.parsed)? {
+                            scan.stopped = true;
+                            return Ok(scan);
+                        }
+                    }
                     Err(e) if e.kind == ErrorKind::Damaged => {}
                     Err(e) => return Err(e),
                 }
             }
-            if got < want || want < chunk.len() {
+            if want < chunk.len() {
                 break;
             }
             // Overlap, so a marker across two chunks is seen once.
-            at += (got - 3) as u64;
+            at = (at + (want - 3) as u64).max(next);
+        }
+        scan.damaged |= next != self.end;
+        Ok(scan)
+    }
+}
+
+/// What could be scanned, not a statement that any transaction was committed.
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// Bytes charged for candidate prefixes and bodies.
+    pub tried: u64,
+    /// A gap or an unread tail.
+    pub damaged: bool,
+    /// The work budget ran out before the end of this file.
+    pub limited: bool,
+    stopped: bool,
+}
+
+impl Scan {
+    fn charge(&mut self, bytes: u64, budget: u64) -> bool {
+        if bytes > budget - self.tried {
+            self.damaged = true;
+            self.limited = true;
+            return false;
+        }
+        self.tried += bytes;
+        true
+    }
+}
+
+/// Reads a segment or a saved tail (§15). The latter contains one header
+/// and the original offset, which is authenticated with each recovered record.
+/// Reads individual Put and Delete records for a separate, unverified vault.
+/// This never applies them to the source or regards them as committed.
+pub fn rescue_segment<D: Disk>(
+    disk: &mut D,
+    path: &Path,
+    mk: &MasterKey,
+    vault: &Id,
+    mut keep: impl FnMut(Record) -> Result<()>,
+) -> Result<Scan> {
+    let file = disk.open_to_read(path)?;
+    let (header, bytes, from, shift) = if path.extension().is_some_and(|ext| ext == "tail") {
+        let mut saved = [0u8; FILE_HEADER_LEN + 8];
+        if disk.read_at(&file, 0, &mut saved)? != saved.len() {
+            return Err(ErrorKind::Damaged.into());
+        }
+        let mut reader = Reader(&saved);
+        let bytes = reader.take()?;
+        let header = SegmentHeader::parse(&bytes, mk, vault)?;
+        let original = u64::from_le_bytes(reader.take()?);
+        if original < RECORDS_START {
+            return Err(ErrorKind::Damaged.into());
+        }
+        let start = saved.len() as u64;
+        (header, bytes, start, original - start)
+    } else {
+        let (header, bytes) = read_header(disk, &file, mk, vault)?;
+        (header, bytes, RECORDS_START, 0)
+    };
+    let mut source = Source {
+        end: disk.len(&file)?,
+        key: sub_key(mk, vault, Purpose::Segment, &header.segment)?,
+        header: bytes,
+        disk,
+        file,
+    };
+    source.scan(from, shift, |parsed| {
+        if parsed.kind != COMMIT && parsed.record.kind != RecordKind::Checkpoint {
+            keep(parsed.record)?;
         }
         Ok(false)
-    }
+    })
 }
 
 /// The first copy of the file header that authenticates. A copy that claims a
