@@ -36,8 +36,7 @@ fn check_capacity(bytes: u64, records: usize, files: usize) -> Result<()> {
 /// writing. Disk callers are responsible for resolving filesystem aliases.
 pub fn separate_roots(a: &Path, b: &Path) -> bool {
     if a.is_absolute() != b.is_absolute()
-        || a
-            .components()
+        || a.components()
             .chain(b.components())
             .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
     {
