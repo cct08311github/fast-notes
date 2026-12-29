@@ -2,7 +2,9 @@
 
 **接力棒：** 進行中（Claude，2026-12-30，使用者指定的單項修改）。從救援分支 `codex/4-damaged-vault-rescue` 開 `claude/project-thread-1slg9k`，把整庫還原改成單一 `data/` 資料夾、改名兩次，並保存還原結果。完成後併回救援分支。在這之前請不要在救援分支開工，兩邊會改到 `place.rs`、`win/frame.rs`。
 
-**禁止發佈。** PR #1、#3 已合併，舊分支已刪。主線 `0a4320b` 尚未審完全版。發佈前須補審全部程式碼及安全，修正後複查通過。合併前核對最新提交的 ai-review 變更收據、`check (windows-latest)` 和 `public-check`。
+**審查規則已更新（使用者 2026-12-29）：** 最多三輪，只剩低風險時列清單一次決定，合併和發佈前先問。見 [AGENTS.md](../AGENTS.md) 的「審查與交付」。
+
+**禁止發佈。** PR #1、#3 已合併，舊分支已刪。主線 `0a4320b` 尚未審完全版。發佈前須補審全部程式碼及安全，必修問題修正後複查通過。合併前先問使用者，並核對最新提交的 ai-review 變更收據、`check (windows-latest)` 和 `public-check`。
 
 ## 損壞檔案救援
 
@@ -20,6 +22,12 @@
 - 檢查指令見 [AGENTS.md](../AGENTS.md)。
 - 試用版 CI 52303774718（`6ec22c2`，與主線只差本文件）不含救援。`symbols` 的 `fastnotes-trial.exe` 未簽章，保留到 2027-03-28。Wine 的 `window` 有 5 項文字點選測試失敗，Windows 通過。
 - 錯誤在說明處用 `desk::note("階段", kind)` 記一次，不記內容、檔名或路徑。`Io` 由 vault 的 `disk_failed` 或 `place::failed` 記錄。當機由 `win/crash.rs` 處理，不可呼叫 `fast_log::catch_crashes`。
+
+## 暫停修改（使用者 2026-12-29 同意）
+
+程式留著，不刪、不再修，也不列入目前這輪審查。啟用或隨正式版交付前仍要審過。發現必修問題照審查規則處理。
+
+- 報告修改的沿用（`crates/work/src/report/changes.rs`）：還沒接上畫面。
 
 ## 後續工作
 
