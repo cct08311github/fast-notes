@@ -409,7 +409,7 @@ impl Place {
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
         let had = self.has_notes()?;
         let there = self.next();
-        remove_all(&there.root)?;
+        let kept = self.clear_next(steps)?;
         for folder in [&there.vault, &there.spaces, &there.anchors] {
             std::fs::create_dir_all(folder).map_err(|e| failed(e))?;
         }
@@ -476,6 +476,10 @@ impl Place {
             unclear: false,
         };
         let mut record = record(&name, &restored).into_bytes();
+        // What was set aside from `restoring` is told of like a restore of its own.
+        if let Some(kept) = kept {
+            record.extend(format!("{kept}\nunclear\n").into_bytes());
+        }
         // What an earlier restore still has to tell is not forgotten.
         if self.told().is_some() {
             match read_record(&self.data.join(RECORD)) {
@@ -728,7 +732,7 @@ impl Place {
                 },
                 ("jots-unread", None) => restored.jots_unread = true,
                 ("spaces-unread", None) => restored.spaces_unread = true,
-                ("unclear", None) => restored.unclear = true,
+                ("unclear" | "odd", None) => restored.unclear = true,
                 ("missing", None) => restored.missing.push(None),
                 ("old" | "newer" | "missing", _) => match (word, folder) {
                     ("old", Some(folder)) => restored.old_left.push(folder),
@@ -918,13 +922,7 @@ impl Place {
         if !self.has_old_layout().map_err(|e| failed(e))? {
             return Ok(false);
         }
-        // What is in a copy under a mark of another kind is not known, so it is kept.
-        if present(&there.root.join(WHOLE)).map_err(|e| failed(e))? {
-            let kept = self.root.join(self.free_name()?);
-            steps.rename(&there.root, &kept).map_err(|e| failed(e))?;
-        } else {
-            remove_all(&there.root)?;
-        }
+        self.clear_next(steps)?;
         std::fs::create_dir_all(&there.root).map_err(|e| failed(e))?;
         // Marked as an older version does it, which moves all back if it is started while
         // this is half done.
@@ -938,6 +936,22 @@ impl Place {
         let was = self.gather(&name, false, steps)?;
         self.swap(steps)?;
         Ok(was)
+    }
+
+    /// Makes way for a new copy in `restoring`. One with a mark of an older version, here
+    /// of a kind that is not gone on with, may be the only copy of the notes: it is not
+    /// removed but set aside, and this gives the name it then has.
+    fn clear_next(&self, steps: &mut dyn Steps) -> Result<Option<String>, Error> {
+        let there = self.next().root;
+        if !present(&there.join(WHOLE)).map_err(|e| failed(e))? {
+            remove_all(&there)?;
+            return Ok(None);
+        }
+        let name = self.free_name()?;
+        let kept = self.root.join(&name);
+        steps.rename(&there, &kept).map_err(|e| failed(e))?;
+        synced(steps, &self.root);
+        Ok(Some(name))
     }
 
     /// Whether there are folders of notes directly below the root.
@@ -1007,9 +1021,10 @@ impl Place {
                 return;
             }
         }
-        // Not before the moves are on the disk: without a mark, the copy is removed.
+        // Without a mark the copy is removed. So the marks stay until the moves are on the
+        // disk, and while anything is left there, such as a link that leads nowhere.
         let lasts = synced(steps, &self.root) && synced(steps, &there);
-        if lasts {
+        if lasts && matches!(self.waiting(), Ok(false)) {
             for mark in [RECORD, WHOLE] {
                 let _ = std::fs::remove_file(there.join(mark));
             }
@@ -1635,7 +1650,9 @@ fn record(name: &str, restored: &Restored) -> String {
     let said = [
         (restored.jots_unread, "jots-unread"),
         (restored.spaces_unread, "spaces-unread"),
-        (restored.unclear || odd, "unclear"),
+        (restored.unclear, "unclear"),
+        // Not `unclear`, which alone says that the record is of a move of the layout.
+        (odd, "odd"),
     ];
     lines.extend(
         said.iter()
@@ -2123,6 +2140,89 @@ mod tests {
             }
             assert!(place.settle().unwrap());
             assert!(all(&place.data, "restored"), "{record}");
+        }
+    }
+
+    /// As [`stopped`], with the record of a restore that found a folder of a space whose
+    /// name is not written down.
+    fn stopped_odd(name: &str) -> Place {
+        let place = stopped(name);
+        let restored = Restored {
+            old: None,
+            jots_left: 0,
+            jots_unread: false,
+            newer: vec!["名稱".into()],
+            spaces_unread: false,
+            missing: Vec::new(),
+            old_left: Vec::new(),
+            unclear: false,
+        };
+        let text = record("before-restore-1", &restored);
+        assert_eq!(text, "before-restore-1\nodd\n");
+        std::fs::write(place.next().root.join(RECORD), text).unwrap();
+        place
+    }
+
+    #[test]
+    fn a_restore_with_a_name_that_is_not_written_is_not_taken_for_a_move_of_the_layout() {
+        let mut place = stopped_odd("odd-first");
+        assert!(place.settle_by(&mut cut_at(0)).is_err());
+        assert!(!place.unfinished() && all(&place.data, "here"));
+
+        // Stopped between the renames, also with a folder that an older version made.
+        for stray in [false, true] {
+            let mut place = stopped_odd(&format!("odd-between-{stray}"));
+            assert!(place.finish(&mut failing(&[1, 2])).is_err());
+            if stray {
+                std::fs::create_dir(place.root.join("vault")).unwrap();
+                std::fs::write(place.root.join("vault/x"), "stray").unwrap();
+            }
+            assert!(place.settle().unwrap(), "{stray}");
+            assert!(all(&place.data, "restored"), "{stray}");
+            let old = place.root.join("before-restore-1");
+            assert!(all(&old, "here"), "{stray}");
+            let told = place.told().unwrap();
+            assert!(told.contains("請保留整個 before-restore-1"), "{told}");
+        }
+    }
+
+    #[test]
+    fn a_restore_sets_aside_a_half_done_move_of_the_layout_beside_data() {
+        let (found, secret) = backed("put-half");
+        let root = fresh("put-half/notes");
+        let place = Place::new(&root, 256 << 20);
+        fill(&place.data, "since");
+        fill(&place.next().root, "only");
+        std::fs::write(place.next().root.join(WHOLE), "before-restore-1").unwrap();
+        let restored = place.restore(&found, &secret).unwrap();
+        assert!(all(&restored.old.unwrap(), "since"));
+        let aside = set_aside(&root);
+        let kept = aside.iter().find(|folder| all(folder, "only")).unwrap();
+        let kept = kept.file_name().unwrap().to_str().unwrap();
+        let told = place.told().unwrap();
+        assert!(told.contains(&format!("請保留整個 {kept}")), "{told}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_nowhere_in_restoring_keeps_the_marks() {
+        let root = flat("layout-link");
+        std::fs::remove_dir_all(root.join("spaces")).unwrap();
+        std::fs::create_dir(root.join("restoring")).unwrap();
+        std::os::unix::fs::symlink("nowhere", root.join("restoring/spaces")).unwrap();
+        std::fs::write(root.join("restoring/whole"), "before-restore-1").unwrap();
+        let link = |path: PathBuf| std::fs::symlink_metadata(path).is_ok();
+        let mut place = Place::new(&root, 0);
+        // The move of the vault fails, and what was moved goes back.
+        assert!(place.settle_by(&mut failing(&[0])).is_err());
+        assert!(place.unfinished() && link(root.join("restoring/spaces")));
+
+        let mut again = Place::new(&root, 0);
+        again.settle().unwrap();
+        assert!(link(again.data.join("spaces")));
+        for part in ["vault", "anchors"] {
+            let x = again.data.join(part).join("x");
+            assert_eq!(std::fs::read_to_string(x).unwrap(), "here", "{part}");
         }
     }
 
@@ -2761,7 +2861,8 @@ mod tests {
             restored.unclear = false;
             restored.old_left = vec![name.into()];
             let text = record("before-restore-1", &restored);
-            assert!(text.lines().any(|line| line == "unclear"), "{text}");
+            assert!(text.lines().any(|line| line == "odd"), "{text}");
+            assert!(place.sections(&text).unwrap()[0].unclear, "{text}");
             assert!(!text.lines().any(|line| line.starts_with("old ")), "{text}");
             assert!(text.lines().any(|line| line == "newer new-1"), "{text}");
             assert_eq!(text.lines().count(), 8, "{text}");
