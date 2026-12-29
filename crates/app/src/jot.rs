@@ -21,12 +21,10 @@ pub struct Collected {
     pub aside: usize,
 }
 
-/// What a restore and the jottings left to be told of. It outlives locking, and goes
-/// when the program is closed.
+/// What the jottings left to be told of. It outlives locking, and goes when the program
+/// is closed.
 #[derive(Debug, Default)]
 pub struct Carried {
-    /// What a restore left behind.
-    pub left_behind: Option<String>,
     /// How many jottings were put aside.
     aside: usize,
 }

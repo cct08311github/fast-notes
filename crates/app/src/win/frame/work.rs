@@ -523,8 +523,7 @@ impl Work {
         let lost = (lost > 0).then(|| format!("有 {lost} 筆內容無法讀取，檔案保留著沒有更動"));
         let said = self.desk.warning();
         self.warning = None;
-        let left = self.carried.borrow().left_behind.clone();
-        let parts = [said, unread, jots.trouble(), lost, left];
+        let parts = [said, unread, jots.trouble(), lost];
         self.warn(parts.into_iter().flatten());
         told
     }

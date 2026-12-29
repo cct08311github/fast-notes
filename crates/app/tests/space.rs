@@ -29,7 +29,7 @@ fn trouble(place: &Place) -> Option<String> {
 }
 
 fn spaces(root: &Path) -> Vec<PathBuf> {
-    let entries = std::fs::read_dir(root.join("spaces")).unwrap();
+    let entries = std::fs::read_dir(root.join("data/spaces")).unwrap();
     entries.map(|entry| entry.unwrap().path()).collect()
 }
 
@@ -37,7 +37,7 @@ fn spaces(root: &Path) -> Vec<PathBuf> {
 fn an_unknown_space_is_told_of_unless_it_was_never_finished() {
     let (root, place, desk) = begun("space-unknown");
     drop(desk);
-    let unknown = root.join("spaces/0123");
+    let unknown = root.join("data/spaces/0123");
     std::fs::create_dir_all(&unknown).unwrap();
     std::fs::write(unknown.join("vault.hdr"), b"").unwrap();
     assert!(trouble(&place).unwrap().contains("找不到金鑰"));
@@ -51,7 +51,7 @@ fn an_unknown_space_is_told_of_unless_it_was_never_finished() {
 fn an_unknown_space_with_only_the_second_header_is_told_of() {
     let (root, place, desk) = begun("space-unknown-second");
     drop(desk);
-    let unknown = root.join("spaces/0123");
+    let unknown = root.join("data/spaces/0123");
     std::fs::create_dir_all(&unknown).unwrap();
     std::fs::write(unknown.join("vault.hdr2"), b"").unwrap();
     assert!(trouble(&place).unwrap().contains("找不到金鑰"));
@@ -77,7 +77,7 @@ fn the_mark_of_a_space_being_made_goes_once_its_key_is_kept() {
 #[test]
 fn a_space_that_stops_half_way_is_not_told_of() {
     let (root, place, mut desk) = begun("space-half");
-    let (anchors, kept) = (root.join("anchors"), root.join("anchors.kept"));
+    let (anchors, kept) = (root.join("data/anchors"), root.join("anchors.kept"));
     std::fs::rename(&anchors, &kept).unwrap();
     std::os::unix::fs::symlink("/proc/self", &anchors).unwrap();
     assert!(desk.found(&place).is_err());

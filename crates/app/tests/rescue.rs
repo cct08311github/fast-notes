@@ -77,7 +77,7 @@ fn put(notes: &mut Notes, id: Id, text: &str) {
 
 /// The Checkpoint was made before the first session opened a new segment.
 fn segments(root: &Path) -> (PathBuf, PathBuf) {
-    let mut live: Vec<_> = fs::read_dir(root.join("vault/live"))
+    let mut live: Vec<_> = fs::read_dir(root.join("data/vault/live"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
@@ -111,7 +111,7 @@ fn rescue_after_a_lost_checkpoint_and_a_hole_never_changes_the_source() {
     bytes[at + 40] ^= 1;
     fs::write(live, bytes).unwrap();
     assert!(place.unlock(&recovery).is_err());
-    fs::remove_file(source.join("vault/vault.lock")).unwrap();
+    fs::remove_file(source.join("data/vault/vault.lock")).unwrap();
     let before = snapshot(&source);
     let rescued = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
     assert!(rescued.words().contains("未驗證"));
@@ -173,8 +173,8 @@ fn rescue_preserves_ids_and_reencrypts_only_readable_files() {
     let (parent, place, mut notes, _) = fixture("files");
     let source = parent.join("source");
     let layout = Layout::new(
-        &source.join("vault"),
-        &source.join("anchors"),
+        &source.join("data/vault"),
+        &source.join("data/anchors"),
         &notes.mine.header().vault(),
     );
     let data = vec![17; CHUNK + 91];
@@ -256,10 +256,10 @@ fn a_newer_tail_and_a_directory_named_like_a_segment_do_not_hide_other_notes() {
     let (_, live) = segments(&source);
     let mut bytes = fs::read(&live).unwrap();
     bytes[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
-    let aside = source.join("vault/recovered");
+    let aside = source.join("data/vault/recovered");
     fs::create_dir_all(&aside).unwrap();
     fs::write(aside.join("unknown.tail"), bytes).unwrap();
-    fs::create_dir(source.join("vault/live/broken.fns")).unwrap();
+    fs::create_dir(source.join("data/vault/live/broken.fns")).unwrap();
     let before = snapshot(&source);
     let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
     assert_eq!(saved.report.versions, 1);
@@ -343,7 +343,11 @@ fn even_a_direct_rescue_write_rejects_an_empty_target_inside_the_source() {
     let vault = notes.mine.header().vault();
     drop(notes);
     let source = parent.join("source");
-    let layout = Layout::new(&source.join("vault"), &source.join("anchors"), &vault);
+    let layout = Layout::new(
+        &source.join("data/vault"),
+        &source.join("data/anchors"),
+        &vault,
+    );
     let unlocked = open_with_password(&mut RealDisk, &layout.header, ORIGINAL, 256 << 20).unwrap();
     // The caller has already created an empty vault in the wrong place.
     for folder in [&layout.root, layout.mark.parent().unwrap()] {
@@ -368,7 +372,7 @@ fn rescue_uses_the_outside_header_and_never_touches_a_conflicting_destination() 
     assert_eq!(locked.kind, ErrorKind::Locked);
     drop(notes);
     for name in ["vault.hdr", "vault.hdr2"] {
-        fs::write(source.join("vault").join(name), b"broken").unwrap();
+        fs::write(source.join("data/vault").join(name), b"broken").unwrap();
     }
     let before = snapshot(&source);
     let dest = parent.join(RESULT);
@@ -378,7 +382,7 @@ fn rescue_uses_the_outside_header_and_never_touches_a_conflicting_destination() 
     assert!(place.rescue(&parent, &password(NEW), NEW, stop()).is_err());
     assert!(place.rescue(&source, &recovery, NEW, stop()).is_err());
     assert!(place
-        .rescue(&source.join("vault"), &recovery, NEW, stop())
+        .rescue(&source.join("data/vault"), &recovery, NEW, stop())
         .is_err());
     let alias = parent.join("SOURCE");
     if alias.is_dir() {
@@ -447,7 +451,11 @@ fn failed_directory_reads_are_not_an_empty_vault() {
     let vault = notes.mine.header().vault();
     drop(notes);
     let source = parent.join("source");
-    let layout = Layout::new(&source.join("vault"), &source.join("anchors"), &vault);
+    let layout = Layout::new(
+        &source.join("data/vault"),
+        &source.join("data/anchors"),
+        &vault,
+    );
     let unlocked = open_with_password(&mut RealDisk, &layout.header, ORIGINAL, 256 << 20).unwrap();
     let mut disk = MemDisk::default();
     disk.fail_at(0, Fault::Stop);
@@ -474,7 +482,11 @@ fn a_missing_or_unusable_outside_header_stops_before_writing_anything() {
     let vault = notes.mine.header().vault();
     drop(notes);
     let source = parent.join("source");
-    let layout = Layout::new(&source.join("vault"), &source.join("anchors"), &vault);
+    let layout = Layout::new(
+        &source.join("data/vault"),
+        &source.join("data/anchors"),
+        &vault,
+    );
     for header in [&layout.header.first, &layout.header.second] {
         fs::write(header, b"damaged").unwrap();
     }
@@ -499,16 +511,16 @@ fn outside_header_with_only_a_second_segment_header_in_history() {
     drop(notes);
     let (first, live) = segments(&source);
     fs::remove_file(first).unwrap();
-    let hist = source.join("vault/hist");
+    let hist = source.join("data/vault/hist");
     fs::create_dir_all(&hist).unwrap();
     let mut bytes = fs::read(&live).unwrap();
     bytes[0] ^= 1;
     fs::write(hist.join("old.fns"), &bytes).unwrap();
     fs::write(hist.join("duplicate.fns"), &bytes).unwrap();
     fs::remove_file(live).unwrap();
-    fs::remove_dir(source.join("vault/live")).unwrap();
+    fs::remove_dir(source.join("data/vault/live")).unwrap();
     for name in ["vault.hdr", "vault.hdr2"] {
-        fs::write(source.join("vault").join(name), b"broken").unwrap();
+        fs::write(source.join("data/vault").join(name), b"broken").unwrap();
     }
     let before = snapshot(&source);
     let rescued = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
@@ -605,7 +617,11 @@ fn even_one_newer_vault_header_stops_rescue_before_output() {
     let source = parent.join("source");
     let id = notes.mine.header().vault();
     drop(notes);
-    let layout = Layout::new(&source.join("vault"), &source.join("anchors"), &id);
+    let layout = Layout::new(
+        &source.join("data/vault"),
+        &source.join("data/anchors"),
+        &id,
+    );
     for path in [
         layout.header.first,
         layout.header.second,
@@ -627,7 +643,7 @@ fn abnormal_lock_files_block_rescue_without_being_replaced() {
     put(&mut notes, A, TEXT);
     drop(notes);
     let source = parent.join("source");
-    for relative in ["restore.lock", "vault/vault.lock"] {
+    for relative in ["restore.lock", "data/vault/vault.lock"] {
         let lock = source.join(relative);
         if lock.exists() {
             fs::rename(&lock, parent.join("fixture-lock")).unwrap();
@@ -693,11 +709,11 @@ fn rescue_finds_records_already_set_aside_by_a_previous_open() {
     drop(notes);
     let source = parent.join("source");
     let (first, live) = segments(&source);
-    let aside = source.join("vault/recovered");
+    let aside = source.join("data/vault/recovered");
     fs::create_dir_all(&aside).unwrap();
     fs::rename(first, aside.join("first.fns")).unwrap();
     fs::rename(live, aside.join("saved.FNS")).unwrap();
-    fs::create_dir(source.join("vault/live/broken.fns")).unwrap();
+    fs::create_dir(source.join("data/vault/live/broken.fns")).unwrap();
     let before = snapshot(&source);
     let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
     assert!(saved.report.no_live);
@@ -721,7 +737,7 @@ fn rescue_stops_at_the_directory_limit_before_creating_any_output() {
     let (parent, place, mut notes, recovery) = fixture("limit");
     put(&mut notes, A, TEXT);
     drop(notes);
-    let dir = parent.join("source/vault/hist");
+    let dir = parent.join("source/data/vault/hist");
     fs::create_dir_all(&dir).unwrap();
     for i in 0..=10_000 {
         fs::File::create_new(dir.join(i.to_string())).unwrap();
@@ -744,7 +760,11 @@ fn conflicting_versions_survive_but_an_unreadable_object_is_never_imported() {
     let source = parent.join("source");
     let vault = notes.mine.header().vault();
     drop(notes);
-    let layout = Layout::new(&source.join("vault"), &source.join("anchors"), &vault);
+    let layout = Layout::new(
+        &source.join("data/vault"),
+        &source.join("data/anchors"),
+        &vault,
+    );
     let unlocked = open_with_password(&mut RealDisk, &layout.header, ORIGINAL, 256 << 20).unwrap();
     let header = SegmentHeader {
         kind: SegmentKind::History,
@@ -875,7 +895,7 @@ fn a_link_among_readable_segments_is_reported_without_following_it() {
     drop(notes);
     let source = parent.join("source");
     let (_, live) = segments(&source);
-    let link = source.join("vault/live/alias.fns");
+    let link = source.join("data/vault/live/alias.fns");
     std::os::unix::fs::symlink(&live, &link).unwrap();
     let before = snapshot(&source);
     let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
@@ -916,7 +936,7 @@ fn junctions_are_not_rescue_destinations_or_source_directories() {
     put(&mut notes, A, TEXT);
     drop(notes);
     let source = parent.join("source");
-    let vault = source.join("vault");
+    let vault = source.join("data/vault");
     let out = parent.join("out");
     fs::create_dir(&out).unwrap();
     // Fixed names relative to the isolated fixture. A junction needs no
@@ -940,13 +960,13 @@ fn junctions_are_not_rescue_destinations_or_source_directories() {
     assert!(snapshot(&source) == before);
     fs::remove_dir(out.join(RESULT)).unwrap();
     fs::create_dir(parent.join("empty")).unwrap();
-    junction(r"source\vault\live\alias.fns", "empty");
+    junction(r"source\data\vault\live\alias.fns", "empty");
     let before = snapshot(&source);
     let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
     assert_eq!(saved.report.damaged_segments, 1);
     assert!(snapshot(&source) == before);
     fs::rename(vault.join("live"), parent.join("segments")).unwrap();
-    junction(r"source\vault\live", "segments");
+    junction(r"source\data\vault\live", "segments");
     let before = snapshot(&source);
     assert!(place.rescue(&out, &recovery, NEW, stop()).is_err());
     assert!(!out.join(RESULT).exists());
