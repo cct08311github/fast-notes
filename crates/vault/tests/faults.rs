@@ -1070,6 +1070,23 @@ fn a_damaged_hint_does_not_mask_a_more_specific_header_failure() {
         });
         assert!(matches!(result, Err(e) if e.kind == kind));
     }
+    for (op, path) in [
+        (Op::List, layout.live.clone()),
+        (Op::Read(0), layout.live.join("a.fns")),
+        (Op::OpenToRead, layout.header.outside.clone()),
+    ] {
+        let mut faulty = Faulty::new(disk.clone());
+        faulty.rule(move |_, at, name| (at == op && name == path).then_some(ErrorKind::Io));
+        for (local, expected) in [
+            (ErrorKind::Damaged, ErrorKind::Io),
+            (ErrorKind::WrongSecretOrDamaged, ErrorKind::WrongSecretOrDamaged),
+            (ErrorKind::NewerVersion, ErrorKind::NewerVersion),
+            (ErrorKind::OutOfMemory, ErrorKind::OutOfMemory),
+        ] {
+            let result = unlock_for_rescue(&mut faulty, root, anchors, |_, _| Err(local.into()));
+            assert_eq!(result.err().unwrap().kind, expected, "{op:?}");
+        }
+    }
 }
 
 #[test]

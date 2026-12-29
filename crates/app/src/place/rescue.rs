@@ -417,6 +417,51 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::unwrap_used)]
+    fn stopping_between_header_and_replay_leaves_no_completion_marker() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/rescue-verify");
+        if root.exists() {
+            fs::remove_dir_all(&root).unwrap();
+        }
+        let place = Place::new(&root, 256 << 20);
+        let (notes, key) = place.create("verification fixture").unwrap();
+        drop(notes);
+        let stop = AtomicBool::new(false);
+        let mut disk = Source {
+            root: &root,
+            stop: &stop,
+            deadline: &Cell::new(None),
+        };
+        let (layout, unlocked) = place
+            .header(&mut disk, &Secret::Recovery(key), false)
+            .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let result = verify_and_complete(disk, layout, unlocked);
+        assert!(matches!(result, Err(e) if e.kind == ErrorKind::Cancelled));
+        assert!(!root.join(COMPLETE).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn rescue_holds_folders_in_place_until_finished() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/rescue-hold");
+        if root.exists() {
+            fs::remove_dir_all(&root).unwrap();
+        }
+        fs::create_dir_all(&root).unwrap();
+        let mut folders = Folders::default();
+        folders.hold(&root).unwrap();
+        let child = root.join("child");
+        let other = root.join("other");
+        folders.create(&child).unwrap();
+        assert!(fs::rename(&child, &other).is_err());
+        assert!(child.is_dir() && !other.exists());
+        drop(folders);
+        fs::rename(&child, &other).unwrap();
+    }
+
+    #[test]
     fn rescue_marker_errors_are_reported_and_only_a_new_marker_is_removed() {
         let root = Path::new("output");
         let marker = root.join(COMPLETE);

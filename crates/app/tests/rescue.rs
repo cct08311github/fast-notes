@@ -375,6 +375,12 @@ fn rescue_uses_the_outside_header_and_never_touches_a_conflicting_destination() 
     assert!(place
         .rescue(&source.join("vault"), &recovery, NEW, stop())
         .is_err());
+    let alias = parent.join("SOURCE");
+    if alias.is_dir() {
+        let result = place.rescue(&alias, &recovery, NEW, stop());
+        assert!(matches!(result, Err(e) if e.kind == ErrorKind::Exists));
+        assert!(snapshot(&source) == before);
+    }
     assert!(!dest.exists());
     fs::create_dir(&dest).unwrap();
     assert!(place.rescued(&dest).is_err());
@@ -563,6 +569,47 @@ fn rescue_reopens_with_all_objects_across_multiple_batches() {
 }
 
 #[test]
+fn a_team_or_newer_vault_is_rejected_before_scanning_personal_records() {
+    use fastnotes_note::library::rescue::Rescue;
+    use fastnotes_vault::header::new_team;
+    use fastnotes_vault::real_disk::RealDisk;
+
+    let (parent, _, mut notes, _) = fixture("kind");
+    put(&mut notes, A, TEXT);
+    let (layout, mut unlocked) = notes.mine.source();
+    drop(notes);
+    let before = snapshot(&parent);
+    let mut disk = RealDisk;
+    let team = new_team(&mut SystemRng).unwrap();
+    let result = Rescue::read(&mut disk, &layout, &team);
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::Damaged));
+    unlocked.copies.newer_version = true;
+    let result = Rescue::read(&mut disk, &layout, &unlocked);
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::NewerVersion));
+    assert!(snapshot(&parent) == before);
+}
+
+#[test]
+fn abnormal_lock_files_block_rescue_without_being_replaced() {
+    let (parent, place, mut notes, recovery) = fixture("lock-types");
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    let source = parent.join("source");
+    for relative in ["restore.lock", "vault/vault.lock"] {
+        let lock = source.join(relative);
+        if lock.exists() {
+            fs::rename(&lock, parent.join("fixture-lock")).unwrap();
+        }
+        fs::create_dir(&lock).unwrap();
+        let before = snapshot(&source);
+        let result = place.rescue(&parent, &recovery, NEW, stop());
+        assert!(matches!(result, Err(e) if e.kind == ErrorKind::Locked));
+        assert!(snapshot(&source) == before && !parent.join(RESULT).exists());
+        fs::remove_dir(lock).unwrap();
+    }
+}
+
+#[test]
 fn restore_in_progress_blocks_rescue_without_resuming_it() {
     let (parent, place, mut notes, recovery) = fixture("restoring");
     put(&mut notes, A, TEXT);
@@ -699,11 +746,29 @@ fn conflicting_versions_survive_but_an_unreadable_object_is_never_imported() {
         object_generation,
         ..record(C, time_ms, Zeroizing::default())
     };
+    // A leading delete has no object to put in the recycle bin.
+    let orphan = Record {
+        object: A.0,
+        ..delete(1, 99)
+    };
+    segment
+        .append(&mut RealDisk, &[orphan], 99, &mut SystemRng)
+        .unwrap();
+    let before = snapshot(&source);
+    let empty = place.rescue(&parent, &recovery, NEW, stop());
+    assert!(matches!(empty, Err(e) if e.kind == ErrorKind::Unusable));
+    assert!(!parent.join(RESULT).exists() && snapshot(&source) == before);
     let rows = [
         record(A, 101, data("second")),
         record(B, 102, Zeroizing::new(vec![255])),
         record(A, 100, data("first")),
         record(A, 101, data("second")),
+        // A delete tied with a Put sorts last, even with an earlier time.
+        record(TAG, 106, data("also gone")),
+        Record {
+            object: TAG.0,
+            ..delete(7, 101)
+        },
         record(C, 102, data("gone")),
         delete(8, 103),
         delete(8, 104),
@@ -724,13 +789,15 @@ fn conflicting_versions_survive_but_an_unreadable_object_is_never_imported() {
     let before = snapshot(&source);
     let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
     assert_eq!(saved.report.rejected, 1);
-    assert_eq!(saved.report.conflicts, 2);
-    assert_eq!(saved.report.versions, 3);
+    assert_eq!(saved.report.conflicts, 3);
+    assert_eq!(saved.report.versions, 4);
     assert!(saved.words().contains("衝突"));
     let mut read = saved.place.unlock(&password(NEW)).unwrap();
     let (deleted, whole) = read.mine.deleted().unwrap();
-    assert!(whole && deleted.len() == 1);
-    assert_eq!((deleted[0].id, deleted[0].time_ms), (C, 105));
+    assert!(whole && deleted.len() == 2);
+    assert!(deleted.iter().any(|v| v.id == C && v.time_ms == 105));
+    assert!(deleted.iter().any(|v| v.id == TAG && v.time_ms == 101));
+    assert!(read.note(TAG).is_none());
     assert!(read.note(B).is_none());
     assert_eq!(read.note(A).unwrap().text, "second");
     let (past, whole) = read.mine.older(A).unwrap();
@@ -757,6 +824,14 @@ fn short_unlock_and_short_new_password_cannot_rescue() {
     let result = place.rescue(&parent, &recovery, brief, stop());
     assert!(matches!(result, Err(e) if e.kind == ErrorKind::PasswordTooShort));
     assert!(!parent.join(RESULT).exists());
+    assert!(snapshot(&source) == before);
+    let astral = "𠀀".repeat(11);
+    let result = place.rescue(&parent, &recovery, &astral, stop());
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::PasswordTooShort));
+    assert!(!parent.join(RESULT).exists());
+    let enough = "𠀀".repeat(12);
+    let saved = place.rescue(&parent, &recovery, &enough, stop()).unwrap();
+    assert!(saved.place.unlock(&password(&enough)).is_ok());
     assert!(snapshot(&source) == before);
 }
 
@@ -826,6 +901,12 @@ fn junctions_are_not_rescue_destinations_or_source_directories() {
     let alias = parent.join("alias");
     assert!(place.rescue(&alias, &recovery, NEW, stop()).is_err());
     assert!(!out.join(RESULT).exists());
+    junction(&format!(r"out\{RESULT}"), "source");
+    let before = snapshot(&source);
+    let result = place.rescue(&out, &recovery, NEW, stop());
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::Exists));
+    assert!(snapshot(&source) == before);
+    fs::remove_dir(out.join(RESULT)).unwrap();
     fs::create_dir(parent.join("empty")).unwrap();
     junction(r"source\vault\live\alias.fns", "empty");
     let before = snapshot(&source);

@@ -1248,6 +1248,16 @@ fn rescue_is_offered_even_when_the_notes_cannot_be_opened() {
     assert_eq!(showing(), "failed");
     assert_eq!(rescue_choices(), (true, true));
     frame.picture("rescue-choices");
+    rescue_into(Path::new(r"\\example.invalid\share"));
+    assert_eq!(showing(), "failed");
+    assert!(says("這台電腦"));
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    frame.press(VK_RETURN, false);
+    frame.until_shown("failed");
+    assert!(says("鎖定檔"));
+    assert!(!out.join(RESCUED).exists());
     rescue_into(&out);
     frame.until_shown("rescue");
     frame.key(VK_ESCAPE, false);
@@ -1257,6 +1267,37 @@ fn rescue_is_offered_even_when_the_notes_cannot_be_opened() {
     assert_eq!(showing(), "busy");
     frame.until_shown("failed");
     assert_eq!(rescue_choices(), (true, true));
+    assert!(originals(&notes) == before);
+}
+
+#[test]
+fn a_released_restore_lock_allows_rescue_and_reopening_from_the_failure_notice() {
+    let root = folder("frame-rescue-released");
+    let _key = for_rescue(&root);
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    std::fs::create_dir_all(notes.join("restoring")).unwrap();
+    std::fs::write(notes.join("restoring/whole"), "before-restore-1").unwrap();
+    let lock = std::fs::File::create_new(notes.join("restore.lock")).unwrap();
+    let before = originals(&notes);
+    let failed = || {
+        lock.try_lock().unwrap();
+        let frame = Frame::new(&notes);
+        assert_eq!(showing(), "failed");
+        lock.unlock().unwrap();
+        frame
+    };
+    let frame = failed();
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    frame.press(VK_RETURN, false);
+    frame.until_shown("rescued");
+    assert!(key_visible());
+    drop(frame);
+    let frame = failed();
+    open_rescued(&out.join(RESCUED));
+    frame.until_shown("password");
+    assert_eq!(rescue_choices(), (false, false));
     assert!(originals(&notes) == before);
 }
 
@@ -1527,6 +1568,16 @@ fn a_rescue_needs_the_new_password_and_stays_unverified_after_reopening() {
     assert_eq!(rescue_choices(), (false, false));
     read(&frame);
     drop(frame);
+
+    let empty = root.join("empty");
+    let frame = Frame::new(&empty);
+    assert_eq!(showing(), "new");
+    assert_eq!(rescue_choices(), (false, true));
+    open_rescued(&out.join(RESCUED));
+    frame.until_shown("password");
+    read(&frame);
+    drop(frame);
+    assert!(!empty.join("vault").exists());
 
     // A damaged rescue cannot itself offer either operation on the original.
     let live = out.join(RESCUED).join("vault/live");

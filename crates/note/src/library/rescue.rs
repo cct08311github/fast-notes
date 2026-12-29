@@ -128,6 +128,22 @@ fn rescue_capacity_includes_the_last_record_and_its_attachments() {
     ] {
         assert!(matches!(result, Err(e) if e.kind == ErrorKind::TooLarge));
     }
+    let mut full = Gathered {
+        bytes: MAX_BYTES,
+        ..Gathered::default()
+    };
+    let next = Record {
+        kind: RecordKind::Delete,
+        object: [1; 16],
+        object_generation: 1,
+        time_ms: 1,
+        version: None,
+        attachments: Vec::new(),
+        content: Default::default(),
+    };
+    let added = full.keep(&Personal::new(Id([4; 16])), next);
+    assert!(matches!(added, Err(e) if e.kind == ErrorKind::TooLarge));
+    assert!(full.records.is_empty());
 }
 
 /// Counts describe the material that survived, never the amount lost.

@@ -547,15 +547,17 @@ fn rescue_reads_a_marker_straddling_two_blocks_once_and_checks_the_vault() {
 }
 
 #[test]
-fn rescue_reports_cancellation_and_never_carries_on_after_it() {
+fn rescue_stops_immediately_at_cancellation_or_the_capacity_limit() {
     let (mut disk, path, _) = sample();
-    let mut calls = 0;
-    let stopped = rescue_segment(&mut disk, &path, &mk(), &VAULT, |_| {
-        calls += 1;
-        Err(ErrorKind::Cancelled.into())
-    });
-    assert_eq!(stopped.unwrap_err().kind, ErrorKind::Cancelled);
-    assert_eq!(calls, 1);
+    for kind in [ErrorKind::Cancelled, ErrorKind::TooLarge] {
+        let mut calls = 0;
+        let stopped = rescue_segment(&mut disk, &path, &mk(), &VAULT, |_| {
+            calls += 1;
+            Err(kind.into())
+        });
+        assert_eq!(stopped.unwrap_err().kind, kind);
+        assert_eq!(calls, 1);
+    }
 }
 
 #[test]
