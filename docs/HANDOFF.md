@@ -1,13 +1,14 @@
 # FastNotes 交接
 
-**接力棒：** 進行中：Codex（2026-12-29 07:46 UTC+8）。Issue #4 工作分支 `codex/4-damaged-vault-rescue`，目標 `main`。試用回報優先。
+**接力棒：** 可接手（Codex 主責，2026-12-29）。Issue #4 工作分支 `codex/4-damaged-vault-rescue`，目標 `main`。試用回報優先。
 
 **禁止發佈。** PR #1、#3 已合併，舊分支已刪。主線 `0a4320b` 尚未審完全版。發佈前須補審全部程式碼及安全，修正後複查通過。合併前核對最新提交的 ai-review 變更收據、`check (windows-latest)` 和 `public-check`。
 
 ## 損壞檔案救援
 
-- [規格與驗收](rescue.md)。在解鎖頁選「救援到新庫」，用原主密碼或復原金鑰驗證。原庫唯讀，新庫標示未驗證，重啟後選「開啟救援庫」。同名目錄不覆用。
-- `ea97178` 的 CI 52492483754 通過，Windows 1,109 項、Ubuntu 1,033 項，本機 1,031 項。未跑 Wine，未合併。已核對 `0a4320b` 到 `e7ad502` 的審查意見。正補強分段讀取失敗、原庫鎖與開啟救援庫，修完後須整批複驗及重審。
+- [規格與驗收](rescue.md)。解鎖頁選「救援到新庫」。原庫唯讀，新庫未驗證，重啟後選「開啟救援庫」。
+- 程式整合在 `1442198`，未合併。CI 52530829675、公開檢查通過，Windows 1,112 項、Ubuntu 1,036 項、本機 1,034 項。另驗開庫及分段 53 項、寫入故障 36 次。未跑 Wine。
+- `0a4320b` 至 `e7ad502` 審查後已補強讀取、鎖定及背景重開。依額度門檻交接，收據未齊。下次先 Code Review，再以 ai-review 自動選路複審 `main` 至分支最新提交。
 
 ## 審查與待確認
 
@@ -16,7 +17,7 @@
 
 ## 現況
 
-- 規格見 [AGENTS.md](../AGENTS.md)。入口在 `crates/app/src/desk.rs`、`win/frame.rs` 及 `win/frame/`。
+- 檢查指令見 [AGENTS.md](../AGENTS.md)。
 - 試用版 CI 52303774718（`6ec22c2`，與主線只差本文件）不含救援。`symbols` 的 `fastnotes-trial.exe` 未簽章，保留到 2027-03-28。Wine 的 `window` 有 5 項文字點選測試失敗，Windows 通過。
 - 錯誤在說明處用 `desk::note("階段", kind)` 記一次，不記內容、檔名或路徑。`Io` 由 vault 的 `disk_failed` 或 `place::failed` 記錄。當機由 `win/crash.rs` 處理，不可呼叫 `fast_log::catch_crashes`。
 
