@@ -169,9 +169,8 @@ enum Done {
     Selected(std::result::Result<Place, Error>),
     /// Restored one, which then did not open.
     Shut(Restored, Error),
-    /// Did not restore, after ending an earlier restore that had stopped half way. It
-    /// holds what that left to tell.
-    Ended(Option<String>, Error),
+    /// Did not restore, after ending an earlier restore that had stopped half way.
+    Ended(Error),
     /// Found that the secret opens the backup of another vault than the one shown.
     Another(Found),
     /// Changed the master password, and then opened the notes or not.
@@ -583,21 +582,19 @@ impl App {
                 let found = found.ok_or(Error::new(ErrorKind::NotFound))?;
                 let restored = match place.restore(&found, &secret) {
                     Ok(restored) => restored,
-                    Err(refused) => match refused.ended {
-                        // The secret was found to be right before that.
-                        Some(left) => {
-                            let kind = match refused.kind {
-                                ErrorKind::WrongSecretOrDamaged => ErrorKind::Damaged,
-                                kind => kind,
-                            };
-                            return Ok(Done::Ended(left, kind.into()));
-                        }
-                        // It is not restored before the user has seen which one it is.
-                        None if refused.kind == ErrorKind::WrongSecretOrDamaged => {
-                            return place.another(&found, &secret).map(Done::Another);
-                        }
-                        None => return Err(refused.kind.into()),
-                    },
+                    // The secret was found to be right before that.
+                    Err(refused) if refused.ended => {
+                        let kind = match refused.kind {
+                            ErrorKind::WrongSecretOrDamaged => ErrorKind::Damaged,
+                            kind => kind,
+                        };
+                        return Ok(Done::Ended(kind.into()));
+                    }
+                    // It is not restored before the user has seen which one it is.
+                    Err(refused) if refused.kind == ErrorKind::WrongSecretOrDamaged => {
+                        return place.another(&found, &secret).map(Done::Another);
+                    }
+                    Err(refused) => return Err(refused.kind.into()),
                 };
                 let notes = place.unlock(&secret);
                 #[cfg(feature = "test-hooks")]
@@ -672,31 +669,23 @@ impl App {
 
     /// Asks for a password, or for a new one if there are no notes yet.
     fn first(&mut self) {
-        let resumed = self.place.resume();
-        match resumed.and_then(|resumed| Ok((resumed, self.place.is_empty()?))) {
-            Ok((resumed, empty)) => {
+        let settled = self.place.settle();
+        match settled.and_then(|ended| Ok((ended, self.place.is_empty()?))) {
+            Ok((ended, empty)) => {
                 let ask = if empty { Ask::New } else { Ask::Password };
-                let words = resumed.map(|resumed| {
-                    let done = "上次的還原中途停了，現在已經完成。";
-                    self.told_of_left(done, resumed.words().1)
-                });
+                let words = ended.then(|| self.told_of_left("上次的還原中途停了，現在已經完成。"));
                 self.ask_telling(ask, &words.unwrap_or_default(), None);
             }
             Err(error) => self.failed(explain_store(error.kind)),
         }
     }
 
-    /// What to say of a restore on the password screen. What it left behind also stays in
-    /// sight once the notes are open.
-    fn told_of_left(&mut self, done: &str, left: Option<String>) -> String {
-        let words = match &left {
+    /// What to say of a restore on the password screen.
+    fn told_of_left(&self, done: &str) -> String {
+        match self.place.told() {
             Some(left) => format!("{done}{left}。"),
             None => done.into(),
-        };
-        if left.is_some() {
-            self.carried.borrow_mut().left_behind = left;
         }
-        words
     }
 
     /// Asks for a folder once the state is free.
@@ -1031,15 +1020,13 @@ impl App {
             Ok(Done::Restored(library, restored)) => {
                 self.quick = None;
                 self.found = None;
-                let (done, left) = restored.words();
+                let (done, _) = restored.words();
                 let work = new(library);
-                // Kept first, so that locking at once does not lose it.
-                let told = self.told_of_left(&format!("{done}。"), left);
-                self.work(work, true, false);
-                match &mut self.screen {
-                    Screen::Work(work) if restored.old.is_some() => work.say(&done, Instant::now()),
-                    Screen::Ask(_) if self.kept.is_none() => self.ask_locked(&told, None),
-                    _ => {}
+                let told = self.told_of_left(&format!("{done}。"));
+                let said = restored.old.is_some().then_some(done);
+                self.enter(work, true, false, said);
+                if matches!(self.screen, Screen::Ask(_)) && self.kept.is_none() {
+                    self.ask_locked(&told, None);
                 }
             }
             Ok(Done::Shut(restored, error)) => {
@@ -1047,17 +1034,16 @@ impl App {
                 self.found = None;
                 // It is of the notes that were here before.
                 self.inbox = None;
-                let (done, left) = restored.words();
+                let (done, _) = restored.words();
                 let why = restored_but_shut(error.kind);
-                let done = self.told_of_left(&format!("{done}。"), left);
+                let done = self.told_of_left(&format!("{done}。"));
                 self.ask_telling(Ask::Password, &done, Some(&why));
             }
-            Ok(Done::Ended(left, error)) => {
+            Ok(Done::Ended(error)) => {
                 // These are of the notes that were here before.
                 self.quick = None;
                 self.inbox = None;
-                let done = "上次的還原中途停了，現在已經完成。";
-                let done = self.told_of_left(done, left);
+                let done = self.told_of_left("上次的還原中途停了，現在已經完成。");
                 self.refused(&done, error);
             }
             Ok(Done::Another(found)) => {
@@ -1128,25 +1114,52 @@ impl App {
                 self.ask_again(None);
             }
             Some(which) => self.screen = Screen::Notice(Notice::older(which, said, work)),
-            None => {
-                self.work(work, true, false);
-                if let (Screen::Work(work), Some(said)) = (&mut self.screen, said) {
-                    work.say(said, Instant::now());
-                }
+            None => self.enter(work, true, false, said.map(str::to_owned)),
+        }
+    }
+
+    /// Shows notes that were unlocked, after what a restore has to tell, if that was not
+    /// dismissed. `said` is told for a moment.
+    fn enter(&mut self, work: Box<Work>, write: bool, confirmed: bool, said: Option<String>) {
+        match self.place.told() {
+            // As above: it is shown the next time.
+            Some(_) if std::mem::take(&mut self.late) => {
+                drop(work);
+                self.ask_again(None);
             }
+            Some(words) => {
+                let notice = Notice::left(&words, work, write, confirmed, said);
+                self.screen = Screen::Notice(notice);
+            }
+            None => self.go_on(work, write, confirmed, said),
+        }
+    }
+
+    /// Shows notes, and tells `said` for a moment.
+    fn go_on(&mut self, work: Box<Work>, write: bool, confirmed: bool, said: Option<String>) {
+        self.work(work, write, confirmed);
+        if let (Screen::Work(work), Some(said)) = (&mut self.screen, said) {
+            work.say(&said, Instant::now());
         }
     }
 
     /// `done` is what to say first of a restore.
     fn refused(&mut self, done: &str, error: Error) {
         if self.asked.restores() {
+            let old_layout = self.place.is_old_layout();
             let why = match self.found.as_deref() {
                 Some(found) => found.why(error.kind),
                 None => explain_refused(error.kind, false),
             };
-            let told = |place: &Place| match place.unfinished() {
-                true => format!("{done}{why}還原還沒搬完，下次開啟程式會接著完成。"),
-                false => format!("{done}{why}"),
+            let told = |place: &Place| {
+                let close = match old_layout {
+                    true => "請先關閉開著 FastNotes 資料夾的程式，再重新啟動 FastNotes。",
+                    false => "",
+                };
+                match place.unfinished() {
+                    true => format!("{done}{why}{close}還原還沒搬完，下次開啟程式會接著完成。"),
+                    false => format!("{done}{why}{close}"),
+                }
             };
             return match self.found {
                 Some(_) => {
@@ -1215,7 +1228,17 @@ impl App {
             Screen::Notice(notice) => match notice.then {
                 Then::Key(work) => self.work(work, true, false),
                 Then::Rescued { .. } => self.ask_rescued(false),
-                Then::Older(work) => self.work(work, button == 1, true),
+                Then::Older(work) => self.enter(work, button == 1, true, None),
+                Then::Left {
+                    work,
+                    write,
+                    confirmed,
+                    said,
+                    ..
+                } => {
+                    self.place.dismiss();
+                    self.go_on(work, write, confirmed, said);
+                }
                 Then::Close { .. } => {
                     let dialog = match button {
                         1 => Dialog::Restore,
@@ -1264,7 +1287,7 @@ impl App {
                 ..
             }) => self.ask_rescued(true),
             Screen::Notice(Notice {
-                then: Then::Older(_),
+                then: Then::Older(_) | Then::Left { .. },
                 ..
             }) => self.ask_again(None),
             other => {
@@ -2261,6 +2284,7 @@ pub fn showing() -> &'static str {
             Then::Key(_) => "key",
             Then::Rescued { .. } => "rescued",
             Then::Older(_) => "older",
+            Then::Left { .. } => "left",
             Then::Close { .. } => "failed",
         },
         Screen::Work(_) => "notes",
@@ -2371,6 +2395,16 @@ pub fn told() -> Option<String> {
 pub fn told_box() -> Option<([f32; 4], f32, [f32; 4])> {
     with(|app| match &app.screen {
         Screen::Work(work) => Some(work.told_box()),
+        _ => None,
+    })
+    .flatten()
+}
+
+/// See [`Notice::places`].
+#[cfg(feature = "test-hooks")]
+pub fn notice_places() -> Option<Vec<[f32; 4]>> {
+    with(|app| match &app.screen {
+        Screen::Notice(notice) => Some(notice.places()),
         _ => None,
     })
     .flatten()

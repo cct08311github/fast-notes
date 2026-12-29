@@ -339,7 +339,7 @@ impl Place {
     pub fn select_rescue(&self, folder: &Path, stop: &AtomicBool) -> Result<Place> {
         check_stop(stop)?;
         let root = self.separate(folder, true)?;
-        let mut place = Place::new(&root, self.memory);
+        let mut place = Place::of(&root, self.memory);
         let mut disk = Source {
             root: &root,
             stop,
@@ -412,7 +412,7 @@ impl Place {
         // T23 bounds marker scanning. A long copy or verification after
         // that must not invalidate fully written data. Stop remains active.
         deadline.set(None);
-        let mut place = Place::new(&root, self.memory);
+        let mut place = Place::of(&root, self.memory);
         check_stop(&stop)?;
         // Reserve each folder exclusively before the ordinary vault writer
         // can use it, and retain the handles through the completion marker.

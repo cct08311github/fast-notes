@@ -50,6 +50,16 @@ fn begun(root: &Path) -> (Place, Notes, String) {
     (place, desk, key.to_string())
 }
 
+/// Notes in a folder that has them directly, as an older version and a copy that a
+/// restore makes have.
+fn begun_in(root: &Path) -> (Place, Notes) {
+    let place = Place::of(root, 256 << 20);
+    let (made, _) = place.create(PASSWORD).unwrap();
+    let mut desk = Desk::new(made, SystemClock, SystemRng, 0);
+    desk.start_writing(false).unwrap();
+    (place, desk)
+}
+
 fn unlock(place: &Place) -> Notes {
     let opened = place.unlock(&secret()).unwrap();
     assert_eq!(opened.trouble, None);
@@ -124,7 +134,11 @@ fn a_backup_is_made_once_a_day() {
     assert!(desk.back_up(true).is_none());
     assert!(desk.backup_page(&place).rows.is_empty());
 
-    for inside in [root.join("notes/vault"), root.join("notes"), root.clone()] {
+    for inside in [
+        root.join("notes/data/vault"),
+        root.join("notes"),
+        root.clone(),
+    ] {
         let refused = desk.back_up_to(&place, &inside);
         assert_eq!(refused, Err(FolderError::Inside));
     }
@@ -212,7 +226,7 @@ fn notes_are_taken_back_from_a_day() {
     type_in(&mut desk, "團隊的", "也弄壞了\n");
     let new = write(&mut desk, Home::Mine, "後來的", "後來的內容\n");
     // The file is gone from the vault, as if it had been cleaned up.
-    let kept = files(&root.join("notes/vault/att"));
+    let kept = files(&root.join("notes/data/vault/att"));
     assert_eq!(kept.len(), 1);
     std::fs::remove_file(&kept[0]).unwrap();
 
@@ -259,7 +273,7 @@ fn all_of_it_comes_back_on_another_computer() {
     make(&mut desk);
     drop(desk);
 
-    let none = Found::look(&root.join("old/vault"));
+    let none = Found::look(&root.join("old/data/vault"));
     assert_eq!(none.unwrap_err().kind, ErrorKind::NotFound);
     let found = Found::look(&backups).unwrap();
     assert!(found.tell(0).contains("內容"));
@@ -292,7 +306,7 @@ fn all_of_it_comes_back_on_another_computer() {
     let old = restored.old.unwrap();
     assert_eq!(unlock(&new).collect_jots().unwrap().taken, 1);
     assert_eq!(text(&unlock(&new), since), None);
-    let aside = Place::new(&old, 256 << 20);
+    let aside = Place::of(&old, 256 << 20);
     assert_eq!(text(&unlock(&aside), since), Some("四\n"));
 
     // The folder of the vault itself does as well.
@@ -314,7 +328,7 @@ fn a_jotting_that_is_too_long_stays_behind_and_is_told_of() {
     drop(desk);
     let inbox = place.inbox(Some(&header)).unwrap();
     inbox.put(&mut RealDisk, "好的", 0, &mut SystemRng).unwrap();
-    let folder = root.join("notes/vault/inbox");
+    let folder = root.join("notes/data/vault/inbox");
     std::fs::write(folder.join("00.fni"), vec![0; MAX_FILE + 1]).unwrap();
     // Neither of them is a jotting.
     std::fs::write(folder.join("desktop.ini"), "x").unwrap();
@@ -337,7 +351,7 @@ fn jottings_that_cannot_be_looked_through_are_not_counted_as_one() {
     desk.back_up_to(&place, &backups).unwrap();
     make(&mut desk);
     drop(desk);
-    std::fs::write(root.join("notes/vault/inbox"), "not a folder").unwrap();
+    std::fs::write(root.join("notes/data/vault/inbox"), "not a folder").unwrap();
     let found = Found::look(&backups).unwrap();
     let restored = place.restore(&found, &secret()).unwrap();
     assert_eq!((restored.jots_left, restored.jots_unread), (0, true));
@@ -380,7 +394,8 @@ fn a_damaged_backup_changes_nothing() {
 #[test]
 fn moving_into_place_goes_on_where_it_stopped() {
     let root = folder("backup-stopped");
-    // The order things are moved in; after each of them the computer may go off.
+    // The order an older version moved things in; after each of them the computer may go
+    // off.
     let moves = [
         ("vault", "before-restore-1/vault"),
         ("spaces", "before-restore-1/spaces"),
@@ -391,26 +406,64 @@ fn moving_into_place_goes_on_where_it_stopped() {
     ];
     for stopped in 0..=moves.len() {
         let here = root.join(format!("notes{stopped}"));
-        let (place, mut desk, _) = begun(&here);
+        let (_, mut desk) = begun_in(&here);
         let old = write(&mut desk, Home::Mine, "原來的", "一\n");
         drop(desk);
-        let (_, mut desk, _) = begun(&here.join("restoring"));
+        let (_, mut desk) = begun_in(&here.join("restoring"));
         let new = write(&mut desk, Home::Mine, "還原的", "二\n");
         drop(desk);
         for folder in ["spaces", "restoring/spaces", "before-restore-1"] {
             std::fs::create_dir_all(here.join(folder)).unwrap();
         }
-        // Without the last word it was not whole, and nothing happens.
-        place.settle().unwrap();
-        assert_eq!(text(&unlock(&place), old), Some("一\n"));
         std::fs::write(here.join("restoring/whole"), "before-restore-1").unwrap();
         for (from, to) in &moves[..stopped] {
             std::fs::rename(here.join(from), here.join(to)).unwrap();
         }
+        let mut place = Place::new(&here, 256 << 20);
         assert!(place.settle().unwrap());
         assert!(!place.settle().unwrap());
         assert_eq!(text(&unlock(&place), new), Some("二\n"), "{stopped}");
-        let aside = Place::new(&here.join("before-restore-1"), 256 << 20);
+        let aside = Place::of(&here.join("before-restore-1"), 256 << 20);
+        assert_eq!(text(&unlock(&aside), old), Some("一\n"), "{stopped}");
+        assert!(!here.join("restoring").exists());
+        let told = place.told().unwrap();
+        assert!(told.contains("請保留整個 before-restore-1"), "{told}");
+    }
+    // Without the last word the copy was not whole, and what is here stays.
+    let here = root.join("unfinished");
+    let (_, mut desk) = begun_in(&here);
+    let old = write(&mut desk, Home::Mine, "原來的", "一\n");
+    drop(desk);
+    drop(begun_in(&here.join("restoring")));
+    let mut place = Place::new(&here, 256 << 20);
+    assert!(!place.settle().unwrap());
+    assert_eq!(text(&unlock(&place), old), Some("一\n"));
+    assert_eq!(place.told(), None);
+}
+
+#[test]
+fn the_two_moves_into_place_go_on_where_they_stopped() {
+    let root = folder("backup-stopped-two");
+    let moves = [("data", "before-restore-1"), ("restoring", "data")];
+    for stopped in 0..=moves.len() {
+        let here = root.join(format!("notes{stopped}"));
+        let (mut place, mut desk, _) = begun(&here);
+        let old = write(&mut desk, Home::Mine, "原來的", "一\n");
+        drop(desk);
+        let (_, mut desk) = begun_in(&here.join("restoring"));
+        let new = write(&mut desk, Home::Mine, "還原的", "二\n");
+        drop(desk);
+        // Without the last word it was not whole, and nothing happens.
+        assert!(!place.settle().unwrap());
+        assert_eq!(text(&unlock(&place), old), Some("一\n"));
+        std::fs::write(here.join("restoring/restored"), "before-restore-1\n").unwrap();
+        for (from, to) in &moves[..stopped] {
+            std::fs::rename(here.join(from), here.join(to)).unwrap();
+        }
+        assert_eq!(place.settle().unwrap(), stopped < moves.len(), "{stopped}");
+        assert!(!place.settle().unwrap());
+        assert_eq!(text(&unlock(&place), new), Some("二\n"), "{stopped}");
+        let aside = Place::of(&here.join("before-restore-1"), 256 << 20);
         assert_eq!(text(&unlock(&aside), old), Some("一\n"), "{stopped}");
         assert!(!here.join("restoring").exists());
     }
@@ -419,14 +472,13 @@ fn moving_into_place_goes_on_where_it_stopped() {
 #[test]
 fn a_mark_that_is_not_of_this_program_moves_nothing() {
     let root = folder("backup-mark");
-    let (place, mut desk, _) = begun(&root.join("notes"));
+    let (mut place, mut desk, _) = begun(&root.join("notes"));
     let id = write(&mut desk, Home::Mine, "原來的", "一\n");
     drop(desk);
-    let (_, desk, _) = begun(&root.join("notes/restoring"));
-    drop(desk);
-    let whole = root.join("notes/restoring/whole");
+    drop(begun_in(&root.join("notes/restoring")));
+    let mark = root.join("notes/restoring/restored");
     let absolute = root.join("elsewhere").display().to_string();
-    let marks = [
+    let names = [
         "",
         "../x",
         &absolute,
@@ -435,12 +487,12 @@ fn a_mark_that_is_not_of_this_program_moves_nothing() {
         "before-restore-123456789012345678901",
         "before-restore-1/../..",
     ];
-    for mark in marks {
-        std::fs::write(&whole, mark).unwrap();
-        assert!(!place.settle().unwrap(), "{mark}");
-        assert!(!whole.exists(), "{mark}");
-        assert!(root.join("notes/restoring/vault").exists(), "{mark}");
-        assert_eq!(text(&unlock(&place), id), Some("一\n"), "{mark}");
+    for name in names {
+        std::fs::write(&mark, name).unwrap();
+        assert!(!place.settle().unwrap(), "{name}");
+        assert!(!mark.exists(), "{name}");
+        assert!(root.join("notes/restoring/vault").exists(), "{name}");
+        assert_eq!(text(&unlock(&place), id), Some("一\n"), "{name}");
     }
     assert!(!root.join("elsewhere").exists() && !root.join("x").exists());
 }
@@ -573,7 +625,7 @@ fn lists_that_cannot_be_read_and_damage_are_told_of() {
     assert_eq!(desk.tell_backup(), Some("備份的磁碟可能有問題"));
 
     // And a problem of the notes themselves worse still.
-    let lost = root.join("notes/vault/live/00000000000000000000000000000000.fns");
+    let lost = root.join("notes/data/vault/live/00000000000000000000000000000000.fns");
     std::fs::write(&lost, vec![7; 10_000]).unwrap();
     make(&mut desk);
     assert_eq!(desk.tell_backup(), Some("筆記庫的檔案有問題"));
@@ -688,15 +740,17 @@ fn a_backup_that_the_secret_opens_is_damaged_and_no_other_is_looked_for() {
 fn a_folder_in_the_place_of_the_mark_is_no_mark() {
     let root = folder("backup-mark-folder");
     let backups = root.join("backups");
-    let (place, mut desk, _) = begun(&root.join("notes"));
+    let (mut place, mut desk, _) = begun(&root.join("notes"));
     let id = write(&mut desk, Home::Mine, "我的", "一\n");
     desk.back_up_to(&place, &backups).unwrap();
     make(&mut desk);
     drop(desk);
-    let whole = root.join("notes/restoring/whole");
-    std::fs::create_dir_all(&whole).unwrap();
+    let marks = ["whole", "restored"].map(|name| root.join("notes/restoring").join(name));
+    for mark in &marks {
+        std::fs::create_dir_all(mark).unwrap();
+    }
     assert!(!place.settle().unwrap() && !place.unfinished());
-    assert!(whole.is_dir());
+    assert!(marks.iter().all(|mark| mark.is_dir()));
     place
         .restore(&Found::look(&backups).unwrap(), &secret())
         .unwrap();
@@ -708,10 +762,10 @@ fn a_restore_first_ends_the_one_that_stopped_half_way() {
     let root = folder("backup-twice");
     let backups = root.join("backups");
     let here = root.join("notes");
-    let (place, mut desk, _) = begun(&here);
+    let (_, mut desk) = begun_in(&here);
     write(&mut desk, Home::Mine, "原來的", "一\n");
     drop(desk);
-    let (_, mut desk, _) = begun(&here.join("restoring"));
+    let (_, mut desk) = begun_in(&here.join("restoring"));
     let first = write(&mut desk, Home::Mine, "第一次還原的", "二\n");
     drop(desk);
     let (other, mut desk, _) = begun(&root.join("other"));
@@ -719,20 +773,24 @@ fn a_restore_first_ends_the_one_that_stopped_half_way() {
     desk.back_up_to(&other, &backups).unwrap();
     make(&mut desk);
     drop(desk);
-    // Stopped after what was here had been moved aside.
+    // Stopped after what was here had been moved aside, by an older version.
     std::fs::write(here.join("restoring/whole"), "before-restore-1").unwrap();
     std::fs::create_dir_all(here.join("before-restore-1")).unwrap();
     for part in ["vault", "anchors"] {
         std::fs::rename(here.join(part), here.join("before-restore-1").join(part)).unwrap();
     }
+    let place = Place::new(&here, 256 << 20);
     assert!(place.unfinished());
 
     let found = Found::look(&backups).unwrap();
     let restored = place.restore(&found, &secret()).unwrap();
     assert!(!place.unfinished());
-    let aside = Place::new(&restored.old.unwrap(), 256 << 20);
+    let aside = Place::of(&restored.old.unwrap(), 256 << 20);
     assert_eq!(text(&unlock(&aside), first), Some("二\n"));
     assert_eq!(text(&unlock(&place), second), Some("三\n"));
+    // Both are still to be told of.
+    let told = place.told().unwrap();
+    assert!(told.contains("請保留整個 before-restore-1"), "{told}");
 }
 
 #[test]
@@ -792,7 +850,7 @@ fn a_backup_without_the_team_space_keeps_old_ones() {
     assert_eq!((desk.tell_backup(), days(&desk, &place).len()), (None, 1));
     drop(desk);
 
-    std::fs::rename(root.join("notes/spaces"), root.join("notes/away")).unwrap();
+    std::fs::rename(root.join("notes/data/spaces"), root.join("notes/away")).unwrap();
     let opened = place.unlock(&secret()).unwrap();
     assert!(opened.trouble.is_some());
     let mut desk = Desk::new(opened, SystemClock, SystemRng, 0);
@@ -832,7 +890,7 @@ fn a_backup_of_the_day_without_the_space_is_made_up_once_it_opens() {
     desk.found(&place).unwrap();
     desk.back_up_to(&place, &backups).unwrap();
     drop(desk);
-    let (spaces, away) = (root.join("notes/spaces"), root.join("notes/away"));
+    let (spaces, away) = (root.join("notes/data/spaces"), root.join("notes/away"));
     std::fs::rename(&spaces, &away).unwrap();
     let desk = started(&place);
     assert!(lacks_the_space(&desk, &place));
@@ -887,7 +945,7 @@ fn a_space_that_a_backup_cannot_read_is_not_tried_over_and_over() {
     let (place, mut desk, _) = begun(&root.join("notes"));
     desk.found(&place).unwrap();
     desk.back_up_to(&place, &root.join("backups")).unwrap();
-    let spaces = std::fs::read_dir(root.join("notes/spaces")).unwrap();
+    let spaces = std::fs::read_dir(root.join("notes/data/spaces")).unwrap();
     let space = spaces.map(|entry| entry.unwrap().path()).next().unwrap();
     // A file where the folder of its records was.
     let live = space.join("live");
@@ -922,7 +980,7 @@ fn a_space_of_before_that_is_not_here_is_not_said_to_be() {
     desk.add_person("王主任").unwrap();
     desk.share(share.to_str().unwrap()).unwrap();
     sync(&mut desk, &place);
-    let spaces = root.join("notes/spaces");
+    let spaces = root.join("notes/data/spaces");
     let old = std::fs::read_dir(&spaces).unwrap().next();
     let old = old.unwrap().unwrap().path();
     desk.plan(false).unwrap();
@@ -973,7 +1031,7 @@ fn a_backup_tells_of_a_file_that_is_gone_or_damaged() {
     make(&mut desk);
     assert_eq!((desk.tell_backup(), days(&desk, &place).len()), (None, 1));
 
-    let mut held = files(&root.join("notes/vault/att"));
+    let mut held = files(&root.join("notes/data/vault/att"));
     let file = held.pop().unwrap();
     let whole = std::fs::read(&file).unwrap();
     let mut damaged = whole.clone();
@@ -1011,7 +1069,7 @@ fn an_attachment_that_the_backup_lists_and_cannot_give_is_counted() {
     desk.open(id).unwrap();
     type_in(&mut desk, "有附件", "弄壞了\n");
 
-    let held = files(&root.join("notes/vault/att")).pop().unwrap();
+    let held = files(&root.join("notes/data/vault/att")).pop().unwrap();
     let whole = std::fs::read(&held).unwrap();
     let pool = files(&backups).into_iter();
     let kept: Vec<PathBuf> = pool
@@ -1080,7 +1138,7 @@ fn spaces_left_without_a_vault_are_told_of_when_moved_aside() {
     desk.back_up_to(&place, &backups).unwrap();
     make(&mut desk);
     drop(desk);
-    let left = root.join("new/spaces/left");
+    let left = root.join("new/data/spaces/left");
     std::fs::create_dir_all(&left).unwrap();
     std::fs::write(left.join("file"), "x").unwrap();
     let new = Place::new(&root.join("new"), 256 << 20);
@@ -1103,7 +1161,7 @@ fn backed_up_without_its_space(root: &Path) -> (Place, Id, String) {
     let note = write(&mut desk, Home::Team, "團隊的", "備份前\n");
     drop(desk);
 
-    let (spaces, away) = (root.join("notes/spaces"), root.join("notes/away"));
+    let (spaces, away) = (root.join("notes/data/spaces"), root.join("notes/away"));
     std::fs::rename(&spaces, &away).unwrap();
     let mut desk = Desk::new(place.unlock(&secret()).unwrap(), SystemClock, SystemRng, 0);
     desk.start_writing(false).unwrap();
@@ -1132,7 +1190,7 @@ fn a_space_that_the_backup_lacks_is_taken_from_what_was_here() {
     assert_eq!(text(&desk, note), Some("備份後\n"));
     drop(desk);
     // What was moved aside is whole still.
-    let aside = Place::new(&restored.old.unwrap(), 256 << 20);
+    let aside = Place::of(&restored.old.unwrap(), 256 << 20);
     assert_eq!(text(&unlock(&aside), note), Some("備份後\n"));
 }
 
@@ -1145,17 +1203,26 @@ fn a_space_that_cannot_be_brought_back_is_told_of_and_can_be_left() {
         let place = Place::new(&root.join(way), 256 << 20);
         let restored = place.restore(&found, &secret()).unwrap();
         assert_eq!(restored.missing.len(), 1);
-        assert_eq!(restored.missing[0].left, None);
+        assert_eq!(restored.missing[0], None);
         let words = restored.words().1.unwrap();
-        assert!(words.contains("備份裡沒有團隊空間"), "{words}");
-        assert!(
-            words.contains(root.join("share").to_str().unwrap()),
-            "{words}"
-        );
+        assert!(words.contains("備份裡沒有一個團隊空間"), "{words}");
+        // The shared folder is not in what is kept unencrypted, only on the screen.
+        let share = root.join("share");
+        let share = share.to_str().unwrap();
+        assert!(!words.contains(share), "{words}");
+        assert_eq!(place.told(), Some(words));
+        let kept = std::fs::read(root.join(way).join("data/restored")).unwrap();
+        let kept = String::from_utf8(kept).unwrap();
+        assert!(kept.contains("missing"), "{kept}");
+        for private in [share, "share", "王主任", "團隊的", PASSWORD] {
+            assert!(!kept.contains(private), "{private}: {kept}");
+        }
 
         let opened = place.unlock(&secret()).unwrap();
         let trouble = opened.trouble.clone().unwrap();
         assert!(trouble.contains("重新加入"), "{trouble}");
+        let which = format!("（共用資料夾：{share}）");
+        assert!(trouble.contains(&which), "{trouble}");
         let mut desk = Desk::new(opened, SystemClock, SystemRng, 0);
         desk.start_writing(false).unwrap();
         assert_eq!(desk.standing(), Standing::None);
@@ -1182,7 +1249,7 @@ fn a_space_that_cannot_be_brought_back_is_told_of_and_can_be_left() {
 fn a_space_that_cannot_be_copied_does_not_stop_the_restore() {
     let root = folder("backup-uncopied");
     let (place, _, _) = backed_up_without_its_space(&root);
-    let spaces = std::fs::read_dir(root.join("notes/spaces")).unwrap();
+    let spaces = std::fs::read_dir(root.join("notes/data/spaces")).unwrap();
     let space = spaces.map(|entry| entry.unwrap().path()).next().unwrap();
     // Neither a file nor a folder.
     std::os::unix::fs::symlink(root.join("none"), space.join("link")).unwrap();
@@ -1191,10 +1258,10 @@ fn a_space_that_cannot_be_copied_does_not_stop_the_restore() {
     let name = space.file_name().unwrap();
     let old = restored.old.as_ref().unwrap();
     assert!(old.join("spaces").join(name).join("vault.hdr").exists());
-    assert_eq!(restored.missing[0].left.as_deref(), name.to_str());
+    assert_eq!(restored.missing[0].as_deref(), name.to_str());
     let words = restored.words().1.unwrap();
     assert!(words.contains(&format!("spaces\\{}", name.to_str().unwrap())));
-    let left = std::fs::read_dir(root.join("notes/spaces").join(name)).unwrap();
+    let left = std::fs::read_dir(root.join("notes/data/spaces").join(name)).unwrap();
     assert_eq!(left.count(), 1);
 }
 
@@ -1205,7 +1272,7 @@ fn a_backup_tells_of_attachments_that_cannot_be_checked() {
     desk.found(&place).unwrap();
     desk.back_up_to(&place, &root.join("backups")).unwrap();
     // One with a key of its own, of which nothing is known.
-    let spaces = std::fs::read_dir(root.join("notes/spaces")).unwrap();
+    let spaces = std::fs::read_dir(root.join("notes/data/spaces")).unwrap();
     let space = spaces.map(|entry| entry.unwrap().path()).next().unwrap();
     let (id, key) = ([4; 16], [5; 32]);
     let shared = Sealed {
@@ -1214,7 +1281,7 @@ fn a_backup_tells_of_attachments_that_cannot_be_checked() {
         key: &key,
     };
     let file = shared.seal(b"theirs", &mut SystemRng).unwrap();
-    let layout = Layout::new(&space, &root.join("notes/anchors"), &[0; 16]);
+    let layout = Layout::new(&space, &root.join("notes/data/anchors"), &[0; 16]);
     attachment::put(&mut RealDisk, &layout, &id, &file).unwrap();
     make(&mut desk);
     // Such a file may stay for good, so it is no warning.
@@ -1232,7 +1299,7 @@ fn an_attachment_that_was_damaged_when_backed_up_is_counted() {
     let id = write(&mut desk, Home::Mine, "有附件", "原來的內容\n");
     let bytes = Zeroizing::new("附件".as_bytes().to_vec());
     desk.attach(&[("a.txt".into(), bytes)]).unwrap();
-    let held = files(&root.join("notes/vault/att")).pop().unwrap();
+    let held = files(&root.join("notes/data/vault/att")).pop().unwrap();
     let mut spoiled = std::fs::read(&held).unwrap();
     *spoiled.last_mut().unwrap() ^= 1;
     std::fs::write(&held, spoiled).unwrap();

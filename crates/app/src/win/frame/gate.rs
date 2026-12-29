@@ -578,6 +578,16 @@ pub enum Then {
     Rescued { full: String, brief: String },
     /// The vault is older than it was: go on with it, or only look.
     Older(Box<Work>),
+    /// What a restore did not bring along; the notes come once it is read. Both versions
+    /// of the words survive resizing.
+    Left {
+        full: String,
+        brief: String,
+        work: Box<Work>,
+        write: bool,
+        confirmed: bool,
+        said: Option<String>,
+    },
     /// Close, with the option of choosing a folder only at the original vault.
     Close { original: bool },
 }
@@ -642,6 +652,34 @@ impl Notice {
         Notice::new(card, None, Then::Older(work))
     }
 
+    /// Tells what a restore did not bring along.
+    pub fn left(
+        words: &str,
+        work: Box<Work>,
+        write: bool,
+        confirmed: bool,
+        said: Option<String>,
+    ) -> Notice {
+        let full = format!("{words}。");
+        let brief = "有內容沒有帶過來，請保留 FastNotes 資料夾裡的 before-restore- 開頭的資料夾。把視窗放大可以看到明細。".into();
+        let card = Card::new(
+            CardKind::Warning,
+            "還原時有內容沒有帶過來",
+            &full,
+            "按「知道了」以後不再提醒。原來的檔案不會自動刪除。",
+            vec![Button::new("知道了", ButtonKind::Primary)],
+        );
+        let then = Then::Left {
+            full,
+            brief,
+            work,
+            write,
+            confirmed,
+            said,
+        };
+        Notice::new(card, None, then)
+    }
+
     /// Tells why there is nothing to open.
     pub fn failed(reason: &str, original: bool) -> Notice {
         let mut buttons = vec![Button::new("關閉", ButtonKind::Primary)];
@@ -696,19 +734,31 @@ impl Notice {
             .concat()
     }
 
+    /// Where the card and each of its buttons are, as left, top, width and height; for
+    /// tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn places(&self) -> Vec<[f32; 4]> {
+        let card = std::iter::once(self.card.rect());
+        let buttons = self.card.buttons.iter().map(|button| button.rect);
+        let all = card.chain(buttons);
+        all.map(|r| [r.x, r.y, r.w, r.h]).collect()
+    }
+
     /// Places it in the middle.
     pub fn layout(&mut self, bounds: Rect, m: &Renderer) {
         let rescued = matches!(self.then, Then::Rescued { .. });
-        let wide = if rescued || self.offers_rescue() {
+        // As much as fits is shown of what may be long.
+        let long = rescued || matches!(self.then, Then::Left { .. });
+        let wide = if long || self.offers_rescue() {
             600.0
         } else {
             WIDTH + 60.0
         };
         let w = wide.min(bounds.w - 8.0 * GAP).max(1.0);
         let x = bounds.x + ((bounds.w - w) / 2.0).floor();
-        let mut y = (bounds.h * if rescued { 0.08 } else { 0.18 }).floor();
+        let mut y = (bounds.h * if long { 0.08 } else { 0.18 }).floor();
         let above = if self.key.is_some() { 64.0 } else { 0.0 };
-        if let Then::Rescued { full, brief } = &self.then {
+        if let Then::Rescued { full, brief } | Then::Left { full, brief, .. } = &self.then {
             self.card.reason.clone_from(full);
             let mut height = self.card.place(x, 0.0, w, m);
             if height + above + 4.0 * GAP > bounds.h {

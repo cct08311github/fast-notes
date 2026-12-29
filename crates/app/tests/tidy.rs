@@ -95,7 +95,7 @@ fn stay(name: &str, backed: Option<u64>, ages: &[u64]) -> Vec<u64> {
         common::assert_made(&desk, &place);
         hands.0.set(now);
     }
-    let trash = root.join("notes/vault/att/trash");
+    let trash = root.join("notes/data/vault/att/trash");
     std::fs::create_dir_all(&trash).unwrap();
     let file = |days: u64| trash.join(format!("{:016x}-{days}.fna", now - days * DAY));
     for days in ages {
