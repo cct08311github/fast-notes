@@ -984,7 +984,7 @@ impl App {
             Box::new(Work::new(notes, place, panes, zone_ms(), carried))
         };
         match done {
-            Err(error) if self.asked.rescues() => self.rescue_refused(error.kind),
+            Err(error) if self.rescue.is_some() => self.rescue_refused(error.kind),
             Err(error) => self.refused("", error),
             Ok(Done::Rescued(rescued)) => {
                 // The stop request may have arrived just after the new vault was finished.

@@ -125,6 +125,11 @@ fn rescue_after_a_lost_checkpoint_and_a_hole_never_changes_the_source() {
     let root = parent.join(RESULT);
     let again = place.rescued(&root).unwrap();
     assert!(again.is_rescue());
+    let other = parent.join("another");
+    fs::create_dir(&other).unwrap();
+    let nested = again.rescue(&other, &password(NEW), ORIGINAL, stop());
+    assert!(matches!(nested, Err(e) if e.kind == ErrorKind::Exists));
+    assert!(!other.join(RESULT).exists());
     assert!(again.unlock(&password(ORIGINAL)).is_err());
     let mut opened = again.unlock(&Secret::Recovery(rescued.key)).unwrap();
     assert_ne!(opened.mine.header().vault(), original);
@@ -413,6 +418,62 @@ fn no_data_or_no_authentic_header_means_no_output() {
 }
 
 #[test]
+fn failed_directory_reads_are_not_an_empty_vault() {
+    use fastnotes_note::library::rescue::Rescue;
+    use fastnotes_vault::disk::{Fault, MemDisk};
+    use fastnotes_vault::header::open_with_password;
+    use fastnotes_vault::real_disk::RealDisk;
+
+    let (parent, _place, mut notes, _recovery) = fixture("failed-list");
+    put(&mut notes, A, TEXT);
+    let vault = notes.mine.header().vault();
+    drop(notes);
+    let source = parent.join("source");
+    let layout = Layout::new(&source.join("vault"), &source.join("anchors"), &vault);
+    let unlocked = open_with_password(&mut RealDisk, &layout.header, ORIGINAL, 256 << 20).unwrap();
+    let mut disk = MemDisk::default();
+    disk.fail_at(0, Fault::Stop);
+    let result = Rescue::read(&mut disk, &layout, &unlocked);
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::Io));
+
+    let (_, live) = segments(&source);
+    disk.put(&layout.hist.join("saved.fns"), fs::read(live).unwrap());
+    disk.fail_at(0, Fault::Once);
+    let rescue = Rescue::read(&mut disk, &layout, &unlocked).unwrap();
+    let out = Place::new(&parent.join("out"), 256 << 20);
+    let (target, _) = out.create(NEW).unwrap();
+    let report = rescue
+        .write(target.mine, &SystemClock, &mut SystemRng)
+        .unwrap();
+    assert_eq!((report.versions, report.unreadable_dirs), (1, 1));
+    assert!(report.summary().contains("1 個資料夾無法讀取"));
+}
+
+#[test]
+fn a_missing_or_unusable_outside_header_stops_before_writing_anything() {
+    let (parent, place, mut notes, recovery) = fixture("no-outside");
+    put(&mut notes, A, TEXT);
+    let vault = notes.mine.header().vault();
+    drop(notes);
+    let source = parent.join("source");
+    let layout = Layout::new(&source.join("vault"), &source.join("anchors"), &vault);
+    for header in [&layout.header.first, &layout.header.second] {
+        fs::write(header, b"damaged").unwrap();
+    }
+    let outside = layout.header.outside;
+    fs::rename(&outside, parent.join("aside")).unwrap();
+    for missing in [true, false] {
+        if !missing {
+            fs::write(&outside, b"damaged").unwrap();
+        }
+        let before = snapshot(&source);
+        assert!(place.rescue(&parent, &recovery, NEW, stop()).is_err());
+        assert!(snapshot(&source) == before);
+        assert!(!parent.join(RESULT).exists());
+    }
+}
+
+#[test]
 fn outside_header_with_only_a_second_segment_header_in_history() {
     let (parent, place, mut notes, recovery) = fixture("history");
     put(&mut notes, A, TEXT);
@@ -548,12 +609,17 @@ fn rescue_finds_records_already_set_aside_by_a_previous_open() {
     put(&mut notes, A, TEXT);
     drop(notes);
     let source = parent.join("source");
-    let (_, live) = segments(&source);
+    let (first, live) = segments(&source);
     let aside = source.join("vault/recovered");
     fs::create_dir_all(&aside).unwrap();
+    fs::rename(first, aside.join("first.fns")).unwrap();
     fs::rename(live, aside.join("saved.FNS")).unwrap();
+    fs::create_dir(source.join("vault/live/broken.fns")).unwrap();
     let before = snapshot(&source);
     let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    assert!(saved.report.no_live);
+    assert!(saved.words().contains("找不到現用分段"));
+    assert_eq!(saved.report.damaged_segments, 1);
     assert_eq!(
         saved
             .place
@@ -682,6 +748,10 @@ fn short_unlock_and_short_new_password_cannot_rescue() {
     let before = snapshot(&source);
     assert!(place.rescue(&parent, &quick, NEW, stop()).is_err());
     assert!(place.rescue(&parent, &recovery, "short", stop()).is_err());
+    // Twelve code points, but the last two form one letter after NFC.
+    let brief = "abcdefghije\u{301}";
+    let result = place.rescue(&parent, &recovery, brief, stop());
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::PasswordTooShort));
     assert!(!parent.join(RESULT).exists());
     assert!(snapshot(&source) == before);
 }

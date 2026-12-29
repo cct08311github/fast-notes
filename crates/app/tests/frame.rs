@@ -1412,6 +1412,39 @@ fn escape_wins_even_if_the_error_is_already_waiting_for_the_window() {
 }
 
 #[test]
+fn control_l_clears_the_form_stops_a_worker_and_hides_a_rescued_key() {
+    let root = folder("frame-rescue-shortcut");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    let _key = for_rescue(&root);
+    let before = originals(&notes);
+    let frame = Frame::new(&notes);
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    frame.key(VK_L, true);
+    assert_eq!(showing(), "rescue");
+    for field in [0, 1, 10] {
+        assert!(frame.read(field).is_empty());
+    }
+    fill_rescue(&frame, "wrong original", NEW_PASSWORD, NEW_PASSWORD);
+    frame.press(VK_RETURN, false);
+    assert_eq!(showing(), "busy");
+    frame.key(VK_L, true);
+    frame.until_shown("password");
+    still_locked(&frame);
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    frame.key(VK_RETURN, false);
+    frame.until_shown("rescued");
+    assert!(key_visible());
+    frame.lock();
+    still_locked(&frame);
+    assert!(says("不再顯示"));
+    assert!(originals(&notes) == before);
+}
+
+#[test]
 fn locking_just_as_rescue_finishes_explains_how_to_get_another_key() {
     let root = folder("frame-rescue-late");
     let (notes, out) = (root.join("notes"), root.join("out"));

@@ -140,6 +140,14 @@ pub fn unlock_for_rescue<D: Disk>(
     // the two local headers. Bound the set even for other Disk implementations.
     const MAX_HINTS: usize = 65_536;
     let mut failure = None;
+    // A damaged first hint may tell us nothing about the actual outside
+    // header. Keep the first actionable failure unless memory ran short.
+    let priority = |e: Error| match e.kind {
+        ErrorKind::OutOfMemory => 3,
+        ErrorKind::NotFound => 0,
+        ErrorKind::Damaged => 1,
+        _ => 2,
+    };
     // Keep searching after an unreadable hint. If no header can be tried,
     // distinguish a read failure from a vault with no hints at all.
     let mut missing = Error::new(ErrorKind::NotFound);
@@ -201,9 +209,7 @@ pub fn unlock_for_rescue<D: Disk>(
                 tries += 1;
                 match unlock_at(disk, root, anchors, &layout, &mut with) {
                     Err(e) if may_be_misled(e.kind) => {
-                        if e.kind == ErrorKind::OutOfMemory
-                            || (failure.is_none() && e.kind != ErrorKind::NotFound)
-                        {
+                        if priority(e) > failure.map_or(0, priority) {
                             failure = Some(e);
                         }
                     }

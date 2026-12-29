@@ -32,16 +32,57 @@ fn check_capacity(bytes: u64, records: usize, files: usize) -> Result<()> {
     Ok(())
 }
 
-// The filesystem caller resolves aliases before creating a destination.
-// Recheck the two logical roots here, even for an in-memory Disk.
-fn separate_roots(a: &Path, b: &Path) -> bool {
-    a.is_absolute() == b.is_absolute()
-        && !a.starts_with(b)
-        && !b.starts_with(a)
-        && !a
+/// Compare resolved roots before creating the destination and again before
+/// writing. Disk callers are responsible for resolving filesystem aliases.
+pub fn separate_roots(a: &Path, b: &Path) -> bool {
+    if a.is_absolute() != b.is_absolute()
+        || a
             .components()
             .chain(b.components())
             .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let (Some(a), Some(b)) = (windows_parts(a), windows_parts(b)) else {
+            return false;
+        };
+        !a.starts_with(&b) && !b.starts_with(&a)
+    }
+    #[cfg(not(windows))]
+    {
+        !a.starts_with(b) && !b.starts_with(a)
+    }
+}
+
+// canonicalize() may return a verbatim drive prefix. Compare components,
+// never text prefixes, and reject ambiguous or non-local roots.
+#[cfg(windows)]
+fn windows_parts(path: &Path) -> Option<Vec<String>> {
+    use std::path::Prefix;
+
+    let mut parts = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::Prefix(prefix) if path.is_absolute() => match prefix.kind() {
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                    parts.push(format!("{}:", char::from(drive).to_ascii_uppercase()));
+                }
+                _ => return None,
+            },
+            Component::RootDir if path.is_absolute() => {}
+            Component::Normal(name) => {
+                let name = name.to_str()?;
+                if name.ends_with(['.', ' ']) || name.contains([':', '/', '\\']) {
+                    return None;
+                }
+                parts.push(name.to_uppercase());
+            }
+            _ => return None,
+        }
+    }
+    Some(parts)
 }
 
 #[test]
@@ -57,6 +98,25 @@ fn rescue_requires_disjoint_normalized_vault_roots() {
         assert!(!separate_roots(root, Path::new(path)));
         assert!(!separate_roots(Path::new(path), root));
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn rescue_compares_windows_drive_names_before_accepting_the_destination() {
+    let root = Path::new(r"C:\Notes\vault");
+    for path in [
+        r"c:\NOTES",
+        r"\\?\C:\Notes\VAULT",
+        r"\\?\c:\Notes\vault\more",
+        r"C:\notes\Vault\more",
+    ] {
+        assert!(!separate_roots(root, Path::new(path)));
+        assert!(!separate_roots(Path::new(path), root));
+    }
+    assert!(!separate_roots(Path::new(r"\vault"), Path::new("vault")));
+    assert!(!separate_roots(Path::new(r"C:vault"), Path::new("vault")));
+    assert!(separate_roots(root, Path::new(r"\\?\C:\Notes\vault-2")));
+    assert!(separate_roots(root, Path::new(r"D:\Notes\vault")));
 }
 
 #[test]
@@ -86,7 +146,7 @@ pub struct Report {
     pub damaged_segments: usize,
     /// Segment headers claiming a newer format, possibly due to damage.
     pub newer_segments: usize,
-    /// Whether even the names of the current segments are missing.
+    /// Whether no current segment could be read with a verified header.
     pub no_live: bool,
     /// Directories that could not be listed. Their file counts are unknown.
     pub unreadable_dirs: usize,
@@ -259,6 +319,7 @@ impl<'a, S: Disk> Rescue<'a, S> {
         let vault = unlocked.header.vault();
         let owner = Personal::new(Id(vault));
         let mut found = Gathered::default();
+        let mut read_error = None;
         found.report.outside = unlocked.copies.only_outside;
         found.report.no_live = true;
         for folder in [&layout.live, &layout.hist, &layout.recovered] {
@@ -267,6 +328,7 @@ impl<'a, S: Disk> Rescue<'a, S> {
                 Err(e) if e.kind == ErrorKind::NotFound => continue,
                 Err(e) if e.kind == ErrorKind::Io => {
                     found.report.unreadable_dirs += 1;
+                    read_error.get_or_insert(e);
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -275,14 +337,14 @@ impl<'a, S: Disk> Rescue<'a, S> {
                 if !rescue_file(&path, folder == &layout.recovered) {
                     continue;
                 }
-                if folder == &layout.live {
-                    found.report.no_live = false;
-                }
                 let scan = rescue_segment(disk, &path, &unlocked.key, &vault, |r| {
                     found.keep(&owner, r)
                 });
                 match scan {
                     Ok(scan) => {
+                        if folder == &layout.live {
+                            found.report.no_live = false;
+                        }
                         found.report.damaged_segments += usize::from(scan.damaged);
                         found.report.limited += usize::from(scan.limited);
                     }
@@ -297,6 +359,9 @@ impl<'a, S: Disk> Rescue<'a, S> {
                             ErrorKind::Damaged | ErrorKind::Io | ErrorKind::NotFound
                         ) =>
                     {
+                        if e.kind == ErrorKind::Io {
+                            read_error.get_or_insert(e);
+                        }
                         found.report.damaged_segments += 1;
                     }
                     Err(e) => return Err(e),
@@ -304,6 +369,9 @@ impl<'a, S: Disk> Rescue<'a, S> {
             }
         }
         if found.report.versions == 0 {
+            if let Some(error) = read_error {
+                return Err(error);
+            }
             if found.report.newer_segments != 0 {
                 return Err(ErrorKind::NewerVersion.into());
             }

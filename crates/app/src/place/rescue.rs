@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fastnotes_note::library::rescue::{Report, Rescue};
+use fastnotes_note::library::rescue::{separate_roots, Report, Rescue};
 use fastnotes_vault::disk::{Disk, Until};
 use fastnotes_vault::env::{SystemClock, SystemRng};
+use fastnotes_vault::keys::Password;
 use fastnotes_vault::open::{Layout, MarkCheck};
 use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::segment::rescue_file;
-use fastnotes_vault::{ErrorKind, Result};
+use fastnotes_vault::{Error, ErrorKind, Result};
 use zeroize::Zeroizing;
 
 use super::{failed, Place, Secret, RESTORES};
@@ -239,10 +240,13 @@ impl Place {
         if self.is_rescue() {
             return Err(ErrorKind::Exists.into());
         }
+        let target = if reopening {
+            folder.clone()
+        } else {
+            folder.join(NAME)
+        };
         match local(&self.root) {
-            Ok(root) if folder.starts_with(&root) || (reopening && root.starts_with(&folder)) => {
-                return Err(ErrorKind::Exists.into());
-            }
+            Ok(root) if !separate_roots(&root, &target) => return Err(ErrorKind::Exists.into()),
             Ok(_) => {}
             Err(e) if reopening && e.kind == ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -292,9 +296,8 @@ impl Place {
         if matches!(secret, Secret::Quick(..)) {
             return Err(ErrorKind::WrongSecretOrDamaged.into());
         }
-        if password.chars().count() < 12 {
-            return Err(ErrorKind::PasswordTooShort.into());
-        }
+        // Check the same normalized length as create_on, before reserving a name.
+        Password::new_master(password)?;
         let parent = self.separate(parent, false)?;
         let root = parent.join(NAME);
         let _restoring = source.hold(&self.root.join(RESTORES))?;
@@ -324,7 +327,9 @@ impl Place {
         source.check()?;
 
         place.rescued_id = Some(id);
-        let check = place.unlock(&Secret::Recovery(key.clone()))?;
+        let check = place
+            .unlock(&Secret::Recovery(key.clone()))
+            .map_err(verification_error)?;
         let findings = check.mine.findings();
         if !findings.read_only.is_empty()
             || findings.torn
@@ -339,6 +344,17 @@ impl Place {
         // a late lock may suppress the key but cannot interrupt the flush.
         complete(&mut RealDisk, &root, &id)?;
         Ok(Rescued { place, key, report })
+    }
+}
+
+// The key used here came from the new vault. Asking again for the original
+// password cannot fix a failed verification and would reuse an occupied name.
+fn verification_error(error: Error) -> Error {
+    use ErrorKind::{Cancelled, Io, OutOfMemory, TooLarge};
+
+    match error.kind {
+        Io | OutOfMemory | Cancelled | TooLarge => error,
+        _ => ErrorKind::Damaged.into(),
     }
 }
 
@@ -361,6 +377,20 @@ fn complete(disk: &mut impl Disk, root: &Path, id: &[u8; 16]) -> Result<()> {
 mod tests {
     use super::*;
     use fastnotes_vault::disk::{Fault, MemDisk};
+
+    #[test]
+    fn checking_the_new_key_cannot_ask_again_for_the_original_password() {
+        for kind in [
+            ErrorKind::WrongSecretOrDamaged,
+            ErrorKind::BadRecoveryKey,
+            ErrorKind::Unusable,
+        ] {
+            assert_eq!(verification_error(kind.into()).kind, ErrorKind::Damaged);
+        }
+        for kind in [ErrorKind::Io, ErrorKind::OutOfMemory, ErrorKind::Cancelled] {
+            assert_eq!(verification_error(kind.into()).kind, kind);
+        }
+    }
 
     #[test]
     fn rescue_deadline_only_bounds_scanning_but_stop_still_interrupts_output() {

@@ -1046,6 +1046,33 @@ fn hint(n: u8) -> Vec<u8> {
 }
 
 #[test]
+fn a_damaged_hint_does_not_mask_a_more_specific_header_failure() {
+    let root = Path::new("vault");
+    let anchors = Path::new("anchors");
+    let layout = Layout::new(root, anchors, &[8; 16]);
+    let mut disk = MemDisk::default();
+    let mut broken = b"FNVH\x01\x00\x00\x00".to_vec();
+    broken.extend_from_slice(&[9; 16]);
+    disk.put(&layout.header.first, broken);
+    disk.put(&layout.live.join("a.fns"), hint(8));
+    disk.put(&layout.header.outside, vec![0]);
+    for kind in [
+        ErrorKind::WrongSecretOrDamaged,
+        ErrorKind::NewerVersion,
+        ErrorKind::OutOfMemory,
+    ] {
+        let result = unlock_for_rescue(&mut disk, root, anchors, |_, paths| {
+            if paths.outside == layout.header.outside {
+                Err(kind.into())
+            } else {
+                Err(ErrorKind::Damaged.into())
+            }
+        });
+        assert!(matches!(result, Err(e) if e.kind == kind));
+    }
+}
+
+#[test]
 fn rescue_tries_each_id_once_even_when_its_outside_header_is_missing() {
     let root = Path::new("vault");
     let anchors = Path::new("anchors");
