@@ -597,6 +597,8 @@ fn parse_plaintext(plain: &[u8]) -> Result<Parsed> {
 struct Source<'a, D: Disk> {
     disk: &'a mut D,
     file: D::File,
+    /// When rescuing, distinguish new read gaps from damage already on disk.
+    rescue: bool,
     /// Nothing at or after this offset is looked at.
     end: u64,
     header: [u8; FILE_HEADER_LEN],
@@ -613,7 +615,14 @@ struct Opened {
 impl<D: Disk> Source<'_, D> {
     fn exact(&mut self, offset: u64, out: &mut [u8]) -> Result<()> {
         if self.disk.read_at(&self.file, offset, out)? != out.len() {
-            return Err(Error::at(ErrorKind::Damaged, offset));
+            // The length was checked before re-reading a candidate. EOF
+            // now means we could not finish checking these bytes.
+            let kind = if self.rescue {
+                ErrorKind::Io
+            } else {
+                ErrorKind::Damaged
+            };
+            return Err(Error::at(kind, offset));
         }
         Ok(())
     }
@@ -622,7 +631,7 @@ impl<D: Disk> Source<'_, D> {
     fn length_at(&mut self, offset: u64) -> Result<([u8; PREFIX], u32)> {
         let damaged = || Error::at(ErrorKind::Damaged, offset);
         let mut prefix = [0u8; PREFIX];
-        if offset.saturating_add(PREFIX as u64) > self.end {
+        if self.end.saturating_sub(offset) < PREFIX as u64 {
             return Err(damaged());
         }
         self.exact(offset, &mut prefix)?;
@@ -633,7 +642,7 @@ impl<D: Disk> Source<'_, D> {
         let len = u32::from_le_bytes(r.take()?);
         let sealed = len as usize;
         if !(TAG..=MAX_SEALED).contains(&sealed)
-            || offset.saturating_add((PREFIX + sealed) as u64) > self.end
+            || self.end.saturating_sub(offset) < (PREFIX + sealed) as u64
         {
             return Err(damaged());
         }
@@ -642,8 +651,19 @@ impl<D: Disk> Source<'_, D> {
 
     /// Reads and authenticates the record at `offset`.
     fn record(&mut self, offset: u64) -> Result<Opened> {
-        let damaged = || Error::at(ErrorKind::Damaged, offset);
         let (prefix, len) = self.length_at(offset)?;
+        self.open_body(offset, offset, prefix, len)
+    }
+
+    /// Use exactly the prefix that was checked and charged to the scan.
+    fn open_body(
+        &mut self,
+        offset: u64,
+        original: u64,
+        prefix: [u8; PREFIX],
+        len: u32,
+    ) -> Result<Opened> {
+        let damaged = || Error::at(ErrorKind::Damaged, offset);
         let mut r = Reader(&prefix);
         r.take::<8>()?;
         let sequence = u64::from_le_bytes(r.take()?);
@@ -657,7 +677,7 @@ impl<D: Disk> Source<'_, D> {
         XChaCha20Poly1305::new((&*self.key).into())
             .decrypt_in_place_detached(
                 XNonce::from_slice(&nonce),
-                &aad(&self.header, len, sequence, offset),
+                &aad(&self.header, len, sequence, original),
                 text,
                 Tag::from_slice(&tag),
             )
@@ -675,56 +695,211 @@ impl<D: Disk> Source<'_, D> {
     /// still authenticates. The bytes tried are at most four times the file; no
     /// file this program wrote needs that many, so running out counts as yes.
     fn later_record(&mut self, from: u64, current: u64) -> Result<bool> {
-        let mut budget = self.end.saturating_mul(4);
-        let mut chunk = vec![0u8; 64 * 1024];
+        let scan = self.scan(from, 0, |parsed| Ok(parsed.number > current))?;
+        Ok(scan.stopped || scan.limited)
+    }
+
+    /// Visits only records that authenticate at their actual file offset. The
+    /// visitor may stop early. A bad length must never hide the following marker.
+    fn scan(
+        &mut self,
+        from: u64,
+        shift: u64,
+        mut visit: impl FnMut(Parsed) -> Result<bool>,
+    ) -> Result<Scan> {
+        let rescue = self.rescue;
+        // A saved tail starts at a different offset in its original segment.
+        self.end.checked_add(shift).ok_or(ErrorKind::Damaged)?;
+        let mut scan = Scan::default();
+        let budget = self.end.saturating_mul(4);
+        const BLOCK: u64 = 64 * 1024;
+        const PAGE: u64 = 4096;
+        // Carry at most three bytes across adjacent reads. Never join
+        // fragments on opposite sides of an unreadable page.
+        let mut chunk = vec![0u8; BLOCK as usize + 3];
+        let mut carry = 0;
+        let mut small_until = from;
         let mut at = from;
+        let mut next = from;
         while at < self.end {
-            let want = (self.end - at).min(chunk.len() as u64) as usize;
-            let got =
-                self.disk
-                    .read_at(&self.file, at, chunk.get_mut(..want).unwrap_or_default())?;
-            let found: Vec<u64> = chunk
-                .get(..got)
-                .unwrap_or_default()
+            let page = PAGE - at % PAGE;
+            let size = if at < small_until { page } else { BLOCK };
+            let want = (self.end - at).min(size);
+            let requested = carry + want as usize;
+            let read = match self
+                .disk
+                .read_at(&self.file, at, &mut chunk[carry..requested])
+            {
+                Ok(n) if n == want as usize => n,
+                Ok(n) if rescue && n < want as usize => {
+                    // EOF moved since the length query. Search the remaining
+                    // bytes, but never accept a record extending past them.
+                    self.end = at + n as u64;
+                    scan.read_failed = true;
+                    scan.damaged = true;
+                    n
+                }
+                // Ordinary replay needs a stable file, even in a torn tail.
+                Ok(_) => return Err(Error::at(ErrorKind::Damaged, at)),
+                Err(e) if rescue && e.kind == ErrorKind::Io && want > page => {
+                    // Retry this block once in smaller aligned pieces.
+                    small_until = at + want;
+                    continue;
+                }
+                Err(e) if rescue && e.kind == ErrorKind::Io => {
+                    scan.read_failed = true;
+                    scan.damaged = true;
+                    carry = 0;
+                    at += want;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let used = carry + read;
+            let start = at - carry as u64;
+            let found = chunk[..used]
                 .windows(4)
                 .enumerate()
                 .filter(|(_, w)| w == RECORD_MAGIC)
-                .map(|(i, _)| at + i as u64)
-                .collect();
+                .map(|(i, _)| start + i as u64);
             for offset in found {
+                if offset < next {
+                    continue;
+                }
                 // Trying a candidate costs its prefix even when the length is wrong.
-                let Some(left) = budget.checked_sub(PREFIX as u64) else {
-                    return Ok(true);
-                };
-                budget = left;
-                let len = match self.length_at(offset) {
-                    Ok((_, len)) => len,
+                if !scan.charge(PREFIX as u64, budget) {
+                    return Ok(scan);
+                }
+                let (prefix, len) = match self.length_at(offset) {
+                    Ok(pair) => pair,
+                    Err(e) if rescue && e.kind == ErrorKind::Io => {
+                        scan.read_failed = true;
+                        scan.damaged = true;
+                        continue;
+                    }
                     Err(e) if e.kind == ErrorKind::Damaged => continue,
                     Err(e) => return Err(e),
                 };
-                let Some(left) = budget.checked_sub(u64::from(len)) else {
-                    return Ok(true);
-                };
-                budget = left;
-                match self.record(offset) {
-                    Ok(o) if o.parsed.number > current => return Ok(true),
-                    Ok(_) => {}
+                if !scan.charge(u64::from(len), budget) {
+                    return Ok(scan);
+                }
+                match self.open_body(offset, offset + shift, prefix, len) {
+                    Ok(o) => {
+                        scan.damaged |= offset != next;
+                        next = o.next;
+                        if visit(o.parsed)? {
+                            scan.stopped = true;
+                            return Ok(scan);
+                        }
+                    }
+                    Err(e) if rescue && e.kind == ErrorKind::Io => {
+                        scan.read_failed = true;
+                        scan.damaged = true;
+                    }
                     Err(e) if e.kind == ErrorKind::Damaged => {}
                     Err(e) => return Err(e),
                 }
             }
-            if got < want || want < chunk.len() {
-                break;
-            }
-            // Overlap, so a marker across two chunks is seen once.
-            at += (got - 3) as u64;
+            at += read as u64;
+            carry = if at <= next { 0 } else { used.min(3) };
+            chunk.copy_within(used - carry..used, 0);
+            at = at.max(next);
         }
-        Ok(false)
+        scan.damaged |= next != self.end;
+        Ok(scan)
     }
 }
 
-/// The first copy of the file header that authenticates. A copy that claims a
-/// newer version only counts when neither does.
+/// What could be scanned, not a statement that any transaction was committed.
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// Bytes charged for candidate prefixes and bodies.
+    pub tried: u64,
+    /// A gap or an unread tail.
+    pub damaged: bool,
+    /// The work budget ran out before the end of this file.
+    pub limited: bool,
+    /// A page or candidate could not be read, even though scanning continued.
+    pub read_failed: bool,
+    stopped: bool,
+}
+
+impl Scan {
+    fn charge(&mut self, bytes: u64, budget: u64) -> bool {
+        if bytes > budget - self.tried {
+            self.damaged = true;
+            self.limited = true;
+            return false;
+        }
+        self.tried += bytes;
+        true
+    }
+}
+
+pub(crate) fn saved_tail(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tail"))
+}
+
+/// Which files to examine. Only the recovered directory holds saved tails.
+/// The extension decides what to try, never what to trust.
+pub fn rescue_file(path: &Path, recovered: bool) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("fns"))
+        || (recovered && saved_tail(path))
+}
+
+/// Reads a segment or a saved tail (§15). The latter contains one header
+/// and the original offset, which is authenticated with each recovered record.
+/// Reads individual Put and Delete records for a separate, unverified vault.
+/// This never applies them to the source or regards them as committed.
+pub fn rescue_segment<D: Disk>(
+    disk: &mut D,
+    path: &Path,
+    mk: &MasterKey,
+    vault: &Id,
+    mut keep: impl FnMut(Record) -> Result<()>,
+) -> Result<Scan> {
+    let file = disk.open_to_read(path)?;
+    let (header, bytes, from, shift) = if saved_tail(path) {
+        let mut saved = [0u8; FILE_HEADER_LEN + 8];
+        // Disk::read_at fills the buffer unless it reaches EOF.
+        if disk.read_at(&file, 0, &mut saved)? != saved.len() {
+            return Err(ErrorKind::Damaged.into());
+        }
+        let mut reader = Reader(&saved);
+        let bytes = reader.take()?;
+        let header = SegmentHeader::parse(&bytes, mk, vault)?;
+        let original = u64::from_le_bytes(reader.take()?);
+        if original < RECORDS_START {
+            return Err(ErrorKind::Damaged.into());
+        }
+        let start = saved.len() as u64;
+        (header, bytes, start, original - start)
+    } else {
+        let (header, bytes) = read_header(disk, &file, mk, vault)?;
+        (header, bytes, RECORDS_START, 0)
+    };
+    let mut source = Source {
+        end: disk.len(&file)?,
+        key: sub_key(mk, vault, Purpose::Segment, &header.segment)?,
+        header: bytes,
+        rescue: true,
+        disk,
+        file,
+    };
+    source.scan(from, shift, |parsed| {
+        if parsed.kind != COMMIT
+            && matches!(parsed.record.kind, RecordKind::Put | RecordKind::Delete)
+        {
+            keep(parsed.record)?;
+        }
+        Ok(false)
+    })
+}
+
+/// Both copies are checked. They must agree if both authenticate. A copy
+/// that claims a newer version only counts when neither authenticates.
 fn read_header<D: Disk>(
     disk: &mut D,
     file: &D::File,
@@ -793,6 +968,7 @@ pub fn first_transaction<D: Disk>(
         end: disk.len(&file)?,
         key: sub_key(mk, vault, Purpose::Segment, &header.segment)?,
         header: header_bytes,
+        rescue: false,
         disk,
         file,
     };
@@ -823,6 +999,7 @@ pub fn read_segment<D: Disk>(
         end: committed.map_or(len, |c| c.min(len)),
         key: sub_key(mk, vault, Purpose::Segment, &header.segment)?,
         header: header_bytes,
+        rescue: false,
         disk,
         file,
     };

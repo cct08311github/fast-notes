@@ -17,10 +17,11 @@ use fastnotes_app::share::{explain_share, ShareError, Standing};
 use fastnotes_app::vaults::Home;
 use fastnotes_app::win::clipboard;
 use fastnotes_app::win::frame::{
-    back_up_into, backing, backup_stop, controls, create, dispatch, drop_files, end, export_file,
-    export_listed, export_open, export_tasks, gate_places, import_files, noticed, past_note,
-    refuse_next_opening, restore_out_of, say, settled, sharing, showing, stored, told, told_box,
-    Choice,
+    arrival_message, back_up_into, backing, backup_stop, controls, create, dispatch, drop_files,
+    end, export_file, export_listed, export_open, export_tasks, gate_places, import_files,
+    key_visible, notice_places, noticed, open_rescued, past_note, refuse_next_opening,
+    rescue_choices, rescue_into, restore_out_of, say, settled, sharing, showing, stored, told,
+    told_box, Choice,
 };
 use fastnotes_app::win::window::with_view;
 use fastnotes_core::id::Id;
@@ -31,7 +32,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Controls::EM_GETIMESTATUS;
+use windows::Win32::UI::Controls::{EM_GETIMESTATUS, EM_GETPASSWORDCHAR};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -659,7 +660,7 @@ fn from_a_new_vault_to_notes_and_back_after_locking() {
     };
     assert_eq!(showing(), "password");
     // Something that is no jotting, which the line under the title tells of.
-    let inbox = root.join("vault").join("inbox");
+    let inbox = root.join("data").join("vault").join("inbox");
     std::fs::write(inbox.join("00.fni"), "no jotting").unwrap();
     frame.write(0, PASSWORD);
     frame.focus(frame.control(0));
@@ -962,7 +963,7 @@ fn the_team_from_its_first_name_to_its_report() {
     frame.key(VK_3, true);
     assert_eq!(frame.read(5), "");
     frame.picture("20-no-team");
-    assert!(!root.join("spaces").exists());
+    assert!(!root.join("data/spaces").exists());
     for line in ["王主任", "人員 李美玲", "人員 陳志明"] {
         add(line);
     }
@@ -1092,6 +1093,11 @@ fn what_cannot_be_stored_is_locked_all_the_same() {
     }
     frame.picture("15-kept");
     assert_eq!(settled(), Some(false));
+    assert_eq!(rescue_choices(), (false, false));
+    // A previously opened folder picker cannot replace the unsaved note either.
+    rescue_into(&root);
+    open_rescued(&root);
+    assert_eq!((showing(), settled()), ("password", Some(false)));
     for password in ["not the password", PASSWORD] {
         frame.write(0, password);
         frame.focus(frame.control(0));
@@ -1130,15 +1136,19 @@ fn a_note_is_stored_by_itself() {
 fn a_new_password_is_checked_before_anything_is_made() {
     let root = folder("frame-check");
     let frame = Frame::new(&root);
+    let snapshot = || root.exists().then(|| originals(&root));
+    let before = snapshot();
     for (first, again) in [("short", "short"), (PASSWORD, "correct horse battler")] {
         frame.write(0, first);
         frame.write(1, again);
         frame.focus(frame.control(1));
         frame.key(VK_RETURN, false);
         assert_eq!(showing(), "new");
+        assert!(!root.join("data").exists() && !root.join("vault").exists());
+        assert!(snapshot() == before);
     }
     frame.picture("8-refused");
-    assert!(!root.join("vault").exists());
+    assert!(!root.join("data/vault").exists());
 }
 
 /// A vault made without the window, with one note that is backed up.
@@ -1171,6 +1181,562 @@ fn answer_password(frame: &Frame) {
 
 fn says(words: &str) -> bool {
     told().is_some_and(|told| told.contains(words))
+}
+
+const RESCUED: &str = "FastNotes-救援-未驗證";
+const NEW_PASSWORD: &str = "another long password";
+
+/// One saved note and a damaged copy of the header. Even that copy must stay as it is.
+fn for_rescue(root: &Path) -> zeroize::Zeroizing<String> {
+    std::fs::create_dir_all(root.join("out")).unwrap();
+    let place = Place::new(&root.join("notes"), 256 << 20);
+    let (made, key) = place.create(PASSWORD).unwrap();
+    let mut desk = Desk::new(made, SystemClock, SystemRng, 0);
+    desk.start_writing(false).unwrap();
+    desk.begin(Home::Mine).unwrap();
+    let now = Instant::now();
+    desk.touched(now);
+    desk.save("花園", "種下向日葵", now).unwrap();
+    desk.mark(now).unwrap();
+    drop(desk);
+    std::fs::write(root.join("notes/data/vault/vault.hdr2"), "x").unwrap();
+    key
+}
+
+/// Keep empty directories too. Compare without printing the contents on failure.
+fn originals(folder: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(originals(&path));
+            all.push((path, None));
+        } else {
+            let bytes = std::fs::read(&path).unwrap();
+            all.push((path, Some(bytes)));
+        }
+    }
+    all.sort();
+    all
+}
+
+fn fill_rescue(frame: &Frame, original: &str, new: &str, again: &str) {
+    assert_eq!(showing(), "rescue");
+    frame.write(0, original);
+    frame.write(1, new);
+    frame.write(10, again);
+    frame.focus(frame.control(10));
+}
+
+fn still_locked(frame: &Frame) {
+    assert_eq!(showing(), "password");
+    assert!(!key_visible());
+    for field in [0, 1, 10, 3] {
+        assert!(frame.read(field).is_empty());
+    }
+    assert!(shown_text().is_empty());
+    assert!(!says("種下向日葵"));
+}
+
+#[test]
+fn a_newer_header_offers_only_an_update_and_never_a_restore() {
+    let root = folder("frame-newer-header");
+    let notes = root.join("notes");
+    let place = Place::new(&notes, 256 << 20);
+    let (made, _) = place.create(PASSWORD).unwrap();
+    let (layout, _) = made.mine.source();
+    drop(made);
+    for path in [
+        layout.header.first,
+        layout.header.second,
+        layout.header.outside,
+    ] {
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[4..6].copy_from_slice(&[255, 127]);
+        std::fs::write(path, bytes).unwrap();
+    }
+    let before = originals(&notes);
+    let frame = Frame::new(&notes);
+    answer_password(&frame);
+    frame.until_shown("failed");
+    assert!(says("更新程式") && says("標頭也可能損壞"), "{:?}", told());
+    assert!(!says("還原") && !says("救援"));
+    assert_eq!(rescue_choices(), (false, false));
+    restore_out_of(&root);
+    rescue_into(&root);
+    open_rescued(&root);
+    assert_eq!(showing(), "failed");
+    assert!(originals(&notes) == before);
+}
+
+#[test]
+fn rescue_is_offered_even_when_the_notes_cannot_be_opened() {
+    let root = folder("frame-rescue-failed");
+    let notes = root.join("notes");
+    let out = root.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    // A restore of an older version was interrupted, and its lock cannot be opened.
+    std::fs::create_dir_all(notes.join("restoring")).unwrap();
+    std::fs::write(notes.join("restoring/whole"), "before-restore-1").unwrap();
+    std::fs::create_dir_all(notes.join("restore.lock")).unwrap();
+    let before = originals(&notes);
+    let frame = Frame::new(&notes);
+    assert_eq!(showing(), "failed");
+    assert_eq!(rescue_choices(), (true, true));
+    assert!(says("讀寫磁碟失敗"), "{:?}", told());
+    frame.picture("rescue-choices");
+    // Inaccessible completion record, then an unrelated location. Only
+    // the latest selection error accompanies the original failure.
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(out.join("rescue.ok"))
+        .unwrap();
+    open_rescued(&out);
+    frame.until_shown("failed");
+    assert!(
+        says("讀寫磁碟失敗") && says("無法讀取救援庫"),
+        "{:?}",
+        told()
+    );
+    drop(held);
+    open_rescued(&notes);
+    frame.until_shown("failed");
+    assert!(says("讀寫磁碟失敗") && says("位置重疊") && !says("無法讀取救援庫"));
+    rescue_into(Path::new(r"\\example.invalid\share"));
+    assert_eq!(showing(), "failed");
+    assert!(says("讀寫磁碟失敗") && says("這台電腦"), "{:?}", told());
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    frame.press(VK_RETURN, false);
+    frame.until_shown("failed");
+    assert!(says("讀寫磁碟失敗") && says("鎖定檔"), "{:?}", told());
+    assert!(!says("這台電腦"));
+    assert!(!out.join(RESCUED).exists());
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    frame.key(VK_ESCAPE, false);
+    assert_eq!(showing(), "failed");
+    assert_eq!(rescue_choices(), (true, true));
+    restore_out_of(&out);
+    assert_eq!(showing(), "busy");
+    frame.until_shown("failed");
+    assert_eq!(rescue_choices(), (true, true));
+    assert!(originals(&notes) == before);
+}
+
+#[test]
+fn a_released_restore_lock_allows_rescue_and_reopening_from_the_failure_notice() {
+    let root = folder("frame-rescue-released");
+    let _key = for_rescue(&root);
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    // A restore of this version was interrupted.
+    std::fs::create_dir_all(notes.join("restoring")).unwrap();
+    std::fs::write(notes.join("restoring/restored"), "before-restore-1\n").unwrap();
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(notes.join("restore.lock"))
+        .unwrap();
+    let before = originals(&notes);
+    let failed = || {
+        lock.try_lock().unwrap();
+        let frame = Frame::new(&notes);
+        assert_eq!(showing(), "failed");
+        lock.unlock().unwrap();
+        frame
+    };
+    let frame = failed();
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    frame.press(VK_RETURN, false);
+    frame.until_shown("rescued");
+    assert!(key_visible());
+    drop(frame);
+    let frame = failed();
+    open_rescued(&out.join(RESCUED));
+    assert_eq!(showing(), "busy");
+    queued_rescue(&frame);
+    frame.key(VK_ESCAPE, false);
+    frame.until_shown("failed");
+    assert_eq!(rescue_choices(), (true, true));
+    open_rescued(&out.join(RESCUED));
+    assert_eq!(showing(), "busy");
+    frame.until_shown("password");
+    assert_eq!(rescue_choices(), (false, false));
+    assert!(originals(&notes) == before);
+}
+
+#[test]
+fn cancelling_a_rescue_by_key_masks_the_password_without_resuming_a_restore() {
+    let root = folder("frame-rescue-return");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(notes.join("data/vault")).unwrap();
+    std::fs::write(notes.join("data/vault/vault.hdr"), "damaged").unwrap();
+    let frame = Frame::new(&notes);
+    assert_eq!(showing(), "password");
+    open_rescued(&out);
+    assert_eq!(showing(), "busy");
+    frame.until_shown("password");
+    assert!(says("請選救援完成"));
+    assert_eq!(rescue_choices(), (true, true));
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    for _ in 0..4 {
+        frame.key(VK_TAB, false);
+    }
+    frame.key(VK_RETURN, false);
+    // SAFETY: a window of this thread, and no pointers.
+    let masked =
+        || unsafe { SendMessageW(frame.control(0), EM_GETPASSWORDCHAR, None, None).0 != 0 };
+    assert!(!masked());
+    fill_rescue(&frame, "half a key", NEW_PASSWORD, NEW_PASSWORD);
+    frame.send(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);
+    for field in [0, 1, 10] {
+        assert!(frame.read(field).is_empty());
+    }
+    // A pending restore appeared after the window had been opened.
+    std::fs::create_dir_all(notes.join("restoring")).unwrap();
+    std::fs::write(notes.join("restoring/restored"), "before-restore-1\n").unwrap();
+    let before = originals(&notes);
+    frame.key(VK_ESCAPE, false);
+    still_locked(&frame);
+    assert!(masked());
+    assert!(originals(&notes) == before);
+}
+
+#[test]
+fn a_rescue_can_be_cancelled_and_needs_both_passwords() {
+    let root = folder("frame-rescue-form");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    let _key = for_rescue(&root);
+    let before = originals(&notes);
+    let frame = Frame::new(&notes);
+    assert_eq!(rescue_choices(), (true, true));
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    assert!(says("未驗證"));
+    frame.picture("rescue-form");
+    frame.resize(300, 200);
+    frame.picture("rescue-small");
+    let (wide, high) = frame.inside();
+    let (words, needed, around) = gate_places().unwrap();
+    assert!(within(around, [0.0, 0.0, wide, high]));
+    assert!(words[3] >= needed);
+    for (new, again) in [("short", "short"), (NEW_PASSWORD, "different")] {
+        fill_rescue(&frame, PASSWORD, new, again);
+        frame.press(VK_RETURN, false);
+        assert_eq!(showing(), "rescue");
+    }
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    // From the last field past the primary action and the other way of unlocking.
+    for _ in 0..3 {
+        frame.key(VK_TAB, false);
+    }
+    frame.key(VK_RETURN, false);
+    still_locked(&frame);
+    assert!(originals(&notes) == before);
+    assert!(!out.join(RESCUED).exists());
+
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, "wrong original", NEW_PASSWORD, NEW_PASSWORD);
+    frame.press(VK_RETURN, false);
+    assert_eq!((showing(), settled()), ("busy", Some(false)));
+    frame.until_shown("rescue");
+    assert!(!key_visible());
+    assert!(originals(&notes) == before);
+    assert!(!out.join(RESCUED).exists());
+}
+
+#[test]
+fn after_cancelling_the_form_or_closing_a_busy_rescue_the_original_unlocks() {
+    let root = folder("frame-rescue-back");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    let _key = for_rescue(&root);
+    for busy in [false, true] {
+        let before = originals(&notes);
+        let frame = Frame::new(&notes);
+        rescue_into(&out);
+        frame.until_shown("rescue");
+        if busy {
+            fill_rescue(&frame, "wrong original", NEW_PASSWORD, NEW_PASSWORD);
+            frame.press(VK_RETURN, false);
+            assert_eq!(showing(), "busy");
+            frame.send(WM_CLOSE, 0, 0);
+        } else {
+            frame.key(VK_ESCAPE, false);
+        }
+        frame.until_shown("password");
+        still_locked(&frame);
+        assert!(originals(&notes) == before);
+        frame.write(0, PASSWORD);
+        frame.focus(frame.control(0));
+        frame.key(VK_RETURN, false);
+        frame.until_shown("notes");
+    }
+}
+
+/// Let the worker finish without dispatching its reply (frame::ARRIVED).
+fn queued_rescue(frame: &Frame) {
+    let reply = arrival_message();
+    let start = Instant::now();
+    let mut msg = MSG::default();
+    // SAFETY: this thread owns the window, and msg outlives the call.
+    while !unsafe { PeekMessageW(&mut msg, Some(frame.0), reply, reply, PM_NOREMOVE) }.as_bool() {
+        assert!(start.elapsed() < Duration::from_secs(120));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn escape_wins_even_if_the_error_is_already_waiting_for_the_window() {
+    let root = folder("frame-rescue-escape");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    let _key = for_rescue(&root);
+    let before = originals(&notes);
+    let frame = Frame::new(&notes);
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, "not the password", NEW_PASSWORD, NEW_PASSWORD);
+    frame.press(VK_RETURN, false);
+    assert_eq!(showing(), "busy");
+    queued_rescue(&frame);
+    frame.key(VK_ESCAPE, false);
+    still_locked(&frame);
+    assert!(says("救援已停止"));
+    assert!(says("未建立新庫") && says("另選位置"));
+    assert!(!out.join(RESCUED).exists());
+    restore_out_of(&out);
+    assert_eq!(showing(), "busy");
+    frame.until_shown("password");
+    assert!(says("找不到可用或更早的備份"));
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    frame.key(VK_RETURN, false);
+    frame.until_shown("rescued");
+    assert!(originals(&notes) == before);
+}
+
+#[test]
+fn control_l_clears_the_form_stops_a_worker_and_hides_a_rescued_key() {
+    let root = folder("frame-rescue-shortcut");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    let _key = for_rescue(&root);
+    let before = originals(&notes);
+    let frame = Frame::new(&notes);
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    frame.key(VK_L, true);
+    assert_eq!(showing(), "rescue");
+    for field in [0, 1, 10] {
+        assert!(frame.read(field).is_empty());
+    }
+    fill_rescue(&frame, "wrong original", NEW_PASSWORD, NEW_PASSWORD);
+    frame.press(VK_RETURN, false);
+    assert_eq!(showing(), "busy");
+    frame.key(VK_L, true);
+    frame.until_shown("password");
+    still_locked(&frame);
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    frame.key(VK_RETURN, false);
+    frame.until_shown("rescued");
+    assert!(key_visible());
+    frame.lock();
+    still_locked(&frame);
+    assert!(says("不再顯示"));
+    assert!(originals(&notes) == before);
+}
+
+#[test]
+fn locking_just_as_rescue_finishes_explains_how_to_get_another_key() {
+    let root = folder("frame-rescue-late");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    let _key = for_rescue(&root);
+    let frame = Frame::new(&notes);
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    frame.press(VK_RETURN, false);
+    queued_rescue(&frame);
+    frame.send(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);
+    frame.until_shown("password");
+    still_locked(&frame);
+    assert!(says("不再顯示") && says("另選位置"));
+    answer_password(&frame);
+    frame.until_shown("password");
+    still_locked(&frame);
+    assert!(says("密碼不對") && says("不再顯示") && says("另選位置"));
+    for other in ["recovery", "password"] {
+        frame.focus(frame.control(0));
+        for _ in 0..3 {
+            frame.key(VK_TAB, false);
+        }
+        frame.key(VK_RETURN, false);
+        assert_eq!(showing(), other);
+        assert!(!key_visible() && says("不再顯示") && says("另選位置"));
+    }
+    frame.write(0, NEW_PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+    frame.lock();
+    still_locked(&frame);
+    assert!(!says("不再顯示"));
+}
+
+#[test]
+fn a_rescue_needs_the_new_password_and_stays_unverified_after_reopening() {
+    let root = folder("frame-rescue-open");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    let _key = for_rescue(&root);
+    let before = originals(&notes);
+    let frame = Frame::new(&notes);
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    frame.press(VK_RETURN, false);
+    assert_eq!((showing(), settled()), ("busy", Some(false)));
+    frame.until_shown("rescued");
+    assert!(key_visible());
+    assert!(says(RESCUED) && says("復原金鑰") && says("缺"));
+    let asked = answer_dialog("FastNotes", IDNO);
+    frame.send(WM_CLOSE, 0, 0);
+    assert!(asked.join().unwrap());
+    assert!(key_visible());
+    restore_out_of(&out);
+    assert_eq!(showing(), "rescued");
+    // A held Enter from the form must not dismiss the key.
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "rescued");
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    still_locked(&frame);
+    assert_eq!(rescue_choices(), (false, false));
+    restore_out_of(&out);
+    rescue_into(&out);
+    assert_eq!(showing(), "password");
+    frame.write(0, PASSWORD);
+    frame.focus(frame.control(0));
+    frame.press(VK_RETURN, false);
+    assert_eq!(showing(), "busy");
+    frame.until_shown("password");
+    let read = |frame: &Frame| {
+        frame.write(0, NEW_PASSWORD);
+        frame.focus(frame.control(0));
+        frame.key(VK_RETURN, false);
+        frame.until_shown("notes");
+        assert!(says("未驗證"));
+        frame.key(VK_F, true);
+        frame.write(2, "向日葵");
+        frame.key(VK_RETURN, false);
+        assert_eq!(frame.read(3), "花園");
+        assert_eq!(shown_text(), "種下向日葵");
+        assert!(says("未驗證"));
+    };
+    read(&frame);
+    frame.lock();
+    still_locked(&frame);
+    drop(frame);
+
+    let frame = Frame::new(&notes);
+    assert_eq!(showing(), "password");
+    assert_eq!(rescue_choices(), (true, true));
+    open_rescued(&out.join(RESCUED));
+    frame.until_shown("password");
+    assert_eq!(rescue_choices(), (false, false));
+    read(&frame);
+    drop(frame);
+
+    let empty = root.join("empty");
+    let frame = Frame::new(&empty);
+    assert_eq!(showing(), "new");
+    assert_eq!(rescue_choices(), (false, true));
+    open_rescued(&out.join(RESCUED));
+    frame.until_shown("password");
+    read(&frame);
+    // The backup contains the warning too, independently of the rescue
+    // folder and its completion marker.
+    let backups = root.join("backups");
+    std::fs::create_dir(&backups).unwrap();
+    frame.key(VK_5, true);
+    back_up_into(&backups);
+    frame.until("a backup of the rescue", || {
+        backing().is_some_and(|page| page.rows.iter().any(|row| matches!(row.of, Of::Day(_))))
+    });
+    drop(frame);
+    assert!(!empty.join("data").exists());
+
+    let restored = root.join("restored");
+    let frame = Frame::new(&restored);
+    restore_out_of(&backups);
+    frame.until_shown("restore");
+    read(&frame);
+    drop(frame);
+    let frame = Frame::new(&restored);
+    assert_eq!(showing(), "password");
+    read(&frame);
+    drop(frame);
+
+    // A damaged rescue cannot itself offer either operation on the original.
+    let live = out.join(RESCUED).join("vault/live");
+    std::fs::rename(live, out.join("aside")).unwrap();
+    let frame = Frame::new(&notes);
+    open_rescued(&out.join(RESCUED));
+    frame.until_shown("password");
+    frame.write(0, NEW_PASSWORD);
+    frame.focus(frame.control(0));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("failed");
+    assert!(says("救援庫") && says("重新啟動"));
+    assert!(!says("救援到新庫") && !says("從備份還原"));
+    assert_eq!(rescue_choices(), (false, false));
+    drop(frame);
+    assert!(originals(&notes) == before);
+}
+
+#[test]
+fn a_lock_during_rescue_and_sleep_after_it_leave_no_key_or_notes_on_screen() {
+    let root = folder("frame-rescue-lock");
+    let (notes, out) = (root.join("notes"), root.join("out"));
+    let key = for_rescue(&root);
+    let before = originals(&notes);
+    let frame = Frame::new(&notes);
+    rescue_into(&out);
+    frame.until_shown("rescue");
+    fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    answered_and_locked(&frame, 10);
+    still_locked(&frame);
+    drop(frame);
+
+    let frame = Frame::new(&notes);
+    let other = root.join("another");
+    std::fs::create_dir_all(&other).unwrap();
+    rescue_into(&other);
+    frame.until_shown("rescue");
+    // From the first field to the button for the original recovery key.
+    for _ in 0..4 {
+        frame.key(VK_TAB, false);
+    }
+    frame.key(VK_RETURN, false);
+    fill_rescue(&frame, &key, NEW_PASSWORD, NEW_PASSWORD);
+    frame.key(VK_RETURN, false);
+    frame.until_shown("rescued");
+    assert!(key_visible());
+    frame.send(WM_POWERBROADCAST, PBT_APMSUSPEND as usize, 0);
+    still_locked(&frame);
+    assert!(says("不再顯示") && says("另選位置"));
+    drop(frame);
+    assert!(originals(&notes) == before);
 }
 
 #[test]
@@ -1222,22 +1788,43 @@ fn with_bad_jottings(root: &Path) {
         &root.join("備份"),
         "週會紀錄",
     );
-    let inbox = root.join("notes/vault/inbox");
+    let inbox = root.join("notes/data/vault/inbox");
     std::fs::create_dir_all(&inbox).unwrap();
     std::fs::write(inbox.join("00.fni"), vec![0; MAX_FILE + 1]).unwrap();
     std::fs::write(inbox.join("01.fni"), [1]).unwrap();
 }
 
+const LEFT: &str = "還原時有內容沒有帶過來";
+
+/// Reads the notice about a restore and goes on.
+fn understood(frame: &Frame) {
+    assert_eq!(showing(), "left");
+    assert!(says(LEFT) && says("知道了"), "{:?}", told());
+    frame.key(VK_RETURN, false);
+    frame.until_shown("notes");
+}
+
 #[test]
-fn what_is_told_once_stays_after_locking() {
+fn what_a_restore_left_is_told_until_it_is_dismissed() {
     let root = folder("frame-told");
     with_bad_jottings(&root);
     let frame = Frame::new(&root.join("notes"));
     restore_out_of(&root.join("備份"));
     frame.until_shown("restore");
     answer_password(&frame);
-    frame.until_shown("notes");
+    frame.until_shown("left");
     assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
+    frame.picture("76-left");
+    // Locking on it dismisses nothing.
+    frame.send(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);
+    assert_eq!(showing(), "password");
+    assert!(!says("鎖定時記下的內容沒有帶過來"), "{:?}", told());
+    answer_password(&frame);
+    frame.until_shown("left");
+    assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
+    understood(&frame);
+    // What the jottings left is in the line under the title as before.
+    assert!(!says("鎖定時記下的內容沒有帶過來"), "{:?}", told());
     assert!(says("有 1 則解不開"), "{:?}", told());
 
     frame.key(VK_N, true);
@@ -1246,21 +1833,78 @@ fn what_is_told_once_stays_after_locking() {
     frame.key(VK_L, true);
     assert_eq!(showing(), "password");
     // One more while it is locked.
-    std::fs::write(root.join("notes/vault/inbox/02.fni"), [2]).unwrap();
+    std::fs::write(root.join("notes/data/vault/inbox/02.fni"), [2]).unwrap();
     answer_password(&frame);
     frame.until_shown("notes");
     // What went wrong with saving is in the line until the note is stored.
     frame.write(3, "短標題");
     frame.key(VK_S, true);
-    assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
     assert!(says("有 2 則解不開"), "{:?}", told());
     // With nothing left to store, locking lets go of the notes.
     frame.key(VK_L, true);
     assert_eq!(showing(), "password");
     answer_password(&frame);
     frame.until_shown("notes");
-    assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
     assert!(says("有 2 則解不開"), "{:?}", told());
+    drop(frame);
+    // It does not come back.
+    let _frame = unlocked(&root.join("notes"));
+    assert!(!says(LEFT), "{:?}", told());
+}
+
+#[test]
+fn what_is_jotted_down_after_restoring_another_vault_is_for_that_one() {
+    let root = folder("frame-told-other");
+    let notes = root.join("notes");
+    backed_up_by(
+        &root.join("other"),
+        PASSWORD,
+        &root.join("備份"),
+        "週會紀錄",
+    );
+    // The vault here has been open, so the window has the key to jot down with.
+    let frame = begun(&notes);
+    frame.lock();
+    let inbox = notes.join("data/vault/inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("00.fni"), vec![0; MAX_FILE + 1]).unwrap();
+    restore_out_of(&root.join("備份"));
+    frame.until_shown("restore");
+    answer_password(&frame);
+    frame.until_shown("left");
+    frame.send(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);
+    frame.to_jot();
+    frame.write(11, "記一下");
+    frame.focus(frame.control(11));
+    frame.key(VK_RETURN, false);
+    assert!(says("已經記下"), "{:?}", told());
+    answer_password(&frame);
+    frame.until_shown("left");
+    understood(&frame);
+    assert_eq!(stored(), Some(2), "{:?}", told());
+    let bad = notes.join("data/vault/inbox/bad");
+    assert!(std::fs::read_dir(bad).map_or(true, |mut all| all.next().is_none()));
+}
+
+#[test]
+fn what_was_done_is_still_said_if_the_notice_is_locked_away() {
+    let root = folder("frame-told-change");
+    let frame = begun(&root);
+    frame.lock();
+    let record = root.join("data/restored");
+    std::fs::write(record, "before-restore-1\njots 1\n").unwrap();
+    (0..5).for_each(|_| frame.key(VK_TAB, false));
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "change");
+    frame.write(0, PASSWORD);
+    frame.write(1, "another long password");
+    frame.write(10, "another long password");
+    frame.focus(frame.control(10));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("left");
+    frame.send(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);
+    assert_eq!(showing(), "password");
+    assert!(says("主密碼已更改。"), "{:?}", told());
 }
 
 #[test]
@@ -1283,14 +1927,13 @@ fn a_restore_whose_notes_do_not_open_is_still_told_of() {
     }
     frame.picture("78-restored-but-shut");
     answer_password(&frame);
-    frame.until_shown("notes");
-    assert_eq!(frame.read(3), "週會紀錄");
-    // What did not come along stays in sight, also after locking.
+    frame.until_shown("left");
     assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
+    understood(&frame);
+    assert_eq!(frame.read(3), "週會紀錄");
     frame.key(VK_L, true);
     answer_password(&frame);
     frame.until_shown("notes");
-    assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
 }
 
 /// Takes the files away from all backups below this folder.
@@ -1322,6 +1965,7 @@ fn a_lock_while_restoring_still_tells_of_what_was_left() {
     frame.until_shown("restore");
     frame.write(0, PASSWORD);
     answered_and_locked(&frame, 0);
+    // No notice holds the notes open.
     assert_eq!(showing(), "password");
     for words in [
         "已還原",
@@ -1331,7 +1975,7 @@ fn a_lock_while_restoring_still_tells_of_what_was_left() {
         assert!(says(words), "{words}: {:?}", told());
     }
     answer_password(&frame);
-    frame.until_shown("notes");
+    frame.until_shown("left");
     assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
 }
 
@@ -1356,7 +2000,7 @@ fn a_change_of_the_password_is_told_of_before_an_older_vault_is_gone_on_with() {
     let root = folder("frame-change-older");
     let frame = begun(&root);
     frame.lock();
-    let (vault, before) = (root.join("vault"), root.join("before"));
+    let (vault, before) = (root.join("data/vault"), root.join("before"));
     copy(&vault, &before);
     answer_password(&frame);
     frame.until_shown("notes");
@@ -1404,11 +2048,14 @@ fn a_restore_that_fails_after_ending_an_earlier_one_tells_of_both() {
     let notes = root.join("notes");
     backed_up_by(&notes, PASSWORD, &backups, "週會紀錄");
     let frame = Frame::new(&notes);
-    // It stopped half way since the window was opened, with a jotting left behind.
-    std::fs::create_dir_all(notes.join("before-restore-1/vault/inbox")).unwrap();
-    std::fs::write(notes.join("before-restore-1/vault/inbox/00.fni"), [1]).unwrap();
+    // A restore stopped since the window was opened, with a jotting left behind.
     std::fs::create_dir_all(notes.join("restoring")).unwrap();
-    std::fs::write(notes.join("restoring/whole"), "before-restore-1").unwrap();
+    copy(&notes.join("data"), &notes.join("restoring"));
+    std::fs::write(
+        notes.join("restoring/restored"),
+        "before-restore-1\njots 1\n",
+    )
+    .unwrap();
     restore_out_of(&backups);
     frame.until_shown("restore");
     remove_pools(&backups);
@@ -1418,29 +2065,73 @@ fn a_restore_that_fails_after_ending_an_earlier_one_tells_of_both() {
     for words in ["上次的還原中途停了", "1 則鎖定時記下的內容沒有帶過來"] {
         assert!(says(words), "{words}: {:?}", told());
     }
-    // The notes are still to be had, and it stays in sight there.
+    // The notes are still to be had, and it is told there.
     (0..4).for_each(|_| frame.key(VK_TAB, false));
     frame.key(VK_RETURN, false);
     assert_eq!(showing(), "password");
     answer_password(&frame);
-    frame.until_shown("notes");
+    frame.until_shown("left");
     assert!(says("1 則鎖定時記下的內容沒有帶過來"), "{:?}", told());
+}
+
+/// Notes that an older version was restoring when it stopped, all of its moves made: what
+/// was here is in `before-restore-1`.
+fn cut_short_by_an_older_version(root: &Path) {
+    for (at, title) in [
+        (root.join("before-restore-1"), "原來的"),
+        (root.into(), "週會紀錄"),
+    ] {
+        let place = Place::of(&at, 256 << 20);
+        let (made, _) = place.create(PASSWORD).unwrap();
+        let mut desk = Desk::new(made, SystemClock, SystemRng, 0);
+        desk.start_writing(false).unwrap();
+        desk.begin(Home::Mine).unwrap();
+        let now = Instant::now();
+        desk.touched(now);
+        desk.save(title, "內容", now).unwrap();
+    }
+    std::fs::create_dir_all(root.join("restoring")).unwrap();
+    std::fs::write(root.join("restoring/whole"), "before-restore-1").unwrap();
+}
+
+#[test]
+fn an_empty_new_location_never_opens_the_creation_form_over_an_old_vault() {
+    let root = folder("frame-empty-destination");
+    let old = Place::of(&root, 256 << 20);
+    drop(old.create(PASSWORD).unwrap());
+    std::fs::create_dir_all(root.join("data/vault")).unwrap();
+    std::fs::write(root.join("data/vault/vault.lock"), []).unwrap();
+    let header = std::fs::read(root.join("vault/vault.hdr")).unwrap();
+    for _ in 0..2 {
+        let frame = unlocked(&root);
+        assert_eq!(showing(), "notes");
+        assert_eq!(
+            std::fs::read(root.join("data/vault/vault.hdr")).unwrap(),
+            header
+        );
+        drop(frame);
+    }
 }
 
 #[test]
 fn a_restore_that_was_cut_short_is_told_of_once_it_is_done() {
     let root = folder("frame-settled");
-    drop(begun(&root));
-    let restoring = root.join("restoring");
-    std::fs::create_dir_all(&restoring).unwrap();
-    std::fs::write(restoring.join("whole"), "before-restore-1").unwrap();
+    cut_short_by_an_older_version(&root);
     let frame = Frame::new(&root);
     assert_eq!(showing(), "password");
     assert!(says("上次的還原中途停了，現在已經完成。"), "{:?}", told());
+    assert!(says("請保留整個 before-restore-1"), "{:?}", told());
     frame.picture("79-settled");
     drop(frame);
-    let _frame = Frame::new(&root);
+    let frame = Frame::new(&root);
     assert!(!says("上次的還原"), "{:?}", told());
+    answer_password(&frame);
+    frame.until_shown("left");
+    understood(&frame);
+    assert_eq!(frame.read(3), "週會紀錄");
+    drop(frame);
+    let _frame = unlocked(&root);
+    assert!(!says(LEFT), "{:?}", told());
 }
 
 #[test]
@@ -1465,20 +2156,76 @@ fn a_restore_says_on_the_smallest_window_that_there_may_be_newer_backups() {
 }
 
 #[test]
+fn the_overview_names_a_folder_only_if_there_are_files_to_keep() {
+    let root = folder("frame-overview");
+    drop(begun(&root));
+    let name = "before-restore-12345678901234567890";
+    for old in [false, true] {
+        let sections = if old { 1 } else { 8 };
+        let mut record = format!("{name}\n");
+        if old {
+            let folder = root.join(name).join("vault");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("vault.hdr"), [1]).unwrap();
+            for word in ["old", "newer", "missing"] {
+                for i in 0..50 {
+                    record += &format!("{word} {}{i:02}\n", "W".repeat(62));
+                }
+            }
+        } else {
+            // Four short notices fit on some Windows fonts. Use all eight
+            // allowed sections without introducing any files to keep.
+            record += &"missing\n".repeat(50);
+            record = record.repeat(sections);
+        }
+        let mark = root.join("data/restored");
+        std::fs::write(&mark, record).unwrap();
+        let frame = Frame::new(&root);
+        frame.resize(300, 200);
+        let (w, h) = frame.inside();
+        answer_password(&frame);
+        frame.until_shown("left");
+        assert!(says("第 1／"), "{:?}", told());
+        assert_eq!(says("before-restore-"), old);
+        let mut seen = String::new();
+        // The overview and up to eight sentences for each missing-only section.
+        for _ in 0..=8 * 8 {
+            let words = told().unwrap();
+            assert_eq!(showing(), "left");
+            assert!(mark.is_file());
+            for place in notice_places().unwrap() {
+                assert!(within(place, [0., 0., w, h]), "{words}");
+            }
+            seen.push_str(&words);
+            frame.key(VK_NEXT, false);
+            if told().unwrap() == words {
+                break;
+            }
+        }
+        assert_eq!(seen.matches("另外還有 47 個團隊空間").count(), sections);
+        assert_eq!(seen.matches("到「共用」頁").count(), sections);
+        assert_eq!(seen.contains(name), old);
+        assert_eq!(seen.contains(&format!("{}02", "W".repeat(62))), old);
+        assert!(!seen.contains(&format!("{}03", "W".repeat(62))));
+        understood(&frame);
+        assert!(!mark.exists());
+    }
+}
+
+#[test]
 fn a_long_warning_is_all_there_on_the_smallest_window() {
     let root = folder("frame-tall");
     drop(begun(&root));
-    let restoring = root.join("restoring");
-    std::fs::create_dir_all(&restoring).unwrap();
-    std::fs::write(restoring.join("whole"), "before-restore-1").unwrap();
-    // What the restore that was cut short left behind.
-    let old = root.join("before-restore-1");
-    for space in ["a", "b", "c", "d"].map(|c| c.repeat(32)) {
-        std::fs::create_dir_all(old.join("spaces").join(&space)).unwrap();
-        std::fs::write(old.join("spaces").join(&space).join("vault.hdr"), [1]).unwrap();
+    // A restore of this version that stopped between its two renames, with old team data
+    // and a jotting that did not come along.
+    std::fs::rename(root.join("data"), root.join("restoring")).unwrap();
+    std::fs::create_dir_all(root.join("before-restore-1/vault/live")).unwrap();
+    std::fs::write(root.join("before-restore-1/vault/vault.hdr"), [1]).unwrap();
+    let mut record = String::from("before-restore-1\njots 1\n");
+    for letter in ["a", "b", "c", "d"] {
+        record += &format!("old {}\n", letter.repeat(32));
     }
-    std::fs::create_dir_all(old.join("vault/inbox")).unwrap();
-    std::fs::write(old.join("vault/inbox/00.fni"), [1]).unwrap();
+    std::fs::write(root.join("restoring/restored"), &record).unwrap();
     let frame = Frame::new(&root);
     assert_eq!(showing(), "password");
     assert!(says("請保留整個 before-restore-1"), "{:?}", told());
@@ -1490,13 +2237,151 @@ fn a_long_warning_is_all_there_on_the_smallest_window() {
     frame.picture("80-long-gate-least");
     assert!(words[3] >= needed, "{words:?} {needed}");
 
+    // Things that the line under the title tells of.
+    let unknown = root.join("data/spaces").join("d".repeat(32));
+    std::fs::create_dir_all(&unknown).unwrap();
+    std::fs::write(unknown.join("vault.hdr"), [1]).unwrap();
+    let inbox = root.join("data/vault/inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("00.fni"), vec![0; MAX_FILE + 1]).unwrap();
+    std::fs::write(inbox.join("01.fni"), [1]).unwrap();
+
+    // The notice fits too, with as much of it as there is room for, even for the longest
+    // words of a restore: something of every kind.
+    let mut record = String::from("before-restore-1\njots 1\njots-unread\nspaces-unread\n");
+    for (word, letter) in [("old", "a"), ("newer", "b"), ("missing", "c")] {
+        for number in 1..=4 {
+            record += &format!("{word} {}{number}\n", letter.repeat(31));
+        }
+    }
+    std::fs::write(root.join("data/restored"), record).unwrap();
     answer_password(&frame);
-    frame.until_shown("notes");
+    frame.until_shown("left");
+    let places = notice_places().unwrap();
+    assert_eq!(places.len(), 4);
+    for place in &places {
+        assert!(within(*place, [0.0, 0.0, wide, high]), "{places:?} {high}");
+    }
+    assert!(
+        places[1..].iter().all(|p| within(*p, places[0])),
+        "{places:?}"
+    );
+    assert!(says("before-restore-"), "{:?}", told());
+    frame.picture("80-long-notice-least");
+    // The password form was submitted with Enter. An auto-repeat of that
+    // same press must not acknowledge anything, even after the window changes.
+    for hwnd in [frame.control(0), frame.0] {
+        dispatch(&MSG {
+            hwnd,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(usize::from(VK_RETURN.0)),
+            lParam: LPARAM(1 << 30),
+            ..Default::default()
+        });
+        assert_eq!(showing(), "left");
+        assert!(root.join("data/restored").is_file());
+    }
+    // A high-resolution wheel emits many messages for one notch.
+    let wheel = |delta: i16| frame.send(WM_MOUSEWHEEL, usize::from(delta as u16) << 16, 0);
+    for _ in 0..9 {
+        wheel(-12);
+        assert!(says("第 1／"), "{:?}", told());
+    }
+    wheel(0);
+    wheel(-12);
+    assert!(says("第 2／"));
+    wheel(-180);
+    assert!(says("第 3／"));
+    wheel(-60);
+    assert!(says("第 4／"));
+    wheel(-90);
+    wheel(60);
+    wheel(60);
+    assert!(says("第 3／"));
+    wheel(240);
+    assert!(says("第 1／"));
+    wheel(-90);
+    frame.key(VK_NEXT, false);
+    wheel(-30);
+    assert!(says("第 2／"));
+    frame.key(VK_PRIOR, false);
+    wheel(-90);
+    assert!(says("第 1／"));
+    assert!(root.join("data/restored").is_file());
+    // Operate the two page buttons with part of a notch left over.
+    frame.key(VK_TAB, false);
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "left");
+    wheel(-30);
+    assert!(says("第 2／"));
+    frame.key(VK_TAB, false);
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "left");
+    assert!(says("第 1／"));
+    // Keep the keyboard focus on the previous-page button through the resize.
+    // All details remain reachable without resizing or acknowledging anything.
+    let mut seen = String::new();
+    for _ in 0..32 {
+        let previous = told().unwrap();
+        frame.key(VK_NEXT, false);
+        let words = told().unwrap();
+        assert_eq!(showing(), "left");
+        assert!(root.join("data/restored").is_file());
+        if previous == words {
+            break;
+        }
+        for place in notice_places().unwrap() {
+            assert!(within(place, [0.0, 0.0, wide, high]), "{words}");
+        }
+        seen.push_str(&words);
+    }
+    for letter in ["a", "b", "c"] {
+        assert!(seen.contains(&letter.repeat(31)), "{seen}");
+    }
+    assert!(seen.contains("請保留整個 before-restore-1") && seen.contains("有 1 則"));
+    frame.picture("80-long-notice-page");
+    frame.key(VK_PRIOR, false);
+    assert!(!says("請保留整個 before-restore-1"));
+    wheel(-90);
+    // With room again all of it is there. The screen of the check on Windows is small.
+    frame.resize(1000, 720);
+    assert_eq!(notice_places().unwrap().len(), 2);
+    assert!(says("請保留整個 before-restore-1"), "{:?}", told());
+    frame.held(VK_RETURN);
+    assert_eq!(showing(), "left");
+    assert!(root.join("data/restored").is_file());
+    frame.picture("80-long-notice");
+    frame.resize(300, 200);
+    wheel(-30);
+    assert!(says("第 1／"));
+    // The page button disappeared. A fresh Tab starts on the previous-page
+    // button, and another one gives keyboard focus to the next-page button.
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    assert!(says("第 1／"), "{:?}", told());
+    frame.key(VK_TAB, false);
+    let [x, y, w, h] = notice_places().unwrap()[3];
+    // SAFETY: a window of this thread.
+    let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(frame.0) } as f32 / 96.;
+    let p = ((x + w / 2.) * scale) as isize | ((((y + h / 2.) * scale) as isize) << 16);
+    frame.send(WM_LBUTTONDOWN, 1, p);
+    frame.send(WM_LBUTTONUP, 0, p);
+    assert!(says("第 2／"), "{:?}", told());
+    frame.resize(1000, 720);
+    assert_eq!(notice_places().unwrap().len(), 2);
+    frame.resize(300, 200);
+    assert_eq!(frame.inside(), (wide, high));
+    assert_eq!(notice_places().unwrap().len(), 4);
+    // The focused button was clicked and then disappeared. No Tab is needed.
+    understood(&frame);
+
     for open in [false, true] {
         if open {
             frame.key(VK_N, true);
         }
-        assert!(says("請保留整個 before-restore-1"), "{:?}", told());
+        assert!(says("找不到金鑰"), "{:?}", told());
         let (at, needed, page) = told_box().unwrap();
         eprintln!("work {open} {at:?} {needed} {page:?}");
         frame.picture(if open {
@@ -1748,13 +2633,13 @@ fn a_lock_while_unlocking_an_older_vault_does_not_leave_it_open() {
     drop(frame);
     let kept = root.with_extension("old");
     let _ = std::fs::remove_dir_all(&kept);
-    copy_all(&root.join("vault"), &kept);
+    copy_all(&root.join("data/vault"), &kept);
     let frame = unlocked(&root);
     frame.note("二");
     frame.lock();
     drop(frame);
-    std::fs::remove_dir_all(root.join("vault")).unwrap();
-    copy_all(&kept, &root.join("vault"));
+    std::fs::remove_dir_all(root.join("data/vault")).unwrap();
+    copy_all(&kept, &root.join("data/vault"));
 
     let frame = Frame::new(&root);
     frame.write(0, PASSWORD);

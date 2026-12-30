@@ -49,7 +49,7 @@ fn it_becomes_a_note_once() {
     };
     put(&cold, text, NEW_YEAR).unwrap();
     put(&warm, "未來", u64::MAX).unwrap();
-    let folder = root.join("vault").join("inbox");
+    let folder = root.join("data").join("vault").join("inbox");
     let files = || -> Vec<_> {
         let files = std::fs::read_dir(&folder).unwrap().flatten();
         files.map(|file| file.path()).collect()
@@ -119,7 +119,7 @@ fn what_could_not_be_taken_is_counted() {
     let place = Place::new(&root, 256 << 20);
     let (made, _) = place.create(PASSWORD).unwrap();
     let mut open = desk(made);
-    let folder = root.join("vault").join("inbox");
+    let folder = root.join("data").join("vault").join("inbox");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("00.fni"), "no jotting").unwrap();
     // A file where the folder for such would be.

@@ -26,6 +26,8 @@ pub enum ErrorKind {
     Damaged,
     /// Larger than the format allows.
     TooLarge,
+    /// A bounded scan ran out of time.
+    TimedOut,
     /// No generation of the vault can be opened; only salvage is left (§15.3).
     Unusable,
     /// The vault may only be read; the findings say why.

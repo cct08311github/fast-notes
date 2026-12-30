@@ -612,7 +612,8 @@ pub fn back_up<D: Disk>(
     parts.insert(0, part);
     let mut body = Vec::new();
     body.extend_from_slice(MAGIC);
-    body.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    // An older application must reject the list before starting a restore.
+    body.extend_from_slice(&personal.unlocked.header.version().to_le_bytes());
     body.extend_from_slice(&vault);
     body.extend_from_slice(&now_ms.to_le_bytes());
     body.extend_from_slice(&day.to_le_bytes());
@@ -768,8 +769,9 @@ impl Backup {
         if take::<4>(&mut rest)? != *MAGIC {
             return Err(damaged());
         }
-        match u16::from_le_bytes(take(&mut rest)?) {
-            FORMAT_VERSION => {}
+        let version = u16::from_le_bytes(take(&mut rest)?);
+        match version {
+            FORMAT_VERSION | header::RESCUE_VERSION => {}
             v if v > FORMAT_VERSION => return Err(ErrorKind::NewerVersion.into()),
             _ => return Err(damaged()),
         }
@@ -801,6 +803,9 @@ impl Backup {
             parts.push(part);
         }
         if !rest.is_empty() || parts.is_empty() {
+            return Err(damaged());
+        }
+        if Header::parse(&parts[0].header)?.version() != version {
             return Err(damaged());
         }
         Ok(Backup {

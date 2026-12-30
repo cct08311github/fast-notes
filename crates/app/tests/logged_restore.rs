@@ -103,7 +103,7 @@ fn what_is_left_behind_or_put_aside_is_noted() {
 
     // A jotting that cannot be opened, and one that cannot even be put aside.
     let (_, mut desk) = computer(&root.join("jots"));
-    let inbox = root.join("jots/vault/inbox");
+    let inbox = root.join("jots/data/vault/inbox");
     std::fs::create_dir_all(&inbox).unwrap();
     std::fs::write(inbox.join("secret.fni"), "secret").unwrap();
     assert_eq!(desk.collect_jots().unwrap().aside, 1);
@@ -133,9 +133,9 @@ fn what_is_left_behind_or_put_aside_is_noted() {
     drop(desk);
 
     // A jotting that does not come along with a restore.
-    let (place, desk) = computer(&root.join("restored"));
+    let (mut place, desk) = computer(&root.join("restored"));
     drop(desk);
-    let inbox = root.join("restored/vault/inbox");
+    let inbox = root.join("restored/data/vault/inbox");
     std::fs::create_dir_all(&inbox).unwrap();
     std::fs::write(inbox.join("secret.fni"), vec![0; MAX_FILE + 1]).unwrap();
     let right = Secret::Password(Zeroizing::new(PASSWORD.into()));
@@ -145,7 +145,7 @@ fn what_is_left_behind_or_put_aside_is_noted() {
     // A mark of a restore that this program did not write.
     let next = root.join("restored/restoring");
     std::fs::create_dir_all(&next).unwrap();
-    std::fs::write(next.join("whole"), "secret").unwrap();
+    std::fs::write(next.join("restored"), "secret").unwrap();
     assert!(!place.settle().unwrap());
     assert_eq!(noted(), ["Restore app/place.rs"]);
 

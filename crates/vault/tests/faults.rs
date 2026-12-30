@@ -14,8 +14,8 @@ use fastnotes_vault::header::{
     catch_up, change_password, new_personal, new_team, open_with_password, Unlocked,
 };
 use fastnotes_vault::keys::Argon2Params;
-use fastnotes_vault::open::{create, open, save_mark, Layout, Opened};
-use fastnotes_vault::segment::{read_segment_header, Record, RecordKind};
+use fastnotes_vault::open::{create, open, save_mark, unlock_for_rescue, Layout, Opened};
+use fastnotes_vault::segment::{read_segment_header, Record, RecordKind, SECOND_COPY};
 use fastnotes_vault::writer::Writer;
 use fastnotes_vault::{ErrorKind, Id, Result};
 use zeroize::Zeroizing;
@@ -42,6 +42,7 @@ enum Op {
     Write,
     SyncDir,
     Remove,
+    Rename,
     List,
     Create,
 }
@@ -53,6 +54,10 @@ struct Faulty {
     disk: MemDisk,
     rule: Rule,
     synced: Vec<PathBuf>,
+    // A file can shrink between the length query and the first read.
+    extra_length: u64,
+    // Short reads at this offset after the given number of successful reads there.
+    short_read: Option<(u64, usize)>,
 }
 
 impl Faulty {
@@ -61,6 +66,8 @@ impl Faulty {
             disk,
             rule: Box::new(|_, _, _| None),
             synced: Vec::new(),
+            extra_length: 0,
+            short_read: None,
         }
     }
 
@@ -97,6 +104,15 @@ impl Disk for Faulty {
     }
     fn read_at(&mut self, file: &Self::File, at: u64, out: &mut [u8]) -> Result<usize> {
         self.check(Op::Read(at), &file.1)?;
+        if let Some((offset, skip)) = &mut self.short_read {
+            if *offset == at {
+                if *skip == 0 {
+                    let half = out.len() / 2;
+                    return self.disk.read_at(&file.0, at, &mut out[..half]);
+                }
+                *skip -= 1;
+            }
+        }
         self.disk.read_at(&file.0, at, out)
     }
     fn write_at(&mut self, file: &Self::File, at: u64, data: &[u8]) -> Result<()> {
@@ -104,7 +120,7 @@ impl Disk for Faulty {
         self.disk.write_at(&file.0, at, data)
     }
     fn len(&mut self, file: &Self::File) -> Result<u64> {
-        self.disk.len(&file.0)
+        Ok(self.disk.len(&file.0)? + self.extra_length)
     }
     fn sync_file(&mut self, file: &Self::File) -> Result<()> {
         self.disk.sync_file(&file.0)
@@ -115,6 +131,7 @@ impl Disk for Faulty {
         self.disk.sync_dir(dir)
     }
     fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        self.check(Op::Rename, from)?;
         self.disk.rename(from, to)
     }
     fn remove(&mut self, path: &Path) -> Result<()> {
@@ -285,6 +302,209 @@ fn a_file_header_copy_that_cannot_be_read_leaves_the_other() {
     disk.disk.put(&segment, bytes);
     disk.rule(|_, op, _| (op == Op::Read(0)).then_some(ErrorKind::Io));
     assert_eq!(header(&mut disk).unwrap_err().kind, ErrorKind::Io);
+}
+
+#[test]
+fn rescue_skips_bad_reads_but_ordinary_replay_reports_them() {
+    use fastnotes_vault::segment::{file_name, read_segment, rescue_segment, RECORDS_START};
+
+    let mut disk = MemDisk::default();
+    let v = Vault::personal(&mut disk, "source");
+    let (_, mut writer) = v.writer(&mut disk);
+    let put = [
+        record(1, &[7; 12 * 1024], Vec::new()),
+        record(2, b"survivor", Vec::new()),
+    ];
+    writer
+        .commit(&mut disk, &v.u.key, &put, &At(NOW), &mut SystemRng)
+        .unwrap();
+    let path = v.l.live.join(file_name(&writer.position().segment));
+    let original = disk.bytes(&path).unwrap().to_vec();
+    let id = v.u.header.vault();
+    // Fail the large read and its first smaller block, just the prefix,
+    // or just the first body. All must allow a later authenticated record.
+    for (offset, skip) in [
+        (RECORDS_START, 0),
+        (RECORDS_START, 1),
+        (RECORDS_START + 40, 0),
+    ] {
+        let mut source = Faulty::new(disk.clone());
+        let mut calls = 0;
+        source.rule(move |_, op, _| {
+            if op == Op::Read(offset) {
+                calls += 1;
+                return (calls > skip).then_some(ErrorKind::Io);
+            }
+            None
+        });
+        let mut ids = Vec::new();
+        let scan = rescue_segment(&mut source, &path, &v.u.key, &id, |r| {
+            ids.push(r.object);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids, [[2; 16]]);
+        assert!(scan.damaged && scan.read_failed && scan.tried <= 4 * original.len() as u64);
+        assert_eq!(source.disk.bytes(&path), Some(original.as_slice()));
+    }
+    let mut bad = original;
+    bad[RECORDS_START as usize] ^= 1;
+    disk.put(&path, bad);
+    let mut source = Faulty::new(disk);
+    let mut calls = 0;
+    source.rule(move |_, op, _| {
+        if op == Op::Read(RECORDS_START) {
+            calls += 1;
+            return (calls == 2).then_some(ErrorKind::Io);
+        }
+        None
+    });
+    let result = read_segment(&mut source, &path, &v.u.key, &id, 0, None);
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::Io));
+}
+
+#[test]
+fn rescue_keeps_verified_records_before_an_unexpected_end_of_file() {
+    use fastnotes_vault::segment::{read_segment, rescue_segment};
+
+    let mut disk = MemDisk::default();
+    let v = Vault::personal(&mut disk, "short-read");
+    let (_, mut writer) = v.writer(&mut disk);
+    let rows = [record(1, b"whole", vec![]), record(2, b"cut", vec![])];
+    writer
+        .commit(&mut disk, &v.u.key, &rows, &At(NOW), &mut SystemRng)
+        .unwrap();
+    let path = segment_path(&v.l, &writer);
+    let id = v.u.header.vault();
+    let bytes = disk.bytes(&path).unwrap().to_vec();
+    let start = fastnotes_vault::segment::RECORDS_START as usize;
+    for end in [
+        start,
+        start + rows[0].stored_len() as usize + 2,
+        bytes.len(),
+    ] {
+        let mut source = Faulty::new(disk.clone());
+        source.disk.put(&path, bytes[..end].to_vec());
+        source.extra_length = (bytes.len() - end) as u64 + 1;
+        let mut ids = Vec::new();
+        let scan = rescue_segment(&mut source, &path, &v.u.key, &id, |r| {
+            ids.push(r.object);
+            Ok(())
+        })
+        .unwrap();
+        let count = usize::from(end > start) + usize::from(end == bytes.len());
+        assert_eq!(ids, [[1; 16], [2; 16]][..count]);
+        assert!(scan.damaged && scan.read_failed && !scan.limited);
+        let replay = read_segment(&mut source, &path, &v.u.key, &id, 0, None);
+        assert!(matches!(replay, Err(e) if e.kind == ErrorKind::Damaged));
+        assert_eq!(source.disk.bytes(&path), Some(&bytes[..end]));
+    }
+}
+
+#[test]
+fn an_early_eof_while_rereading_a_candidate_counts_as_a_read_failure() {
+    use fastnotes_vault::segment::{first_transaction, rescue_segment, RECORDS_START};
+
+    let mut disk = MemDisk::default();
+    let v = Vault::personal(&mut disk, "candidate-short");
+    let (_, mut writer) = v.writer(&mut disk);
+    writer
+        .commit(
+            &mut disk,
+            &v.u.key,
+            &[record(1, b"candidate", vec![])],
+            &At(NOW),
+            &mut SystemRng,
+        )
+        .unwrap();
+    let path = segment_path(&v.l, &writer);
+    let id = v.u.header.vault();
+    for (at, skip) in [(RECORDS_START, 1), (RECORDS_START + 40, 0)] {
+        let mut source = Faulty::new(disk.clone());
+        source.short_read = Some((at, skip));
+        let mut count = 0;
+        let scan = rescue_segment(&mut source, &path, &v.u.key, &id, |_| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 0);
+        assert!(scan.damaged && scan.read_failed && !scan.limited, "{at}");
+        assert_eq!(source.disk.bytes(&path), disk.bytes(&path));
+        // Ordinary replay still treats a short prefix/body as damaged.
+        source.short_read = Some((at, 0));
+        assert_eq!(
+            first_transaction(&mut source, &path, &v.u.key, &id).unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
+fn rescue_carries_markers_only_between_adjacent_readable_pages() {
+    use fastnotes_vault::segment::{rescue_segment, FILE_HEADER_LEN, RECORDS_START};
+
+    for tail in [false, true] {
+        let mut disk = MemDisk::default();
+        let v = Vault::personal(&mut disk, "page-read");
+        let (_, mut writer) = v.writer(&mut disk);
+        let start = if tail {
+            FILE_HEADER_LEN + 8
+        } else {
+            RECORDS_START as usize
+        };
+        let mut large = record(1, &[], vec![]);
+        let len = (start / 4096 + 2) * 4096 - 2 - start - large.stored_len() as usize;
+        large.content.resize(len, 7);
+        let rows = [large, record(2, b"across two pages", vec![])];
+        writer
+            .commit(&mut disk, &v.u.key, &rows, &At(NOW), &mut SystemRng)
+            .unwrap();
+        let live = segment_path(&v.l, &writer);
+        let bytes = disk.bytes(&live).unwrap();
+        let (path, mut data) = if tail {
+            let mut saved = bytes[..FILE_HEADER_LEN].to_vec();
+            saved.extend(RECORDS_START.to_le_bytes());
+            saved.extend(&bytes[RECORDS_START as usize..]);
+            (v.l.recovered.join("saved.tail"), saved)
+        } else {
+            (live, bytes.to_vec())
+        };
+        let page = (start / 4096 + 1) * 4096;
+        assert_eq!(&data[page + 4094..page + 4098], b"FNR1");
+        for gap in [false, true] {
+            if gap {
+                data.truncate(start);
+                data.resize(page + 8192, 0);
+                data[page - 2..page].copy_from_slice(b"FN");
+                data[page + 4096..page + 4098].copy_from_slice(b"R1");
+            }
+            let mut source = Faulty::new(disk.clone());
+            source.disk.put(&path, data.clone());
+            let mut bulk = true;
+            source.rule(move |_, op, _| {
+                if op == Op::Read(start as u64) && (bulk || !gap) {
+                    bulk = false;
+                    return Some(ErrorKind::Io);
+                }
+                (gap && op == Op::Read(page as u64)).then_some(ErrorKind::Io)
+            });
+            let mut ids = Vec::new();
+            let scan = rescue_segment(&mut source, &path, &v.u.key, &v.u.header.vault(), |r| {
+                ids.push(r.object);
+                Ok(())
+            })
+            .unwrap();
+            assert!(scan.read_failed && scan.damaged);
+            if gap {
+                assert!(ids.is_empty());
+                assert_eq!(scan.tried, 0);
+            } else {
+                assert_eq!(ids, [[2; 16]]);
+            }
+            assert_eq!(source.disk.bytes(&path), Some(data.as_slice()));
+        }
+    }
 }
 
 #[test]
@@ -1018,4 +1238,312 @@ fn a_tail_that_was_saved_is_synced_and_a_left_over_does_not_stop_writing() {
         let tails = kept.iter().filter(|p| p.extension().unwrap() == "tail");
         assert_eq!(tails.count(), 1, "{saved} {kept:?}");
     }
+}
+
+#[test]
+fn rescue_preserves_cancellation_limits_and_io_errors_at_the_outside_header() {
+    let root = Path::new("vault");
+    let anchors = Path::new("anchors");
+    let layout = Layout::new(root, anchors, &[8; 16]);
+    for kind in [ErrorKind::Cancelled, ErrorKind::TooLarge, ErrorKind::Io] {
+        let mut disk = Faulty::new(MemDisk::default());
+        let mut hint = b"FNSG\x01\x00\x01".to_vec();
+        hint.extend_from_slice(&[8; 16]);
+        disk.disk.put(&layout.recovered.join("last.tail"), hint);
+        let outside = layout.header.outside.clone();
+        disk.rule(move |_, op, path| (op == Op::OpenToRead && path == outside).then_some(kind));
+        let result = unlock_for_rescue(&mut disk, root, anchors, |_, _| panic!());
+        assert!(matches!(result, Err(e) if e.kind == kind));
+    }
+}
+
+fn hint(n: u8) -> Vec<u8> {
+    let mut bytes = b"FNSG\x01\x00\x01".to_vec();
+    bytes.extend_from_slice(&[n; 16]);
+    bytes.resize(SECOND_COPY as usize, 0);
+    bytes.extend_from_within(..23);
+    bytes
+}
+
+#[test]
+fn a_damaged_hint_does_not_mask_a_more_specific_header_failure() {
+    use ErrorKind::{Damaged, Io, NewerVersion, OutOfMemory, WrongSecretOrDamaged};
+
+    let root = Path::new("vault");
+    let anchors = Path::new("anchors");
+    let layout = Layout::new(root, anchors, &[8; 16]);
+    let mut disk = MemDisk::default();
+    let mut broken = b"FNVH\x01\x00\x00\x00".to_vec();
+    broken.extend_from_slice(&[9; 16]);
+    disk.put(&layout.header.first, broken);
+    disk.put(&layout.live.join("a.fns"), hint(8));
+    disk.put(&layout.header.outside, vec![0]);
+    for kind in [WrongSecretOrDamaged, NewerVersion, OutOfMemory] {
+        let result = unlock_for_rescue(&mut disk, root, anchors, |_, paths| {
+            if paths.outside == layout.header.outside {
+                Err(kind.into())
+            } else {
+                Err(Damaged.into())
+            }
+        });
+        assert!(matches!(result, Err(e) if e.kind == kind));
+    }
+    for (op, path) in [
+        (Op::List, layout.live.clone()),
+        (Op::Read(0), layout.live.join("a.fns")),
+        (Op::OpenToRead, layout.header.outside.clone()),
+    ] {
+        let mut faulty = Faulty::new(disk.clone());
+        faulty.rule(move |_, at, name| (at == op && name == path).then_some(Io));
+        for (local, expected) in [
+            (Damaged, Io),
+            (WrongSecretOrDamaged, WrongSecretOrDamaged),
+            (NewerVersion, NewerVersion),
+            (OutOfMemory, OutOfMemory),
+        ] {
+            let result = unlock_for_rescue(&mut faulty, root, anchors, |_, _| Err(local.into()));
+            assert_eq!(result.err().unwrap().kind, expected, "{op:?}");
+        }
+    }
+}
+
+#[test]
+fn rescue_tries_each_id_once_even_when_its_outside_header_is_missing() {
+    let root = Path::new("vault");
+    let anchors = Path::new("anchors");
+    let layout = Layout::new(root, anchors, &[8; 16]);
+    let missing = Layout::new(root, anchors, &[9; 16]).header.outside;
+    let mut disk = Faulty::new(MemDisk::default());
+    disk.disk.put(&layout.header.outside, vec![0]);
+    for dir in [&layout.live, &layout.hist, &layout.recovered] {
+        disk.disk.put(&dir.join("a.fns"), hint(8));
+        disk.disk.put(&dir.join("b.fns"), hint(9));
+    }
+    let probes = Rc::new(Cell::new(0));
+    let count = probes.clone();
+    disk.rule(move |_, op, path| {
+        if op == Op::OpenToRead && path == missing {
+            count.set(count.get() + 1);
+        }
+        None
+    });
+    let mut calls = 0;
+    let result = unlock_for_rescue(&mut disk, root, anchors, |_, paths| {
+        assert_eq!(paths.outside, layout.header.outside);
+        calls += 1;
+        Err(ErrorKind::WrongSecretOrDamaged.into())
+    });
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::WrongSecretOrDamaged));
+    assert_eq!((calls, probes.get()), (1, 1));
+}
+
+#[test]
+fn rescue_bounds_the_total_number_of_candidates_across_directories() {
+    let root = Path::new("vault");
+    let anchors = Path::new("anchors");
+    let mut disk = MemDisk::default();
+    for n in 1..=5 {
+        let layout = Layout::new(root, anchors, &[n; 16]);
+        disk.put(&layout.header.outside, vec![0]);
+        let dir = if n < 4 { layout.live } else { layout.hist };
+        disk.put(&dir.join(format!("{n}.fns")), hint(n));
+    }
+    for kind in [ErrorKind::Damaged, ErrorKind::WrongSecretOrDamaged] {
+        let mut calls = 0;
+        let result = unlock_for_rescue(&mut disk, root, anchors, |_, _| {
+            calls += 1;
+            Err(kind.into())
+        });
+        assert!(matches!(result, Err(e) if e.kind == ErrorKind::TooLarge));
+        assert_eq!(calls, 4);
+    }
+}
+
+#[test]
+fn a_read_error_in_one_hint_does_not_hide_the_next_or_change_the_source() {
+    let mut original = MemDisk::default();
+    let v = Vault::personal(&mut original, "vault");
+    let part = files(&mut original, &v.l.live).pop().unwrap();
+    let bytes = original.bytes(&part).unwrap().to_vec();
+    original.remove(&part).unwrap();
+    original.remove(&v.l.header.first).unwrap();
+    original.remove(&v.l.header.second).unwrap();
+    let outside = original.bytes(&v.l.header.outside).unwrap().to_vec();
+    for offset in [0, SECOND_COPY] {
+        let mut source = Faulty::new(original.clone());
+        let path = v.l.live.join("a.fns");
+        let mut first = bytes.clone();
+        if offset == SECOND_COPY {
+            // Force a second-copy read, then succeed with the next file.
+            first[..SECOND_COPY as usize].fill(0);
+            source.disk.put(&v.l.live.join("b.fns"), bytes.clone());
+        }
+        source.disk.put(&path, first.clone());
+        let failed = Rc::new(Cell::new(false));
+        let hit = failed.clone();
+        let at = path.clone();
+        source.rule(move |_, op, file| {
+            assert!(
+                matches!(op, Op::OpenToRead | Op::Read(_) | Op::List),
+                "{op:?}"
+            );
+            if file == at && op == Op::Read(offset) {
+                hit.set(true);
+                return Some(ErrorKind::Io);
+            }
+            None
+        });
+        let (_, unlocked) =
+            unlock_for_rescue(&mut source, &v.l.root, Path::new("anchors"), |d, h| {
+                open_with_password(d, h, PASSWORD, RAM)
+            })
+            .unwrap();
+        assert!(failed.get() && unlocked.copies.only_outside);
+        assert_eq!(unlocked.header.vault(), v.u.header.vault());
+        assert_eq!(source.disk.bytes(&path), Some(first.as_slice()));
+        assert_eq!(
+            source.disk.bytes(&v.l.header.outside),
+            Some(outside.as_slice())
+        );
+        assert!(source.disk.bytes(&v.l.header.first).is_none());
+        assert!(source.disk.bytes(&v.l.header.second).is_none());
+    }
+}
+
+#[test]
+fn rescue_uses_the_outside_header_from_each_remaining_kind_of_hint() {
+    let mut disk = MemDisk::default();
+    let v = Vault::personal(&mut disk, "vault");
+    let original = files(&mut disk, &v.l.live).pop().unwrap();
+    let bytes = disk.bytes(&original).unwrap().to_vec();
+    disk.remove(&original).unwrap();
+    // The first header still names a vault, but not this one.
+    let mut wrong = disk.bytes(&v.l.header.first).unwrap().to_vec();
+    wrong[8] ^= 1;
+    disk.put(&v.l.header.first, wrong);
+    disk.remove(&v.l.header.second).unwrap();
+    for path in [
+        v.l.live.join("only.fns"),
+        v.l.hist.join("only.fns"),
+        v.l.recovered.join("last.tail"),
+    ] {
+        let mut part = bytes.clone();
+        if path.starts_with(&v.l.live) {
+            part[..SECOND_COPY as usize].fill(0);
+        } else {
+            part.truncate(SECOND_COPY as usize);
+        }
+        disk.put(&path, part);
+        let (_, u) = unlock_for_rescue(&mut disk, &v.l.root, Path::new("anchors"), |disk, h| {
+            open_with_password(disk, h, PASSWORD, RAM)
+        })
+        .unwrap();
+        assert!(u.copies.only_outside);
+        assert_eq!(u.header.vault(), v.u.header.vault());
+        disk.remove(&path).unwrap();
+    }
+}
+
+#[test]
+fn rescue_propagates_limits_and_io_errors_while_finding_header_hints() {
+    let root = Path::new("vault");
+    let anchors = Path::new("anchors");
+    for at in [Op::List, Op::Read(0), Op::Read(SECOND_COPY)] {
+        for kind in [ErrorKind::Cancelled, ErrorKind::TooLarge, ErrorKind::Io] {
+            let mut disk = Faulty::new(MemDisk::default());
+            disk.disk.put(&root.join("live/only.fns"), hint(1));
+            disk.rule(move |_, op, _| (op == at).then_some(kind));
+            let result = unlock_for_rescue(&mut disk, root, anchors, |_, _| panic!());
+            assert!(matches!(result, Err(e) if e.kind == kind), "{at:?}");
+        }
+    }
+}
+
+#[test]
+fn rescue_does_not_use_misplaced_tails_or_unrelated_files_as_hints() {
+    let root = Path::new("vault");
+    let anchors = Path::new("anchors");
+    let l = Layout::new(root, anchors, &[1; 16]);
+    let mut disk = MemDisk::default();
+    disk.put(&l.header.outside, vec![0]);
+    for dir in [l.live, l.hist] {
+        disk.put(&dir.join("only.tail"), hint(1));
+        disk.put(&dir.join("only.fns.new"), hint(1));
+    }
+    let result = unlock_for_rescue(&mut disk, root, anchors, |_, _| panic!());
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::NotFound));
+}
+
+#[test]
+fn rescue_propagates_source_attachment_stops_and_discards_incomplete_copies() {
+    let mut source = Faulty::new(MemDisk::default());
+    let v = Vault::new(&mut source.disk, "source");
+    // There is one chunk of read-ahead. On the third read a whole chunk is on disk.
+    let data = vec![7; 2 * attachment::CHUNK + 1];
+    let file = attachment::add(
+        &mut source,
+        &v.l,
+        &v.u,
+        &mut data.as_slice(),
+        &mut SystemRng,
+    )
+    .unwrap();
+    let open = attachment::Attachment::for_rescue(&mut source, &v.l, &v.u, file.id).unwrap();
+    for kind in [
+        ErrorKind::Cancelled,
+        ErrorKind::TooLarge,
+        ErrorKind::Io,
+        ErrorKind::NotFound,
+    ] {
+        let mut disk = MemDisk::default();
+        let to = Vault::new(&mut disk, "dest");
+        let mut reads = 0;
+        source.rule(move |_, op, _| {
+            if matches!(op, Op::Read(_)) {
+                reads += 1;
+            }
+            (reads == 3).then_some(kind)
+        });
+        let copy = open.rescue_into(&mut source, &mut disk, &to.l, &to.u, &mut SystemRng);
+        if matches!(kind, ErrorKind::Io | ErrorKind::NotFound) {
+            assert_eq!(copy.unwrap(), attachment::RescueCopy::Skipped(kind));
+        } else {
+            assert!(matches!(copy, Err(e) if e.kind == kind));
+        }
+        assert!(disk.bytes(&attachment::path(&to.l, &file.id)).is_none());
+    }
+}
+
+#[test]
+fn rescue_cleanup_does_not_hide_an_interrupted_write() {
+    let mut source = MemDisk::default();
+    let original = Vault::new(&mut source, "source");
+    let file = attachment::add(
+        &mut source,
+        &original.l,
+        &original.u,
+        &mut &b"test"[..],
+        &mut SystemRng,
+    )
+    .unwrap();
+    let open =
+        attachment::Attachment::for_rescue(&mut source, &original.l, &original.u, file.id).unwrap();
+    let mut disk = Faulty::new(MemDisk::default());
+    let v = Vault::new(&mut disk.disk, "target");
+    let removals = Rc::new(Cell::new(0));
+    let count = removals.clone();
+    disk.rule(move |_, op, _| match op {
+        Op::Write => Some(ErrorKind::Cancelled),
+        Op::Remove => {
+            count.set(count.get() + 1);
+            Some(ErrorKind::Io)
+        }
+        _ => None,
+    });
+    let result = attachment::add(&mut disk, &v.l, &v.u, &mut &b"test"[..], &mut SystemRng);
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::Cancelled));
+    assert_eq!(removals.get(), 1);
+    let result = open.rescue_into(&mut source, &mut disk, &v.l, &v.u, &mut SystemRng);
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::Cancelled));
+    assert_eq!(removals.get(), 2);
 }

@@ -190,6 +190,8 @@ impl std::fmt::Debug for Object {
 pub struct Settings {
     /// The folder for the daily backups.
     pub backups: String,
+    /// This vault came from a rescue. A backup cannot vouch for the original contents.
+    pub rescued: bool,
 }
 
 impl std::fmt::Debug for Settings {
@@ -310,11 +312,15 @@ impl Object {
             }
             Object::Space(space) => space.write(SPACE, &mut out),
             Object::Settings(settings) => {
-                out.map(2);
+                out.map(2 + usize::from(settings.rescued));
                 out.uint(0);
                 out.uint(SETTINGS);
                 out.uint(1);
                 out.text(&settings.backups);
+                if settings.rescued {
+                    out.uint(2);
+                    out.bool(true);
+                }
             }
         }
         bytes
@@ -345,6 +351,7 @@ impl Object {
             SPACE => Object::Space(Box::new(Space::read(&mut input, pairs)?)),
             SETTINGS => Object::Settings(Settings {
                 backups: input.key(1)?.text(MAX_FOLDER)?.into(),
+                rescued: pairs == 3 && input.key(2)?.bool()?,
             }),
             _ => return Err(Damaged),
         };

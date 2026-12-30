@@ -2,7 +2,7 @@
 
 pub mod clipboard;
 pub mod crash;
-mod folder;
+pub(crate) mod folder;
 pub mod frame;
 pub mod layout;
 mod measure;

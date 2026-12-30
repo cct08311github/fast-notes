@@ -7,6 +7,7 @@ use fast_ui::paint::{Font, Painter, Rect, Text};
 use fast_ui::theme::{CONTROL, GAP};
 use fast_ui::widgets::{next_focus, Button, ButtonKind, Card, CardKind, Field, FieldAction, Focus};
 use fastnotes_vault::quick::MIN_SHORT_CHARS;
+use windows::Win32::UI::WindowsAndMessaging::WHEEL_DELTA;
 use zeroize::Zeroizing;
 
 use super::edits::Edit;
@@ -28,6 +29,10 @@ pub enum Ask {
     Restore,
     /// The recovery key of a backup.
     RestoreKey,
+    /// The original master password and a new one for a separate vault.
+    Rescue,
+    /// The original recovery key and a new master password for that vault.
+    RescueKey,
     /// The short password that was chosen when the notes were last unlocked in full.
     Quick,
     /// The master password and a new one, twice.
@@ -44,13 +49,21 @@ impl Ask {
         matches!(self, Ask::Restore | Ask::RestoreKey)
     }
 
+    /// Whether the original notes are only to be read.
+    pub fn rescues(self) -> bool {
+        matches!(self, Ask::Rescue | Ask::RescueKey)
+    }
+
     /// Whether it is for a new master password.
     pub fn changes(self) -> bool {
         matches!(self, Ask::Change | Ask::ChangeByKey)
     }
 
     fn by_key(self) -> bool {
-        matches!(self, Ask::Recovery | Ask::RestoreKey | Ask::ChangeByKey)
+        matches!(
+            self,
+            Ask::Recovery | Ask::RestoreKey | Ask::RescueKey | Ask::ChangeByKey
+        )
     }
 
     /// Whether a short password can be chosen with it.
@@ -66,6 +79,8 @@ impl Ask {
             Ask::Recovery | Ask::Quick => Ask::Password,
             Ask::Restore => Ask::RestoreKey,
             Ask::RestoreKey => Ask::Restore,
+            Ask::Rescue => Ask::RescueKey,
+            Ask::RescueKey => Ask::Rescue,
             Ask::Change => Ask::ChangeByKey,
             Ask::ChangeByKey => Ask::Change,
             Ask::Jot => Ask::Jot,
@@ -82,6 +97,10 @@ pub enum Answer {
     Other,
     /// The notes are to come from a backup.
     Restore,
+    /// Read what can be read into a new vault.
+    Rescue,
+    /// Open a vault made by an earlier rescue.
+    OpenRescued,
     /// Another master password is wanted.
     Change,
     /// Something is to be jotted down, without unlocking.
@@ -98,6 +117,8 @@ pub struct Offers {
     /// No notes are kept in memory, so that others can be restored in their place or the
     /// password changed.
     pub closed: bool,
+    /// Only the original vault offers to rescue or switch vaults.
+    pub original: bool,
     /// Something can be jotted down while the notes are locked.
     pub jots: bool,
 }
@@ -141,6 +162,8 @@ impl Gate {
             Ask::Quick => &["短密碼"],
             Ask::Restore => &["備份當時的主密碼"],
             Ask::Recovery | Ask::RestoreKey => &[KEY],
+            Ask::Rescue => &["原庫的主密碼", NEW, "再輸入一次新的"],
+            Ask::RescueKey => &["原庫的復原金鑰（九組，每組四個字）", NEW, "再輸入一次新的"],
             Ask::Change => &["目前的主密碼", NEW, "再輸入一次新的"],
             Ask::ChangeByKey => &[KEY, NEW, "再輸入一次新的"],
             Ask::Jot => &["要記的事"],
@@ -173,6 +196,7 @@ impl Gate {
             Ask::New => "建立筆記庫",
             Ask::Password | Ask::Recovery | Ask::Quick => "解鎖",
             Ask::Restore | Ask::RestoreKey => "還原",
+            Ask::Rescue | Ask::RescueKey => "開始救援",
             Ask::Change | Ask::ChangeByKey => "更改主密碼",
             Ask::Jot => "記下",
         };
@@ -185,6 +209,7 @@ impl Gate {
             _ => "更改主密碼",
         };
         let unlocks = ask.shortens();
+        let original = offers.original && closed;
         let more = [
             (!matches!(ask, Ask::New | Ask::Jot), Answer::Other, other),
             (
@@ -194,13 +219,19 @@ impl Gate {
             ),
             (unlocks && closed, Answer::Change, change),
             (
-                (unlocks || ask == Ask::New) && closed,
+                (unlocks || ask == Ask::New) && original,
                 Answer::Restore,
                 "從備份還原",
             ),
+            (unlocks && original, Answer::Rescue, "救援到新庫"),
+            (
+                (unlocks || ask == Ask::New) && original,
+                Answer::OpenRescued,
+                "開啟救援庫",
+            ),
             (ask.restores(), Answer::Earlier, "更早的一份"),
             (
-                ask.restores() || ask.changes() || ask == Ask::Jot,
+                ask.restores() || ask.rescues() || ask.changes() || ask == Ask::Jot,
                 Answer::Leave,
                 "取消",
             ),
@@ -222,6 +253,11 @@ impl Gate {
             #[cfg(feature = "test-hooks")]
             needed: 0.0,
         }
+    }
+
+    /// Which folder choices are still available after a dialog.
+    pub fn offers(&self, answer: Answer) -> bool {
+        self.answers.contains(&answer)
     }
 
     /// What is under the title and what went wrong, for tests.
@@ -349,6 +385,15 @@ impl Gate {
         if let Some((_, edit)) = self.fields.first() {
             edit.focus();
         }
+    }
+
+    /// A cancelled form borrowed these same controls and may have unmasked the first.
+    pub fn resume(&mut self) {
+        self.focus_button(None);
+        for (field, edit) in &self.fields {
+            edit.hide_text(field.masked);
+        }
+        self.start();
     }
 
     /// Follows the mouse.
@@ -491,6 +536,10 @@ fn tidy(typed: &str) -> Zeroizing<String> {
 fn says(ask: Ask, about: &str) -> (&'static str, String) {
     match ask {
         Ask::Password | Ask::Quick if !about.is_empty() => ("解鎖筆記", about.into()),
+        Ask::Recovery if !about.is_empty() => ("用復原金鑰解鎖", about.into()),
+        Ask::Change | Ask::ChangeByKey if !about.is_empty() => {
+            (if ask == Ask::Change { "更改主密碼" } else { "設定新的主密碼" }, about.into())
+        }
         Ask::Jot => (
             "先記一筆",
             "不用解鎖就能寫。內容會加密存放，寫下後在這裡看不到，下次解鎖時自動成為一則筆記。".into(),
@@ -515,6 +564,10 @@ fn says(ask: Ask, about: &str) -> (&'static str, String) {
             if ask == Ask::Change { "更改主密碼" } else { "設定新的主密碼" },
             "復原金鑰不變，原來抄下的仍然有效。更改前做的備份，還是要用當時的主密碼或復原金鑰開啟。".into(),
         ),
+        Ask::Rescue | Ask::RescueKey => (
+            "救援到新庫",
+            "原庫不變。請避開同步資料夾。新庫未驗證，可能不完整或含已刪除的筆記。".into(),
+        ),
         Ask::Restore | Ask::RestoreKey => (
             "從備份還原",
             format!("{about}。這台電腦上原來的筆記會整份移到旁邊保留，不會刪除。只想找回幾則時，請取消，解鎖後用「今天」頁的「備份」。"),
@@ -526,10 +579,23 @@ fn says(ask: Ask, about: &str) -> (&'static str, String) {
 pub enum Then {
     /// The recovery key was shown once; the notes come next.
     Key(Box<Work>),
+    /// Both versions of the notice survive resizing, without a copy of the key.
+    Rescued { full: String, brief: String },
     /// The vault is older than it was: go on with it, or only look.
     Older(Box<Work>),
-    /// Nothing can be done here; the window closes.
-    Close,
+    /// What a restore did not bring along. Page zero is the short overview,
+    /// followed by each detail. None when all the text fits at once.
+    Left {
+        full: String,
+        page: Option<usize>,
+        wheel: i32,
+        work: Box<Work>,
+        write: bool,
+        confirmed: bool,
+        said: Option<String>,
+    },
+    /// Close, with the option of choosing a folder only at the original vault.
+    Close { original: Option<String> },
 }
 
 /// Something that has to be read before going on.
@@ -551,7 +617,23 @@ impl Notice {
             "抄在紙上，和電腦分開放。不要拍照上傳，也不要存在這台電腦。",
             vec![Button::new("已經抄好，開始使用", ButtonKind::Primary)],
         );
-        let mut notice = Notice::new(card, Some(key), Then::Key(work));
+        Notice::show_key(card, key, Then::Key(work))
+    }
+
+    /// Shows the result before asking for the new master password.
+    pub fn rescued(full: String, brief: String, key: Zeroizing<String>) -> Notice {
+        let card = Card::new(
+            CardKind::Warning,
+            "救援完成，請抄下新庫的復原金鑰",
+            &full,
+            "金鑰只顯示這一次。抄好後，請用新主密碼開啟救援庫。",
+            vec![Button::new("已抄好，前往解鎖", ButtonKind::Primary)],
+        );
+        Notice::show_key(card, key, Then::Rescued { full, brief })
+    }
+
+    fn show_key(card: Card, key: Zeroizing<String>, then: Then) -> Notice {
+        let mut notice = Notice::new(card, Some(key), then);
         // Enter is still down from the form, and must not take the key away unseen.
         for button in &mut notice.card.buttons {
             button.focus = Focus::None;
@@ -576,19 +658,68 @@ impl Notice {
         Notice::new(card, None, Then::Older(work))
     }
 
-    /// Tells why there is nothing to open.
-    pub fn failed(reason: &str) -> Notice {
+    /// Tells what a restore did not bring along.
+    pub fn left(
+        words: &str,
+        work: Box<Work>,
+        write: bool,
+        confirmed: bool,
+        said: Option<String>,
+    ) -> Notice {
+        let full = format!("{words}。");
+        let card = Card::new(
+            CardKind::Warning,
+            "還原時有內容沒有帶過來",
+            &full,
+            "按「知道了」以後不再提醒。原來的檔案不會自動刪除。",
+            vec![Button::new("知道了", ButtonKind::Primary)],
+        );
+        let then = Then::Left {
+            full,
+            page: None,
+            wheel: 0,
+            work,
+            write,
+            confirmed,
+            said,
+        };
+        Notice::new(card, None, then)
+    }
+
+    /// A newer version, or damage to the version field. Neither is a
+    /// reason to offer to replace this vault with an older backup.
+    pub fn newer(reason: &str) -> Notice {
         let card = Card::new(
             CardKind::Error,
             "無法開啟筆記",
             reason,
-            "沒有更動任何檔案。",
-            vec![
-                Button::new("關閉", ButtonKind::Primary),
-                Button::new("從備份還原", ButtonKind::Normal),
-            ],
+            "請保留整個筆記庫，更新後再試。",
+            vec![Button::new("關閉", ButtonKind::Primary)],
         );
-        Notice::new(card, None, Then::Close)
+        Notice::new(card, None, Then::Close { original: None })
+    }
+
+    /// Tells why there is nothing to open.
+    pub fn failed(reason: &str, original: bool) -> Notice {
+        let mut buttons = vec![Button::new("關閉", ButtonKind::Primary)];
+        if original {
+            buttons.push(Button::new("從備份還原", ButtonKind::Normal));
+            buttons.push(Button::new("救援到新庫", ButtonKind::Normal));
+            buttons.push(Button::new("開啟救援庫", ButtonKind::Normal));
+        }
+        let card = Card::new(
+            CardKind::Error,
+            "無法開啟筆記",
+            reason,
+            if original {
+                "可從備份還原，或將能讀到的內容救援到新庫。"
+            } else {
+                "請重新啟動程式，選擇其他救援庫，或從原庫重新救援。"
+            },
+            buttons,
+        );
+        let original = original.then(|| reason.to_owned());
+        Notice::new(card, None, Then::Close { original })
     }
 
     fn new(mut card: Card, key: Option<Zeroizing<String>>, then: Then) -> Notice {
@@ -603,6 +734,28 @@ impl Notice {
         }
     }
 
+    /// Whether the buttons for a rescue are on this notice.
+    pub fn offers_rescue(&self) -> bool {
+        matches!(self.then, Then::Close { original: Some(_) })
+    }
+
+    /// Keep the reason for opening this notice. Only the last failed
+    /// attempt matters; a retry must not keep making the notice longer.
+    pub fn folder_refused(&mut self, why: &str) {
+        if let Then::Close {
+            original: Some(reason),
+        } = &self.then
+        {
+            self.card.reason = format!("{reason}\n{why}");
+        }
+    }
+
+    /// Whether the key itself is on screen, without giving it out.
+    #[cfg(feature = "test-hooks")]
+    pub fn key_visible(&self) -> bool {
+        self.key.is_some()
+    }
+
     /// What it says, for tests.
     #[cfg(feature = "test-hooks")]
     pub fn told(&self) -> String {
@@ -612,12 +765,77 @@ impl Notice {
             .concat()
     }
 
+    /// Where the card and each of its buttons are, as left, top, width and height; for
+    /// tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn places(&self) -> Vec<[f32; 4]> {
+        let card = std::iter::once(self.card.rect());
+        let buttons = self.card.buttons.iter().map(|button| button.rect);
+        let all = card.chain(buttons);
+        all.map(|r| [r.x, r.y, r.w, r.h]).collect()
+    }
+
     /// Places it in the middle.
     pub fn layout(&mut self, bounds: Rect, m: &Renderer) {
-        let w = (WIDTH + 60.0).min(bounds.w - 8.0 * GAP).max(1.0);
+        let rescued = matches!(self.then, Then::Rescued { .. });
+        // As much as fits is shown of what may be long.
+        let long = rescued || matches!(self.then, Then::Left { .. });
+        let fit = long || matches!(self.then, Then::Close { .. });
+        let wide = if fit { 600.0 } else { WIDTH + 60.0 };
+        let w = wide.min(bounds.w - 8.0 * GAP).max(1.0);
         let x = bounds.x + ((bounds.w - w) / 2.0).floor();
-        let y = (bounds.h * 0.18).floor();
+        let mut y = (bounds.h * if long { 0.08 } else { 0.18 }).floor();
         let above = if self.key.is_some() { 64.0 } else { 0.0 };
+        if let Then::Rescued { full, .. } | Then::Left { full, .. } = &self.then {
+            self.card.reason.clone_from(full);
+            let short = self.card.place(x, 0.0, w, m) + above + 4.0 * GAP > bounds.h;
+            match &mut self.then {
+                Then::Rescued { brief, .. } if short => self.card.reason.clone_from(brief),
+                Then::Left { full, page, .. } if short => {
+                    if page.is_none() {
+                        self.card
+                            .buttons
+                            .push(Button::new("上一頁", ButtonKind::Normal));
+                        self.card
+                            .buttons
+                            .push(Button::new("下一頁", ButtonKind::Normal));
+                    }
+                    let at = *page.get_or_insert(0);
+                    let details = full.split_inclusive('。');
+                    let pages = 1 + details.clone().count();
+                    let overview = if full.contains("before-restore-") {
+                        "請保留 FastNotes 裡以 before-restore- 開頭的資料夾。按「下一頁」或 Page Down 看明細。"
+                    } else {
+                        "按「下一頁」或 Page Down 查看沒有還原的內容。"
+                    };
+                    let words = std::iter::once(overview)
+                        .chain(details)
+                        .nth(at)
+                        .unwrap_or(overview);
+                    self.card.reason = format!("第 {}／{pages} 頁　{words}", at + 1);
+                }
+                Then::Left { page, wheel, .. } => {
+                    *page = None;
+                    *wheel = 0;
+                    let buttons = &mut self.card.buttons;
+                    if let Some(focus) = buttons
+                        .iter()
+                        .skip(1)
+                        .map(|b| b.focus)
+                        .find(|&focus| focus != Focus::None)
+                    {
+                        buttons[0].focus = focus;
+                    }
+                    buttons.truncate(1);
+                }
+                _ => {}
+            }
+        }
+        if fit {
+            let height = self.card.place(x, 0.0, w, m);
+            let room = bounds.h - above - height - 2.0 * GAP;
+            y = y.min(room.floor()).max(0.0);
+        }
         self.place = Rect::new(x, y, w, 48.0);
         self.card.place(x, y + above, w, m);
     }
@@ -634,13 +852,64 @@ impl Notice {
         self.card.paint(p);
     }
 
+    /// High-resolution wheels can send a fraction of a notch per message.
+    /// Keep only the unfinished motion in the current direction.
+    pub fn wheel(&mut self, delta: i16) {
+        if delta == 0 {
+            return;
+        }
+        if let Then::Left {
+            full,
+            page: Some(at),
+            wheel,
+            ..
+        } = &mut self.then
+        {
+            let delta = i32::from(delta);
+            if wheel.signum() != delta.signum() {
+                *wheel = 0;
+            }
+            *wheel += delta;
+            let pages = -*wheel / WHEEL_DELTA as i32;
+            *wheel %= WHEEL_DELTA as i32;
+            if pages != 0 {
+                *at = at
+                    .saturating_add_signed(pages as isize)
+                    .min(full.split_inclusive('。').count());
+            }
+        }
+    }
+
+    /// A click or key press starts a fresh page, without acknowledging the notice.
+    fn page(&mut self, forward: bool) {
+        if let Then::Left { wheel, .. } = &mut self.then {
+            *wheel = 0;
+            let step = WHEEL_DELTA as i16;
+            self.wheel(if forward { -step } else { step });
+        }
+    }
+
+    /// Only the first button on the restore notice can dismiss it.
+    fn action(&mut self, button: usize) -> Option<usize> {
+        if button != 0 && matches!(self.then, Then::Left { .. }) {
+            self.page(button == 2);
+            return None;
+        }
+        Some(button)
+    }
+
     /// Follows the mouse: the button that was clicked.
     pub fn mouse(&mut self, event: &Event) -> Option<usize> {
-        self.card.event(event)
+        let button = self.card.event(event)?;
+        self.action(button)
     }
 
     /// Follows a key: the button that was pressed.
     pub fn key_down(&mut self, key: Key, shift: bool) -> Option<usize> {
+        if matches!(key, Key::PageUp | Key::PageDown) {
+            self.page(key == Key::PageDown);
+            return None;
+        }
         let buttons = &mut self.card.buttons;
         let now = buttons.iter().position(|b| b.focus != Focus::None);
         if key == Key::Tab {
@@ -655,6 +924,87 @@ impl Notice {
             return None;
         }
         let at = now?;
-        buttons.get_mut(at)?.event(&Event::Key(key)).then_some(at)
+        buttons.get_mut(at)?.event(&Event::Key(key)).then_some(())?;
+        self.action(at)
     }
+}
+
+#[test]
+fn rescue_notices_keep_the_key_and_buttons_in_view() -> windows::core::Result<()> {
+    use fast_ui::paint::Measure;
+    use fastnotes_note::library::rescue::Report;
+
+    let renderer = Renderer::with_locale("zh-TW")?;
+    let report = Report {
+        versions: 12_345,
+        files: 4200,
+        missing_files: 818,
+        unreadable_files: 91,
+        newer_files: 16,
+        length_conflicts: 320,
+        damaged_segments: 150,
+        newer_segments: 7,
+        no_live: true,
+        unreadable_dirs: 1,
+        limited: 3,
+        rejected: 621,
+        conflicts: 2400,
+        outside: true,
+    };
+    let saved = crate::place::Rescued {
+        place: crate::place::Place::new(std::path::Path::new("example"), 256 << 20),
+        key: Zeroizing::new("X".repeat(44)),
+        report,
+    };
+    let full = saved.words();
+    let key_size = renderer.measure_sensitive(&saved.key, Font::Mono, None);
+    let mut result = Notice::rescued(full.clone(), saved.brief(), saved.key);
+    let mut failed = Notice::failed(&"字".repeat(35), true);
+    failed.folder_refused("請換一個資料夾。");
+    failed.folder_refused(&"字".repeat(45));
+    assert!(!failed.card.reason.contains("請換"));
+    assert_eq!(failed.card.reason.chars().count(), 81);
+    assert_eq!(failed.card.buttons.len(), 4);
+    let mut selected = Notice::failed(&"字".repeat(80), false);
+    assert_eq!(selected.card.buttons.len(), 1);
+    let mut newer = Notice::newer("檔案標示較新版本。");
+    assert_eq!(newer.card.buttons.len(), 1);
+    assert!(!newer.offers_rescue());
+
+    // The smallest size is the client area on a 1024 x 768 display at 200%.
+    // Grow again to check that fitting a short window did not discard details.
+    for (w, h) in [(960., 600.), (624., 440.), (496., 325.), (960., 600.)] {
+        let bounds = Rect::new(0., 0., w, h);
+        let fits = |r: Rect| r.x >= 0. && r.y >= 0. && r.right() <= w && r.bottom() <= h;
+        for notice in [&mut failed, &mut selected, &mut newer, &mut result] {
+            notice.layout(bounds, &renderer);
+            let card = notice.card.rect();
+            assert!(fits(card), "{card:?} in {bounds:?}");
+            for button in &notice.card.buttons {
+                let r = button.rect;
+                assert!(fits(r) && r.x >= card.x && r.y >= card.y);
+                assert!(r.right() <= card.right() && r.bottom() <= card.bottom());
+            }
+        }
+        assert!(result.key.is_some() && fits(result.place));
+        assert!(key_size.0 <= result.place.w && key_size.1 <= result.place.h);
+        assert!(result.place.bottom() <= result.card.rect().y);
+        let words = &result.card.reason;
+        for part in [
+            "FastNotes-救援-未驗證",
+            "12345",
+            "4200",
+            "缺",
+            "速記",
+            "團隊資料",
+        ] {
+            assert!(words.contains(part));
+        }
+        if h == 325. {
+            assert!(words.contains("救援說明"));
+        } else {
+            assert_eq!(words, &full);
+        }
+    }
+    Ok(())
 }

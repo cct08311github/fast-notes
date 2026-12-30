@@ -12,9 +12,9 @@ use crate::header::{self, HeaderPaths, Unlocked};
 use crate::keys::MasterKey;
 use crate::mark::{Mark, Stored};
 use crate::segment::{
-    chain_start, file_name, first_transaction, read_segment, read_segment_header, Chain, Record,
-    RecordKind, Segment, SegmentContent, SegmentHeader, SegmentKind, Tail, Transaction,
-    FILE_HEADER_LEN, RECORDS_START,
+    chain_start, file_name, first_transaction, read_segment, read_segment_header, rescue_file,
+    saved_tail, Chain, Record, RecordKind, Segment, SegmentContent, SegmentHeader, SegmentKind,
+    Tail, Transaction, FILE_HEADER_LEN, RECORDS_START, SECOND_COPY,
 };
 use crate::writer::{Position, Writer};
 use crate::{Error, ErrorKind, Id, Result};
@@ -76,18 +76,36 @@ impl Layout {
     /// Finds which vault `root` holds: from its header copies, else from a
     /// segment. Only a claim until the header is opened.
     pub fn find<D: Disk>(disk: &mut D, root: &Path, anchors: &Path) -> Result<Self> {
-        for name in ["vault.hdr", "vault.hdr2"] {
-            if let Ok(id) = claimed(disk, &root.join(name), b"FNVH", 8) {
-                return Ok(Layout::new(root, anchors, &id));
-            }
-        }
-        for path in disk.list(&root.join("live"))? {
-            if let Ok(id) = claimed(disk, &path, b"FNSG", 7) {
-                return Ok(Layout::new(root, anchors, &id));
-            }
-        }
-        Err(ErrorKind::NotFound.into())
+        let id = find_claim(disk, root, |_| true)?.ok_or(ErrorKind::NotFound)?;
+        Ok(Layout::new(root, anchors, &id))
     }
+
+    /// A completion marker can match a later copy even if the first id is
+    /// damaged. This is only a hint. Check the id again after unlocking.
+    pub fn claims_id<D: Disk>(disk: &mut D, root: &Path, id: &Id) -> Result<bool> {
+        Ok(find_claim(disk, root, |found| found == id)?.is_some())
+    }
+}
+
+fn find_claim<D: Disk>(
+    disk: &mut D,
+    root: &Path,
+    accept: impl Fn(&Id) -> bool,
+) -> Result<Option<Id>> {
+    for name in ["vault.hdr", "vault.hdr2"] {
+        if let Some(id) = claimed(disk, &root.join(name), b"FNVH", 8)
+            .ok()
+            .filter(&accept)
+        {
+            return Ok(Some(id));
+        }
+    }
+    for path in disk.list(&root.join("live"))? {
+        if let Some(id) = claimed(disk, &path, b"FNSG", 7).ok().filter(&accept) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// Finds the vault in `root` and opens its header with `with`.
@@ -124,6 +142,106 @@ pub fn unlock<D: Disk>(
     }
     // With more memory one of them might have opened.
     Err(short.unwrap_or(first))
+}
+
+/// In a damaged vault only a history segment, or the second copy of a file
+/// header, may still name the outside header. These are hints, never proof.
+/// Use one budget for all directories. Only an authenticated header can
+/// select a vault, with the same identity check as a normal unlock.
+pub fn unlock_for_rescue<D: Disk>(
+    disk: &mut D,
+    root: &Path,
+    anchors: &Path,
+    mut with: impl FnMut(&mut D, &HeaderPaths) -> Result<Unlocked>,
+) -> Result<(Layout, Unlocked)> {
+    // Three directories of up to 10,000 files with two claims each, plus
+    // the two local headers. Bound the set even for other Disk implementations.
+    const MAX_HINTS: usize = 65_536;
+    let mut failure = None;
+    // A damaged first hint may tell us nothing about the actual outside
+    // header. Keep the first actionable failure unless memory ran short.
+    let priority = |e: Error| match e.kind {
+        ErrorKind::OutOfMemory => 4,
+        ErrorKind::NotFound => 0,
+        ErrorKind::Damaged => 1,
+        ErrorKind::Io => 2,
+        _ => 3,
+    };
+    // Keep searching after an unreadable hint. If no header can be tried,
+    // distinguish a read failure from a vault with no hints at all.
+    let mut missing = Error::new(ErrorKind::NotFound);
+    let mut skip = |e: Error| -> Result<()> {
+        match e.kind {
+            ErrorKind::Io => missing = e,
+            ErrorKind::NotFound | ErrorKind::Damaged => {}
+            _ => return Err(e),
+        }
+        Ok(())
+    };
+    let mut seen = BTreeSet::new();
+    let mut tries = 0;
+    for dir in [None, Some("live"), Some("hist"), Some("recovered")] {
+        let paths = if let Some(dir) = dir {
+            match disk.list(&root.join(dir)) {
+                Ok(paths) => paths,
+                Err(e) if matches!(e.kind, ErrorKind::NotFound | ErrorKind::Io) => {
+                    skip(e)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            vec![root.join("vault.hdr"), root.join("vault.hdr2")]
+        };
+        for path in paths {
+            let (magic, at, offsets): (_, _, &[u64]) = match dir {
+                None => (b"FNVH", 8, &[0]),
+                Some(dir) if !rescue_file(&path, dir == "recovered") => continue,
+                Some(_) if saved_tail(&path) => (b"FNSG", 7, &[0]),
+                Some(_) => (b"FNSG", 7, &[0, SECOND_COPY]),
+            };
+            for &offset in offsets {
+                let id = match claimed_at(disk, &path, magic, at, offset) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        skip(e)?;
+                        continue;
+                    }
+                };
+                if !seen.insert(id) {
+                    continue;
+                }
+                if seen.len() > MAX_HINTS {
+                    return Err(ErrorKind::TooLarge.into());
+                }
+                let layout = Layout::new(root, anchors, &id);
+                // A local header can open on its own. A segment alone cannot.
+                if dir.is_some() {
+                    if let Err(e) = disk.open_to_read(&layout.header.outside) {
+                        skip(e)?;
+                        continue;
+                    }
+                }
+                if tries == CLAIMS {
+                    return Err(ErrorKind::TooLarge.into());
+                }
+                tries += 1;
+                match unlock_at(disk, root, anchors, &layout, &mut with) {
+                    Err(e) if e.kind == ErrorKind::Io => skip(e)?,
+                    Err(e) if may_be_misled(e.kind) => {
+                        if priority(e) > failure.map_or(0, priority) {
+                            failure = Some(e);
+                        }
+                    }
+                    done => return done,
+                }
+            }
+        }
+    }
+    // A broken local header must not mask a failure reading a later hint.
+    Err(failure
+        .filter(|&e| priority(e) > priority(missing))
+        .unwrap_or(missing))
 }
 
 /// Whether looking in the places of another vault id could end this failure. A changed
@@ -186,9 +304,19 @@ fn unlock_at<D: Disk>(
 
 /// The vault id a file claims at this offset.
 fn claimed<D: Disk>(disk: &mut D, path: &Path, magic: &[u8; 4], at: usize) -> Result<Id> {
+    claimed_at(disk, path, magic, at, 0)
+}
+
+fn claimed_at<D: Disk>(
+    disk: &mut D,
+    path: &Path,
+    magic: &[u8; 4],
+    at: usize,
+    offset: u64,
+) -> Result<Id> {
     let file = disk.open_to_read(path)?;
     let mut bytes = [0u8; 32];
-    let n = disk.read_at(&file, 0, &mut bytes)?;
+    let n = disk.read_at(&file, offset, &mut bytes)?;
     let read = bytes.get(..n).unwrap_or_default();
     read.get(at..)
         .and_then(|b| b.first_chunk())

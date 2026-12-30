@@ -14,6 +14,43 @@ const REMOTE: u32 = 4;
 /// Paths of so many units need another form; the standard library sees to that by itself.
 const LONG: usize = 240;
 
+/// The volume and file index of an already opened staging file or directory.
+pub(crate) fn identity(file: &std::fs::File) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file owns the handle throughout and info is writable.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((info.dwVolumeSerialNumber.into(), index))
+}
+
+/// Remove the object that the caller just verified, without looking its
+/// name up a second time. Windows refuses a nonempty directory.
+pub(crate) fn discard_staged(file: &std::fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the checked handle stays open, and the pointer and size
+    // describe the exact structure for FileDispositionInfo.
+    unsafe {
+        SetFileInformationByHandle(
+            windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    }
+    .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))
+}
+
 fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
@@ -90,10 +127,29 @@ pub fn is_local(path: &str) -> bool {
     unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) != REMOTE }
 }
 
+/// A rescue may use a canonical path with the Windows verbatim prefix.
+/// UNC paths (including verbatim UNC) do not have a local drive letter.
+pub(crate) fn local_vault(path: &Path) -> bool {
+    let name = path.to_string_lossy();
+    path.is_absolute() && is_local(name.strip_prefix(r"\\?\").unwrap_or(&name))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rescue_refuses_network_and_relative_names_without_opening_them() {
+        for path in [
+            r"\\example.invalid\share",
+            r"\\?\UNC\example.invalid\share",
+            r"C:relative",
+            "relative",
+        ] {
+            assert!(!local_vault(Path::new(path)));
+        }
+    }
 
     #[test]
     fn a_name_that_is_taken_is_not_replaced() {

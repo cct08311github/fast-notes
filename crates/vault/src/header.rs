@@ -16,6 +16,10 @@ use crate::seal::public;
 use crate::{Error, ErrorKind, Id, Result, FORMAT_VERSION};
 
 const MAGIC: &[u8; 4] = b"FNVH";
+/// Only newly rescued personal vaults and their backup lists use v2.
+/// A distinct kind keeps a damaged v1 version word from looking like one.
+pub(crate) const RESCUE_VERSION: u16 = 2;
+const RESCUE_KIND: u8 = 3;
 const FIXED: usize = 64;
 const SLOT: usize = 109;
 const MAC: usize = 32;
@@ -57,18 +61,18 @@ const NO_PARAMS: Argon2Params = Argon2Params {
 impl Slot {
     /// Vault id, slot kind, KDF parameters, format version, the header
     /// generation the slot was made at.
-    fn aad(&self, vault: &Id) -> Vec<u8> {
+    fn aad(&self, header: &Header) -> Vec<u8> {
         let mut aad = Vec::with_capacity(55);
-        aad.extend_from_slice(vault);
+        aad.extend_from_slice(&header.vault);
         aad.push(self.kind);
         self.put_params(&mut aad);
-        aad.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        aad.extend_from_slice(&header.version.to_le_bytes());
         aad.extend_from_slice(&self.created.to_le_bytes());
         aad
     }
 
-    fn open(&self, kek: &Secret, vault: &Id) -> Result<MasterKey> {
-        keys::unwrap(kek, &self.nonce, &self.aad(vault), &self.wrapped)
+    fn open(&self, kek: &Secret, header: &Header) -> Result<MasterKey> {
+        keys::unwrap(kek, &self.nonce, &self.aad(header), &self.wrapped)
     }
 
     fn put_params(&self, out: &mut Vec<u8>) {
@@ -82,6 +86,7 @@ impl Slot {
 /// A header as read or about to be written. Holds no secrets.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Header {
+    version: u16,
     kind: Kind,
     vault: Id,
     generation: u64,
@@ -114,6 +119,15 @@ fn mac_of(mk: &MasterKey, vault: &Id) -> Result<Hmac<Sha256>> {
 }
 
 impl Header {
+    /// A reader that cannot keep the rescue warning must refuse this vault.
+    pub fn rescue_format(&self) -> bool {
+        self.version == RESCUE_VERSION
+    }
+
+    pub(crate) fn version(&self) -> u16 {
+        self.version
+    }
+
     /// The vault's id.
     pub fn vault(&self) -> Id {
         self.vault
@@ -145,8 +159,9 @@ impl Header {
     fn body(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(HEADER_LEN);
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.version.to_le_bytes());
         out.push(match self.kind {
+            Kind::Personal if self.rescue_format() => RESCUE_KIND,
             Kind::Personal => 1,
             Kind::Team => 2,
         });
@@ -196,17 +211,19 @@ impl Header {
         if take::<4>(&mut rest)? != *MAGIC {
             return Err(damaged());
         }
-        match u16::from_le_bytes(take(&mut rest)?) {
+        let version = u16::from_le_bytes(take(&mut rest)?);
+        match version {
             FORMAT_VERSION => {}
+            RESCUE_VERSION if rest.first() == Some(&RESCUE_KIND) => {}
             v if v > FORMAT_VERSION => return Err(ErrorKind::NewerVersion.into()),
             _ => return Err(damaged()),
         }
         if bytes.len() != HEADER_LEN {
             return Err(damaged());
         }
-        let kind = match take::<1>(&mut rest)? {
-            [1] => Kind::Personal,
-            [2] => Kind::Team,
+        let kind = match (version, take::<1>(&mut rest)?) {
+            (FORMAT_VERSION, [1]) | (RESCUE_VERSION, [RESCUE_KIND]) => Kind::Personal,
+            (FORMAT_VERSION, [2]) => Kind::Team,
             _ => return Err(damaged()),
         };
         let [count] = take::<1>(&mut rest)?;
@@ -214,6 +231,7 @@ impl Header {
             return Err(damaged());
         }
         let mut header = Header {
+            version,
             kind,
             vault: take(&mut rest)?,
             generation: u64::from_le_bytes(take(&mut rest)?),
@@ -313,10 +331,8 @@ pub struct Copies {
     pub unreadable: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn password_slot(
-    vault: &Id,
-    generation: u64,
+    header: &Header,
     password: &Password,
     params: Argon2Params,
     physical_memory: u64,
@@ -325,7 +341,7 @@ fn password_slot(
 ) -> Result<Slot> {
     let mut slot = Slot {
         kind: SLOT_PASSWORD,
-        created: generation,
+        created: header.generation,
         params,
         salt: [0; 16],
         nonce: [0; 24],
@@ -334,7 +350,7 @@ fn password_slot(
     rng.fill(&mut slot.salt)?;
     rng.fill(&mut slot.nonce)?;
     let kek = keys::password_kek(password, &slot.salt, params, physical_memory)?;
-    slot.wrapped = keys::wrap(&kek, &slot.nonce, &slot.aad(vault), mk)?;
+    slot.wrapped = keys::wrap(&kek, &slot.nonce, &slot.aad(header), mk)?;
     Ok(slot)
 }
 
@@ -346,12 +362,33 @@ pub fn new_personal(
     physical_memory: u64,
     rng: &mut impl Rng,
 ) -> Result<(Unlocked, RecoveryKey)> {
+    personal(FORMAT_VERSION, password, params, physical_memory, rng)
+}
+
+/// Make a separate personal vault for unverified content. Old readers
+/// must stop before opening the notes or restoring one of their backups.
+pub fn new_rescue(
+    password: &str,
+    params: Argon2Params,
+    physical_memory: u64,
+    rng: &mut impl Rng,
+) -> Result<(Unlocked, RecoveryKey)> {
+    personal(RESCUE_VERSION, password, params, physical_memory, rng)
+}
+
+fn personal(
+    version: u16,
+    password: &str,
+    params: Argon2Params,
+    physical_memory: u64,
+    rng: &mut impl Rng,
+) -> Result<(Unlocked, RecoveryKey)> {
     let password = Password::new_master(password)?;
     params.check(physical_memory)?;
     let key = MasterKey::random(rng)?;
     let mut vault = Id::default();
     rng.fill(&mut vault)?;
-    build_personal(key, vault, &password, params, physical_memory, rng)
+    build_personal(version, key, vault, &password, params, physical_memory, rng)
 }
 
 /// As [`new_personal`] with a chosen key and id, for tests and vectors.
@@ -365,10 +402,19 @@ pub fn new_personal_for_test(
     rng: &mut impl Rng,
 ) -> Result<(Unlocked, RecoveryKey)> {
     let password = Password::new_master(password)?;
-    build_personal(key, vault, &password, params, physical_memory, rng)
+    build_personal(
+        FORMAT_VERSION,
+        key,
+        vault,
+        &password,
+        params,
+        physical_memory,
+        rng,
+    )
 }
 
 fn build_personal(
+    version: u16,
     key: MasterKey,
     vault: Id,
     password: &Password,
@@ -376,20 +422,28 @@ fn build_personal(
     physical_memory: u64,
     rng: &mut impl Rng,
 ) -> Result<(Unlocked, RecoveryKey)> {
-    let generation = 1;
-    let password = password_slot(
-        &vault,
-        generation,
+    let mut header = Header {
+        version,
+        kind: Kind::Personal,
+        vault,
+        generation: 1,
+        inbox_key: [0; 32],
+        password: None,
+        recovery: None,
+        mac: [0; 32],
+    };
+    header.password = Some(password_slot(
+        &header,
         password,
         params,
         physical_memory,
         &key,
         rng,
-    )?;
+    )?);
     let recovery_key = RecoveryKey::random(rng)?;
     let mut slot = Slot {
         kind: SLOT_RECOVERY,
-        created: generation,
+        created: header.generation,
         params: NO_PARAMS,
         salt: [0; 16],
         nonce: [0; 24],
@@ -399,18 +453,10 @@ fn build_personal(
     slot.wrapped = keys::wrap(
         &recovery_key.kek(&vault)?,
         &slot.nonce,
-        &slot.aad(&vault),
+        &slot.aad(&header),
         &key,
     )?;
-    let mut header = Header {
-        kind: Kind::Personal,
-        vault,
-        generation,
-        inbox_key: [0; 32],
-        password: Some(password),
-        recovery: Some(slot),
-        mac: [0; 32],
-    };
+    header.recovery = Some(slot);
     header.inbox_key = public(&*header.inbox_secret(&key)?);
     header.seal(&key)?;
     let copies = Copies::default();
@@ -428,6 +474,7 @@ pub fn new_team(rng: &mut impl Rng) -> Result<Unlocked> {
     let mut vault = Id::default();
     rng.fill(&mut vault)?;
     let mut header = Header {
+        version: FORMAT_VERSION,
         kind: Kind::Team,
         vault,
         generation: 1,
@@ -695,7 +742,7 @@ pub fn open_with_password_again<D: Disk>(
         let kek = derived.of(&slot.salt, slot.params, || {
             keys::password_kek(&password, &slot.salt, slot.params, physical_memory)
         })?;
-        slot.open(&kek, &header.vault)
+        slot.open(&kek, header)
     })
 }
 
@@ -708,7 +755,7 @@ pub fn open_with_recovery<D: Disk>(
     choose(disk, paths, |header| {
         let slot = header.recovery.ok_or(ErrorKind::WrongSecretOrDamaged)?;
         let kek = recovery.kek(&header.vault)?;
-        slot.open(&kek, &header.vault)
+        slot.open(&kek, header)
     })
 }
 
@@ -746,7 +793,7 @@ pub fn check_password(header: &Header, password: &str, physical_memory: u64) -> 
     let slot = header.password.ok_or(ErrorKind::WrongSecretOrDamaged)?;
     let password = Password::new(password);
     let kek = keys::password_kek(&password, &slot.salt, slot.params, physical_memory)?;
-    header.verify(&slot.open(&kek, &header.vault)?)
+    header.verify(&slot.open(&kek, header)?)
 }
 
 /// The same for a short password.
@@ -764,7 +811,7 @@ pub fn check_quick(
 pub fn check_recovery(header: &Header, recovery: &RecoveryKey) -> Result<()> {
     let slot = header.recovery.ok_or(ErrorKind::WrongSecretOrDamaged)?;
     let kek = recovery.kek(&header.vault)?;
-    header.verify(&slot.open(&kek, &header.vault)?)
+    header.verify(&slot.open(&kek, header)?)
 }
 
 /// Opens a team's local vault with the key kept in the personal vault.
@@ -905,8 +952,7 @@ pub fn change_password<D: Disk>(
     let mut header = unlocked.header.clone();
     header.generation = generation;
     header.password = Some(password_slot(
-        &header.vault,
-        generation,
+        &header,
         &password,
         params,
         physical_memory,

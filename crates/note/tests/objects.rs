@@ -66,6 +66,12 @@ fn samples() -> Vec<Object> {
         text: "## 議題\n".into(),
     });
     out.push(Object::Merged { into: Id([5; 16]) });
+    for rescued in [false, true] {
+        out.push(Object::Settings(Settings {
+            backups: "folder".into(),
+            rescued,
+        }));
+    }
     out
 }
 
@@ -81,6 +87,21 @@ fn everything_comes_back() {
 /// The bytes are fixed: a change of format has to be meant.
 #[test]
 fn vectors() {
+    let settings = |rescued| {
+        Object::Settings(Settings {
+            backups: String::new(),
+            rescued,
+        })
+    };
+    let old = [0xA2, 0, 6, 1, 0x60];
+    assert_eq!(**settings(false).to_bytes().unwrap(), old);
+    assert_eq!(Object::from_bytes(&old).unwrap(), settings(false));
+    assert_eq!(
+        **settings(true).to_bytes().unwrap(),
+        [0xA3, 0, 6, 1, 0x60, 2, 0xF5]
+    );
+    // Explicit false is not a second spelling of the original settings.
+    assert!(Object::from_bytes(&[0xA3, 0, 6, 1, 0x60, 2, 0xF4]).is_err());
     let tag = Object::Tag { name: "a".into() };
     assert_eq!(**tag.to_bytes().unwrap(), [0xA2, 0, 2, 1, 0x61, b'a']);
     let mut note = Note::new(256);

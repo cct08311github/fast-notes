@@ -34,6 +34,8 @@ use crate::{
     Stored as Part, Taken, Team, VersionId, Write,
 };
 
+pub mod rescue;
+
 /// Why nothing was saved. What is shown stays as it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveError {
@@ -327,10 +329,12 @@ impl<D: Disk> Library<D> {
     /// Keeps what the user has set up.
     pub fn set(
         &mut self,
-        settings: Settings,
+        mut settings: Settings,
         clock: &impl Clock,
         rng: &mut impl Rng,
     ) -> Result<(), SaveError> {
+        // Changing the backup folder can never verify rescued contents.
+        settings.rescued |= self.settings().rescued;
         let change = Change::Put(Settings::id(), Object::Settings(settings));
         self.commit(vec![change], clock, rng)
     }

@@ -189,8 +189,8 @@ fn a_vault_on_disk_is_made_locked_and_unlocked() {
     assert!(place.open(&typed(first)).is_err());
 
     // What is told when the record outside is gone and a copy of the header is damaged.
-    std::fs::remove_dir_all(root.join("anchors")).unwrap();
-    std::fs::write(root.join("vault/vault.hdr2"), "x").unwrap();
+    std::fs::remove_dir_all(root.join("data/anchors")).unwrap();
+    std::fs::write(root.join("data/vault/vault.hdr2"), "x").unwrap();
     let opened = place.unlock(&typed(password)).unwrap();
     let desk = Desk::new(opened, fastnotes_vault::env::SystemClock, SystemRng, 0);
     let warning = desk.warning().unwrap();
@@ -208,7 +208,7 @@ fn a_team_space_is_made_and_opens_with_the_personal_notes() {
     made.mine
         .start_writing(true, &fastnotes_vault::env::SystemClock)
         .unwrap();
-    assert!(!root.join("spaces").exists());
+    assert!(!root.join("data/spaces").exists());
 
     let team = place.found_space(&mut made.mine).unwrap();
     let mut desk = Desk::new(made, fastnotes_vault::env::SystemClock, SystemRng, 0);
@@ -227,9 +227,9 @@ fn a_team_space_is_made_and_opens_with_the_personal_notes() {
     drop(opened);
 
     // The files of the space are gone: nothing is made in their place.
-    let space = std::fs::read_dir(root.join("spaces")).unwrap();
+    let space = std::fs::read_dir(root.join("data/spaces")).unwrap();
     let space = space.flatten().next().unwrap().path();
-    std::fs::rename(&space, root.join("spaces/other")).unwrap();
+    std::fs::rename(&space, root.join("data/spaces/other")).unwrap();
     let opened = place.unlock(&secret).unwrap();
     assert!(opened.team.is_none());
     assert!(opened.trouble.as_ref().unwrap().contains("無法開啟"));
@@ -248,7 +248,7 @@ fn older_headers_in_the_vault_folder_are_told_of_before_and_after_they_are_repla
     let (first, password) = ("夠長的主密碼 一二三四五六", "另一個夠長的主密碼 七八九十");
     place.create(first).unwrap();
     let typed = |text: &str| Secret::Password(Zeroizing::new(text.into()));
-    let copies = ["vault/vault.hdr", "vault/vault.hdr2"].map(|name| root.join(name));
+    let copies = ["data/vault/vault.hdr", "data/vault/vault.hdr2"].map(|name| root.join(name));
     let old = std::fs::read(&copies[0]).unwrap();
     let mut vault = place.open(&typed(first)).unwrap();
     place.change_password(&mut vault, password).unwrap();
@@ -282,4 +282,43 @@ fn a_note_that_was_taken_into_another_is_not_written_over() {
     assert!(desk.open(other).is_none());
     assert_eq!(desk.open_note(), Some(id));
     assert_eq!(kept(&desk), merged);
+}
+
+#[test]
+fn a_newer_header_calls_for_an_update_instead_of_rescue() {
+    use fastnotes_vault::segment::file_name;
+    use std::fs;
+
+    let root = folder("warning-rescue");
+    let place = Place::new(&root, 256 << 20);
+    let (_, key) = place.create("long enough password").unwrap();
+    let secret = Secret::Recovery(key);
+    let warning = || {
+        let notes = place.unlock(&secret).unwrap();
+        let desk = Desk::new(notes, fastnotes_vault::env::SystemClock, SystemRng, 0);
+        desk.warning().unwrap()
+    };
+    let dir = root.join("data/vault/live");
+    let part = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    fs::copy(part, dir.join(file_name(&[0xee; 16]))).unwrap();
+    let words = warning();
+    assert!(words.contains("主密碼") && words.contains("救援到新庫"));
+
+    let header = root.join("data/vault/vault.hdr");
+    let mut bytes = fs::read(&header).unwrap();
+    bytes[4..6].copy_from_slice(&[255, 127]);
+    fs::write(header, bytes).unwrap();
+    let words = warning();
+    assert!(words.contains("更新程式") && !words.contains("救援到新庫"));
+}
+
+#[test]
+fn generic_store_errors_do_not_suggest_unavailable_rescue_buttons() {
+    for kind in [ErrorKind::Unusable, ErrorKind::Damaged] {
+        let words = fastnotes_app::desk::explain_store(kind);
+        assert!(
+            words.contains("保留") && !words.contains("救援到新庫"),
+            "{words}"
+        );
+    }
 }

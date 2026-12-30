@@ -31,6 +31,8 @@ pub enum Home {
 /// The vaults that are open.
 #[derive(Debug)]
 pub struct Vaults<D: Disk> {
+    /// Opened explicitly from a rescue folder, where rescue is not offered again.
+    pub(crate) selected_rescue: bool,
     /// The personal one.
     pub mine: Library<D>,
     /// That of the team space, if there is one.
@@ -61,6 +63,7 @@ impl<D: Disk> Vaults<D> {
     /// The personal vault alone.
     pub fn alone(mine: Library<D>) -> Self {
         Vaults {
+            selected_rescue: false,
             mine,
             team: None,
             trouble: None,

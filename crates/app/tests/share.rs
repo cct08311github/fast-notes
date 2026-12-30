@@ -372,7 +372,7 @@ fn a_code_is_good_for_one() {
     let place = one.place.clone();
     one.desk().stop_asking(&place).unwrap();
     assert_eq!(one.desk().standing(), Standing::None);
-    let spaces = std::fs::read_dir(root.join("one/spaces")).unwrap();
+    let spaces = std::fs::read_dir(root.join("one/data/spaces")).unwrap();
     assert_eq!(spaces.count(), 0);
     one.again();
 }
@@ -470,19 +470,19 @@ fn letting_in_goes_on_where_it_stopped() {
         copy_all(&root.join(from), &root.join(to));
     };
     manager.desk = None;
-    copy("manager/vault", "kept");
-    copy("manager/anchors", "kept-anchors");
+    copy("manager/data/vault", "kept");
+    copy("manager/data/anchors", "kept-anchors");
     manager.again();
     manager.sync();
     manager.desk().admit(invite).unwrap();
     manager.sync();
     manager.desk = None;
-    copy("kept", "manager/vault");
+    copy("kept", "manager/data/vault");
     let anchors = root.join("kept-anchors");
     for file in std::fs::read_dir(anchors).unwrap().flatten() {
         // Only the marks of the personal vault are those of before.
-        let there = root.join("manager/anchors").join(file.file_name());
-        if !std::fs::read_dir(root.join("manager/spaces"))
+        let there = root.join("manager/data/anchors").join(file.file_name());
+        if !std::fs::read_dir(root.join("manager/data/spaces"))
             .unwrap()
             .flatten()
             .any(|space| {
@@ -499,12 +499,12 @@ fn letting_in_goes_on_where_it_stopped() {
 
     // The same on the other side.
     other.desk = None;
-    copy("other/vault", "kept");
-    copy("other/anchors", "kept-anchors");
+    copy("other/data/vault", "kept");
+    copy("other/data/anchors", "kept-anchors");
     other.again();
     assert!(other.trip().joined);
     other.desk = None;
-    copy("kept", "other/vault");
+    copy("kept", "other/data/vault");
     let secret = Secret::Password(Zeroizing::new(PASSWORD.into()));
     let opened = other.place.unlock(&secret).unwrap();
     let mut desk = Desk::new(opened, SystemClock, SystemRng, 0);
@@ -767,7 +767,7 @@ fn restore(computer: &mut Computer, root: &Path, copy: &Path) {
 
 /// How many spaces a computer has a vault of.
 fn spaces(root: &Path) -> usize {
-    std::fs::read_dir(root.join("spaces")).unwrap().count()
+    std::fs::read_dir(root.join("data/spaces")).unwrap().count()
 }
 
 /// A computer whose vault was put back from a copy, and that wrote something after it.
@@ -784,7 +784,8 @@ fn put_back(name: &str, manages: bool) -> (Computer, Computer, PathBuf, [Id; 2])
     two.sync();
     let at = one.place.clone();
     let dirs = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path());
-    let at = dirs.filter(|dir| format!("{at:?}").contains(&format!("{:?}", dir.join("vault"))));
+    let at = dirs
+        .filter(|dir| format!("{at:?}").contains(&format!("{:?}", dir.join("data").join("vault"))));
     let at = at.last().unwrap();
     one.desk = None;
     copy_all(&at, &root.join("copy"));
@@ -1610,13 +1611,13 @@ fn what_cannot_be_read_of_the_old_vault_stays_there_and_holds_nothing_up() {
             .unwrap(),
     );
     let mut before = Vec::new();
-    files_in(&at.join("spaces"), "att", &mut before);
+    files_in(&at.join("data/spaces"), "att", &mut before);
     // It is made ready to be sent, and goes with the next trip.
     other.desk().open(id).unwrap();
     other.type_in("週會", "一\n二\n").unwrap();
     assert!(other.trip().again);
     let mut made = Vec::new();
-    files_in(&at.join("spaces"), "att", &mut made);
+    files_in(&at.join("data/spaces"), "att", &mut made);
     made.retain(|path| !before.contains(path));
     assert!(!made.is_empty());
     for path in &made {
@@ -1745,7 +1746,7 @@ fn an_old_vault_that_does_not_open_stays_there_and_holds_nothing_up() {
             name.starts_with("李美玲")
         })
         .unwrap();
-    let old = std::fs::read_dir(at.join("spaces")).unwrap().next();
+    let old = std::fs::read_dir(at.join("data/spaces")).unwrap().next();
     let old = old.unwrap().unwrap().path();
 
     let place = manager.place.clone();
@@ -2061,7 +2062,7 @@ fn a_space_that_was_shared_after_the_backup_is_left_aside() {
     manager.desk().add_person("王主任").unwrap();
 
     // Backed up while the space could not be opened.
-    let (spaces, away) = (root.join("manager/spaces"), root.join("manager/away"));
+    let (spaces, away) = (root.join("manager/data/spaces"), root.join("manager/away"));
     manager.desk = None;
     std::fs::rename(&spaces, &away).unwrap();
     let opened = place.unlock(&password()).unwrap();
@@ -2083,9 +2084,12 @@ fn a_space_that_was_shared_after_the_backup_is_left_aside() {
     let found = Found::look(&root.join("backups")).unwrap();
     let restored = place.restore(&found, &password()).unwrap();
     assert_eq!(restored.missing.len(), 1);
-    assert!(restored.missing[0].left.is_some());
+    assert!(restored.missing[0].is_some());
     let words = restored.words().1.unwrap();
-    assert!(words.contains("備份裡沒有團隊空間，沒有還原它"), "{words}");
+    assert!(
+        words.contains("備份裡沒有一個團隊空間，沒有還原它"),
+        "{words}"
+    );
     let shared = contents(&share);
     let opened = place.unlock(&password()).unwrap();
     assert!(opened.trouble.as_ref().unwrap().contains("重新加入"));
@@ -2098,7 +2102,7 @@ fn a_space_that_was_shared_after_the_backup_is_left_aside() {
     drop(desk);
     assert_eq!(contents(&share), shared);
     // What was written is still there, with the notes that were put aside.
-    let aside = Place::new(&restored.old.unwrap(), 256 << 20);
+    let aside = Place::of(&restored.old.unwrap(), 256 << 20);
     let opened = aside.unlock(&password()).unwrap();
     assert_eq!(opened.note(note).unwrap().text, "共用之後寫的");
 }
@@ -2170,7 +2174,7 @@ fn what_was_brought_and_not_stored_is_missed_before_the_space_is_made_anew() {
     let brought = trip.run(move_new);
     // What is brought is first kept as a file below `att`, so a file in the place of that
     // folder makes storing fail. Nothing in it is open, so it can be moved on any system.
-    let spaces = root.join("manager").join("spaces");
+    let spaces = root.join("manager").join("data").join("spaces");
     let space = std::fs::read_dir(&spaces).unwrap().next().unwrap().unwrap();
     let kept = space.path().join("att");
     std::fs::rename(&kept, root.join("aside")).unwrap();

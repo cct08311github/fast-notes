@@ -258,3 +258,97 @@ fn a_shared_one_is_read_with_its_own_key_only() {
         }
     }
 }
+
+#[test]
+fn rescue_does_not_report_destination_failures_as_source_loss() {
+    let (from, original) = vault();
+    let to = new_team(&mut CountingRng(87)).unwrap();
+    let target = Layout::new(Path::new("new"), Path::new("a"), &to.header.vault());
+    let mut disk = MemDisk::default();
+    let data = bytes(81);
+    let file = add(&mut disk, &original, &from, &mut &data[..], &mut SystemRng).unwrap();
+    let old = path(&original, &file.id);
+    let new = path(&target, &file.id);
+    for corrupt in [false, true] {
+        if corrupt {
+            let mut bad = disk.bytes(&old).unwrap().to_vec();
+            *bad.last_mut().unwrap() ^= 1;
+            disk.put(&old, bad);
+        }
+        let before = disk.bytes(&old).unwrap().to_vec();
+        let open = Attachment::for_rescue(&mut disk, &original, &from, file.id).unwrap();
+        for n in 0.. {
+            let mut dest = MemDisk::default();
+            dest.fail_at(n, Fault::Once);
+            let result = open.rescue_into(&mut disk, &mut dest, &target, &to, &mut SystemRng);
+            assert_eq!(disk.bytes(&old).unwrap(), before);
+            if dest.operations() > n {
+                assert!(result.is_err(), "destination failure at step {n}");
+                dest.heal();
+                if dest.bytes(&new).is_some() {
+                    // A failed read-back may leave a complete file. A failed
+                    // removal can leave an incomplete one, never readable.
+                    let check = read(&mut dest, &target, &to, &file);
+                    if corrupt {
+                        assert!(check.is_err());
+                    } else {
+                        assert!(check.unwrap() == data);
+                    }
+                }
+                continue;
+            }
+            let expected = if corrupt {
+                RescueCopy::Skipped(ErrorKind::Damaged)
+            } else {
+                RescueCopy::Saved(file)
+            };
+            assert_eq!(result.unwrap(), expected);
+            assert_eq!(dest.bytes(&new).is_none(), corrupt);
+            break;
+        }
+    }
+}
+
+#[test]
+fn rescue_infers_inline_lengths_including_exact_chunk_boundaries() {
+    let (from, original) = vault();
+    let to = new_team(&mut CountingRng(87)).unwrap();
+    let target = Layout::new(Path::new("new"), Path::new("a"), &to.header.vault());
+    let mut disk = MemDisk::default();
+    let mut dest = MemDisk::default();
+    for len in [0, CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK] {
+        let data = bytes(len);
+        let file = add(&mut disk, &original, &from, &mut &data[..], &mut SystemRng).unwrap();
+        let open = Attachment::for_rescue(&mut disk, &original, &from, file.id).unwrap();
+        let mut write =
+            |dest: &mut MemDisk| open.rescue_into(&mut disk, dest, &target, &to, &mut SystemRng);
+        assert_eq!(write(&mut dest).unwrap(), RescueCopy::Saved(file));
+        assert_eq!(write(&mut dest).unwrap_err().kind, ErrorKind::Exists);
+        assert!(read(&mut dest, &target, &to, &file).unwrap() == data);
+        if len == CHUNK || len == 2 * CHUNK {
+            let old = path(&original, &file.id);
+            let good = disk.bytes(&old).unwrap().to_vec();
+            for extra in [1, 16] {
+                let mut bad = good.clone();
+                bad.resize(bad.len() + extra, 0);
+                disk.put(&old, bad);
+                let result = Attachment::for_rescue(&mut disk, &original, &from, file.id);
+                assert!(matches!(result, Err(e) if e.kind == ErrorKind::Damaged));
+            }
+            let mut short = good.clone();
+            short.truncate(file_len(0) as usize - 1);
+            disk.put(&old, short);
+            let result = Attachment::for_rescue(&mut disk, &original, &from, file.id);
+            assert!(matches!(result, Err(e) if e.kind == ErrorKind::Damaged));
+            // An extra byte and tag look like a real chunk by length alone.
+            let mut bad = good;
+            bad.resize(bad.len() + 17, 0);
+            disk.put(&old, bad);
+            let checked = Attachment::for_rescue(&mut disk, &original, &from, file.id).unwrap();
+            let mut empty = MemDisk::default();
+            let copy = checked.rescue_into(&mut disk, &mut empty, &target, &to, &mut SystemRng);
+            assert_eq!(copy.unwrap(), RescueCopy::Skipped(ErrorKind::Damaged));
+            assert!(empty.bytes(&path(&target, &file.id)).is_none());
+        }
+    }
+}

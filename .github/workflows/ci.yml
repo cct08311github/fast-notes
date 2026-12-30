@@ -13,8 +13,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.label.name }}
-  cancel-in-progress: true
+  # On main every commit has a group of its own, because a group also drops the run that waits in it. Nothing
+  # on main is cancelled: a release must not be cut off, also not by a run started by hand.
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}-${{ github.event.label.name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   check:
@@ -127,6 +129,10 @@ jobs:
             }
           }
           if ($found) { throw "the program names: $(($found | Sort-Object -Unique) -join ', ')" }
+      # The release job publishes exactly these files. Refuses release notes that do not fit the version.
+      - name: Pack the download
+        if: runner.os == 'Windows' && env.FULL == 'true'
+        run: python -X utf8 tools/pack.py target/release/fastnotes-trial.exe release
       # Names the calls that a log from this very build has in it (see log/SPEC.md of fast-common).
       - if: runner.os == 'Windows' && env.FULL == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -168,6 +174,14 @@ jobs:
           if ($run.ExitCode -ne 0) { throw "measuring failed" }
           Get-Content -Encoding utf8 out/measure.txt
           Remove-Item out/measure.err
+      # Only once the program has drawn and been measured is it offered for release.
+      - if: runner.os == 'Windows' && env.FULL == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: FastNotes-win-x64
+          path: release/
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && runner.os == 'Windows'
         with:
@@ -201,3 +215,85 @@ jobs:
           echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
       - name: Check the dependencies
         run: cargo deny --locked check
+      - name: Test the tools
+        run: python3 -X utf8 -m unittest discover -s tools
+      # THIRD-PARTY-LICENSES.txt must be what the dependencies and the toolchain give now.
+      - name: Check the licence notices
+        run: |
+          cargo fetch --locked
+          python3 tools/licences.py --check
+
+  # Merging to main releases a version whose notes name it: see docs/release.md. The files are the ones checked above.
+  release:
+    needs: [check, supply-chain]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+      # To sign a statement that this workflow made the download.
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Get the files and see whether this version is due
+        id: files
+        shell: bash
+        run: |
+          # A re-run can leave the files of an earlier attempt under the same name: take the newest of all pages.
+          found=$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.name == "FastNotes-win-x64" and (.expired | not)) | "\(.created_at) \(.id)"')
+          id=$(sort <<< "$found" | tail -n 1 | awk '{ print $2 }')
+          if [ -z "$id" ]; then
+            echo "::error::This run has no files named FastNotes-win-x64."
+            exit 1
+          fi
+          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > artifact.zip
+          unzip -q artifact.zip -d release
+          cd release
+          version=$(cat version.txt)
+          [[ "$version" =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){3}$ ]]
+          title=$(head -n 1 release-notes.md | tr -d '\r')
+          if [ "$title" = '## 尚未發佈' ]; then
+            echo "Version $version is not to be released yet."
+            exit 0
+          fi
+          if [[ "$title" != "## $version" && "$title" != "## $version　"* ]]; then
+            echo "::error::The release notes are headed '$title', not version $version."
+            exit 1
+          fi
+          releases=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | "\(.tag_name) \(.draft)"')
+          if grep -Fxq "v$version false" <<< "$releases"; then
+            echo "Version $version is already released."
+            exit 0
+          fi
+          if grep -Fxq "v$version true" <<< "$releases"; then
+            echo "::error::There is a draft of v$version. Look at it and remove it first."
+            exit 1
+          fi
+          tags=$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/v$version" --jq '.[].ref')
+          if grep -Fxq "refs/tags/v$version" <<< "$tags"; then
+            echo "::error::The tag v$version exists without a release."
+            exit 1
+          fi
+          zip="FastNotes-$version-win-x64.zip"
+          [ "$(awk '{ print $2 }' "$zip.sha256")" = "$zip" ]
+          sha256sum --check --strict "$zip.sha256"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Certify where the download comes from
+        if: steps.files.outputs.version
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/FastNotes-${{ steps.files.outputs.version }}-win-x64.zip
+      - name: Publish the release
+        if: steps.files.outputs.version
+        shell: bash
+        env:
+          VERSION: ${{ steps.files.outputs.version }}
+        run: |
+          zip="release/FastNotes-$VERSION-win-x64.zip"
+          gh release create "v$VERSION" "$zip" "$zip.sha256" \
+            --target "$GITHUB_SHA" --title "FastNotes $VERSION" --notes-file release/release-notes.md
