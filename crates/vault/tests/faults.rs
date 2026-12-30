@@ -54,6 +54,8 @@ struct Faulty {
     disk: MemDisk,
     rule: Rule,
     synced: Vec<PathBuf>,
+    // A file can shrink between the length query and the first read.
+    extra_length: u64,
 }
 
 impl Faulty {
@@ -62,6 +64,7 @@ impl Faulty {
             disk,
             rule: Box::new(|_, _, _| None),
             synced: Vec::new(),
+            extra_length: 0,
         }
     }
 
@@ -105,7 +108,7 @@ impl Disk for Faulty {
         self.disk.write_at(&file.0, at, data)
     }
     fn len(&mut self, file: &Self::File) -> Result<u64> {
-        self.disk.len(&file.0)
+        Ok(self.disk.len(&file.0)? + self.extra_length)
     }
     fn sync_file(&mut self, file: &Self::File) -> Result<()> {
         self.disk.sync_file(&file.0)
@@ -346,6 +349,111 @@ fn rescue_skips_bad_reads_but_ordinary_replay_reports_them() {
     });
     let result = read_segment(&mut source, &path, &v.u.key, &id, 0, None);
     assert!(matches!(result, Err(e) if e.kind == ErrorKind::Io));
+}
+
+#[test]
+fn rescue_keeps_verified_records_before_an_unexpected_end_of_file() {
+    use fastnotes_vault::segment::{read_segment, rescue_segment};
+
+    let mut disk = MemDisk::default();
+    let v = Vault::personal(&mut disk, "short-read");
+    let (_, mut writer) = v.writer(&mut disk);
+    let rows = [record(1, b"whole", vec![]), record(2, b"cut", vec![])];
+    writer
+        .commit(&mut disk, &v.u.key, &rows, &At(NOW), &mut SystemRng)
+        .unwrap();
+    let path = segment_path(&v.l, &writer);
+    let id = v.u.header.vault();
+    let bytes = disk.bytes(&path).unwrap().to_vec();
+    let start = fastnotes_vault::segment::RECORDS_START as usize;
+    for end in [
+        start,
+        start + rows[0].stored_len() as usize + 2,
+        bytes.len(),
+    ] {
+        let mut source = Faulty::new(disk.clone());
+        source.disk.put(&path, bytes[..end].to_vec());
+        source.extra_length = (bytes.len() - end) as u64 + 1;
+        let mut ids = Vec::new();
+        let scan = rescue_segment(&mut source, &path, &v.u.key, &id, |r| {
+            ids.push(r.object);
+            Ok(())
+        })
+        .unwrap();
+        let count = usize::from(end > start) + usize::from(end == bytes.len());
+        assert_eq!(ids, [[1; 16], [2; 16]][..count]);
+        assert!(scan.damaged && scan.read_failed && !scan.limited);
+        let replay = read_segment(&mut source, &path, &v.u.key, &id, 0, None);
+        assert!(matches!(replay, Err(e) if e.kind == ErrorKind::Damaged));
+        assert_eq!(source.disk.bytes(&path), Some(&bytes[..end]));
+    }
+}
+
+#[test]
+fn rescue_carries_markers_only_between_adjacent_readable_pages() {
+    use fastnotes_vault::segment::{rescue_segment, FILE_HEADER_LEN, RECORDS_START};
+
+    for tail in [false, true] {
+        let mut disk = MemDisk::default();
+        let v = Vault::personal(&mut disk, "page-read");
+        let (_, mut writer) = v.writer(&mut disk);
+        let start = if tail {
+            FILE_HEADER_LEN + 8
+        } else {
+            RECORDS_START as usize
+        };
+        let mut large = record(1, &[], vec![]);
+        let len = (start / 4096 + 2) * 4096 - 2 - start - large.stored_len() as usize;
+        large.content.resize(len, 7);
+        let rows = [large, record(2, b"across two pages", vec![])];
+        writer
+            .commit(&mut disk, &v.u.key, &rows, &At(NOW), &mut SystemRng)
+            .unwrap();
+        let live = segment_path(&v.l, &writer);
+        let bytes = disk.bytes(&live).unwrap();
+        let (path, mut data) = if tail {
+            let mut saved = bytes[..FILE_HEADER_LEN].to_vec();
+            saved.extend(RECORDS_START.to_le_bytes());
+            saved.extend(&bytes[RECORDS_START as usize..]);
+            (v.l.recovered.join("saved.tail"), saved)
+        } else {
+            (live, bytes.to_vec())
+        };
+        let page = (start / 4096 + 1) * 4096;
+        assert_eq!(&data[page + 4094..page + 4098], b"FNR1");
+        for gap in [false, true] {
+            if gap {
+                data.truncate(start);
+                data.resize(page + 8192, 0);
+                data[page - 2..page].copy_from_slice(b"FN");
+                data[page + 4096..page + 4098].copy_from_slice(b"R1");
+            }
+            let mut source = Faulty::new(disk.clone());
+            source.disk.put(&path, data.clone());
+            let mut bulk = true;
+            source.rule(move |_, op, _| {
+                if op == Op::Read(start as u64) && (bulk || !gap) {
+                    bulk = false;
+                    return Some(ErrorKind::Io);
+                }
+                (gap && op == Op::Read(page as u64)).then_some(ErrorKind::Io)
+            });
+            let mut ids = Vec::new();
+            let scan = rescue_segment(&mut source, &path, &v.u.key, &v.u.header.vault(), |r| {
+                ids.push(r.object);
+                Ok(())
+            })
+            .unwrap();
+            assert!(scan.read_failed && scan.damaged);
+            if gap {
+                assert!(ids.is_empty());
+                assert_eq!(scan.tried, 0);
+            } else {
+                assert_eq!(ids, [[2; 16]]);
+            }
+            assert_eq!(source.disk.bytes(&path), Some(data.as_slice()));
+        }
+    }
 }
 
 #[test]

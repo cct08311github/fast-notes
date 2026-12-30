@@ -1247,16 +1247,18 @@ fn rescue_is_offered_even_when_the_notes_cannot_be_opened() {
     let frame = Frame::new(&notes);
     assert_eq!(showing(), "failed");
     assert_eq!(rescue_choices(), (true, true));
+    assert!(says("讀寫磁碟失敗"), "{:?}", told());
     frame.picture("rescue-choices");
     rescue_into(Path::new(r"\\example.invalid\share"));
     assert_eq!(showing(), "failed");
-    assert!(says("這台電腦"));
+    assert!(says("讀寫磁碟失敗") && says("這台電腦"), "{:?}", told());
     rescue_into(&out);
     frame.until_shown("rescue");
     fill_rescue(&frame, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
     frame.press(VK_RETURN, false);
     frame.until_shown("failed");
-    assert!(says("鎖定檔"));
+    assert!(says("讀寫磁碟失敗") && says("鎖定檔"), "{:?}", told());
+    assert!(!says("這台電腦"));
     assert!(!out.join(RESCUED).exists());
     rescue_into(&out);
     frame.until_shown("rescue");
@@ -1278,7 +1280,11 @@ fn a_released_restore_lock_allows_rescue_and_reopening_from_the_failure_notice()
     // A restore of this version was interrupted.
     std::fs::create_dir_all(notes.join("restoring")).unwrap();
     std::fs::write(notes.join("restoring/restored"), "before-restore-1\n").unwrap();
-    let lock = std::fs::File::create_new(notes.join("restore.lock")).unwrap();
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(notes.join("restore.lock"))
+        .unwrap();
     let before = originals(&notes);
     let failed = || {
         lock.try_lock().unwrap();
@@ -2059,6 +2065,58 @@ fn a_restore_says_on_the_smallest_window_that_there_may_be_newer_backups() {
 }
 
 #[test]
+fn the_overview_names_a_folder_only_if_there_are_files_to_keep() {
+    let root = folder("frame-overview");
+    drop(begun(&root));
+    let name = "before-restore-12345678901234567890";
+    for old in [false, true] {
+        let mut record = format!("{name}\n");
+        if old {
+            let folder = root.join(name).join("vault");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("vault.hdr"), [1]).unwrap();
+            for word in ["old", "newer", "missing"] {
+                for i in 0..50 {
+                    record += &format!("{word} {}{i:02}\n", "W".repeat(62));
+                }
+            }
+        } else {
+            record += &"missing\n".repeat(50);
+            record = record.repeat(4);
+        }
+        let mark = root.join("data/restored");
+        std::fs::write(&mark, record).unwrap();
+        let frame = Frame::new(&root);
+        frame.resize(300, 200);
+        let (w, h) = frame.inside();
+        answer_password(&frame);
+        frame.until_shown("left");
+        assert!(says("第 1／"), "{:?}", told());
+        assert_eq!(says("before-restore-"), old);
+        let mut seen = String::new();
+        for _ in 0..40 {
+            let words = told().unwrap();
+            assert_eq!(showing(), "left");
+            assert!(mark.is_file());
+            for place in notice_places().unwrap() {
+                assert!(within(place, [0., 0., w, h]), "{words}");
+            }
+            seen.push_str(&words);
+            frame.key(VK_NEXT, false);
+            if told().unwrap() == words {
+                break;
+            }
+        }
+        assert!(seen.contains("另外還有 47 個團隊空間"));
+        assert_eq!(seen.contains(name), old);
+        assert_eq!(seen.contains(&format!("{}02", "W".repeat(62))), old);
+        assert!(!seen.contains(&format!("{}03", "W".repeat(62))));
+        understood(&frame);
+        assert!(!mark.exists());
+    }
+}
+
+#[test]
 fn a_long_warning_is_all_there_on_the_smallest_window() {
     let root = folder("frame-tall");
     drop(begun(&root));
@@ -2171,7 +2229,22 @@ fn a_long_warning_is_all_there_on_the_smallest_window() {
     assert!(root.join("data/restored").is_file());
     frame.picture("80-long-notice");
     frame.resize(300, 200);
-    // The page button disappeared. A fresh Enter works without another Tab.
+    // The page button disappeared. A fresh Tab starts on the previous-page
+    // button, and another one gives keyboard focus to the next-page button.
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    assert!(says("第 1／"), "{:?}", told());
+    frame.key(VK_TAB, false);
+    let [x, y, w, h] = notice_places().unwrap()[3];
+    // SAFETY: a window of this thread.
+    let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(frame.0) } as f32 / 96.;
+    let p = ((x + w / 2.) * scale) as isize | ((((y + h / 2.) * scale) as isize) << 16);
+    frame.send(WM_LBUTTONDOWN, 1, p);
+    frame.send(WM_LBUTTONUP, 0, p);
+    assert!(says("第 2／"), "{:?}", told());
+    frame.resize(1000, 720);
+    assert_eq!(notice_places().unwrap().len(), 2);
+    // The focused button was clicked and then disappeared. No Tab is needed.
     understood(&frame);
 
     for open in [false, true] {

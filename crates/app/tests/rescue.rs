@@ -474,6 +474,24 @@ fn no_data_or_no_authentic_header_means_no_output() {
 }
 
 #[test]
+fn running_out_of_scan_budget_is_not_an_empty_vault() {
+    let (parent, place, mut notes, recovery) = fixture("scan-budget");
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    let source = parent.join("source");
+    let (_, live) = segments(&source);
+    let mut bytes = fs::read(&live).unwrap();
+    bytes.truncate(RECORDS_START as usize);
+    bytes.extend(b"FNR1".repeat(32_768));
+    fs::write(&live, bytes).unwrap();
+    let before = snapshot(&source);
+    let result = place.rescue(&parent, &recovery, NEW, stop());
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::TooLarge));
+    assert!(!parent.join(RESULT).exists());
+    assert!(snapshot(&source) == before);
+}
+
+#[test]
 fn failed_directory_reads_are_not_an_empty_vault() {
     use fastnotes_note::library::rescue::Rescue;
     use fastnotes_vault::disk::{Fault, MemDisk};
@@ -949,6 +967,14 @@ fn completed_rescue_survives_loss_of_the_original_and_requires_its_own_marker() 
     assert_eq!(read.note(A).unwrap().text, TEXT);
     drop(read);
     let marker = fs::read(root.join("rescue.ok")).unwrap();
+    // A staged mark cannot be opened, even alongside a full-size final file.
+    let staging = root.join("rescue.pending");
+    assert!(!staging.exists());
+    fs::write(&staging, &marker).unwrap();
+    let staged = snapshot(&root);
+    assert!(empty.rescued(&root).is_err());
+    assert!(snapshot(&root) == staged);
+    fs::rename(staging, root.join("previous-stage")).unwrap();
     for marker in [&[0; 16][..], &[0; 4]] {
         fs::write(root.join("rescue.ok"), marker).unwrap();
         assert!(empty.rescued(&root).is_err());
@@ -1091,6 +1117,7 @@ fn conflicting_versions_survive_but_an_unreadable_object_is_never_imported() {
     let rows = [
         record(A, 101, data("second")),
         record(B, 102, Zeroizing::new(vec![255])),
+        record(B, 102, Zeroizing::new(vec![255])),
         record(A, 100, data("first")),
         record(A, 101, data("second")),
         // A delete tied with a Put sorts last, even with an earlier time.
@@ -1118,7 +1145,8 @@ fn conflicting_versions_survive_but_an_unreadable_object_is_never_imported() {
     drop(segment);
     let before = snapshot(&source);
     let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
-    assert_eq!(saved.report.rejected, 1);
+    assert_eq!(saved.report.rejected, 2);
+    assert!(saved.words().contains("略過記錄 2 次"));
     assert_eq!(saved.report.conflicts, 3);
     assert_eq!(saved.report.versions, 4);
     assert!(saved.words().contains("衝突"));

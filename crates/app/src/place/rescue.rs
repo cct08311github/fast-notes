@@ -26,6 +26,7 @@ use super::{aside, failed, move_notice, present, Place, Secret, RECORD, RESTORES
 
 const NAME: &str = "FastNotes-救援-未驗證";
 const COMPLETE: &str = "rescue.ok";
+const PENDING: &str = "rescue.pending";
 pub(super) const MAX_ENTRIES: usize = 10_000;
 const TIME_LIMIT: Duration = Duration::from_secs(300);
 
@@ -350,6 +351,11 @@ impl Place {
             deadline: &Cell::new(Some(Instant::now() + TIME_LIMIT)),
         };
         let file = disk.open_to_read(&root.join(COMPLETE))?;
+        // On a disk where publishing takes two steps both names may
+        // coexist. A pending attempt is never an openable rescue.
+        if present(&root.join(PENDING)).map_err(|e| failed(e))? {
+            return Err(ErrorKind::Damaged.into());
+        }
         let mut id = [0; 16];
         if disk.len(&file)? != 16 || disk.read_at(&file, 0, &mut id)? != 16 {
             return Err(ErrorKind::Damaged.into());
@@ -559,25 +565,74 @@ fn verification_error(error: Error) -> Error {
     }
 }
 
-fn complete(disk: &mut impl Disk, root: &Path, id: &[u8; 16]) -> Result<()> {
-    let path = root.join(COMPLETE);
-    let marker = disk.create_new(&path)?;
-    let finish = disk
-        .write_at(&marker, 0, id)
-        .and_then(|()| disk.sync_file(&marker))
-        .and_then(|()| disk.sync_dir(root));
-    if let Err(e) = finish {
-        drop(marker);
-        let _ = disk.remove(&path).and_then(|()| disk.sync_dir(root));
-        return Err(e);
+/// Disk::rename replaces its destination. A completion must never do so.
+trait Completion: Disk {
+    fn completed(&self, root: &Path) -> Result<bool>;
+    fn publish(&mut self, root: &Path) -> Result<()>;
+}
+
+impl Completion for RealDisk {
+    fn completed(&self, root: &Path) -> Result<bool> {
+        present(&root.join(COMPLETE)).map_err(|e| failed(e))
     }
-    Ok(())
+
+    fn publish(&mut self, root: &Path) -> Result<()> {
+        let (from, to) = (root.join(PENDING), root.join(COMPLETE));
+        #[cfg(windows)]
+        {
+            // A single write-through move, with no fallible cleanup after it.
+            crate::win::folder::move_new(&from, &to).map_err(|e| failed(e))
+        }
+        #[cfg(not(windows))]
+        {
+            // The test host has no MoveFileExW. Keep the pending name until
+            // the completed file and its directory entry are both durable.
+            fs::hard_link(&from, &to).map_err(|e| failed(e))?;
+            self.sync_dir(root)?;
+            self.remove(&from)?;
+            // The complete file is already durable and can be opened now.
+            // If flushing the unlink fails on this test host, a power cut
+            // may bring the pending name back, in which case we refuse it.
+            if self.sync_dir(root).is_err() {
+                fast_log::error("Rescue", "PendingUnlinkUnsynced");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn complete(disk: &mut impl Completion, root: &Path, id: &[u8; 16]) -> Result<()> {
+    // Do not put a pending name beside an existing result. The publish
+    // itself also has to refuse a name taken after this check.
+    if disk.completed(root)? {
+        return Err(ErrorKind::Exists.into());
+    }
+    let marker = disk.create_new(&root.join(PENDING))?;
+    disk.write_at(&marker, 0, id)?;
+    disk.sync_file(&marker)?;
+    drop(marker);
+    disk.sync_dir(root)?;
+    disk.publish(root)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use fastnotes_vault::disk::{Fault, MemDisk};
+
+    impl Completion for MemDisk {
+        fn completed(&self, root: &Path) -> Result<bool> {
+            Ok(self.bytes(&root.join(COMPLETE)).is_some())
+        }
+
+        fn publish(&mut self, root: &Path) -> Result<()> {
+            let marker = root.join(COMPLETE);
+            if self.bytes(&marker).is_some() {
+                return Err(ErrorKind::Exists.into());
+            }
+            self.rename(&root.join(PENDING), &marker)
+        }
+    }
 
     #[test]
     fn checking_the_new_key_cannot_ask_again_for_the_original_password() {
@@ -685,7 +740,45 @@ mod tests {
     }
 
     #[test]
-    fn rescue_marker_errors_are_reported_and_only_a_new_marker_is_removed() {
+    #[allow(clippy::unwrap_used)]
+    fn publication_on_disk_never_replaces_either_name() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/rescue-publish");
+        if root.exists() {
+            fs::remove_dir_all(&root).unwrap();
+        }
+        fs::create_dir_all(&root).unwrap();
+        let pending = root.join(PENDING);
+        let marker = root.join(COMPLETE);
+        fs::write(&pending, [2; 16]).unwrap();
+        assert!(complete(&mut RealDisk, &root, &[1; 16]).is_err());
+        assert_eq!(fs::read(&pending).unwrap(), [2; 16]);
+        assert!(!marker.exists());
+        fs::write(&marker, [3; 16]).unwrap();
+        assert!(RealDisk.publish(&root).is_err());
+        assert_eq!(fs::read(&marker).unwrap(), [3; 16]);
+        assert_eq!(fs::read(&pending).unwrap(), [2; 16]);
+    }
+
+    #[test]
+    fn persistent_marker_failures_never_publish_a_completion() {
+        let root = Path::new("output");
+        let marker = root.join(COMPLETE);
+        for n in 0.. {
+            let mut disk = MemDisk::default();
+            disk.fail_at(n, Fault::Stop);
+            let result = complete(&mut disk, root, &[1; 16]);
+            if disk.operations() <= n {
+                assert!(result.is_ok());
+                assert_eq!(disk.bytes(&marker), Some(&[1; 16][..]));
+                break;
+            }
+            assert!(result.is_err());
+            assert!(disk.bytes(&marker).is_none(), "step {n}");
+        }
+    }
+
+    #[test]
+    fn rescue_marker_errors_are_reported_without_replacing_a_marker() {
         let root = Path::new("output");
         let marker = root.join(COMPLETE);
         let mut disk = MemDisk::default();
@@ -693,6 +786,11 @@ mod tests {
         let result = complete(&mut disk, root, &[1; 16]);
         assert!(matches!(result, Err(e) if e.kind == ErrorKind::Exists));
         assert_eq!(disk.bytes(&marker), Some(&[2; 16][..]));
+        assert!(disk.bytes(&root.join(PENDING)).is_none());
+        disk.put(&root.join(PENDING), vec![3; 16]);
+        assert!(matches!(disk.publish(root), Err(e) if e.kind == ErrorKind::Exists));
+        assert_eq!(disk.bytes(&marker), Some(&[2; 16][..]));
+        assert_eq!(disk.bytes(&root.join(PENDING)), Some(&[3; 16][..]));
         for n in 0.. {
             let mut disk = MemDisk::default();
             disk.fail_at(n, Fault::Once);

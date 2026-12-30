@@ -183,7 +183,7 @@ pub struct Report {
     pub unreadable_dirs: usize,
     /// Segments that could not be fully scanned because of a read error or budget.
     pub limited: usize,
-    /// Authenticated records whose object or metadata did not parse.
+    /// Times a record could not be parsed, including repeated bad copies.
     pub rejected: usize,
     /// Additional distinct records for the same object and generation.
     pub conflicts: usize,
@@ -234,7 +234,7 @@ impl Report {
     /// Also kept encrypted in the new vault, with no path or original content.
     pub fn summary(&self) -> String {
         let mut words = format!(
-            "救援結果未驗證，可能有缺損、舊版、已刪除或未存完的內容。請保留原庫。不含未併入的速記與團隊資料。救出 {} 筆物件版本、{} 個附件。略過記錄 {}，未帶回附件 {}。",
+            "救援結果未驗證，可能有缺損、舊版、已刪除或未存完的內容。請保留原庫。不含未併入的速記與團隊資料。救出 {} 筆物件版本、{} 個附件。略過記錄 {} 次，未帶回附件 {}。",
             self.versions, self.files, self.rejected, self.missing_files
         );
         if self.unreadable_files != 0 {
@@ -460,6 +460,9 @@ impl<'a, S: Disk> Rescue<'a, S> {
             }
             if found.report.newer_segments != 0 {
                 return Err(ErrorKind::NewerVersion.into());
+            }
+            if found.report.limited != 0 {
+                return Err(ErrorKind::TooLarge.into());
             }
             return Err(ErrorKind::Unusable.into());
         }

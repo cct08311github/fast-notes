@@ -589,7 +589,7 @@ pub enum Then {
         said: Option<String>,
     },
     /// Close, with the option of choosing a folder only at the original vault.
-    Close { original: bool },
+    Close { original: Option<String> },
 }
 
 /// Something that has to be read before going on.
@@ -698,6 +698,7 @@ impl Notice {
             },
             buttons,
         );
+        let original = original.then(|| reason.to_owned());
         Notice::new(card, None, Then::Close { original })
     }
 
@@ -715,7 +716,18 @@ impl Notice {
 
     /// Whether the buttons for a rescue are on this notice.
     pub fn offers_rescue(&self) -> bool {
-        matches!(self.then, Then::Close { original: true })
+        matches!(self.then, Then::Close { original: Some(_) })
+    }
+
+    /// Keep the reason for opening this notice. Only the last failed
+    /// attempt matters; a retry must not keep making the notice longer.
+    pub fn folder_refused(&mut self, why: &str) {
+        if let Then::Close {
+            original: Some(reason),
+        } = &self.then
+        {
+            self.card.reason = format!("{reason}\n{why}");
+        }
     }
 
     /// Whether the key itself is on screen, without giving it out.
@@ -748,11 +760,8 @@ impl Notice {
         let rescued = matches!(self.then, Then::Rescued { .. });
         // As much as fits is shown of what may be long.
         let long = rescued || matches!(self.then, Then::Left { .. });
-        let wide = if long || self.offers_rescue() {
-            600.0
-        } else {
-            WIDTH + 60.0
-        };
+        let fit = long || matches!(self.then, Then::Close { .. });
+        let wide = if fit { 600.0 } else { WIDTH + 60.0 };
         let w = wide.min(bounds.w - 8.0 * GAP).max(1.0);
         let x = bounds.x + ((bounds.w - w) / 2.0).floor();
         let mut y = (bounds.h * if long { 0.08 } else { 0.18 }).floor();
@@ -774,7 +783,11 @@ impl Notice {
                     let at = *page.get_or_insert(0);
                     let details = full.split_inclusive('。');
                     let pages = 1 + details.clone().count();
-                    let overview = "請保留 FastNotes 裡以 before-restore- 開頭的資料夾。按「下一頁」或 Page Down 看明細。";
+                    let overview = if full.contains("before-restore-") {
+                        "請保留 FastNotes 裡以 before-restore- 開頭的資料夾。按「下一頁」或 Page Down 看明細。"
+                    } else {
+                        "按「下一頁」或 Page Down 查看沒有還原的內容。"
+                    };
                     let words = std::iter::once(overview)
                         .chain(details)
                         .nth(at)
@@ -784,15 +797,20 @@ impl Notice {
                 Then::Left { page, .. } => {
                     *page = None;
                     let buttons = &mut self.card.buttons;
-                    if buttons.iter().skip(1).any(|b| b.focus == Focus::Keyboard) {
-                        buttons[0].focus = Focus::Keyboard;
+                    if let Some(focus) = buttons
+                        .iter()
+                        .skip(1)
+                        .map(|b| b.focus)
+                        .find(|&focus| focus != Focus::None)
+                    {
+                        buttons[0].focus = focus;
                     }
                     buttons.truncate(1);
                 }
                 _ => {}
             }
         }
-        if long || self.offers_rescue() {
+        if fit {
             let height = self.card.place(x, 0.0, w, m);
             let room = bounds.h - above - height - 2.0 * GAP;
             y = y.min(room.floor()).max(0.0);
@@ -899,15 +917,21 @@ fn rescue_notices_keep_the_key_and_buttons_in_view() -> windows::core::Result<()
     let full = saved.words();
     let key_size = renderer.measure_sensitive(&saved.key, Font::Mono, None);
     let mut result = Notice::rescued(full.clone(), saved.brief(), saved.key);
-    let mut failed = Notice::failed(&"字".repeat(80), true);
+    let mut failed = Notice::failed(&"字".repeat(35), true);
+    failed.folder_refused("請換一個資料夾。");
+    failed.folder_refused(&"字".repeat(45));
+    assert!(!failed.card.reason.contains("請換"));
+    assert_eq!(failed.card.reason.chars().count(), 81);
     assert_eq!(failed.card.buttons.len(), 4);
+    let mut selected = Notice::failed(&"字".repeat(80), false);
+    assert_eq!(selected.card.buttons.len(), 1);
 
     // The smallest size is the client area on a 1024 x 768 display at 200%.
     // Grow again to check that fitting a short window did not discard details.
     for (w, h) in [(960., 600.), (624., 440.), (496., 325.), (960., 600.)] {
         let bounds = Rect::new(0., 0., w, h);
         let fits = |r: Rect| r.x >= 0. && r.y >= 0. && r.right() <= w && r.bottom() <= h;
-        for notice in [&mut failed, &mut result] {
+        for notice in [&mut failed, &mut selected, &mut result] {
             notice.layout(bounds, &renderer);
             let card = notice.card.rect();
             assert!(fits(card), "{card:?} in {bounds:?}");

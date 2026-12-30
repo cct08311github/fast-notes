@@ -761,7 +761,7 @@ impl App {
                 gate.refuse(why);
                 gate.resume();
             }
-            Screen::Notice(notice) if notice.offers_rescue() => self.failed(why),
+            Screen::Notice(notice) => notice.folder_refused(why),
             _ => {}
         }
     }
@@ -850,7 +850,7 @@ impl App {
             ErrorKind::Io => "救援讀寫失敗，請檢查磁碟空間、權限與目的地。",
             ErrorKind::OutOfMemory => "救援時記憶體不足，請關閉其他程式再試。",
             ErrorKind::NewerVersion => "有檔案標示較新版本，請先更新程式。",
-            ErrorKind::TooLarge => "超出可安全處理的範圍，救援未完成。",
+            ErrorKind::TooLarge => "超出可安全處理的範圍，救援未完成。請保留原庫。",
             ErrorKind::TimedOut => {
                 "原庫掃描超過五分鐘，未建立新庫。請先保留原庫，再從正常磁碟上的完整副本重試。"
             }

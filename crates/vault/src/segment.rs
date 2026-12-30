@@ -716,9 +716,22 @@ impl<D: Disk> Source<'_, D> {
             let page = PAGE - at % PAGE;
             let size = if at < small_until { page } else { BLOCK };
             let want = (self.end - at).min(size);
-            let used = carry + want as usize;
-            match self.exact(at, &mut chunk[carry..used]) {
-                Ok(()) => {}
+            let requested = carry + want as usize;
+            let read = match self
+                .disk
+                .read_at(&self.file, at, &mut chunk[carry..requested])
+            {
+                Ok(n) if n == want as usize => n,
+                Ok(n) if rescue && n < want as usize => {
+                    // EOF moved since the length query. Search the remaining
+                    // bytes, but never accept a record extending past them.
+                    self.end = at + n as u64;
+                    scan.read_failed = true;
+                    scan.damaged = true;
+                    n
+                }
+                // Ordinary replay needs a stable file, even in a torn tail.
+                Ok(_) => return Err(Error::at(ErrorKind::Damaged, at)),
                 Err(e) if rescue && e.kind == ErrorKind::Io && want > page => {
                     // Retry this block once in smaller aligned pieces.
                     small_until = at + want;
@@ -732,7 +745,8 @@ impl<D: Disk> Source<'_, D> {
                     continue;
                 }
                 Err(e) => return Err(e),
-            }
+            };
+            let used = carry + read;
             let start = at - carry as u64;
             let found = chunk[..used]
                 .windows(4)
@@ -777,7 +791,7 @@ impl<D: Disk> Source<'_, D> {
                     Err(e) => return Err(e),
                 }
             }
-            at += want;
+            at += read as u64;
             carry = if at <= next { 0 } else { used.min(3) };
             chunk.copy_within(used - carry..used, 0);
             at = at.max(next);
