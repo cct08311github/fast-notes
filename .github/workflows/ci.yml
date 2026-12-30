@@ -13,8 +13,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.label.name }}
-  # A release from main must not be cut off, also not by a run started by hand on main.
+  # On main every commit has a group of its own, because a group also drops the run that waits in it. Nothing
+  # on main is cancelled: a release must not be cut off, also not by a run started by hand.
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}-${{ github.event.label.name }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -132,13 +133,6 @@ jobs:
       - name: Pack the download
         if: runner.os == 'Windows' && env.FULL == 'true'
         run: python -X utf8 tools/pack.py target/release/fastnotes-trial.exe release
-      - if: runner.os == 'Windows' && env.FULL == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: FastNotes-win-x64
-          path: release/
-          if-no-files-found: error
-          retention-days: 30
       # Names the calls that a log from this very build has in it (see log/SPEC.md of fast-common).
       - if: runner.os == 'Windows' && env.FULL == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -180,6 +174,14 @@ jobs:
           if ($run.ExitCode -ne 0) { throw "measuring failed" }
           Get-Content -Encoding utf8 out/measure.txt
           Remove-Item out/measure.err
+      # Only once the program has drawn and been measured is it offered for release.
+      - if: runner.os == 'Windows' && env.FULL == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: FastNotes-win-x64
+          path: release/
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && runner.os == 'Windows'
         with:
@@ -241,7 +243,16 @@ jobs:
         id: files
         shell: bash
         run: |
-          gh run download "$GITHUB_RUN_ID" --name FastNotes-win-x64 --dir release
+          # A re-run can leave the files of an earlier attempt under the same name: take the newest of all pages.
+          found=$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.name == "FastNotes-win-x64" and (.expired | not)) | "\(.created_at) \(.id)"')
+          id=$(sort <<< "$found" | tail -n 1 | awk '{ print $2 }')
+          if [ -z "$id" ]; then
+            echo "::error::This run has no files named FastNotes-win-x64."
+            exit 1
+          fi
+          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > artifact.zip
+          unzip -q artifact.zip -d release
           cd release
           version=$(cat version.txt)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
