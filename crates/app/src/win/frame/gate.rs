@@ -7,6 +7,7 @@ use fast_ui::paint::{Font, Painter, Rect, Text};
 use fast_ui::theme::{CONTROL, GAP};
 use fast_ui::widgets::{next_focus, Button, ButtonKind, Card, CardKind, Field, FieldAction, Focus};
 use fastnotes_vault::quick::MIN_SHORT_CHARS;
+use windows::Win32::UI::WindowsAndMessaging::WHEEL_DELTA;
 use zeroize::Zeroizing;
 
 use super::edits::Edit;
@@ -583,6 +584,7 @@ pub enum Then {
     Left {
         full: String,
         page: Option<usize>,
+        wheel: i32,
         work: Box<Work>,
         write: bool,
         confirmed: bool,
@@ -671,6 +673,7 @@ impl Notice {
         let then = Then::Left {
             full,
             page: None,
+            wheel: 0,
             work,
             write,
             confirmed,
@@ -794,8 +797,9 @@ impl Notice {
                         .unwrap_or(overview);
                     self.card.reason = format!("第 {}／{pages} 頁　{words}", at + 1);
                 }
-                Then::Left { page, .. } => {
+                Then::Left { page, wheel, .. } => {
                     *page = None;
+                    *wheel = 0;
                     let buttons = &mut self.card.buttons;
                     if let Some(focus) = buttons
                         .iter()
@@ -831,19 +835,40 @@ impl Notice {
         self.card.paint(p);
     }
 
-    /// Moving through the details never acknowledges a restore.
-    pub fn page(&mut self, forward: bool) {
+    /// High-resolution wheels can send a fraction of a notch per message.
+    /// Keep only the unfinished motion in the current direction.
+    pub fn wheel(&mut self, delta: i16) {
+        if delta == 0 {
+            return;
+        }
         if let Then::Left {
             full,
             page: Some(at),
+            wheel,
             ..
         } = &mut self.then
         {
-            *at = if forward {
-                (*at + 1).min(full.split_inclusive('。').count())
-            } else {
-                at.saturating_sub(1)
-            };
+            let delta = i32::from(delta);
+            if wheel.signum() != delta.signum() {
+                *wheel = 0;
+            }
+            *wheel += delta;
+            let pages = -*wheel / WHEEL_DELTA as i32;
+            *wheel %= WHEEL_DELTA as i32;
+            if pages != 0 {
+                *at = at
+                    .saturating_add_signed(pages as isize)
+                    .min(full.split_inclusive('。').count());
+            }
+        }
+    }
+
+    /// A click or key press starts a fresh page, without acknowledging the notice.
+    fn page(&mut self, forward: bool) {
+        if let Then::Left { wheel, .. } = &mut self.then {
+            *wheel = 0;
+            let step = WHEEL_DELTA as i16;
+            self.wheel(if forward { -step } else { step });
         }
     }
 

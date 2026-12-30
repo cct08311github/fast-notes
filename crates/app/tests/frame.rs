@@ -2023,6 +2023,25 @@ fn cut_short_by_an_older_version(root: &Path) {
 }
 
 #[test]
+fn an_empty_new_location_never_opens_the_creation_form_over_an_old_vault() {
+    let root = folder("frame-empty-destination");
+    let old = Place::of(&root, 256 << 20);
+    drop(old.create(PASSWORD).unwrap());
+    std::fs::create_dir_all(root.join("data/vault")).unwrap();
+    std::fs::write(root.join("data/vault/vault.lock"), []).unwrap();
+    let header = std::fs::read(root.join("vault/vault.hdr")).unwrap();
+    for _ in 0..2 {
+        let frame = unlocked(&root);
+        assert_eq!(showing(), "notes");
+        assert_eq!(
+            std::fs::read(root.join("data/vault/vault.hdr")).unwrap(),
+            header
+        );
+        drop(frame);
+    }
+}
+
+#[test]
 fn a_restore_that_was_cut_short_is_told_of_once_it_is_done() {
     let root = folder("frame-settled");
     cut_short_by_an_older_version(&root);
@@ -2190,11 +2209,39 @@ fn a_long_warning_is_all_there_on_the_smallest_window() {
         assert_eq!(showing(), "left");
         assert!(root.join("data/restored").is_file());
     }
-    // Operate the two page buttons before trying the shortcuts.
+    // A high-resolution wheel emits many messages for one notch.
+    let wheel = |delta: i16| frame.send(WM_MOUSEWHEEL, usize::from(delta as u16) << 16, 0);
+    for _ in 0..9 {
+        wheel(-12);
+        assert!(says("第 1／"), "{:?}", told());
+    }
+    wheel(0);
+    wheel(-12);
+    assert!(says("第 2／"));
+    wheel(-180);
+    assert!(says("第 3／"));
+    wheel(-60);
+    assert!(says("第 4／"));
+    wheel(-90);
+    wheel(60);
+    wheel(60);
+    assert!(says("第 3／"));
+    wheel(240);
+    assert!(says("第 1／"));
+    wheel(-90);
+    frame.key(VK_NEXT, false);
+    wheel(-30);
+    assert!(says("第 2／"));
+    frame.key(VK_PRIOR, false);
+    wheel(-90);
+    assert!(says("第 1／"));
+    assert!(root.join("data/restored").is_file());
+    // Operate the two page buttons with part of a notch left over.
     frame.key(VK_TAB, false);
     frame.key(VK_TAB, false);
     frame.key(VK_RETURN, false);
     assert_eq!(showing(), "left");
+    wheel(-30);
     assert!(says("第 2／"));
     frame.key(VK_TAB, false);
     frame.key(VK_TAB, false);
@@ -2225,6 +2272,7 @@ fn a_long_warning_is_all_there_on_the_smallest_window() {
     frame.picture("80-long-notice-page");
     frame.key(VK_PRIOR, false);
     assert!(!says("請保留整個 before-restore-1"));
+    wheel(-90);
     // With room again all of it is there. The screen of the check on Windows is small.
     frame.resize(1000, 720);
     assert_eq!(notice_places().unwrap().len(), 2);
@@ -2234,6 +2282,8 @@ fn a_long_warning_is_all_there_on_the_smallest_window() {
     assert!(root.join("data/restored").is_file());
     frame.picture("80-long-notice");
     frame.resize(300, 200);
+    wheel(-30);
+    assert!(says("第 1／"));
     // The page button disappeared. A fresh Tab starts on the previous-page
     // button, and another one gives keyboard focus to the next-page button.
     frame.key(VK_TAB, false);

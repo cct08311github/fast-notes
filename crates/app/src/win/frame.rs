@@ -1554,11 +1554,9 @@ impl App {
         }
     }
 
-    fn wheel(&mut self, screen: LPARAM, notches: f32) {
+    fn wheel(&mut self, screen: LPARAM, delta: i16) {
         if let Screen::Notice(notice) = &mut self.screen {
-            if notches != 0.0 {
-                notice.page(notches < 0.0);
-            }
+            notice.wheel(delta);
             return;
         }
         let mut at = POINT {
@@ -1569,7 +1567,7 @@ impl App {
         let _ = unsafe { ScreenToClient(self.hwnd, &mut at) };
         if let Screen::Work(work) = &mut self.screen {
             let (x, y) = (at.x as f32 / self.scale, at.y as f32 / self.scale);
-            work.wheel(x, y, notches);
+            work.wheel(x, y, f32::from(delta) / WHEEL_DELTA as f32);
         }
     }
 }
@@ -2036,8 +2034,8 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         WM_MOUSELEAVE => mouse(|_, _| Event::Leave),
         WM_CAPTURECHANGED => mouse(|_, _| Event::CaptureLost),
         WM_MOUSEWHEEL => {
-            let notches = f32::from((wparam.0 >> 16) as u16 as i16) / 120.0;
-            update(|app| app.wheel(lparam, notches));
+            let delta = (wparam.0 >> 16) as u16 as i16;
+            update(|app| app.wheel(lparam, delta));
         }
         WM_CHAR => {
             update(|app| match &mut app.screen {
