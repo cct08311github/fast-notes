@@ -1,6 +1,6 @@
 # FastNotes 交接
 
-**接力棒：** 可接手（Codex 主責），條件是還原改版的 PR（`claude/project-thread-1slg9k` → `codex/4-damaged-vault-rescue`）已合併。還沒合併時仍由 Claude 負責，不要在這兩個分支提交。Issue #4，最後目標 `main`。
+**接力棒：** 進行中（Codex，2026-12-30 11:28 +0800）。Issue #4，工作分支 `codex/4-damaged-vault-rescue`，目標 `main`。PR #6 已併入工作分支，救援與整庫還原一起驗證、審查。
 
 **目標（使用者 2026-12-30）：** 發佈正式版，不限單一任務。照下一節的順序做。
 
