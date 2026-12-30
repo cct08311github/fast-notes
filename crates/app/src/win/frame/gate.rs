@@ -859,7 +859,14 @@ fn rescue_notices_keep_the_key_and_buttons_in_view() -> windows::core::Result<()
         assert!(key_size.0 <= result.place.w && key_size.1 <= result.place.h);
         assert!(result.place.bottom() <= result.card.rect().y);
         let words = &result.card.reason;
-        for part in ["FastNotes-救援-未驗證", "12345", "4200", "缺"] {
+        for part in [
+            "FastNotes-救援-未驗證",
+            "12345",
+            "4200",
+            "缺",
+            "速記",
+            "團隊資料",
+        ] {
             assert!(words.contains(part));
         }
         if h == 325. {

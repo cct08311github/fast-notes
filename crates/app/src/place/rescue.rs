@@ -51,7 +51,7 @@ impl Rescued {
     /// On a small screen leave room for the key. The full report is in the vault.
     pub fn brief(&self) -> String {
         format!(
-            "已另存到「{NAME}」。救出 {} 筆物件版本、{} 個附件。可能有缺損或舊版。不含未併入的速記，請保留原庫。詳見「救援說明」。",
+            "「{NAME}」救出 {} 筆物件版本、{} 個附件。可能有缺損或舊版。不含未併入的速記與團隊資料。請保留原庫，詳見「救援說明」。",
             self.report.versions, self.report.files
         )
     }
@@ -350,10 +350,9 @@ impl Place {
         if disk.len(&file)? != 16 || disk.read_at(&file, 0, &mut id)? != 16 {
             return Err(ErrorKind::Damaged.into());
         }
-        let layout = Layout::find(&mut disk, &place.vault, &place.anchors);
+        let found = Layout::claims_id(&mut disk, &place.vault, &id);
         disk.check()?;
-        let layout = layout?;
-        if layout.mark != Layout::new(&place.vault, &place.anchors, &id).mark {
+        if !found? {
             return Err(ErrorKind::Damaged.into());
         }
         place.rescued_id = Some(id);

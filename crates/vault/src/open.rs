@@ -76,18 +76,36 @@ impl Layout {
     /// Finds which vault `root` holds: from its header copies, else from a
     /// segment. Only a claim until the header is opened.
     pub fn find<D: Disk>(disk: &mut D, root: &Path, anchors: &Path) -> Result<Self> {
-        for name in ["vault.hdr", "vault.hdr2"] {
-            if let Ok(id) = claimed(disk, &root.join(name), b"FNVH", 8) {
-                return Ok(Layout::new(root, anchors, &id));
-            }
-        }
-        for path in disk.list(&root.join("live"))? {
-            if let Ok(id) = claimed(disk, &path, b"FNSG", 7) {
-                return Ok(Layout::new(root, anchors, &id));
-            }
-        }
-        Err(ErrorKind::NotFound.into())
+        let id = find_claim(disk, root, |_| true)?.ok_or(ErrorKind::NotFound)?;
+        Ok(Layout::new(root, anchors, &id))
     }
+
+    /// A completion marker can match a later copy even if the first id is
+    /// damaged. This is only a hint. Check the id again after unlocking.
+    pub fn claims_id<D: Disk>(disk: &mut D, root: &Path, id: &Id) -> Result<bool> {
+        Ok(find_claim(disk, root, |found| found == id)?.is_some())
+    }
+}
+
+fn find_claim<D: Disk>(
+    disk: &mut D,
+    root: &Path,
+    accept: impl Fn(&Id) -> bool,
+) -> Result<Option<Id>> {
+    for name in ["vault.hdr", "vault.hdr2"] {
+        if let Some(id) = claimed(disk, &root.join(name), b"FNVH", 8)
+            .ok()
+            .filter(&accept)
+        {
+            return Ok(Some(id));
+        }
+    }
+    for path in disk.list(&root.join("live"))? {
+        if let Some(id) = claimed(disk, &path, b"FNSG", 7).ok().filter(&accept) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// Finds the vault in `root` and opens its header with `with`.

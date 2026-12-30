@@ -341,12 +341,23 @@ impl Place {
 
     /// Whether a folder is on the disk of the notes, as far as its name tells.
     pub(crate) fn shares_disk(&self, folder: &Path) -> bool {
+        use std::ffi::OsString;
+        use std::path::{Component, Prefix};
+
         let start = |path: &Path| {
-            path.components()
-                .next()
-                .map(|part| part.as_os_str().to_ascii_lowercase())
+            let Component::Prefix(prefix) = path.components().next()? else {
+                return None;
+            };
+            // A resolved rescue path can have a verbatim drive prefix,
+            // while the backup picker returns the ordinary spelling.
+            Some(match prefix.kind() {
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                    OsString::from(format!("{}:", char::from(drive).to_ascii_lowercase()))
+                }
+                _ => prefix.as_os_str().to_ascii_lowercase(),
+            })
         };
-        cfg!(windows) && start(&self.root) == start(folder)
+        start(&self.root).is_some_and(|here| start(folder) == Some(here))
     }
 
     /// What to go on with after [`Place::restore`] said that the secret is wrong for what
@@ -680,9 +691,15 @@ impl Place {
         Some(left)
     }
 
+    /// Only the managed data folder receives restore notices. In an older
+    /// layout or a rescue a file at the root may just have the same name.
+    fn restore_notice(&self) -> Option<PathBuf> {
+        (self.data != self.root).then(|| self.data.join(RECORD))
+    }
+
     /// What the last restore has to tell, until it is dismissed.
     pub fn told(&self) -> Option<String> {
-        let text = match read_record(&self.data.join(RECORD)) {
+        let text = match read_record(&self.restore_notice()?) {
             Ok(text) => text?,
             Err(()) => return Some(UNREAD.into()),
         };
@@ -763,7 +780,10 @@ impl Place {
 
     /// The user has read [`Place::told`].
     pub fn dismiss(&self) {
-        match std::fs::remove_file(self.data.join(RECORD)) {
+        let Some(path) = self.restore_notice() else {
+            return;
+        };
+        match std::fs::remove_file(path) {
             // It is told of again the next time.
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 fast_log::error("Restore", &error);
@@ -890,13 +910,22 @@ impl Place {
             // A move lost by a power cut, or moving back that stopped half way, leaves a
             // folder at the root. It goes along before the copy is used.
             let rest: Vec<&str> = text.lines().skip(1).collect();
-            if matches!(rest[..], ["moved"] | ["unclear"])
-                && !present(&self.data).map_err(|e| failed(e))?
+            if !present(&self.data).map_err(|e| failed(e))?
                 && self.has_old_layout().map_err(|e| failed(e))?
             {
                 let name = text.lines().next().unwrap_or_default();
-                self.gather(name, rest == ["unclear"], steps)?;
-                text = read();
+                if matches!(rest[..], ["moved"] | ["unclear"]) {
+                    self.gather(name, rest == ["unclear"], steps)?;
+                    text = read();
+                } else if name.is_empty()
+                    || !present(&self.root.join(name)).map_err(|e| failed(e))?
+                    || there.is_empty()?
+                {
+                    // A failed move back may have left a damaged record and
+                    // the only vault at the root. Only a restore with the old
+                    // data already set aside can explain an extra folder here.
+                    return Err(ErrorKind::Damaged.into());
+                }
             }
             // A mere move of an older layout says so itself.
             let mut moved = says_moved(&text);
@@ -1788,6 +1817,16 @@ mod tests {
 
     const PASSWORD: &str = "夠長的主密碼 一二三四五六";
 
+    #[cfg(windows)]
+    #[test]
+    fn a_canonical_rescue_path_and_a_picked_backup_can_share_a_drive() {
+        let rescued = Path::new(r"\\?\C:\Notes\Rescued");
+        let backup = Path::new(r"c:\Backups");
+        assert!(Place::of(rescued, 0).shares_disk(backup));
+        assert!(Place::new(backup, 0).shares_disk(rescued));
+        assert!(!Place::of(rescued, 0).shares_disk(Path::new(r"D:\Backups")));
+    }
+
     fn fresh(name: &str) -> PathBuf {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
         let root = root.join(name);
@@ -2480,6 +2519,47 @@ mod tests {
                 all_in_data(&again, &what);
             }
         }
+    }
+
+    #[test]
+    fn a_broken_record_cannot_hide_a_vault_that_was_moved_back() {
+        for (at, damaged) in ["bad", "before-restore-1\nmov"].iter().enumerate() {
+            let root = flat(&format!("layout-back-mark-{at}"));
+            let mut place = Place::new(&root, 0);
+            // The final rename fails, and the moves back cannot be synced.
+            let mut steps = broken(|_, path| path == root || path == root.join("data"));
+            assert!(!place.settle_by(&mut steps).unwrap());
+            assert!(all(&root, "here") && place.is_old_layout());
+            let mark = root.join("restoring/restored");
+            let original = std::fs::read(&mark).unwrap();
+            std::fs::write(&mark, damaged).unwrap();
+            assert!(!place.settle().unwrap());
+            assert!(place.is_old_layout() && !place.is_empty().unwrap());
+            assert!(!root.join("data").exists() && all(&root, "here"));
+            assert_eq!(std::fs::read_to_string(&mark).unwrap(), *damaged);
+
+            // With part of the move still waiting, do not open a mixed layout.
+            std::fs::rename(root.join("anchors"), root.join("restoring/anchors")).unwrap();
+            assert!(place.settle().is_err());
+            assert!(!root.join("data").exists() && root.join("vault/x").exists());
+            assert!(root.join("restoring/anchors/x").exists());
+            std::fs::write(mark, original).unwrap();
+            assert!(!place.settle().unwrap());
+            all_in_data(&place, "back after a bad record");
+        }
+    }
+
+    #[test]
+    fn a_file_named_restored_in_an_older_layout_is_not_a_notice() {
+        let root = flat("layout-old-restored-file");
+        let file = root.join(RECORD);
+        std::fs::write(&file, "unrelated file").unwrap();
+        let mut place = Place::new(&root, 0);
+        assert!(!place.settle_by(&mut failing(&[1])).unwrap());
+        assert!(place.is_old_layout());
+        assert!(place.told().is_none());
+        place.dismiss();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "unrelated file");
     }
 
     #[test]

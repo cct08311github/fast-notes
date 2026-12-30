@@ -117,7 +117,9 @@ fn rescue_after_a_lost_checkpoint_and_a_hole_never_changes_the_source() {
     let rescued = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
     assert!(rescued.words().contains("未驗證"));
     for words in [rescued.words(), rescued.brief()] {
-        assert!(words.contains("保留原庫") && words.contains("速記"));
+        for text in ["保留原庫", "速記", "團隊資料"] {
+            assert!(words.contains(text));
+        }
     }
     assert!(rescued.words().contains("速記"));
     assert!(rescued.words().contains(RESULT));
@@ -815,6 +817,21 @@ fn rescue_reads_a_stalled_layout_move_without_resuming_it() {
 }
 
 #[test]
+fn a_file_named_restored_in_a_rescue_is_not_a_notice() {
+    let (parent, place, mut notes, recovery) = fixture("other-file");
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    place.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    let root = parent.join(RESULT);
+    let unrelated = root.join("restored");
+    fs::write(&unrelated, "keep this file").unwrap();
+    let again = place.rescued(&root).unwrap();
+    assert!(again.told().is_none());
+    again.dismiss();
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep this file");
+}
+
+#[test]
 fn completed_rescue_survives_loss_of_the_original_and_requires_its_own_marker() {
     let (parent, place, mut notes, recovery) = fixture("independent");
     put(&mut notes, A, TEXT);
@@ -826,20 +843,35 @@ fn completed_rescue_survives_loss_of_the_original_and_requires_its_own_marker() 
     let read = again.unlock(&Secret::Recovery(saved.key)).unwrap();
     assert_eq!(read.note(A).unwrap().text, TEXT);
     drop(read);
+    let marker = fs::read(root.join("rescue.ok")).unwrap();
     for marker in [&[0; 16][..], &[0; 4]] {
         fs::write(root.join("rescue.ok"), marker).unwrap();
         assert!(empty.rescued(&root).is_err());
     }
-    // The marker and the unauthenticated first claim agree. Only the
-    // second header authenticates, and it belongs to a different id.
+    // A damaged first claim must not hide the intact second copy.
     let first = root.join("vault/vault.hdr");
     let mut header = fs::read(&first).unwrap();
     header[8] ^= 1;
+    fs::write(first, &header).unwrap();
+    fs::write(root.join("rescue.ok"), &marker).unwrap();
+    let read_back = || {
+        let before = snapshot(&root);
+        let selected = empty.rescued(&root).unwrap();
+        assert!(snapshot(&root) == before);
+        let read = selected.unlock(&password(NEW)).unwrap();
+        assert_eq!(read.note(A).unwrap().text, TEXT);
+    };
+    read_back();
+    // The marker and the unauthenticated first claim agree. Only the
+    // second header authenticates, and it belongs to a different id.
     fs::write(root.join("rescue.ok"), &header[8..24]).unwrap();
-    fs::write(first, header).unwrap();
     let selected = empty.rescued(&root).unwrap();
     let result = selected.unlock(&password(NEW));
     assert!(matches!(result, Err(e) if e.kind == ErrorKind::Damaged));
+    // With both claims damaged, a live segment still names the outside header.
+    fs::write(root.join("vault/vault.hdr2"), &header).unwrap();
+    fs::write(root.join("rescue.ok"), &marker).unwrap();
+    read_back();
     assert!(!parent.join("new-location").exists());
 }
 
