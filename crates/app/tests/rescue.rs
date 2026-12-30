@@ -423,8 +423,9 @@ fn a_direct_rescue_write_cannot_publish_to_an_ordinary_vault() {
     drop(notes);
     let out = Place::new(&parent.join("ordinary"), 256 << 20);
     drop(out.create(NEW).unwrap());
-    let target = out.unlock(&password(NEW)).unwrap().mine;
+    // An open vault holds its lock file, which Windows does not let us read.
     let before = snapshot(&parent);
+    let target = out.unlock(&password(NEW)).unwrap().mine;
     let mut disk = RealDisk;
     let rescue = Rescue::read(&mut disk, &layout, &unlocked).unwrap();
     let result = rescue.write(target, &SystemClock, &mut SystemRng);
