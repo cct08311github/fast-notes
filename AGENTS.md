@@ -24,6 +24,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 
 ## 這個儲存庫要注意的事
 
+- **合併到 `main` 時，若 `tools/release-notes.md` 的第一行寫了還沒發佈的版本號，會自動發佈。** 平常保持 `## 尚未發佈`。改成版本號前要先完成全版審查並取得使用者同意，步驟見 [docs/release.md](docs/release.md)。
 - 工作分支推送只觸發公開檢查。`ci.yml` 在推送至 `main` 或以 `workflow_dispatch` 指定分支時跑全部檢查。PR 貼 `check` 跑 Windows 測試及供應鏈檢查，貼 `check-release` 跑全部。重跑同一標籤時先移除再貼上。
   - 試用程式只由全部檢查（含 `check-release`）產生，放在 `symbols`。Windows 全部檢查可能超過 20 分鐘，時限 40 分鐘。
   - 先用 `gh pr view <編號> --json headRefOid` 確認 PR 已指到新提交再貼標籤。手動執行用 `gh workflow run ci.yml --ref <分支>`，核對執行的提交。
