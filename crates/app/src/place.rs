@@ -713,7 +713,8 @@ impl Place {
         // An old copy with an unusable mark may have been set aside before
         // the move even began. Its `whole` travels with it, including across a
         // stop before the next mark. Keep the two-line move record unambiguous.
-        if text.lines().any(|line| line == "moved") {
+        // When data reappears before the swap, a move becomes "unclear".
+        if text.lines().any(|line| matches!(line, "moved" | "unclear")) {
             let Some(kept) = self.kept_on_upgrade(&text) else {
                 return Some(UNREAD.into());
             };
@@ -2525,6 +2526,11 @@ mod tests {
             for n in 0.. {
                 let what = format!("{for_good} {n}");
                 let mut place = stopped(&format!("moved-data-{for_good}-{n}"));
+                // Before the move, an older copy with an unusable mark was
+                // set aside. Reappearing data must not hide that first copy.
+                let earlier = place.root.join("before-restore-2");
+                fill(&earlier, "copy");
+                std::fs::write(earlier.join(WHOLE), "").unwrap();
                 let mark = place.next().root.join(RECORD);
                 std::fs::write(mark, "before-restore-1\nmoved\n").unwrap();
                 let done = match for_good {
@@ -2542,6 +2548,8 @@ mod tests {
                 assert!(all(&place.root.join("before-restore-1"), "here"), "{what}");
                 let told = place.told().unwrap();
                 assert!(told.contains("請保留整個 before-restore-1"), "{told}");
+                assert!(all(&earlier, "copy"), "{what}");
+                assert!(told.contains("請保留整個 before-restore-2"), "{told}");
                 if through {
                     assert_eq!(n, 3, "{what}");
                     break;

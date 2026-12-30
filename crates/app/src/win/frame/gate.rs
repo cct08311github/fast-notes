@@ -783,7 +783,11 @@ impl Notice {
                 }
                 Then::Left { page, .. } => {
                     *page = None;
-                    self.card.buttons.truncate(1);
+                    let buttons = &mut self.card.buttons;
+                    if buttons.iter().skip(1).any(|b| b.focus == Focus::Keyboard) {
+                        buttons[0].focus = Focus::Keyboard;
+                    }
+                    buttons.truncate(1);
                 }
                 _ => {}
             }

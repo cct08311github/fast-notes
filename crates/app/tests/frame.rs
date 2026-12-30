@@ -2138,8 +2138,7 @@ fn a_long_warning_is_all_there_on_the_smallest_window() {
     frame.key(VK_RETURN, false);
     assert_eq!(showing(), "left");
     assert!(says("第 1／"));
-    frame.key(VK_TAB, false);
-    frame.key(VK_TAB, false);
+    // Keep the keyboard focus on the previous-page button through the resize.
     // All details remain reachable without resizing or acknowledging anything.
     let mut seen = String::new();
     for _ in 0..32 {
@@ -2167,8 +2166,12 @@ fn a_long_warning_is_all_there_on_the_smallest_window() {
     frame.resize(1000, 720);
     assert_eq!(notice_places().unwrap().len(), 2);
     assert!(says("請保留整個 before-restore-1"), "{:?}", told());
+    frame.held(VK_RETURN);
+    assert_eq!(showing(), "left");
+    assert!(root.join("data/restored").is_file());
     frame.picture("80-long-notice");
     frame.resize(300, 200);
+    // The page button disappeared. A fresh Enter works without another Tab.
     understood(&frame);
 
     for open in [false, true] {
