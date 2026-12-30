@@ -413,17 +413,19 @@ impl Place {
         // A copy that will be set aside is written down first, so that it is told of
         // whatever fails after. Until it is there, nothing is said of it.
         if present(&there.root.join(WHOLE)).map_err(|e| failed(e))? {
-            let mut told = match std::fs::read(self.data.join(RECORD)) {
-                Ok(told) => told,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(error) => return Err(failed(error)),
-            };
-            if !told.is_empty() && !told.ends_with(b"\n") {
-                told.push(b'\n');
+            let mut told = record_bytes(&self.data.join(RECORD))
+                .map_err(|e| failed(e))?
+                .unwrap_or_default();
+            // A longer record already warns about every folder set aside.
+            // Leave it intact, including the part we did not read.
+            if told.len() as u64 <= MOST_RECORD {
+                if !told.is_empty() && !told.ends_with(b"\n") {
+                    told.push(b'\n');
+                }
+                told.extend(format!("{kept}\nunclear\n").into_bytes());
+                write_in(&self.data, RECORD, &told, steps)?;
+                steps.sync(&self.data)?;
             }
-            told.extend(format!("{kept}\nunclear\n").into_bytes());
-            write_in(&self.data, RECORD, &told, steps)?;
-            steps.sync(&self.data)?;
         }
         self.clear_next(&kept, steps)?;
         for folder in [&there.vault, &there.spaces, &there.anchors] {
@@ -1017,12 +1019,16 @@ impl Place {
     /// Undoes a mere move: what is in `restoring` and not at the root goes back, the vault
     /// last, and then the marks go. What cannot be moved back keeps them.
     fn move_back(&self, steps: &mut dyn Steps) {
-        // The word is where the vault goes back to.
+        let there = self.next().root;
+        // Only our own notice may make way for the returning vault. Another
+        // file with that name is not part of the move.
         let word = self.root.join("vault");
-        if matches!(is_file(&word), Ok(true)) && std::fs::remove_file(&word).is_err() {
+        if matches!(is_folder(&there.join("vault")), Ok(true))
+            && matches!(is_file(&word), Ok(true))
+            && (!File::open(&word).is_ok_and(move_notice) || std::fs::remove_file(&word).is_err())
+        {
             return;
         }
-        let there = self.next().root;
         for part in PARTS.iter().rev() {
             let (here, back) = (self.root.join(part), there.join(part));
             let waits = matches!(is_folder(&back), Ok(true)) && matches!(present(&here), Ok(false));
@@ -1298,7 +1304,8 @@ impl Place {
         let me = Id(unlocked.header.vault());
         let mine = Library::open(RealDisk, lock, layout, unlocked, Personal::new(me))?;
         let mut vaults = Vaults::alone(mine);
-        vaults.rescued = self.is_rescue();
+        // Earlier rescues have only the completion marker at the selected location.
+        vaults.rescued |= self.is_rescue();
         let known: Vec<Space> = vaults.mine.spaces().cloned().collect();
         let lost = self.displaced(&known);
         vaults.lost = lost.iter().map(|space| space.vault).collect();
@@ -1630,6 +1637,15 @@ fn synced(steps: &mut dyn Steps, folder: &Path) -> bool {
     synced
 }
 
+/// Only the exact message left by `leave_word`, with nothing after it.
+fn move_notice(file: File) -> bool {
+    let mut bytes = Vec::new();
+    file.take(MOVED.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_ok()
+        && bytes == MOVED.as_bytes()
+}
+
 /// Whether the first section of a record says that it is of a mere move.
 fn says_moved(text: &str) -> bool {
     let section = text.lines().skip(1);
@@ -1677,22 +1693,26 @@ fn record(name: &str, restored: &Restored) -> String {
     lines.join("\n")
 }
 
+/// Read at most one extra byte to distinguish a long record from a complete one.
+fn record_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match looked(path)? {
+        Some(found) if found.is_file() => {}
+        Some(_) => return Err(std::io::ErrorKind::InvalidData.into()),
+        None => return Ok(None),
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MOST_RECORD + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
 /// The text of a record, `None` if there is none, and an error if it cannot be read.
 fn read_record(path: &Path) -> Result<Option<String>, ()> {
     let unread = |error: std::io::Error| fast_log::error("Restore", &error);
-    match std::fs::symlink_metadata(path) {
-        Ok(found) if found.is_file() => {}
-        Ok(_) => return Err(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            unread(error);
-            return Err(());
-        }
-    }
-    let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(MOST_RECORD + 1).read_to_end(&mut bytes))
-        .map_err(unread)?;
+    let Some(bytes) = record_bytes(path).map_err(unread)? else {
+        return Ok(None);
+    };
     if bytes.len() as u64 > MOST_RECORD {
         return Err(());
     }
@@ -2463,6 +2483,32 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_layout_move_leaves_an_unrelated_file_named_vault_alone() {
+        let root = fresh("layout-word-other");
+        let word = root.join("vault");
+        std::fs::write(&word, "keep this file").unwrap();
+        std::fs::create_dir(root.join("anchors")).unwrap();
+        let mut place = Place::new(&root, 0);
+        // The mark is written, but the first folder cannot be moved.
+        assert!(place.settle_by(&mut failing(&[1])).is_err());
+        assert_eq!(std::fs::read_to_string(&word).unwrap(), "keep this file");
+        assert!(root.join("anchors").is_dir());
+
+        // Even with a vault waiting to go back, a file that merely starts
+        // with our notice must stay, as must the mark on the only copy.
+        let root = fresh("layout-word-longer");
+        let word = root.join("vault");
+        let other = format!("{MOVED}x");
+        std::fs::write(&word, &other).unwrap();
+        fill(&root.join("restoring"), "here");
+        std::fs::write(root.join("restoring/whole"), "before-restore-1").unwrap();
+        let mut place = Place::new(&root, 0);
+        assert!(place.settle_by(&mut failing(&[0])).is_err());
+        assert_eq!(std::fs::read_to_string(word).unwrap(), other);
+        assert!(place.unfinished() && all(&root.join("restoring"), "here"));
+    }
+
+    #[test]
     fn a_mark_with_nothing_moved_yet_leaves_the_notes_where_they_are() {
         let root = flat("layout-marked");
         std::fs::create_dir_all(root.join("restoring")).unwrap();
@@ -2968,6 +3014,27 @@ mod tests {
         let place = with_record("record-folder", b"");
         std::fs::remove_file(place.data.join(RECORD)).unwrap();
         std::fs::create_dir(place.data.join(RECORD)).unwrap();
+        assert_eq!(place.told().as_deref(), Some(UNREAD));
+    }
+
+    #[test]
+    fn a_long_record_is_not_cut_or_rewritten_when_a_stalled_copy_is_set_aside() {
+        let (found, secret) = backed("put-over-long");
+        let (place, desk) = notes("put-over-long/notes");
+        drop(desk);
+        let mut long = b"before-restore-1\n".to_vec();
+        long.resize(MOST_RECORD as usize + 128, b'x');
+        let file = place.data.join(RECORD);
+        std::fs::write(&file, &long).unwrap();
+        assert_eq!(
+            record_bytes(&file).unwrap().unwrap().len() as u64,
+            MOST_RECORD + 1
+        );
+        fill(&place.next().root, "only");
+        std::fs::write(place.next().root.join(WHOLE), "before-restore-1").unwrap();
+        let old = place.restore(&found, &secret).unwrap().old.unwrap();
+        assert!(std::fs::read(old.join(RECORD)).unwrap() == long);
+        assert!(set_aside(&place.root).iter().any(|p| all(p, "only")));
         assert_eq!(place.told().as_deref(), Some(UNREAD));
     }
 

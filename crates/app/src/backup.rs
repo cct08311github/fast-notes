@@ -343,8 +343,11 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             return Err(FolderError::Inside);
         }
         let backups = folder.to_str().ok_or(FolderError::Unreachable)?.to_string();
-        let settings = Settings { backups };
         let (vaults, clock, rng) = self.parts();
+        let settings = Settings {
+            backups,
+            rescued: vaults.rescued,
+        };
         let set = vaults.mine.set(settings, clock, rng);
         set.map_err(FolderError::Store)?;
         // Whoever is at it still writes to the folder of before.

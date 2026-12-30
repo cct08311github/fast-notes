@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use fastnotes_app::backup::Found;
 use fastnotes_app::desk::Desk;
 use fastnotes_app::place::{Notes, Place, Secret};
 use fastnotes_core::id::Id;
@@ -209,6 +210,7 @@ fn rescue_preserves_ids_and_reencrypts_only_readable_files() {
         .set(
             Settings {
                 backups: "do-not-follow".into(),
+                rescued: false,
             },
             &SystemClock,
             &mut SystemRng,
@@ -227,7 +229,13 @@ fn rescue_preserves_ids_and_reencrypts_only_readable_files() {
     assert_eq!(rescued.report.files, 2);
     assert_eq!(rescued.report.missing_files, 1);
     let mut library = rescued.place.unlock(&password(NEW)).unwrap().mine;
-    assert_eq!(library.settings(), Settings::default());
+    assert_eq!(
+        library.settings(),
+        Settings {
+            backups: String::new(),
+            rescued: true,
+        }
+    );
     assert_eq!(library.note(A), Some(&note));
     assert_eq!(library.object(TAG), Some(&tag));
     assert_eq!(library.changed_ms(A), changed);
@@ -671,6 +679,139 @@ fn restore_in_progress_blocks_rescue_without_resuming_it() {
     assert!(!parent.join(RESULT).exists());
     drop(lock);
     assert!(snapshot(&source) == before);
+}
+
+#[test]
+fn a_whole_restore_keeps_the_warning_on_a_backup_of_a_rescue() {
+    let (parent, original, mut notes, recovery) = fixture("backed-up");
+    put(&mut notes, A, TEXT);
+    notes
+        .mine
+        .set(
+            Settings {
+                backups: "old backup folder".into(),
+                rescued: false,
+            },
+            &SystemClock,
+            &mut SystemRng,
+        )
+        .unwrap();
+    drop(notes);
+    let source = parent.join("source");
+    let before = snapshot(&source);
+    let rescued = original.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    let mut from = rescued.place;
+    for name in ["first", "second"] {
+        let vaults = from.unlock(&password(NEW)).unwrap();
+        let mut desk = Desk::new(vaults, SystemClock, SystemRng, 0);
+        assert!(desk.warning().is_some_and(|s| s.contains("救援庫未驗證")));
+        desk.start_writing(false).unwrap();
+        if name == "first" {
+            assert!(desk.library().settings().backups.is_empty());
+            // The user can remove the report without removing the warning.
+            let id = desk
+                .vaults()
+                .objects()
+                .find_map(|(id, obj)| matches!(obj, Object::Note(_) if id != A).then_some(id))
+                .unwrap();
+            assert!(desk.vaults().note(id).unwrap().title.contains("救援說明"));
+            desk.delete(id).unwrap();
+            assert!(desk.vaults().note(id).is_none());
+        }
+        let backups = parent.join(format!("backups-{name}"));
+        fs::create_dir(&backups).unwrap();
+        desk.back_up_to(&from, &backups).unwrap();
+        let report = desk.back_up(true).unwrap().run();
+        assert!(desk.backed_up(report).is_none());
+        drop(desk);
+
+        let found = Found::look(&backups).unwrap();
+        let root = parent.join(name);
+        let restored = Place::new(&root, 256 << 20);
+        restored.restore(&found, &password(NEW)).unwrap();
+        // Start again as the normal application. There is no external rescue marker.
+        from = Place::new(&root, 256 << 20);
+        assert!(!from.settle().unwrap() && !from.is_rescue());
+        let vaults = from.unlock(&password(NEW)).unwrap();
+        assert_eq!(vaults.note(A).unwrap().text, TEXT);
+        assert!(vaults.mine.settings().rescued);
+        assert!(!vaults
+            .objects()
+            .any(|(id, obj)| id != A && matches!(obj, Object::Note(_))));
+        let desk = Desk::new(vaults, SystemClock, SystemRng, 0);
+        assert!(desk.warning().is_some_and(|s| s.contains("救援庫未驗證")));
+    }
+    assert!(snapshot(&source) == before);
+}
+
+#[test]
+fn rescue_reads_a_stalled_layout_move_without_resuming_it() {
+    let (parent, place, mut notes, recovery) = fixture("stalled-move");
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    let root = parent.join("source");
+    let moving = root.join("restoring");
+    fs::rename(root.join("data"), &moving).unwrap();
+    fs::rename(moving.join("anchors"), root.join("anchors")).unwrap();
+    for name in ["vault.hdr", "vault.hdr2"] {
+        fs::write(moving.join("vault").join(name), b"damaged").unwrap();
+    }
+    // Without a mark, or with the mark of a backup, never guess at a source.
+    for mark in [None, Some("before-restore-1\njots 1\n")] {
+        if let Some(mark) = mark {
+            fs::write(moving.join("restored"), mark).unwrap();
+        }
+        let before = snapshot(&root);
+        assert!(place.rescue(&parent, &recovery, NEW, stop()).is_err());
+        assert!(snapshot(&root) == before && !parent.join(RESULT).exists());
+    }
+    // Only the vault has moved. The usable outside header is still at the root.
+    fs::remove_file(moving.join("restored")).unwrap();
+    fs::write(moving.join("whole"), "before-restore-1").unwrap();
+    let refuse = || {
+        let before = snapshot(&root);
+        assert!(place.rescue(&parent, &recovery, NEW, stop()).is_err());
+        assert!(snapshot(&root) == before && !parent.join(RESULT).exists());
+    };
+    // The older mark alone may be an actual backup. Other copies also make
+    // the source ambiguous. In each case leave every file in place.
+    fs::rename(root.join("vault"), parent.join("notice")).unwrap();
+    refuse();
+    fs::rename(parent.join("notice"), root.join("vault")).unwrap();
+    for conflict in [moving.join("anchors"), root.join("before-restore-1")] {
+        fs::create_dir(&conflict).unwrap();
+        refuse();
+        fs::remove_dir(&conflict).unwrap();
+    }
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(moving.join("vault/vault.lock"))
+        .unwrap();
+    let before = snapshot(&root);
+    lock.try_lock().unwrap();
+    let result = place.rescue(&parent, &recovery, NEW, stop());
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::Locked));
+    drop(lock);
+    assert!(snapshot(&root) == before && !parent.join(RESULT).exists());
+
+    let before = snapshot(&root);
+    let rescued = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    assert!(rescued.report.outside);
+    let read = rescued.place.unlock(&password(NEW)).unwrap();
+    assert_eq!(read.note(A).unwrap().text, TEXT);
+    assert!(snapshot(&root) == before);
+
+    // Just before the last rename, both folders and the new record are in place.
+    fs::rename(root.join("anchors"), moving.join("anchors")).unwrap();
+    fs::write(moving.join("restored"), "before-restore-1\nmoved\n").unwrap();
+    fs::remove_file(moving.join("whole")).unwrap();
+    let before = snapshot(&root);
+    let other = parent.join("other");
+    fs::create_dir(&other).unwrap();
+    let again = place.rescue(&other, &recovery, NEW, stop()).unwrap();
+    assert!(again.report.outside);
+    assert!(snapshot(&root) == before);
 }
 
 #[test]

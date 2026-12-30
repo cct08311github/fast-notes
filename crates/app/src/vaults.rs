@@ -63,7 +63,7 @@ impl<D: Disk> Vaults<D> {
     /// The personal vault alone.
     pub fn alone(mine: Library<D>) -> Self {
         Vaults {
-            rescued: false,
+            rescued: mine.settings().rescued,
             mine,
             team: None,
             trouble: None,

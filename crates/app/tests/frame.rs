@@ -1586,8 +1586,28 @@ fn a_rescue_needs_the_new_password_and_stays_unverified_after_reopening() {
     open_rescued(&out.join(RESCUED));
     frame.until_shown("password");
     read(&frame);
+    // The backup contains the warning too, independently of the rescue
+    // folder and its completion marker.
+    let backups = root.join("backups");
+    std::fs::create_dir(&backups).unwrap();
+    frame.key(VK_5, true);
+    back_up_into(&backups);
+    frame.until("a backup of the rescue", || {
+        backing().is_some_and(|page| page.rows.iter().any(|row| matches!(row.of, Of::Day(_))))
+    });
     drop(frame);
     assert!(!empty.join("data").exists());
+
+    let restored = root.join("restored");
+    let frame = Frame::new(&restored);
+    restore_out_of(&backups);
+    frame.until_shown("restore");
+    read(&frame);
+    drop(frame);
+    let frame = Frame::new(&restored);
+    assert_eq!(showing(), "password");
+    read(&frame);
+    drop(frame);
 
     // A damaged rescue cannot itself offer either operation on the original.
     let live = out.join(RESCUED).join("vault/live");

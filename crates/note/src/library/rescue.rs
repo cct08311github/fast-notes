@@ -503,6 +503,9 @@ impl<'a, S: Disk> Rescue<'a, S> {
         let mut previous = None;
         let mut generation = 0;
         let report_id = new_id(rng)?;
+        if report_id == Settings::id() {
+            return Err(ErrorKind::Exists.into());
+        }
         for (key, mut record) in records {
             if key.id == report_id {
                 return Err(ErrorKind::Exists.into());
@@ -533,6 +536,22 @@ impl<'a, S: Disk> Rescue<'a, S> {
         note.title = "救援說明（未驗證）".into();
         note.text = report.summary();
         note.sensitive = true;
+        // Keep the warning through backup and restore, even if the report is deleted.
+        // No setting or backup path of the source is carried over.
+        batch.push(Record {
+            kind: RecordKind::Put,
+            object: Settings::id().0,
+            object_generation: 1,
+            time_ms: note.created_ms,
+            version: None,
+            attachments: Vec::new(),
+            content: Object::Settings(Settings {
+                backups: String::new(),
+                rescued: true,
+            })
+            .to_bytes()
+            .map_err(|_| ErrorKind::TooLarge)?,
+        });
         batch.push(Record {
             kind: RecordKind::Put,
             object: report_id.0,

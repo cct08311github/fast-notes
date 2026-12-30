@@ -22,7 +22,7 @@ use fastnotes_vault::segment::rescue_file;
 use fastnotes_vault::{Error, ErrorKind, Result};
 use zeroize::Zeroizing;
 
-use super::{failed, Place, Secret, RESTORES};
+use super::{aside, failed, move_notice, present, Place, Secret, RECORD, RESTORES, WHOLE};
 
 const NAME: &str = "FastNotes-救援-未驗證";
 const COMPLETE: &str = "rescue.ok";
@@ -360,6 +360,59 @@ impl Place {
         Ok(place)
     }
 
+    /// A failed move of an older layout can leave its only vault in `restoring`
+    /// and its outside header still at the root. Never finish the move, search
+    /// through backups or choose between two possible sources.
+    fn rescue_source(&self, disk: &mut Source<'_>, held: &mut Folders) -> Result<Place> {
+        let exists = |path: &Path| present(path).map_err(|e| failed(e));
+        if self.data == self.root || exists(&self.data)? {
+            return Ok(self.clone());
+        }
+        let mut moving = self.next();
+        held.hold(&moving.root)?;
+        let (file, recorded) = match disk.open_to_read(&moving.root.join(RECORD)) {
+            Ok(file) => (file, true),
+            Err(e) if e.kind == ErrorKind::NotFound => {
+                (disk.open_to_read(&moving.root.join(WHOLE))?, false)
+            }
+            Err(e) => return Err(e),
+        };
+        // Only an exact layout marker fits. A restore record or a folder
+        // already set aside means this may be somebody else's backup.
+        let mut bytes = [0; 64];
+        let len = disk.len(&file)?;
+        if len > bytes.len() as u64 || disk.read_at(&file, 0, &mut bytes)? as u64 != len {
+            return Err(ErrorKind::Damaged.into());
+        }
+        let mark = &bytes[..len as usize];
+        let name = if recorded {
+            mark.strip_suffix(b"\nmoved\n").and_then(aside)
+        } else {
+            aside(mark)
+        };
+        let name = name.ok_or(ErrorKind::Damaged)?;
+        let word = self.root.join("vault");
+        // The older "whole" mark alone was also used for actual restores.
+        // Only this program leaves a notice when moving the old layout.
+        let moved = if exists(&word)? {
+            move_notice(disk.open_to_read(&word)?)
+        } else {
+            recorded
+        };
+        if !moved || exists(&self.root.join(name))? {
+            return Err(ErrorKind::Damaged.into());
+        }
+        held.hold(&moving.vault)?;
+        let outside = self.root.join("anchors");
+        if exists(&outside)? {
+            if exists(&moving.anchors)? {
+                return Err(ErrorKind::Damaged.into());
+            }
+            moving.anchors = outside;
+        }
+        Ok(moving)
+    }
+
     /// Rescue into a new child of the chosen folder. No open-for-writing,
     /// creation, rename, cleanup or lock-file creation in the source.
     pub fn rescue(
@@ -397,14 +450,15 @@ impl Place {
         }
         let mut locks = source;
         let restore_path = self.root.join(RESTORES);
-        let vault_path = self.vault.join("vault.lock");
         let restoring = locks.hold(&restore_path)?;
+        let original = self.rescue_source(&mut source, &mut folders)?;
+        let vault_path = original.vault.join("vault.lock");
         let held = locks.hold(&vault_path)?;
         let mut recheck = || {
             locks.recheck_lock(&restore_path, &restoring)?;
             locks.recheck_lock(&vault_path, &held)
         };
-        let header = self.header(&mut source, secret, true);
+        let header = original.header(&mut source, secret, true);
         source.check()?;
         let (layout, unlocked) = header?;
         let rescue = Rescue::read(&mut source, &layout, &unlocked)?;
@@ -468,6 +522,7 @@ fn verify_and_complete(disk: Source<'_>, layout: Layout, unlocked: Unlocked) -> 
         || findings.history_incomplete
         || findings.mark != MarkCheck::Same
         || !check.unreadable().is_empty()
+        || !check.settings().rescued
     {
         return Err(ErrorKind::Damaged.into());
     }
