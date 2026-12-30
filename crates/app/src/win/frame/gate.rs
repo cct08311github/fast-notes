@@ -536,6 +536,10 @@ fn tidy(typed: &str) -> Zeroizing<String> {
 fn says(ask: Ask, about: &str) -> (&'static str, String) {
     match ask {
         Ask::Password | Ask::Quick if !about.is_empty() => ("解鎖筆記", about.into()),
+        Ask::Recovery if !about.is_empty() => ("用復原金鑰解鎖", about.into()),
+        Ask::Change | Ask::ChangeByKey if !about.is_empty() => {
+            (if ask == Ask::Change { "更改主密碼" } else { "設定新的主密碼" }, about.into())
+        }
         Ask::Jot => (
             "先記一筆",
             "不用解鎖就能寫。內容會加密存放，寫下後在這裡看不到，下次解鎖時自動成為一則筆記。".into(),
@@ -680,6 +684,19 @@ impl Notice {
             said,
         };
         Notice::new(card, None, then)
+    }
+
+    /// A newer version, or damage to the version field. Neither is a
+    /// reason to offer to replace this vault with an older backup.
+    pub fn newer(reason: &str) -> Notice {
+        let card = Card::new(
+            CardKind::Error,
+            "無法開啟筆記",
+            reason,
+            "請保留整個筆記庫，更新後再試。",
+            vec![Button::new("關閉", ButtonKind::Primary)],
+        );
+        Notice::new(card, None, Then::Close { original: None })
     }
 
     /// Tells why there is nothing to open.
@@ -950,13 +967,16 @@ fn rescue_notices_keep_the_key_and_buttons_in_view() -> windows::core::Result<()
     assert_eq!(failed.card.buttons.len(), 4);
     let mut selected = Notice::failed(&"字".repeat(80), false);
     assert_eq!(selected.card.buttons.len(), 1);
+    let mut newer = Notice::newer("檔案標示較新版本。");
+    assert_eq!(newer.card.buttons.len(), 1);
+    assert!(!newer.offers_rescue());
 
     // The smallest size is the client area on a 1024 x 768 display at 200%.
     // Grow again to check that fitting a short window did not discard details.
     for (w, h) in [(960., 600.), (624., 440.), (496., 325.), (960., 600.)] {
         let bounds = Rect::new(0., 0., w, h);
         let fits = |r: Rect| r.x >= 0. && r.y >= 0. && r.right() <= w && r.bottom() <= h;
-        for notice in [&mut failed, &mut selected, &mut result] {
+        for notice in [&mut failed, &mut selected, &mut newer, &mut result] {
             notice.layout(bounds, &renderer);
             let card = notice.card.rect();
             assert!(fits(card), "{card:?} in {bounds:?}");

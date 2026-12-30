@@ -392,6 +392,73 @@ fn a_damaged_backup_changes_nothing() {
 }
 
 #[test]
+fn retrying_a_failed_team_restore_does_not_accumulate_personal_copies() {
+    use std::fs;
+
+    let root = folder("backup-team-retry");
+    let backups = root.join("backups");
+    let source = root.join("source");
+    let (place, mut desk, _) = begun(&source);
+    let own = write(&mut desk, Home::Mine, "個人", "一");
+    desk.attach(&[("sample.dat".into(), Zeroizing::new(vec![8; 1 << 20]))])
+        .unwrap();
+    desk.found(&place).unwrap();
+    let team = write(&mut desk, Home::Team, "團隊", "二");
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    drop(desk);
+    let found = Found::look(&backups).unwrap();
+    let segments: Vec<_> = files(&source.join("data/spaces"))
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "fns"))
+        .map(|p| fs::read(p).unwrap())
+        .collect();
+    let part = files(&backups)
+        .into_iter()
+        .find(|p| segments.contains(&fs::read(p).unwrap()))
+        .unwrap();
+    let away = root.join("temporarily-unavailable");
+    fs::rename(&part, &away).unwrap();
+    let here = root.join("target");
+    let (_, mut current, _) = begun(&here);
+    let active = write(&mut current, Home::Mine, "現有", "三");
+    drop(current);
+    let next = here.join("restoring");
+    for attempt in 0..3 {
+        if attempt == 1 {
+            fs::create_dir(&next).unwrap();
+        }
+        let mut target = Place::new(&here, 256 << 20);
+        assert!(!target.settle().unwrap());
+        assert_eq!(
+            target.restore(&found, &secret()).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(next.exists(), attempt != 0);
+        if next.exists() {
+            assert!(fs::read_dir(&next).unwrap().next().is_none());
+        }
+        assert!(moved(&here).is_empty());
+        assert!(target.told().is_none() && !target.unfinished());
+        assert_eq!(text(&unlock(&target), active), Some("三"));
+    }
+    fs::rename(away, part).unwrap();
+    let target = Place::new(&here, 256 << 20);
+    let restored = target.restore(&found, &secret()).unwrap();
+    let old = restored.old.unwrap();
+    assert_eq!(moved(&here), std::slice::from_ref(&old));
+    assert_eq!(
+        text(&unlock(&Place::of(&old, 256 << 20)), active),
+        Some("三")
+    );
+    let read = unlock(&target);
+    assert_eq!(
+        (text(&read, own), text(&read, team)),
+        (Some("一"), Some("二"))
+    );
+}
+
+#[test]
 fn moving_into_place_goes_on_where_it_stopped() {
     let root = folder("backup-stopped");
     // The order an older version moved things in; after each of them the computer may go

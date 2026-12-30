@@ -124,6 +124,7 @@ fn a_day_comes_back_with_its_attachments() {
         (&found[0], 20260101, b"monday".to_vec()),
         (&found[1], 20260102, b"tuesday".to_vec()),
     ] {
+        assert_eq!(&disk.bytes(path).unwrap()[4..6], &[1, 0]);
         let backup = Backup::read(&mut disk, path).unwrap();
         backup.verify(&v.u).unwrap();
         assert_eq!(backup.day, day);
@@ -208,6 +209,19 @@ fn opened_by_the_password_of_that_day_and_with_its_team() {
             .unwrap();
         assert_eq!(contents(&mut memory, &l, unlocked), [expected]);
     }
+}
+
+#[test]
+fn a_rescue_list_cannot_contain_an_ordinary_personal_header() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    v.back_up(&mut disk, 20260101, NOW);
+    let path = lists(&mut disk, &v.folder()).unwrap().remove(0);
+    let mut bytes = disk.bytes(&path).unwrap().to_vec();
+    assert_eq!(&bytes[4..6], &[1, 0]);
+    bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
+    disk.put(&path, bytes);
+    assert!(matches!(Backup::read(&mut disk, &path), Err(e) if e.kind == ErrorKind::Damaged));
 }
 
 #[test]

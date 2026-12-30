@@ -38,6 +38,29 @@ fn stop() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
 
+fn rescue_target(folder: &Path) -> (Layout, fastnotes_vault::header::Unlocked) {
+    use fastnotes_vault::env::Clock;
+    use fastnotes_vault::header::new_rescue;
+    use fastnotes_vault::keys::Argon2Params;
+    use fastnotes_vault::real_disk::RealDisk;
+
+    let (own, _) = new_rescue(NEW, Argon2Params::MINIMUM, 256 << 20, &mut SystemRng).unwrap();
+    let out = Layout::new(
+        &folder.join("vault"),
+        &folder.join("anchors"),
+        &own.header.vault(),
+    );
+    fastnotes_vault::open::create(
+        &mut RealDisk,
+        &out,
+        &own,
+        SystemClock.now_ms(),
+        &mut SystemRng,
+    )
+    .unwrap();
+    (out, own)
+}
+
 fn fixture(name: &str) -> (PathBuf, Place, Notes, Secret) {
     let parent = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rescue-{name}"));
     if parent.exists() {
@@ -390,6 +413,26 @@ fn even_a_direct_rescue_write_rejects_an_empty_target_inside_the_source() {
 }
 
 #[test]
+fn a_direct_rescue_write_cannot_publish_to_an_ordinary_vault() {
+    use fastnotes_note::library::rescue::Rescue;
+    use fastnotes_vault::real_disk::RealDisk;
+
+    let (parent, _, mut notes, _) = fixture("ordinary-target");
+    put(&mut notes, A, TEXT);
+    let (layout, unlocked) = notes.mine.source();
+    drop(notes);
+    let out = Place::new(&parent.join("ordinary"), 256 << 20);
+    drop(out.create(NEW).unwrap());
+    let target = out.unlock(&password(NEW)).unwrap().mine;
+    let before = snapshot(&parent);
+    let mut disk = RealDisk;
+    let rescue = Rescue::read(&mut disk, &layout, &unlocked).unwrap();
+    let result = rescue.write(target, &SystemClock, &mut SystemRng);
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::Unusable));
+    assert!(snapshot(&parent) == before);
+}
+
+#[test]
 fn rescue_uses_the_outside_header_and_never_touches_a_conflicting_destination() {
     let (parent, place, mut notes, recovery) = fixture("safety");
     let source = parent.join("source");
@@ -518,8 +561,11 @@ fn failed_directory_reads_are_not_an_empty_vault() {
     disk.put(&layout.hist.join("saved.fns"), fs::read(live).unwrap());
     disk.fail_at(0, Fault::Once);
     let rescue = Rescue::read(&mut disk, &layout, &unlocked).unwrap();
-    let out = Place::new(&parent.join("out"), 256 << 20);
-    let (target, _) = out.create(NEW).unwrap();
+    let folder = parent.join("out");
+    rescue_target(&folder);
+    let target = Place::of(&folder, 256 << 20)
+        .unlock(&password(NEW))
+        .unwrap();
     let report = rescue
         .write(target.mine, &SystemClock, &mut SystemRng)
         .unwrap();
@@ -670,10 +716,9 @@ fn interrupted_after_first_batch(
             SystemClock.now_ms()
         }
     }
-    let place = Place::of(&parent.join("partial"), 256 << 20);
-    let (fresh, _) = place.create(NEW).unwrap();
-    let (out, own) = fresh.mine.source();
-    drop(fresh);
+    let folder = parent.join("partial");
+    let place = Place::of(&folder, 256 << 20);
+    let (out, own) = rescue_target(&folder);
     let clock = AfterBatch(out.live.clone(), stop());
     let mut disk = Until {
         disk: RealDisk,
@@ -799,6 +844,19 @@ fn a_whole_restore_keeps_the_warning_on_a_backup_of_a_rescue() {
     let source = parent.join("source");
     let before = snapshot(&source);
     let rescued = original.rescue(&parent, &recovery, NEW, stop()).unwrap();
+    let version = |folder: &Path, expected: &[u8]| {
+        let files = snapshot(folder);
+        let mut count = 0;
+        for (path, bytes) in &files {
+            if bytes.starts_with(b"FNVH") {
+                assert_eq!(&bytes[4..7], expected, "{path:?}");
+                count += 1;
+            }
+        }
+        assert_eq!(count, 3);
+    };
+    version(&source.join("data"), &[1, 0, 1]);
+    version(&parent.join(RESULT), &[2, 0, 3]);
     let mut from = rescued.place;
     for name in ["first", "second"] {
         let vaults = from.unlock(&password(NEW)).unwrap();
@@ -824,10 +882,18 @@ fn a_whole_restore_keeps_the_warning_on_a_backup_of_a_rescue() {
         assert!(desk.backed_up(report).is_none());
         drop(desk);
 
+        let files = snapshot(&backups);
+        let lists: Vec<_> = files
+            .iter()
+            .filter(|(path, _)| path.extension().is_some_and(|s| s == "fnl"))
+            .collect();
+        assert_eq!(lists.len(), 1);
+        assert_eq!(&lists[0].1[4..6], &[2, 0]);
         let found = Found::look(&backups).unwrap();
         let root = parent.join(name);
         let restored = Place::new(&root, 256 << 20);
         restored.restore(&found, &password(NEW)).unwrap();
+        version(&root.join("data"), &[2, 0, 3]);
         // Start again as the normal application. There is no external rescue marker.
         from = Place::new(&root, 256 << 20);
         assert!(!from.settle().unwrap() && !from.is_rescue());

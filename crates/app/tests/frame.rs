@@ -17,10 +17,11 @@ use fastnotes_app::share::{explain_share, ShareError, Standing};
 use fastnotes_app::vaults::Home;
 use fastnotes_app::win::clipboard;
 use fastnotes_app::win::frame::{
-    back_up_into, backing, backup_stop, controls, create, dispatch, drop_files, end, export_file,
-    export_listed, export_open, export_tasks, gate_places, import_files, key_visible,
-    notice_places, noticed, open_rescued, past_note, refuse_next_opening, rescue_choices,
-    rescue_into, restore_out_of, say, settled, sharing, showing, stored, told, told_box, Choice,
+    arrival_message, back_up_into, backing, backup_stop, controls, create, dispatch, drop_files,
+    end, export_file, export_listed, export_open, export_tasks, gate_places, import_files,
+    key_visible, notice_places, noticed, open_rescued, past_note, refuse_next_opening,
+    rescue_choices, rescue_into, restore_out_of, say, settled, sharing, showing, stored, told,
+    told_box, Choice,
 };
 use fastnotes_app::win::window::with_view;
 use fastnotes_core::id::Id;
@@ -1135,12 +1136,16 @@ fn a_note_is_stored_by_itself() {
 fn a_new_password_is_checked_before_anything_is_made() {
     let root = folder("frame-check");
     let frame = Frame::new(&root);
+    let snapshot = || root.exists().then(|| originals(&root));
+    let before = snapshot();
     for (first, again) in [("short", "short"), (PASSWORD, "correct horse battler")] {
         frame.write(0, first);
         frame.write(1, again);
         frame.focus(frame.control(1));
         frame.key(VK_RETURN, false);
         assert_eq!(showing(), "new");
+        assert!(!root.join("data").exists() && !root.join("vault").exists());
+        assert!(snapshot() == before);
     }
     frame.picture("8-refused");
     assert!(!root.join("data/vault").exists());
@@ -1234,6 +1239,37 @@ fn still_locked(frame: &Frame) {
 }
 
 #[test]
+fn a_newer_header_offers_only_an_update_and_never_a_restore() {
+    let root = folder("frame-newer-header");
+    let notes = root.join("notes");
+    let place = Place::new(&notes, 256 << 20);
+    let (made, _) = place.create(PASSWORD).unwrap();
+    let (layout, _) = made.mine.source();
+    drop(made);
+    for path in [
+        layout.header.first,
+        layout.header.second,
+        layout.header.outside,
+    ] {
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[4..6].copy_from_slice(&[255, 127]);
+        std::fs::write(path, bytes).unwrap();
+    }
+    let before = originals(&notes);
+    let frame = Frame::new(&notes);
+    answer_password(&frame);
+    frame.until_shown("failed");
+    assert!(says("更新程式") && says("標頭也可能損壞"), "{:?}", told());
+    assert!(!says("還原") && !says("救援"));
+    assert_eq!(rescue_choices(), (false, false));
+    restore_out_of(&root);
+    rescue_into(&root);
+    open_rescued(&root);
+    assert_eq!(showing(), "failed");
+    assert!(originals(&notes) == before);
+}
+
+#[test]
 fn rescue_is_offered_even_when_the_notes_cannot_be_opened() {
     let root = folder("frame-rescue-failed");
     let notes = root.join("notes");
@@ -1249,6 +1285,26 @@ fn rescue_is_offered_even_when_the_notes_cannot_be_opened() {
     assert_eq!(rescue_choices(), (true, true));
     assert!(says("讀寫磁碟失敗"), "{:?}", told());
     frame.picture("rescue-choices");
+    // Inaccessible completion record, then an unrelated location. Only
+    // the latest selection error accompanies the original failure.
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(out.join("rescue.ok"))
+        .unwrap();
+    open_rescued(&out);
+    frame.until_shown("failed");
+    assert!(
+        says("讀寫磁碟失敗") && says("無法讀取救援庫"),
+        "{:?}",
+        told()
+    );
+    drop(held);
+    open_rescued(&notes);
+    frame.until_shown("failed");
+    assert!(says("讀寫磁碟失敗") && says("位置重疊") && !says("無法讀取救援庫"));
     rescue_into(Path::new(r"\\example.invalid\share"));
     assert_eq!(showing(), "failed");
     assert!(says("讀寫磁碟失敗") && says("這台電腦"), "{:?}", told());
@@ -1428,7 +1484,7 @@ fn after_cancelling_the_form_or_closing_a_busy_rescue_the_original_unlocks() {
 
 /// Let the worker finish without dispatching its reply (frame::ARRIVED).
 fn queued_rescue(frame: &Frame) {
-    let reply = WM_APP + 2;
+    let reply = arrival_message();
     let start = Instant::now();
     let mut msg = MSG::default();
     // SAFETY: this thread owns the window, and msg outlives the call.
@@ -1516,10 +1572,26 @@ fn locking_just_as_rescue_finishes_explains_how_to_get_another_key() {
     frame.until_shown("password");
     still_locked(&frame);
     assert!(says("不再顯示") && says("另選位置"));
+    answer_password(&frame);
+    frame.until_shown("password");
+    still_locked(&frame);
+    assert!(says("密碼不對") && says("不再顯示") && says("另選位置"));
+    for other in ["recovery", "password"] {
+        frame.focus(frame.control(0));
+        for _ in 0..3 {
+            frame.key(VK_TAB, false);
+        }
+        frame.key(VK_RETURN, false);
+        assert_eq!(showing(), other);
+        assert!(!key_visible() && says("不再顯示") && says("另選位置"));
+    }
     frame.write(0, NEW_PASSWORD);
     frame.focus(frame.control(0));
     frame.key(VK_RETURN, false);
     frame.until_shown("notes");
+    frame.lock();
+    still_locked(&frame);
+    assert!(!says("不再顯示"));
 }
 
 #[test]

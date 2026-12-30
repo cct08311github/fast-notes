@@ -59,6 +59,38 @@ fn a_secret_is_checked_against_a_header_in_memory() {
 }
 
 #[test]
+fn rescue_headers_keep_their_version_and_recovery_slot_on_password_change() {
+    let mut rng = CountingRng(7);
+    let (mut own, recovery) = new_rescue(PASSWORD, PARAMS, RAM, &mut rng).unwrap();
+    let mut disk = MemDisk::default();
+    write_new(&mut disk, &paths(), &own).unwrap();
+    let previous = own.header.clone();
+    for pass in [PASSWORD, OTHER] {
+        if pass == OTHER {
+            change_password(&mut disk, &paths(), &mut own, OTHER, PARAMS, RAM, &mut rng).unwrap();
+            assert!(open(&mut disk, PASSWORD).is_err());
+        }
+        let header = open(&mut disk, pass).unwrap().header;
+        assert!(header.rescue_format());
+        assert_eq!(header.kind(), Kind::Personal);
+        assert_eq!(header.vault(), previous.vault());
+        assert_eq!(&header.to_bytes()[4..7], &[2, 0, 3]);
+        check_password(&header, pass, RAM).unwrap();
+        check_recovery(&header, &recovery).unwrap();
+        let via_key = open_with_recovery(&mut disk, &paths(), &recovery).unwrap();
+        assert_eq!(via_key.header, header);
+        for path in [paths().first, paths().second, paths().outside] {
+            assert_eq!(disk.bytes(&path).unwrap(), header.to_bytes());
+        }
+    }
+    let ordinary = created().1.header;
+    assert!(!ordinary.rescue_format());
+    assert_eq!(&ordinary.to_bytes()[4..7], &[1, 0, 1]);
+    let team = new_team(&mut rng).unwrap();
+    assert_eq!(&team.header.to_bytes()[4..7], &[1, 0, 2]);
+}
+
+#[test]
 fn format_vectors() {
     let v = load(VECTORS);
     let mk = array::<32>(v["mk"]);

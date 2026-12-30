@@ -703,7 +703,11 @@ pub fn explain_restore(kind: ErrorKind) -> &'static str {
         // No backups there, or none earlier, which is no error. [`lost`] notes a file
         // that is gone from the one that was chosen.
         ErrorKind::NotFound => "找不到可用或更早的備份，沒有更動任何檔案。",
-        ErrorKind::Damaged | ErrorKind::Unusable | ErrorKind::Exists => {
+        ErrorKind::Exists => {
+            note("Restore", kind);
+            "還原位置已有同名項目，請保留原件。若是外來的 restore.kept 檔案或資料夾，將它移開後再試。"
+        }
+        ErrorKind::Damaged | ErrorKind::Unusable => {
             note("Restore", kind);
             "這份備份有缺損，沒有更動任何檔案。可以試更早的一份。"
         }

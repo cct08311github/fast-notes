@@ -106,13 +106,13 @@ fn local(path: &Path) -> Result<PathBuf> {
 /// On Windows keep directory handles without delete sharing. A checked
 /// folder cannot be renamed out from under a listing, open or write.
 #[derive(Default)]
-struct Folders {
+pub(super) struct Folders {
     #[cfg(windows)]
     held: Vec<File>,
 }
 
 impl Folders {
-    fn hold(&mut self, path: &Path) -> Result<()> {
+    pub(super) fn hold(&mut self, path: &Path) -> Result<()> {
         if !ordinary(path)?.is_dir() {
             return Err(ErrorKind::Damaged.into());
         }
@@ -504,7 +504,7 @@ impl Place {
             stop: stop.clone(),
         };
         disk.sync_dir(&parent)?;
-        let (target, key) = place.create_on(disk, password)?;
+        let (target, key) = place.create_on(disk, password, true)?;
         for folder in rescue.attachment_folders(&target) {
             check_stop(&stop)?;
             folders.create(&folder)?;
@@ -545,6 +545,7 @@ fn verify_and_complete(disk: Source<'_>, layout: Layout, unlocked: Unlocked) -> 
         || findings.history_incomplete
         || findings.mark != MarkCheck::Same
         || !check.unreadable().is_empty()
+        || !check.header().rescue_format()
         || !check.settings().rescued
     {
         return Err(ErrorKind::Damaged.into());

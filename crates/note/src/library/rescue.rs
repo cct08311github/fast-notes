@@ -504,6 +504,11 @@ impl<'a, S: Disk> Rescue<'a, S> {
         {
             return Err(ErrorKind::Exists.into());
         }
+        // Never publish even one batch to a target an older application can
+        // open without understanding the warning.
+        if !target.header().rescue_format() {
+            return Err(ErrorKind::Unusable.into());
+        }
         target.start_writing(false, clock)?;
         let Gathered {
             records,

@@ -175,7 +175,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     pub fn warning(&self) -> Option<String> {
         let mine = &self.vaults.mine;
         let mut said: Vec<String> = Vec::new();
-        if self.vaults.selected_rescue || mine.settings().rescued {
+        if self.vaults.selected_rescue || mine.header().rescue_format() || mine.settings().rescued {
             said.push("救援庫未驗證，內容可能不完整或不是最新版".into());
         }
         if !self.vaults.selected_rescue
@@ -853,7 +853,7 @@ fn store_words(kind: ErrorKind) -> &'static str {
         ErrorKind::PasswordTooShort => "主密碼至少要 12 個字。",
         ErrorKind::Locked => "筆記庫已在另一個視窗開啟。",
         ErrorKind::ReadOnly => "筆記庫目前只能看，不能修改。",
-        ErrorKind::NewerVersion => "筆記庫是較新的版本寫的，請先更新程式。",
+        ErrorKind::NewerVersion => "筆記庫標示較新版本，標頭也可能損壞。請先更新程式。",
         ErrorKind::OutOfMemory => "記憶體不足，請先關閉其他程式。",
         ErrorKind::Unusable | ErrorKind::Damaged => "筆記庫損壞，無法開啟。檔案都保留著。",
         ErrorKind::Exists => "這裡已經有筆記庫的檔案，沒有更動。",

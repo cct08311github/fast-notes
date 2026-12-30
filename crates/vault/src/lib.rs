@@ -38,5 +38,5 @@ pub use error::{Error, ErrorKind, Result};
 /// The sixteen bytes that name a vault, a segment or an object.
 pub type Id = [u8; 16];
 
-/// The format version this crate reads and writes (§10).
+/// The base format (§10). New rescue headers and their backup lists use v2.
 pub const FORMAT_VERSION: u16 = 1;

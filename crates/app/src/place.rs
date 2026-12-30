@@ -12,9 +12,9 @@ use fastnotes_team::seat::SeatKeys;
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng, SystemClock, SystemRng};
 use fastnotes_vault::header::{
-    change_password, check_password, check_quick, check_recovery, new_personal, new_team,
-    open_team, open_with_password_again, open_with_quick_again, open_with_recovery, Derived,
-    Header, HeaderPaths, Unlocked,
+    change_password, check_password, check_quick, check_recovery, new_personal, new_rescue,
+    new_team, open_team, open_with_password_again, open_with_quick_again, open_with_recovery,
+    Derived, Header, HeaderPaths, Unlocked,
 };
 use fastnotes_vault::inbox::{Inbox, MAX_FILE, MOST};
 use fastnotes_vault::keys::{Argon2Params, MasterKey};
@@ -31,6 +31,8 @@ use crate::vaults::{is_archived, Vaults};
 
 mod rescue;
 pub use rescue::Rescued;
+mod stage;
+use stage::Stage;
 
 /// Serializes creation, layout moves and whole restores.
 const RESTORES: &str = "restore.lock";
@@ -258,29 +260,20 @@ pub(crate) fn failed(error: std::io::Error) -> Error {
 }
 
 /// Copies one jotting. It is not taken along as it is on the disk, as it could be read-only.
-fn bring(from: &Path, to: &Path) -> std::io::Result<()> {
+fn bring(from: &Path, to: &Path, stage: &mut Stage<'_>) -> std::io::Result<()> {
     let mut bytes = Vec::new();
     let most = MAX_FILE as u64 + 1;
     File::open(from)?.take(most).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_FILE {
         return Err(std::io::ErrorKind::FileTooLarge.into());
     }
-    let mut file = File::create_new(to)?;
+    let mut file = stage.create_new(to).map_err(std::io::Error::other)?;
     let written = file.write_all(&bytes).and_then(|()| file.sync_all());
     if written.is_err() {
         drop(file);
-        let _ = std::fs::remove_file(to);
+        let _ = stage.remove(to);
     }
     written
-}
-
-/// Removes a folder of this program that may not be there.
-#[track_caller]
-fn remove_all(folder: &Path) -> Result<(), Error> {
-    match std::fs::remove_dir_all(folder) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(error)),
-        _ => Ok(()),
-    }
 }
 
 impl Place {
@@ -399,6 +392,7 @@ impl Place {
         }
         std::fs::create_dir_all(&self.root).map_err(|e| failed(e))?;
         let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
+        self.restore_paths()?;
         // One that stopped half way is ended first, before reusing its location.
         let ended = self.finish(steps)?;
         let refused = |kind| Unrestored {
@@ -426,13 +420,51 @@ impl Place {
         let had = self.has_notes()?;
         let there = self.next();
         self.clear_next(steps)?;
+        let mut stage = Stage::begin(&there.root)?;
+        let ready = self.prepare(backup, from, own, had, &mut stage).and_then(
+            |(name, restored, record)| {
+                stage.unmarked()?;
+                write_in(&there.root, RECORD, &record, steps)?;
+                Ok((name, restored))
+            },
+        );
+        let (name, restored) = ready.inspect_err(|_| {
+            if let Err(error) = stage.discard(0) {
+                note("Restore", error.kind);
+            }
+        })?;
+        // Once marked, only the normal swap and restart protocol applies.
+        // Windows needs the files closed before either rename.
+        drop((stage, lock));
+        let done = steps.sync(&there.root).and_then(|()| self.swap(steps));
+        if let Err(error) = done {
+            // With nothing set aside, the next start must not restore by surprise.
+            if matches!(present(&self.root.join(&name)), Ok(false)) {
+                let _ = std::fs::remove_file(there.root.join(RECORD));
+            }
+            return Err(error);
+        }
+        Ok(restored)
+    }
+
+    /// Copy and check the backup while the active data is still in place.
+    /// All staged handles are closed before any attempt to discard the copy.
+    fn prepare(
+        &self,
+        backup: &Backup,
+        from: &Path,
+        own: Unlocked,
+        had: bool,
+        stage: &mut Stage<'_>,
+    ) -> Result<(String, Restored, Vec<u8>), Error> {
+        let there = self.next();
         for folder in [&there.vault, &there.spaces, &there.anchors] {
-            std::fs::create_dir_all(folder).map_err(|e| failed(e))?;
+            stage.create_dir(folder)?;
         }
         let vault = own.header.vault();
         let layout = Layout::new(&there.vault, &there.anchors, &vault);
-        backup.restore(&mut RealDisk, from, 0, &own, &mut RealDisk, &layout, true)?;
-        let held = RealDisk.lock(&layout.lock)?;
+        backup.restore(&mut RealDisk, from, 0, &own, stage, &layout, true)?;
+        let held = stage.lock(&layout.lock)?;
         let mine = Library::open(RealDisk, held, layout, own, Personal::new(Id(vault)))?;
         for (index, (vault, ..)) in backup.vaults()?.into_iter().enumerate().skip(1) {
             let Some(space) = mine.spaces().find(|space| space.vault == vault) else {
@@ -440,8 +472,7 @@ impl Place {
             };
             let own = backup.unlock_team(index, MasterKey::from_stored(space.key.clone()))?;
             let layout = Layout::new(&there.spaces.join(folder(&vault)), &there.anchors, &vault);
-            let (from, to) = ((&mut RealDisk, from), &mut RealDisk);
-            backup.restore(from.0, from.1, index, &own, to, &layout, true)?;
+            backup.restore(&mut RealDisk, from, index, &own, stage, &layout, true)?;
         }
         let mut missing = Vec::new();
         let mut old_left = Vec::new();
@@ -453,7 +484,7 @@ impl Place {
         let known: Vec<Space> = mine.spaces().cloned().collect();
         let needed: Vec<_> = wanted(&known).map(|space| space.vault).collect();
         for space in known.iter().filter(|space| !held.contains(&space.vault)) {
-            if self.carry(&there, space)? {
+            if self.carry(&there, space, stage)? {
                 continue;
             }
             let name = folder(&space.vault);
@@ -465,10 +496,11 @@ impl Place {
                 continue;
             }
             let marked = there.spaces.join(&name);
-            std::fs::create_dir_all(&marked).map_err(|e| failed(e))?;
-            File::create(marked.join(LOST))
-                .and_then(|file| file.sync_all())
-                .map_err(|e| failed(e))?;
+            stage.create_dir(&marked)?;
+            stage
+                .create_new(&marked.join(LOST))?
+                .sync_all()
+                .map_err(failed)?;
             RealDisk.sync_dir(&marked)?;
             RealDisk.sync_dir(&there.spaces)?;
             let here = has_vault(&self.spaces.join(&name)) != Some(false);
@@ -477,10 +509,8 @@ impl Place {
         let names: Vec<String> = known.iter().map(|space| folder(&space.vault)).collect();
         let (mut newer, seen_all) = vaults_below(&self.spaces);
         newer.retain(|name| !names.contains(name));
-        let jots = self.keep_jots(&there);
-        // Nothing can be moved while it is open.
-        drop((mine, lock));
         let name = self.free_name()?;
+        let jots = self.keep_jots(&there, stage);
         let restored = Restored {
             old: had.then(|| self.root.join(&name)),
             jots_left: jots.unwrap_or(0),
@@ -500,17 +530,7 @@ impl Place {
                 Err(()) => record.push(0xff),
             }
         }
-        let done = write_in(&there.root, RECORD, &record, steps)
-            .and_then(|()| steps.sync(&there.root))
-            .and_then(|()| self.swap(steps));
-        if let Err(error) = done {
-            // With nothing set aside, the next start must not restore by surprise.
-            if matches!(present(&self.root.join(&name)), Ok(false)) {
-                let _ = std::fs::remove_file(there.root.join(RECORD));
-            }
-            return Err(error);
-        }
-        Ok(restored)
+        Ok((name, restored, record))
     }
 
     /// Copies the vault of a space that the backup does not have from here into what is
@@ -518,7 +538,7 @@ impl Place {
     /// for it has to open it, unless it is only kept and never opened. What is here stays
     /// as it is, and the copy takes its place with all the rest. False if it cannot be
     /// taken along.
-    fn carry(&self, there: &Place, space: &Space) -> Result<bool, Error> {
+    fn carry(&self, there: &Place, space: &Space, stage: &mut Stage<'_>) -> Result<bool, Error> {
         let name = folder(&space.vault);
         let from = Layout::new(&self.spaces.join(&name), &self.anchors, &space.vault);
         let to = Layout::new(&there.spaces.join(&name), &there.anchors, &space.vault);
@@ -544,10 +564,11 @@ impl Place {
             (&from.header.outside, &to.header.outside),
             (&from.mark, &to.mark),
         ];
-        let copied = copy_folder(&from.root, &to.root).and_then(|()| {
+        let start = stage.checkpoint();
+        let copied = copy_folder(&from.root, &to.root, stage).and_then(|()| {
             for (from, to) in outside {
                 if from.try_exists()? {
-                    copy_file(from, to)?;
+                    copy_file(from, to, stage)?;
                 }
             }
             Ok(())
@@ -555,9 +576,14 @@ impl Place {
         if let Err(error) = copied {
             fast_log::error("Restore", &error);
             // Half of it must not take the place of anything.
-            remove_all(&to.root)?;
+            stage.discard(start)?;
+            if present(&to.root).map_err(failed)? {
+                return Err(ErrorKind::Exists.into());
+            }
             for (_, to) in outside {
-                let _ = std::fs::remove_file(to);
+                if present(to).map_err(failed)? {
+                    return Err(ErrorKind::Exists.into());
+                }
             }
             return Ok(false);
         }
@@ -629,7 +655,7 @@ impl Place {
     /// for another vault, that puts it aside. What cannot be copied stays in the folder with
     /// what was here before; gives how many that is, or nothing if they could not be
     /// looked through at all.
-    fn keep_jots(&self, there: &Place) -> Option<usize> {
+    fn keep_jots(&self, there: &Place, stage: &mut Stage<'_>) -> Option<usize> {
         let to = there.vault.join("inbox");
         let files = match std::fs::read_dir(self.vault.join("inbox")) {
             Ok(files) => files,
@@ -660,8 +686,10 @@ impl Place {
                 left += 1;
                 continue;
             }
-            let kept = std::fs::create_dir_all(&to)
-                .and_then(|()| bring(&path, &to.join(file.file_name())));
+            let kept = stage
+                .create_dir(&to)
+                .map_err(std::io::Error::other)
+                .and_then(|()| bring(&path, &to.join(file.file_name()), stage));
             match kept {
                 Ok(()) => brought += 1,
                 Err(error) => {
@@ -686,7 +714,13 @@ impl Place {
 
     /// What the last restore has to tell, until it is dismissed.
     pub fn told(&self) -> Option<String> {
-        let text = match read_record(&self.restore_notice()?) {
+        let notice = self.restore_notice()?;
+        if !rescue::ordinary(&self.data).is_ok_and(|m| m.is_dir())
+            && !matches!(present(&self.data), Ok(false))
+        {
+            return Some(UNREAD.into());
+        }
+        let text = match read_record(&notice) {
             Ok(text) => text.unwrap_or_default(),
             Err(()) => return Some(UNREAD.into()),
         };
@@ -733,6 +767,12 @@ impl Place {
     /// name than the limit suffices to remember to warn about all folders.
     fn kept_copies(&self) -> Result<Vec<String>, Error> {
         let path = self.root.join(KEPT);
+        match rescue::ordinary(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Err(e) if e.kind == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind == ErrorKind::Io => return Err(e),
+            _ => return Err(ErrorKind::Exists.into()),
+        }
         let Some(bytes) = record_bytes(&path).map_err(|e| failed(e))? else {
             return Ok(Vec::new());
         };
@@ -866,6 +906,9 @@ impl Place {
         let Ok(_alone) = RealDisk.lock(&self.root.join(RESTORES)) else {
             return;
         };
+        if !rescue::ordinary(&self.data).is_ok_and(|m| m.is_dir()) {
+            return;
+        }
         let kept = match self.kept_copies() {
             Ok(names) if !names.is_empty() => Some(self.root.join(KEPT)),
             Err(e) if e.kind == ErrorKind::Damaged => {
@@ -880,7 +923,21 @@ impl Place {
             }
             _ => None,
         };
-        for file in std::iter::once(path).chain(kept) {
+        // A directory in place of the record caused the unreadable-record
+        // warning. Preserve the entire directory, as with a broken list.
+        let directory = rescue::ordinary(&path).is_ok_and(|m| m.is_dir());
+        if directory {
+            let data = Place::of(&self.data, self.memory);
+            if let Ok(name) = data.unused("restored.invalid-") {
+                if real(&path, &self.data.join(name)).is_ok() {
+                    synced(&mut real, &self.data);
+                }
+            }
+        }
+        for file in (!directory).then_some(path).into_iter().chain(kept) {
+            if !rescue::ordinary(&file).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
             match std::fs::remove_file(file) {
                 // It is told of again the next time.
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -907,6 +964,7 @@ impl Place {
             }
             *self = Place::new(&self.root, self.memory);
         }
+        self.restore_paths()?;
         self.finish_alone(steps).or_else(|error| {
             // Another owner may be about to move these folders. A busy lock
             // gives us no stable location at which to open the old layout.
@@ -928,6 +986,27 @@ impl Place {
         })
     }
 
+    /// Check the roots before looking for marks or taking a lock through
+    /// them. A junction must not redirect a restore to a different tree.
+    fn restore_paths(&self) -> Result<(), Error> {
+        for folder in [&self.data, &self.next().root] {
+            if !present(folder).map_err(failed)? {
+                continue;
+            }
+            if !rescue::ordinary(folder)?.is_dir() {
+                return Err(ErrorKind::Damaged.into());
+            }
+            #[cfg(windows)]
+            for name in [RECORD, WHOLE] {
+                let path = folder.join(name);
+                if present(&path).map_err(failed)? {
+                    rescue::ordinary(&path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether anything of the notes is in `restoring`.
     fn waiting(&self) -> std::io::Result<bool> {
         for part in PARTS {
@@ -941,17 +1020,11 @@ impl Place {
     /// [`Place::finish`] with [`RESTORES`] held, if there is anything to do.
     fn finish_alone(&self, steps: &mut dyn Steps) -> Result<bool, Error> {
         // Nothing is made for a start with nothing to do.
-        let old = || {
-            if present(&self.data)? {
-                is_folder(&self.root.join("vault"))
-            } else {
-                self.has_old_layout()
-            }
-        };
-        if !self.marked().map_err(|e| failed(e))? && !old().map_err(|e| failed(e))? {
+        if !self.marked().map_err(failed)? && !self.has_old_layout().map_err(failed)? {
             return Ok(false);
         }
         let _alone = RealDisk.lock(&self.root.join(RESTORES))?;
+        self.restore_paths()?;
         self.finish(steps)
     }
 
@@ -1084,10 +1157,7 @@ impl Place {
     /// then use the normal, restartable move. RESTORES is held throughout.
     fn uncover_old(&self, mark: &Path, steps: &mut dyn Steps) -> Result<(), Error> {
         let old = self.root.join("vault");
-        if !is_folder(&old).map_err(|e| failed(e))?
-            || !self.is_empty()?
-            || Place::of(&self.root, self.memory).is_empty()?
-        {
+        if !self.has_old_layout().map_err(failed)? || !self.is_empty()? {
             return Ok(());
         }
         let there = self.next();
@@ -1122,8 +1192,11 @@ impl Place {
         if current {
             unused.push(self);
         }
-        if !rescue::ordinary(&old)?.is_dir() {
-            return Err(ErrorKind::Damaged.into());
+        for part in PARTS {
+            let path = self.root.join(part);
+            if is_folder(&path).map_err(failed)? && !rescue::ordinary(&path)?.is_dir() {
+                return Err(ErrorKind::Damaged.into());
+            }
         }
         for place in &unused {
             if !rescue::ordinary(&place.data)?.is_dir() || !place.vacant(place.data == there.root) {
@@ -1131,7 +1204,11 @@ impl Place {
             }
         }
         let mut held = Vec::new();
-        for vault in std::iter::once(&old).chain(unused.iter().map(|place| &place.vault)) {
+        let original = is_folder(&old).map_err(failed)?.then_some(&old);
+        for vault in original
+            .into_iter()
+            .chain(unused.iter().map(|place| &place.vault))
+        {
             let file = vault.join("vault.lock");
             if present(&file).map_err(|e| failed(e))? {
                 if !rescue::ordinary(&file)?.is_file() {
@@ -1501,6 +1578,7 @@ impl Place {
     /// An invalid legacy mark on its own is not a pending copy. Keep
     /// the folder: put_over sets it aside.
     fn pending_copy(&self) -> Result<bool, Error> {
+        self.restore_paths()?;
         if !self.marked().map_err(|e| failed(e))? {
             return Ok(false);
         }
@@ -1557,7 +1635,7 @@ impl Place {
         } else {
             None
         };
-        let (library, key) = self.create_on(RealDisk, password)?;
+        let (library, key) = self.create_on(RealDisk, password, false)?;
         if self.data != self.root {
             self.leave_word();
         }
@@ -1568,6 +1646,7 @@ impl Place {
         &self,
         mut disk: D,
         password: &str,
+        rescue: bool,
     ) -> Result<(Library<D>, Zeroizing<String>), Error> {
         std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
         let lock = disk.lock(&self.vault.join("vault.lock"))?;
@@ -1575,7 +1654,8 @@ impl Place {
             return Err(ErrorKind::Exists.into());
         }
         let params = Argon2Params::calibrated(self.memory)?;
-        let (unlocked, recovery) = new_personal(password, params, self.memory, &mut SystemRng)?;
+        let make = if rescue { new_rescue } else { new_personal };
+        let (unlocked, recovery) = make(password, params, self.memory, &mut SystemRng)?;
         let vault = unlocked.header.vault();
         let layout = Layout::new(&self.vault, &self.anchors, &vault);
         let now = SystemClock.now_ms();
@@ -1958,28 +2038,25 @@ fn archive(mine: &mut Library<RealDisk>, mut space: Space, noted: bool) -> Resul
 
 /// Copies a folder of a vault, without its lock, and puts the copy on the disk. Anything
 /// but files and folders is not of this program.
-fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
+fn copy_folder(from: &Path, to: &Path, stage: &mut Stage<'_>) -> std::io::Result<()> {
+    stage.create_dir(to).map_err(std::io::Error::other)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         let (from, to) = (entry.path(), to.join(entry.file_name()));
         if kind.is_dir() {
-            copy_folder(&from, &to)?;
+            copy_folder(&from, &to, stage)?;
         } else if !kind.is_file() {
             return Err(std::io::ErrorKind::Unsupported.into());
         } else if entry.file_name() != "vault.lock" {
-            copy_file(&from, &to)?;
+            copy_file(&from, &to, stage)?;
         }
     }
     RealDisk.sync_dir(to).map_err(std::io::Error::other)
 }
 
-fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    if let Some(folder) = to.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    let mut to = File::create_new(to)?;
+fn copy_file(from: &Path, to: &Path, stage: &mut Stage<'_>) -> std::io::Result<()> {
+    let mut to = stage.create_new(to).map_err(std::io::Error::other)?;
     std::io::copy(&mut File::open(from)?, &mut to)?;
     to.sync_all()
 }
@@ -2258,6 +2335,120 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_refuses_redirected_roots_and_windows_junctions() {
+        use std::fs;
+        let (found, secret) = backed("restore-redirect");
+        for name in [
+            "data",
+            "restoring",
+            #[cfg(windows)]
+            "restoring/restored",
+            #[cfg(windows)]
+            "restoring/whole",
+            #[cfg(windows)]
+            "data/restored",
+        ] {
+            let root = fresh(&format!("restore-redirect/{}", name.replace('/', "-")));
+            let mut place = Place::new(&root, 256 << 20);
+            let other = root.join("outside");
+            fill(&other, "original");
+            let record = other.join(RECORD);
+            fs::write(&record, "before-restore-1\n").unwrap();
+            let link = root.join(name);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&other, &link).unwrap();
+            #[cfg(windows)]
+            {
+                let made = std::process::Command::new("cmd.exe")
+                    .current_dir(&root)
+                    .args([
+                        "/d",
+                        "/c",
+                        "mklink",
+                        "/j",
+                        &name.replace('/', "\\"),
+                        "outside",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(made.status.success(), "{name}");
+            }
+            assert!(
+                matches!(place.settle(), Err(e) if e.kind == ErrorKind::Damaged),
+                "{name}"
+            );
+            assert_eq!(
+                place.restore(&found, &secret).unwrap_err().kind,
+                ErrorKind::Damaged
+            );
+            assert!(place.create(PASSWORD).is_err());
+            place.dismiss();
+            assert!(fs::symlink_metadata(&link).is_ok() && set_aside(&root).is_empty());
+            assert!(all(&other, "original") && !other.join("vault/vault.lock").exists());
+            assert_eq!(fs::read(record).unwrap(), b"before-restore-1\n");
+        }
+    }
+
+    #[test]
+    fn staging_discards_only_its_own_files_and_never_a_marked_copy() {
+        use std::fs;
+        let root = fresh("restore-ownership");
+        let empty = root.join("empty");
+        fs::create_dir(&empty).unwrap();
+        let mut borrowed = Stage::begin(&empty).unwrap();
+        assert!(borrowed.remove(&empty).is_err());
+        borrowed.discard(0).unwrap();
+        assert!(empty.is_dir());
+        let next = root.join("restoring");
+        let mut stage = Stage::begin(&next).unwrap();
+        let folder = next.join("vault");
+        stage.create_dir(&folder).unwrap();
+        let file = folder.join("new");
+        let replacement = folder.join("replaced");
+        let other = folder.join("other");
+        drop(stage.create_new(&file).unwrap());
+        drop(stage.create_new(&replacement).unwrap());
+        fs::rename(&replacement, root.join("kept")).unwrap();
+        fs::write(&replacement, b"different").unwrap();
+        fs::write(&other, b"foreign").unwrap();
+        assert!(stage.create_new(&other).is_err() && stage.remove(&other).is_err());
+        assert!(stage.remove(&replacement).is_err());
+        assert!(stage.discard(0).is_err());
+        assert!(!file.exists());
+        assert_eq!(fs::read(&replacement).unwrap(), b"different");
+        assert_eq!(fs::read(&other).unwrap(), b"foreign");
+        assert!(root.join("kept").is_file());
+        for name in [RECORD, WHOLE, RETIRED] {
+            let next = root.join(format!("marked-{name}"));
+            let mut stage = Stage::begin(&next).unwrap();
+            drop(stage.create_new(&next.join("only")).unwrap());
+            fs::write(next.join(name), "mark").unwrap();
+            assert!(stage.remove(&next.join("only")).is_err());
+            assert!(stage.discard(0).is_err());
+            assert!(next.join("only").is_file() && next.join(name).is_file());
+        }
+    }
+
+    #[test]
+    fn a_replaced_parent_is_never_a_staging_directory() {
+        use std::fs;
+        let root = fresh("restore-replaced-parent");
+        let next = root.join("restoring");
+        let mut stage = Stage::begin(&next).unwrap();
+        let folder = next.join("vault");
+        stage.create_dir(&folder).unwrap();
+        let path = folder.join("file");
+        drop(stage.create_new(&path).unwrap());
+        fs::rename(&folder, root.join("original")).unwrap();
+        fs::create_dir(&folder).unwrap();
+        // The file itself has the expected identity but the parent does not.
+        fs::rename(root.join("original/file"), &path).unwrap();
+        assert!(stage.discard(0).is_err());
+        assert!(path.is_file() && root.join("original").is_dir());
+    }
+
+    #[test]
     fn a_power_cut_anywhere_in_a_restore_leaves_no_mix() {
         let (found, secret) = backed("put-cut");
         for for_good in [true, false] {
@@ -2403,6 +2594,50 @@ mod tests {
                 let words = if n == 1 { "restored" } else { "here" };
                 readable(&again, words, &format!("{n} {start}"));
             }
+        }
+    }
+
+    #[test]
+    fn writing_after_a_swap_with_unsynced_folders_survives_restart() {
+        for moved in [false, true] {
+            let root = fresh(&format!("restore-unsynced-write-{moved}"));
+            let mut place = Place::new(&root, 256 << 20);
+            fill(&place.data, "here");
+            let copy = place.next();
+            drop(copy.create(PASSWORD).unwrap());
+            std::fs::write(copy.root.join(RECORD), "before-restore-1\n").unwrap();
+            let old = root.join("before-restore-1");
+            if moved {
+                std::fs::rename(&place.data, &old).unwrap();
+            }
+            let mut renames = Vec::new();
+            let mut steps = broken(|_, to| {
+                if to == root {
+                    return true;
+                }
+                renames.push(to.to_owned());
+                false
+            });
+            assert!(place.settle_by(&mut steps).unwrap());
+            let expected = if moved {
+                vec![place.data.clone()]
+            } else {
+                vec![old.clone(), place.data.clone()]
+            };
+            assert_eq!(renames, expected);
+            assert!(all(&old, "here") && !place.unfinished());
+            let secret = Secret::Password(Zeroizing::new(PASSWORD.into()));
+            let mut desk = Desk::new(place.unlock(&secret).unwrap(), SystemClock, SystemRng, 0);
+            desk.start_writing(false).unwrap();
+            let id = desk.begin(crate::vaults::Home::Mine).unwrap();
+            let now = std::time::Instant::now();
+            desk.touched(now);
+            desk.save("之後", "一\n", now).unwrap();
+            drop(desk);
+            let mut again = Place::new(&root, 256 << 20);
+            assert!(!again.settle_by(&mut Unsyncable).unwrap());
+            opens_with(&again, id);
+            assert!(all(&old, "here") && !again.unfinished());
         }
     }
 
@@ -2761,6 +2996,27 @@ mod tests {
         place.dismiss();
         assert!(place.told().is_none());
         assert_eq!(std::fs::read(path).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn a_directory_named_like_the_list_reports_the_collision_and_keeps_both_copies() {
+        let (found, secret) = backed("keep-directory");
+        let root = fresh("keep-directory/target");
+        let place = Place::new(&root, 256 << 20);
+        fill(&place.data, "here");
+        fill(&place.next().root, "only");
+        let taken = root.join(KEPT);
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("x"), b"foreign").unwrap();
+        let rejected = place.restore(&found, &secret).unwrap_err();
+        assert_eq!(rejected.kind, ErrorKind::Exists);
+        let text = found.why(rejected.kind);
+        assert!(text.contains(KEPT) && !text.contains("備份有缺損"));
+        assert!(place.told().is_none());
+        place.dismiss();
+        assert_eq!(std::fs::read(taken.join("x")).unwrap(), b"foreign");
+        assert!(all(&place.next().root, "only") && all(&place.data, "here"));
+        assert!(set_aside(&root).is_empty());
     }
 
     #[test]
@@ -3536,6 +3792,36 @@ mod tests {
     }
 
     #[test]
+    fn an_old_space_or_anchor_beside_empty_data_does_not_block_creation() {
+        for part in ["spaces", "anchors"] {
+            for empty in [true, false] {
+                let root = fresh(&format!("old-part-{part}-{empty}"));
+                std::fs::create_dir_all(root.join("data/vault")).unwrap();
+                std::fs::create_dir(root.join(part)).unwrap();
+                if !empty {
+                    std::fs::write(root.join(part).join("kept"), b"original").unwrap();
+                }
+                for _ in 0..2 {
+                    let mut place = Place::new(&root, 256 << 20);
+                    assert!(!place.settle().unwrap() && place.is_empty().unwrap());
+                    assert!(!root.join(part).exists() && place.data.join(part).is_dir());
+                }
+                let place = Place::new(&root, 256 << 20);
+                drop(place.create(PASSWORD).unwrap());
+                if !empty {
+                    assert_eq!(
+                        std::fs::read(place.data.join(part).join("kept")).unwrap(),
+                        b"original"
+                    );
+                }
+                assert!(place
+                    .unlock(&Secret::Password(Zeroizing::new(PASSWORD.into())))
+                    .is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn an_empty_destination_left_by_a_failed_restore_cannot_hide_the_old_vault() {
         let (found, secret) = backed("layout-empty");
         let (root, id) = old_layout("layout-empty/notes");
@@ -3969,7 +4255,9 @@ mod tests {
         let mut text = "before-restore-1\njots 1\n".repeat(MOST_SECTIONS);
         assert_eq!(place.sections(&text).unwrap().len(), MOST_SECTIONS);
         std::fs::write(place.data.join(RECORD), &text).unwrap();
-        assert_ne!(place.told().as_deref(), Some(UNREAD));
+        let words = place.told().unwrap();
+        assert_eq!(words.matches("有 1 則").count(), MOST_SECTIONS);
+        assert!(!words.contains(UNREAD));
         text.push_str("before-restore-1\n");
         std::fs::write(place.data.join(RECORD), &text).unwrap();
         assert_eq!(place.told().as_deref(), Some(UNREAD));
@@ -4016,7 +4304,17 @@ mod tests {
         let place = with_record("record-folder", b"");
         std::fs::remove_file(place.data.join(RECORD)).unwrap();
         std::fs::create_dir(place.data.join(RECORD)).unwrap();
+        std::fs::write(place.data.join(RECORD).join("foreign"), "untouched").unwrap();
         assert_eq!(place.told().as_deref(), Some(UNREAD));
+        place.dismiss();
+        let again = Place::new(&place.root, 0);
+        assert_eq!(again.told(), None);
+        assert!(std::fs::read_dir(&place.data).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("restored.invalid-")
+                && std::fs::read(e.path().join("foreign")).unwrap() == b"untouched"
+        }));
     }
 
     #[test]

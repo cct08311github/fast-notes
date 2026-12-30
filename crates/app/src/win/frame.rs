@@ -83,6 +83,12 @@ const TIMER: usize = 1;
 const DAYLIGHT: u32 = 2;
 /// Posted by the thread that made or unlocked the vault.
 const ARRIVED: u32 = WM_APP + 2;
+
+/// The completion message for the window tests that pause before dispatch.
+#[cfg(feature = "test-hooks")]
+pub fn arrival_message() -> u32 {
+    ARRIVED
+}
 /// Posted to ask for a file with one of the dialogs in [`Dialog`], which cannot be done
 /// while the state is busy.
 const DIALOG: u32 = WM_APP + 3;
@@ -242,6 +248,8 @@ struct App {
     found: Option<Arc<Found>>,
     /// Present from picking a destination until cancelling or switching to the new vault.
     rescue: Option<Box<Rescue>>,
+    /// Remember only the need for instructions, never the key itself.
+    rescue_key_hidden: bool,
     /// Counts how often notes were unlocked, so that files that were read for notes that
     /// were locked meanwhile are not taken.
     count: u64,
@@ -440,7 +448,11 @@ impl App {
             original: !self.place.is_rescue(),
             jots: (ask.shortens() || ask == Ask::Quick) && self.inbox().is_some(),
         };
-        let about = about.as_deref().unwrap_or(done);
+        let about = if self.rescue_key_hidden && (ask.shortens() || ask.changes()) {
+            "救援庫未驗證。鎖定後復原金鑰不再顯示。可用新主密碼開啟。未抄下金鑰時，請重啟後從原庫另選位置救援。"
+        } else {
+            about.as_deref().unwrap_or(done)
+        };
         let gate = Gate::new(ask, self.secrets, self.jot, about, offers, error);
         gate.start();
         self.screen = Screen::Ask(gate);
@@ -697,7 +709,7 @@ impl App {
                 let words = ended.then(|| self.told_of_left("上次的還原中途停了，現在已經完成。"));
                 self.ask_telling(ask, &words.unwrap_or_default(), None);
             }
-            Err(error) => self.failed(explain_store(error.kind)),
+            Err(error) => self.failed(error.kind, explain_store(error.kind)),
         }
     }
 
@@ -735,8 +747,11 @@ impl App {
         }
     }
 
-    fn failed(&mut self, why: &str) {
-        self.screen = Screen::Notice(Notice::failed(why, !self.place.is_rescue()));
+    fn failed(&mut self, kind: ErrorKind, why: &str) {
+        self.screen = Screen::Notice(match kind {
+            ErrorKind::NewerVersion => Notice::newer(why),
+            _ => Notice::failed(why, !self.place.is_rescue()),
+        });
     }
 
     /// Check the actual buttons again. Other messages can arrive while choosing a folder.
@@ -849,7 +864,7 @@ impl App {
             ErrorKind::Locked => "無法確認原庫已關閉。請關閉其他視窗並檢查原庫鎖定檔。",
             ErrorKind::Io => "救援讀寫失敗，請檢查磁碟空間、權限與目的地。",
             ErrorKind::OutOfMemory => "救援時記憶體不足，請關閉其他程式再試。",
-            ErrorKind::NewerVersion => "有檔案標示較新版本，請先更新程式。",
+            ErrorKind::NewerVersion => "檔案標示較新版本，標頭也可能損壞。請保留原庫，先更新程式。",
             ErrorKind::TooLarge => "超出可安全處理的範圍，救援未完成。請保留原庫。",
             ErrorKind::TimedOut => {
                 "原庫掃描超過五分鐘，未建立新庫。請先保留原庫，再從正常磁碟上的完整副本重試。"
@@ -871,6 +886,7 @@ impl App {
         self.inbox = None;
         self.found = None;
         self.rescue = None;
+        self.rescue_key_hidden = false;
         self.late = false;
         self.asked = Ask::Password;
         self.carried = Rc::default();
@@ -884,12 +900,12 @@ impl App {
 
     fn ask_rescued(&mut self, key_hidden: bool) {
         self.renderer.clear_cache();
-        let about = if key_hidden {
-            "救援庫（未驗證）。鎖定後復原金鑰不再顯示。仍可用新主密碼開啟。若未抄下金鑰，請重新啟動後從原庫另選位置救援。"
-        } else {
-            "救援庫（未驗證）。請輸入新庫的主密碼。"
-        };
-        self.ask_telling(Ask::Password, about, None);
+        self.rescue_key_hidden = key_hidden;
+        self.ask_telling(
+            Ask::Password,
+            "救援庫（未驗證）。請輸入新庫的主密碼。",
+            None,
+        );
     }
 
     fn keyboard_here(&self) {
@@ -1016,9 +1032,16 @@ impl App {
             }
             Ok(Done::Selected(Err(error))) => {
                 note("OpenRescued", error.kind);
-                self.leave_rescue(Some(
-                    "無法開啟。請選救援完成的新庫資料夾，並確認與原庫位置分離。",
-                ));
+                let why = match error.kind {
+                    ErrorKind::Io => "無法讀取救援庫。請檢查磁碟、檔案是否被占用及讀取權限。",
+                    ErrorKind::Locked => "救援庫正在使用。請關閉其他視窗後再試。",
+                    ErrorKind::NewerVersion => explain_store(error.kind),
+                    ErrorKind::TimedOut => "檢查救援庫逾時。請檢查磁碟後再試。",
+                    ErrorKind::Exists => "救援庫與原庫位置重疊。請選擇獨立的救援庫資料夾。",
+                    ErrorKind::NotFound => "找不到救援庫或完成記號。請選救援完成的新庫資料夾。",
+                    _ => "無法確認救援庫完整。請選救援完成且不含連結的新庫資料夾。",
+                };
+                self.leave_rescue(Some(why));
             }
             Ok(Done::Rescued(rescued)) => {
                 // The stop request may have arrived just after the new vault was finished.
@@ -1217,7 +1240,7 @@ impl App {
             && matches!(error.kind, ErrorKind::Unusable | ErrorKind::Damaged)
         {
             note("Store", error.kind);
-            return self.failed("這份救援庫已損壞，無法開啟。");
+            return self.failed(error.kind, "這份救援庫已損壞，無法開啟。");
         }
         let why = explain_store(error.kind);
         match error.kind {
@@ -1229,7 +1252,7 @@ impl App {
             | ErrorKind::OutOfMemory
             | ErrorKind::Io => self.ask(self.asked, Some(why)),
             _ if self.kept.is_some() => self.ask(self.asked, Some(why)),
-            _ => self.failed(why),
+            _ => self.failed(error.kind, why),
         }
     }
 
@@ -1239,6 +1262,7 @@ impl App {
     }
 
     fn show(&mut self, work: Box<Work>) {
+        self.rescue_key_hidden = false;
         self.count += 1;
         self.inbox = self.place.inbox(Some(work.header()));
         self.screen = Screen::Work(work);
@@ -2243,6 +2267,7 @@ pub fn create(root: &Path) -> Result<HWND> {
         backing: channel(),
         found: None,
         rescue: None,
+        rescue_key_hidden: false,
         count: 0,
         unlocked: Instant::now(),
         tidied: false,
