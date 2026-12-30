@@ -43,6 +43,16 @@ pub struct Stored {
     pub len: u64,
 }
 
+/// A verified copy, or the reason a source attachment had to be skipped.
+/// Failures writing, checking or cleaning the destination are errors instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RescueCopy {
+    /// The destination file could be read back in full.
+    Saved(Stored),
+    /// No incomplete file remains in the destination.
+    Skipped(ErrorKind),
+}
+
 fn hex(id: &Id) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -281,7 +291,7 @@ impl<F> Attachment<F> {
     }
 
     /// Re-encrypts a file into a fresh vault, without a plaintext file or a
-    /// whole-file allocation. None means the source could not be read in full.
+    /// whole-file allocation. Keep source read failures distinct from damage.
     /// Destination errors must not be mistaken for missing source data.
     pub fn rescue_into<S: Disk<File = F>, D: Disk>(
         &self,
@@ -290,8 +300,9 @@ impl<F> Attachment<F> {
         layout: &Layout,
         unlocked: &Unlocked,
         rng: &mut impl Rng,
-    ) -> Result<Option<Stored>> {
+    ) -> Result<RescueCopy> {
         let mut index = 0;
+        let mut skipped = None;
         let read = |out: &mut [u8]| {
             if index == self.chunks() {
                 return Ok(Some(0));
@@ -301,9 +312,13 @@ impl<F> Attachment<F> {
                 Err(e)
                     if matches!(
                         e.kind,
-                        ErrorKind::Damaged | ErrorKind::Io | ErrorKind::NotFound
+                        ErrorKind::Damaged
+                            | ErrorKind::Io
+                            | ErrorKind::NotFound
+                            | ErrorKind::NewerVersion
                     ) =>
                 {
+                    skipped = Some(e.kind);
                     return Ok(None);
                 }
                 Err(e) => return Err(e),
@@ -313,13 +328,13 @@ impl<F> Attachment<F> {
             Ok(Some(clear.len()))
         };
         let Some(stored) = add_as(disk, layout, unlocked, self.id, read, rng)? else {
-            return Ok(None);
+            return Ok(RescueCopy::Skipped(skipped.ok_or(ErrorKind::Damaged)?));
         };
         let check = Self::check_copy(disk, layout, unlocked, &stored)?;
         if check != self.len {
             return Err(ErrorKind::Damaged.into());
         }
-        Ok(Some(stored))
+        Ok(RescueCopy::Saved(stored))
     }
 
     fn check_copy<D: Disk>(

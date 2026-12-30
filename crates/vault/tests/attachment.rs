@@ -297,7 +297,12 @@ fn rescue_does_not_report_destination_failures_as_source_loss() {
                 }
                 continue;
             }
-            assert_eq!(result.unwrap(), (!corrupt).then_some(file));
+            let expected = if corrupt {
+                RescueCopy::Skipped(ErrorKind::Damaged)
+            } else {
+                RescueCopy::Saved(file)
+            };
+            assert_eq!(result.unwrap(), expected);
             assert_eq!(dest.bytes(&new).is_none(), corrupt);
             break;
         }
@@ -317,7 +322,7 @@ fn rescue_infers_inline_lengths_including_exact_chunk_boundaries() {
         let open = Attachment::for_rescue(&mut disk, &original, &from, file.id).unwrap();
         let mut write =
             |dest: &mut MemDisk| open.rescue_into(&mut disk, dest, &target, &to, &mut SystemRng);
-        assert_eq!(write(&mut dest).unwrap(), Some(file));
+        assert_eq!(write(&mut dest).unwrap(), RescueCopy::Saved(file));
         assert_eq!(write(&mut dest).unwrap_err().kind, ErrorKind::Exists);
         assert!(read(&mut dest, &target, &to, &file).unwrap() == data);
         if len == CHUNK || len == 2 * CHUNK {
@@ -342,7 +347,7 @@ fn rescue_infers_inline_lengths_including_exact_chunk_boundaries() {
             let checked = Attachment::for_rescue(&mut disk, &original, &from, file.id).unwrap();
             let mut empty = MemDisk::default();
             let copy = checked.rescue_into(&mut disk, &mut empty, &target, &to, &mut SystemRng);
-            assert_eq!(copy.unwrap(), None);
+            assert_eq!(copy.unwrap(), RescueCopy::Skipped(ErrorKind::Damaged));
             assert!(empty.bytes(&path(&target, &file.id)).is_none());
         }
     }

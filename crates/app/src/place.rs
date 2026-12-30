@@ -388,7 +388,7 @@ impl Place {
             return Err(Unrestored {
                 kind: ErrorKind::Io,
                 ended: false,
-                old_layout: true,
+                old_layout: self.is_old_layout(),
             });
         }
         std::fs::create_dir_all(&self.root).map_err(|e| failed(e))?;
@@ -706,11 +706,53 @@ impl Place {
         let Some(all) = self.sections(&text) else {
             return Some(UNREAD.into());
         };
-        let words: Vec<String> = all
+        let mut words: Vec<String> = all
             .iter()
             .filter_map(|restored| restored.words().1)
             .collect();
+        // An old copy with an unusable mark may have been set aside before
+        // the move even began. Its `whole` travels with it, including across a
+        // stop before the next mark. Keep the two-line move record unambiguous.
+        if text.lines().any(|line| line == "moved") {
+            let Some(kept) = self.kept_on_upgrade(&text) else {
+                return Some(UNREAD.into());
+            };
+            for name in kept {
+                words.push(format!("另有舊版複本，請保留整個 {name}，不要刪除"));
+            }
+        }
         (!words.is_empty()).then(|| words.join("。"))
+    }
+
+    /// Only inspect the name and presence of a mark, never its contents.
+    fn kept_on_upgrade(&self, record: &str) -> Option<Vec<String>> {
+        let mut kept = Vec::new();
+        let named: Vec<_> = record
+            .lines()
+            .filter_map(|line| aside(line.as_bytes()))
+            .collect();
+        for (index, entry) in std::fs::read_dir(&self.root).ok()?.enumerate() {
+            if index >= rescue::MAX_ENTRIES {
+                return None;
+            }
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str().and_then(|s| aside(s.as_bytes())) else {
+                continue;
+            };
+            if named.contains(&name) {
+                continue;
+            }
+            let path = entry.path();
+            if rescue::ordinary(&path).ok()?.is_dir() && present(&path.join(WHOLE)).ok()? {
+                if kept.len() >= MOST_SECTIONS {
+                    return None;
+                }
+                kept.push(name.to_owned());
+            }
+        }
+        kept.sort();
+        Some(kept)
     }
 
     /// What a record says, the restores one by one. `None` if there are more of them
@@ -809,6 +851,11 @@ impl Place {
             *self = Place::new(&self.root, self.memory);
         }
         self.finish_alone(steps).or_else(|error| {
+            // Another owner may be about to move these folders. A busy lock
+            // gives us no stable location at which to open the old layout.
+            if error.kind == ErrorKind::Locked {
+                return Err(error);
+            }
             // A mark with nothing left in `restoring` keeps nothing from being opened.
             let waiting = self.marked().unwrap_or(true) && self.waiting().unwrap_or(true);
             let data = present(&self.data);
@@ -1080,9 +1127,35 @@ impl Place {
     /// so that such a version does not make new notes next to `data`. Without it the notes
     /// are as safe.
     fn leave_word(&self) {
-        if let Ok(mut file) = File::create_new(self.root.join("vault")) {
-            let _ = file.write_all(MOVED.as_bytes());
+        self.write_notice(|file| file.write_all(MOVED.as_bytes()));
+    }
+
+    /// A partial notice at the old name would obstruct rollback. Publish only
+    /// the fully synced file, without replacing a path created in the meantime.
+    fn write_notice(&self, write: impl FnOnce(&mut File) -> std::io::Result<()>) {
+        let word = self.root.join("vault");
+        if !matches!(present(&word), Ok(false)) {
+            return;
         }
+        let tmp = self.root.join(format!(
+            ".fastnotes-moved-{}-{}.tmp",
+            std::process::id(),
+            SystemClock.now_ms()
+        ));
+        let Ok(mut file) = File::create_new(&tmp) else {
+            return;
+        };
+        let written = write(&mut file).and_then(|()| file.sync_all());
+        drop(file);
+        if written.is_ok() {
+            #[cfg(windows)]
+            if crate::win::folder::move_new(&tmp, &word).is_ok() {
+                return;
+            }
+            #[cfg(not(windows))]
+            let _ = std::fs::hard_link(&tmp, &word);
+        }
+        let _ = std::fs::remove_file(tmp);
     }
 
     /// Puts the copy in the place of what is here, which is moved aside: two renames.
@@ -1334,7 +1407,7 @@ impl Place {
         let mine = Library::open(RealDisk, lock, layout, unlocked, Personal::new(me))?;
         let mut vaults = Vaults::alone(mine);
         // Earlier rescues have only the completion marker at the selected location.
-        vaults.rescued |= self.is_rescue();
+        vaults.selected_rescue = self.is_rescue();
         let known: Vec<Space> = vaults.mine.spaces().cloned().collect();
         let lost = self.displaced(&known);
         vaults.lost = lost.iter().map(|space| space.vault).collect();
@@ -2563,6 +2636,53 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_restore_cannot_be_opened_at_the_old_location() {
+        let root = flat("layout-busy-owner");
+        let lock = RealDisk.lock(&root.join(RESTORES)).unwrap();
+        let mut place = Place::new(&root, 0);
+        let busy = place.settle();
+        assert!(matches!(busy, Err(e) if e.kind == ErrorKind::Locked));
+        assert!(!place.is_old_layout() && all(&root, "here"));
+        drop(lock);
+        assert!(!place.settle().unwrap());
+        all_in_data(&place, "after lock");
+    }
+
+    #[test]
+    fn incomplete_notices_never_block_a_move_back() {
+        for bytes in [0, MOVED.len() / 2, MOVED.len()] {
+            let root = flat(&format!("layout-short-notice-{bytes}"));
+            let mut place = Place::new(&root, 0);
+            let next = place.next().root;
+            std::fs::create_dir(&next).unwrap();
+            std::fs::write(next.join(WHOLE), "before-restore-1").unwrap();
+            let word = root.join("vault");
+            std::fs::rename(&word, next.join("vault")).unwrap();
+            place.write_notice(|file| {
+                file.write_all(&MOVED.as_bytes()[..bytes])?;
+                Err(std::io::ErrorKind::WriteZero.into())
+            });
+            assert!(!word.exists(), "{bytes}");
+            assert!(!place.settle_by(&mut failing(&[0])).unwrap());
+            assert!(place.is_old_layout() && all(&root, "here"));
+            assert!(!place.unfinished());
+        }
+    }
+
+    #[test]
+    fn another_file_created_while_staging_a_notice_is_untouched() {
+        let root = fresh("layout-first-writer");
+        let word = root.join("vault");
+        let place = Place::new(&root, 0);
+        place.write_notice(|file| {
+            file.write_all(MOVED.as_bytes())?;
+            File::create_new(&word)?.write_all(b"keep")
+        });
+        assert_eq!(std::fs::read(word).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[test]
     fn a_failed_layout_move_leaves_an_unrelated_file_named_vault_alone() {
         let root = fresh("layout-word-other");
         let word = root.join("vault");
@@ -2777,6 +2897,29 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_appearing_after_destination_creation_leaves_an_incomplete_rescue() {
+        let (root, id) = old_layout("layout-rescue-late-lock");
+        let place = Place::of(&root.canonicalize().unwrap(), 256 << 20);
+        let parent = fresh("layout-rescue-incomplete").canonicalize().unwrap();
+        let out = parent.join("FastNotes-救援-未驗證");
+        let secret = Secret::Password(Zeroizing::new(PASSWORD.into()));
+        let mut created = false;
+        let result = place.rescue_with(&parent, &secret, PASSWORD, Default::default(), || {
+            assert!(out.is_dir());
+            created = true;
+            File::create_new(root.join(RESTORES)).unwrap();
+        });
+        assert!(created && matches!(result, Err(e) if e.kind == ErrorKind::Locked));
+        assert!(out.join("vault/vault.hdr").is_file());
+        assert!(!out.join("rescue.ok").exists() && place.rescued(&out).is_err());
+        let again = place.rescue_with(&parent, &secret, PASSWORD, Default::default(), || {
+            unreachable!("an occupied location must never be reserved again")
+        });
+        assert!(matches!(again, Err(e) if e.kind == ErrorKind::Exists));
+        opens_with(&place, id);
+    }
+
+    #[test]
     fn an_older_layout_is_moved_into_data() {
         let (root, id) = old_layout("layout-move");
         std::fs::create_dir_all(root.join("restoring/vault")).unwrap();
@@ -2829,6 +2972,31 @@ mod tests {
             assert_eq!(aside.len(), 1, "{mark}");
             assert!(all(&aside[0], "restored"), "{mark}");
             assert!(!root.join("restoring").exists(), "{mark}");
+            let kept = aside[0].file_name().unwrap().to_str().unwrap();
+            assert!(
+                place.told().is_some_and(|text| text.contains(kept)),
+                "{mark}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_kept_during_an_upgrade_is_reported_even_after_an_interruption() {
+        for n in 0..=8 {
+            let root = flat(&format!("layout-kept-cut-{n}"));
+            fill(&root.join("restoring"), "copy");
+            std::fs::write(root.join("restoring/whole"), "").unwrap();
+            let _ = Place::new(&root, 0).settle_by(&mut cut_at(n));
+            let mut again = Place::new(&root, 0);
+            assert!(!again.settle().unwrap(), "{n}");
+            assert!(all(&again.data, "here"), "{n}");
+            let kept = set_aside(&root);
+            assert_eq!(kept.len(), 1, "{n}");
+            assert!(all(&kept[0], "copy"), "{n}");
+            let name = kept[0].file_name().unwrap().to_str().unwrap();
+            assert!(again.told().is_some_and(|text| text.contains(name)), "{n}");
+            again.dismiss();
+            assert!(again.told().is_none() && all(&kept[0], "copy"));
         }
     }
 
@@ -2845,6 +3013,8 @@ mod tests {
         let refused = place.restore(&found, &secret).unwrap_err();
         assert_eq!((refused.kind, refused.ended), (ErrorKind::Io, false));
         assert!(refused.old_layout);
+        let plain = Place::of(&root, 256 << 20);
+        assert!(!plain.restore(&found, &secret).unwrap_err().old_layout);
         let wrong = Secret::Password(Zeroizing::new("另一個夠長的主密碼 六五四三二一".into()));
         assert!(!place.restore(&found, &wrong).unwrap_err().old_layout);
         assert!(!root.join("data").exists() && set_aside(&root).is_empty());

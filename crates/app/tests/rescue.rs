@@ -190,10 +190,12 @@ fn rescue_preserves_ids_and_reencrypts_only_readable_files() {
     let good = keep("good.bin");
     let bad = keep("lost.bin");
     let inline = keep("inline.bin");
+    let newer = keep("later.bin");
+    let absent = keep("missing.bin");
     let mut note = Note::new(123);
     note.sensitive = true;
     note.tags.push(TAG);
-    note.files = vec![good.clone(), bad.clone()];
+    note.files = vec![good.clone(), bad.clone(), newer.clone(), absent.clone()];
     note.text = format!("![圖](a:{})", inline.id);
     let tag = Object::Tag { name: "tag".into() };
     notes
@@ -224,12 +226,24 @@ fn rescue_preserves_ids_and_reencrypts_only_readable_files() {
     let mut bytes = fs::read(&wrong).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     fs::write(wrong, bytes).unwrap();
+    let later = attachment::path(&layout, &newer.id.0);
+    let mut bytes = fs::read(&later).unwrap();
+    bytes[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
+    fs::write(later, bytes).unwrap();
+    fs::rename(
+        attachment::path(&layout, &absent.id.0),
+        parent.join("aside"),
+    )
+    .unwrap();
     let before = snapshot(&source);
     let rescued = place
         .rescue(&parent, &password(ORIGINAL), NEW, stop())
         .unwrap();
     assert_eq!(rescued.report.files, 2);
-    assert_eq!(rescued.report.missing_files, 1);
+    assert_eq!(rescued.report.missing_files, 3);
+    assert_eq!(rescued.report.newer_files, 1);
+    assert_eq!(rescued.report.unreadable_files, 0);
+    assert!(rescued.words().contains("1 個附件標示新版"));
     let mut library = rescued.place.unlock(&password(NEW)).unwrap().mine;
     assert_eq!(
         library.settings(),
@@ -249,7 +263,9 @@ fn rescue_preserves_ids_and_reencrypts_only_readable_files() {
         &parent.join(RESULT).join("anchors"),
         &library.header().vault(),
     );
-    assert!(!attachment::path(&to, &bad.id.0).exists());
+    for omitted in [bad, newer, absent] {
+        assert!(!attachment::path(&to, &omitted.id.0).exists());
+    }
     assert!(
         fs::read(attachment::path(&layout, &good.id.0)).unwrap()
             != fs::read(attachment::path(&to, &good.id.0)).unwrap()
@@ -435,8 +451,15 @@ fn no_data_or_no_authentic_header_means_no_output() {
     drop(notes);
     let source = parent.join("source");
     let before = snapshot(&source);
-    assert!(place.rescue(&parent, &recovery, NEW, stop()).is_err());
+    let empty = place.rescue(&parent, &recovery, NEW, stop());
+    assert!(matches!(empty, Err(e) if e.kind == ErrorKind::Unusable));
+    assert!(!parent.join(RESULT).exists());
     assert!(snapshot(&source) == before);
+    let mut notes = place.unlock(&recovery).unwrap();
+    notes.mine.start_writing(false, &SystemClock).unwrap();
+    put(&mut notes, A, TEXT);
+    drop(notes);
+    let before = snapshot(&source);
     for path in before.keys().filter(|path| {
         path.extension()
             .is_some_and(|ext| ext == "hdr" || ext == "hdr2")
@@ -444,7 +467,8 @@ fn no_data_or_no_authentic_header_means_no_output() {
         fs::write(path, b"broken").unwrap();
     }
     let before = snapshot(&source);
-    assert!(place.rescue(&parent, &recovery, NEW, stop()).is_err());
+    let damaged = place.rescue(&parent, &recovery, NEW, stop());
+    assert!(matches!(damaged, Err(e) if e.kind == ErrorKind::Damaged));
     assert!(!parent.join(RESULT).exists());
     assert!(snapshot(&source) == before);
 }
@@ -587,16 +611,71 @@ fn rescue_reopens_with_all_objects_across_multiple_batches() {
             .save(changes, &SystemClock, &mut SystemRng)
             .unwrap();
     }
+    let (layout, unlocked) = notes.mine.source();
     drop(notes);
+    interrupted_after_first_batch(&parent, &layout, &unlocked);
     let saved = place.rescue(&parent, &recovery, NEW, stop()).unwrap();
     assert_eq!(saved.report.versions, 3);
     let read = saved.place.unlock(&password(NEW)).unwrap();
+    assert!(read.mine.settings().rescued);
     for id in [A, B, C] {
         let Some(Object::Template { text: body, .. }) = read.mine.object(id) else {
             panic!("missing template");
         };
         assert!(body == &text);
     }
+}
+
+/// Stop before the report is committed, after at least 8 MiB of notes have landed.
+fn interrupted_after_first_batch(
+    parent: &Path,
+    layout: &Layout,
+    unlocked: &fastnotes_vault::header::Unlocked,
+) {
+    use fastnotes_note::library::{rescue::Rescue, Library};
+    use fastnotes_note::Personal;
+    use fastnotes_vault::disk::{Disk, Until};
+    use fastnotes_vault::env::Clock;
+    use fastnotes_vault::real_disk::RealDisk;
+
+    struct AfterBatch(PathBuf, Arc<AtomicBool>);
+    impl Clock for AfterBatch {
+        fn now_ms(&self) -> u64 {
+            // Query the file itself, not a directory entry cached before
+            // the writer finished appending on Windows.
+            if fs::read_dir(&self.0).unwrap().any(|entry| {
+                let file = fs::File::open(entry.unwrap().path()).unwrap();
+                file.metadata().unwrap().len() >= 8 << 20
+            }) {
+                self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            SystemClock.now_ms()
+        }
+    }
+    let place = Place::of(&parent.join("partial"), 256 << 20);
+    let (fresh, _) = place.create(NEW).unwrap();
+    let (out, own) = fresh.mine.source();
+    drop(fresh);
+    let clock = AfterBatch(out.live.clone(), stop());
+    let mut disk = Until {
+        disk: RealDisk,
+        stop: clock.1.clone(),
+    };
+    let lock = disk.lock(&out.lock).unwrap();
+    let shelf = Personal::new(Id(own.header.vault()));
+    let target = Library::open(disk, lock, out, own, shelf).unwrap();
+    let mut source = RealDisk;
+    let rescue = Rescue::read(&mut source, layout, unlocked).unwrap();
+    let result = rescue.write(target, &clock, &mut SystemRng);
+    assert!(matches!(result, Err(e) if e.kind == ErrorKind::Cancelled));
+    let read = place.unlock(&password(NEW)).unwrap();
+    assert!(read.mine.object(A).is_some());
+    assert!(
+        read.mine.settings().rescued,
+        "a committed batch needs its warning"
+    );
+    assert!(read.mine.settings().backups.is_empty());
+    assert!(!parent.join("partial/rescue.ok").exists());
 }
 
 #[test]
@@ -742,6 +821,32 @@ fn a_whole_restore_keeps_the_warning_on_a_backup_of_a_rescue() {
             .any(|(id, obj)| id != A && matches!(obj, Object::Note(_))));
         let desk = Desk::new(vaults, SystemClock, SystemRng, 0);
         assert!(desk.warning().is_some_and(|s| s.contains("救援庫未驗證")));
+    }
+    // Only the ordinary application location can offer a new rescue.
+    for (place, root, offers) in [
+        (
+            original.rescued(&parent.join(RESULT)).unwrap(),
+            parent.join(RESULT),
+            false,
+        ),
+        (from, parent.join("second/data"), true),
+    ] {
+        let live = root.join("vault/live");
+        let part = fs::read_dir(&live).unwrap().next().unwrap().unwrap().path();
+        fs::copy(
+            part,
+            live.join(fastnotes_vault::segment::file_name(&[0xee; 16])),
+        )
+        .unwrap();
+        let desk = Desk::new(
+            place.unlock(&password(NEW)).unwrap(),
+            SystemClock,
+            SystemRng,
+            0,
+        );
+        let words = desk.warning().unwrap();
+        assert!(words.contains("救援庫未驗證"));
+        assert_eq!(words.contains("救援到新庫"), offers, "{words}");
     }
     assert!(snapshot(&source) == before);
 }

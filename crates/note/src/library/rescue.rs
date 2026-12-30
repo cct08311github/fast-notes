@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use fastnotes_core::id::Id;
-use fastnotes_vault::attachment::{Attachment, Stored};
+use fastnotes_vault::attachment::{Attachment, RescueCopy, Stored};
 use fastnotes_vault::disk::Disk;
 use fastnotes_vault::env::{Clock, Rng};
 use fastnotes_vault::header::{Kind, Unlocked};
@@ -167,6 +167,10 @@ pub struct Report {
     pub files: usize,
     /// Referenced files that could not be brought across.
     pub missing_files: usize,
+    /// Of the omitted files, how many failed with a source I/O error.
+    pub unreadable_files: usize,
+    /// Of the omitted files, how many claim a later format.
+    pub newer_files: usize,
     /// Attachment ids for which the surviving references disagree on length.
     pub length_conflicts: usize,
     /// Segments with a gap, an unreadable header or a read failure.
@@ -187,13 +191,51 @@ pub struct Report {
     pub outside: bool,
 }
 
+#[test]
+fn omitted_attachments_say_which_ones_may_be_retried() {
+    let mut report = Report::default();
+    for kind in [
+        ErrorKind::NotFound,
+        ErrorKind::Io,
+        ErrorKind::Damaged,
+        ErrorKind::NewerVersion,
+    ] {
+        report.skipped_file(kind);
+    }
+    let words = report.summary();
+    assert!(words.contains("未帶回附件 4"));
+    assert!(words.contains("1 個附件讀取失敗"));
+    assert!(words.contains("1 個附件標示新版"));
+}
+
 impl Report {
+    fn skipped_file(&mut self, why: ErrorKind) {
+        self.missing_files += 1;
+        match why {
+            ErrorKind::Io => self.unreadable_files += 1,
+            ErrorKind::NewerVersion => self.newer_files += 1,
+            _ => {}
+        }
+    }
+
     /// Also kept encrypted in the new vault, with no path or original content.
     pub fn summary(&self) -> String {
         let mut words = format!(
-            "救援結果未驗證，可能有舊版、已刪除或未存完的內容。請保留原庫，不含尚未收進庫的速記與團隊資料。救出 {} 筆物件版本、{} 個附件。略過記錄 {}，缺附件 {}。",
+            "救援結果未驗證，可能有舊版、已刪除或未存完的內容。請保留原庫，不含尚未收進庫的速記與團隊資料。救出 {} 筆物件版本、{} 個附件。略過記錄 {}，未帶回附件 {}。",
             self.versions, self.files, self.rejected, self.missing_files
         );
+        if self.unreadable_files != 0 {
+            words.push_str(&format!(
+                "其中 {} 個附件讀取失敗，可在原庫能正常讀取後重試。",
+                self.unreadable_files
+            ));
+        }
+        if self.newer_files != 0 {
+            words.push_str(&format!(
+                "其中 {} 個附件標示新版，請更新程式後重試。",
+                self.newer_files
+            ));
+        }
         if self.no_live {
             words.push_str("找不到現用分段，缺損總數不明。");
         }
@@ -479,7 +521,7 @@ impl<'a, S: Disk> Rescue<'a, S> {
                             | ErrorKind::NewerVersion
                     ) =>
                 {
-                    report.missing_files += 1;
+                    report.skipped_file(e.kind);
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -491,15 +533,30 @@ impl<'a, S: Disk> Rescue<'a, S> {
                 &target.unlocked,
                 rng,
             )?;
-            if stored.is_some() {
-                report.files += 1;
-            } else {
-                report.missing_files += 1;
+            match stored {
+                RescueCopy::Saved(_) => report.files += 1,
+                RescueCopy::Skipped(kind) => report.skipped_file(kind),
             }
         }
         let writer = target.writer.as_mut().ok_or(ErrorKind::ReadOnly)?;
-        let mut batch = Vec::new();
-        let mut size = 0;
+        // No committed content may outlive an interruption without the warning.
+        // Never import the source settings, including its backup path.
+        let warning = Record {
+            kind: RecordKind::Put,
+            object: Settings::id().0,
+            object_generation: 1,
+            time_ms: clock.now_ms(),
+            version: None,
+            attachments: Vec::new(),
+            content: Object::Settings(Settings {
+                backups: String::new(),
+                rescued: true,
+            })
+            .to_bytes()
+            .map_err(|_| ErrorKind::TooLarge)?,
+        };
+        let mut size = warning.stored_len();
+        let mut batch = vec![warning];
         let mut previous = None;
         let mut generation = 0;
         let report_id = new_id(rng)?;
@@ -536,22 +593,6 @@ impl<'a, S: Disk> Rescue<'a, S> {
         note.title = "救援說明（未驗證）".into();
         note.text = report.summary();
         note.sensitive = true;
-        // Keep the warning through backup and restore, even if the report is deleted.
-        // No setting or backup path of the source is carried over.
-        batch.push(Record {
-            kind: RecordKind::Put,
-            object: Settings::id().0,
-            object_generation: 1,
-            time_ms: note.created_ms,
-            version: None,
-            attachments: Vec::new(),
-            content: Object::Settings(Settings {
-                backups: String::new(),
-                rescued: true,
-            })
-            .to_bytes()
-            .map_err(|_| ErrorKind::TooLarge)?,
-        });
         batch.push(Record {
             kind: RecordKind::Put,
             object: report_id.0,

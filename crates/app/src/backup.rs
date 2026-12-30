@@ -346,7 +346,8 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         let (vaults, clock, rng) = self.parts();
         let settings = Settings {
             backups,
-            rescued: vaults.rescued,
+            // Library::set also preserves the flag of a restored backup.
+            rescued: vaults.selected_rescue,
         };
         let set = vaults.mine.set(settings, clock, rng);
         set.map_err(FolderError::Store)?;

@@ -1448,7 +1448,7 @@ fn escape_wins_even_if_the_error_is_already_waiting_for_the_window() {
     frame.key(VK_ESCAPE, false);
     still_locked(&frame);
     assert!(says("救援已停止"));
-    assert!(says("另選位置"));
+    assert!(says("未建立新庫") && says("另選位置"));
     assert!(!out.join(RESCUED).exists());
     restore_out_of(&out);
     assert_eq!(showing(), "busy");
@@ -2104,15 +2104,68 @@ fn a_long_warning_is_all_there_on_the_smallest_window() {
     answer_password(&frame);
     frame.until_shown("left");
     let places = notice_places().unwrap();
-    assert_eq!(places.len(), 2);
+    assert_eq!(places.len(), 4);
     for place in &places {
         assert!(within(*place, [0.0, 0.0, wide, high]), "{places:?} {high}");
     }
-    assert!(within(places[1], places[0]), "{places:?}");
+    assert!(
+        places[1..].iter().all(|p| within(*p, places[0])),
+        "{places:?}"
+    );
     assert!(says("before-restore-"), "{:?}", told());
     frame.picture("80-long-notice-least");
+    // The password form was submitted with Enter. An auto-repeat of that
+    // same press must not acknowledge anything, even after the window changes.
+    for hwnd in [frame.control(0), frame.0] {
+        dispatch(&MSG {
+            hwnd,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(usize::from(VK_RETURN.0)),
+            lParam: LPARAM(1 << 30),
+            ..Default::default()
+        });
+        assert_eq!(showing(), "left");
+        assert!(root.join("data/restored").is_file());
+    }
+    // Operate the two page buttons before trying the shortcuts.
+    frame.key(VK_TAB, false);
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "left");
+    assert!(says("第 2／"));
+    frame.key(VK_TAB, false);
+    frame.key(VK_TAB, false);
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "left");
+    assert!(says("第 1／"));
+    frame.key(VK_TAB, false);
+    frame.key(VK_TAB, false);
+    // All details remain reachable without resizing or acknowledging anything.
+    let mut seen = String::new();
+    for _ in 0..32 {
+        let previous = told().unwrap();
+        frame.key(VK_NEXT, false);
+        let words = told().unwrap();
+        assert_eq!(showing(), "left");
+        assert!(root.join("data/restored").is_file());
+        if previous == words {
+            break;
+        }
+        for place in notice_places().unwrap() {
+            assert!(within(place, [0.0, 0.0, wide, high]), "{words}");
+        }
+        seen.push_str(&words);
+    }
+    for letter in ["a", "b", "c"] {
+        assert!(seen.contains(&letter.repeat(31)), "{seen}");
+    }
+    assert!(seen.contains("請保留整個 before-restore-1") && seen.contains("有 1 則"));
+    frame.picture("80-long-notice-page");
+    frame.key(VK_PRIOR, false);
+    assert!(!says("請保留整個 before-restore-1"));
     // With room again all of it is there. The screen of the check on Windows is small.
     frame.resize(1000, 720);
+    assert_eq!(notice_places().unwrap().len(), 2);
     assert!(says("請保留整個 before-restore-1"), "{:?}", told());
     frame.picture("80-long-notice");
     frame.resize(300, 200);

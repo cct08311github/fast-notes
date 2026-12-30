@@ -578,11 +578,11 @@ pub enum Then {
     Rescued { full: String, brief: String },
     /// The vault is older than it was: go on with it, or only look.
     Older(Box<Work>),
-    /// What a restore did not bring along; the notes come once it is read. Both versions
-    /// of the words survive resizing.
+    /// What a restore did not bring along. Page zero is the short overview,
+    /// followed by each detail. None when all the text fits at once.
     Left {
         full: String,
-        brief: String,
+        page: Option<usize>,
         work: Box<Work>,
         write: bool,
         confirmed: bool,
@@ -661,7 +661,6 @@ impl Notice {
         said: Option<String>,
     ) -> Notice {
         let full = format!("{words}。");
-        let brief = "有內容沒有帶過來，請保留 FastNotes 資料夾裡的 before-restore- 開頭的資料夾。把視窗放大可以看到明細。".into();
         let card = Card::new(
             CardKind::Warning,
             "還原時有內容沒有帶過來",
@@ -671,7 +670,7 @@ impl Notice {
         );
         let then = Then::Left {
             full,
-            brief,
+            page: None,
             work,
             write,
             confirmed,
@@ -758,13 +757,39 @@ impl Notice {
         let x = bounds.x + ((bounds.w - w) / 2.0).floor();
         let mut y = (bounds.h * if long { 0.08 } else { 0.18 }).floor();
         let above = if self.key.is_some() { 64.0 } else { 0.0 };
-        if let Then::Rescued { full, brief } | Then::Left { full, brief, .. } = &self.then {
+        if let Then::Rescued { full, .. } | Then::Left { full, .. } = &self.then {
             self.card.reason.clone_from(full);
-            let mut height = self.card.place(x, 0.0, w, m);
-            if height + above + 4.0 * GAP > bounds.h {
-                self.card.reason.clone_from(brief);
-                height = self.card.place(x, 0.0, w, m);
+            let short = self.card.place(x, 0.0, w, m) + above + 4.0 * GAP > bounds.h;
+            match &mut self.then {
+                Then::Rescued { brief, .. } if short => self.card.reason.clone_from(brief),
+                Then::Left { full, page, .. } if short => {
+                    if page.is_none() {
+                        self.card
+                            .buttons
+                            .push(Button::new("上一頁", ButtonKind::Normal));
+                        self.card
+                            .buttons
+                            .push(Button::new("下一頁", ButtonKind::Normal));
+                    }
+                    let at = *page.get_or_insert(0);
+                    let details = full.split_inclusive('。');
+                    let pages = 1 + details.clone().count();
+                    let overview = "請保留 FastNotes 裡以 before-restore- 開頭的資料夾。按「下一頁」或 Page Down 看明細。";
+                    let words = std::iter::once(overview)
+                        .chain(details)
+                        .nth(at)
+                        .unwrap_or(overview);
+                    self.card.reason = format!("第 {}／{pages} 頁　{words}", at + 1);
+                }
+                Then::Left { page, .. } => {
+                    *page = None;
+                    self.card.buttons.truncate(1);
+                }
+                _ => {}
             }
+        }
+        if long || self.offers_rescue() {
+            let height = self.card.place(x, 0.0, w, m);
             let room = bounds.h - above - height - 2.0 * GAP;
             y = y.min(room.floor()).max(0.0);
         }
@@ -784,13 +809,43 @@ impl Notice {
         self.card.paint(p);
     }
 
+    /// Moving through the details never acknowledges a restore.
+    pub fn page(&mut self, forward: bool) {
+        if let Then::Left {
+            full,
+            page: Some(at),
+            ..
+        } = &mut self.then
+        {
+            *at = if forward {
+                (*at + 1).min(full.split_inclusive('。').count())
+            } else {
+                at.saturating_sub(1)
+            };
+        }
+    }
+
+    /// Only the first button on the restore notice can dismiss it.
+    fn action(&mut self, button: usize) -> Option<usize> {
+        if button != 0 && matches!(self.then, Then::Left { .. }) {
+            self.page(button == 2);
+            return None;
+        }
+        Some(button)
+    }
+
     /// Follows the mouse: the button that was clicked.
     pub fn mouse(&mut self, event: &Event) -> Option<usize> {
-        self.card.event(event)
+        let button = self.card.event(event)?;
+        self.action(button)
     }
 
     /// Follows a key: the button that was pressed.
     pub fn key_down(&mut self, key: Key, shift: bool) -> Option<usize> {
+        if matches!(key, Key::PageUp | Key::PageDown) {
+            self.page(key == Key::PageDown);
+            return None;
+        }
         let buttons = &mut self.card.buttons;
         let now = buttons.iter().position(|b| b.focus != Focus::None);
         if key == Key::Tab {
@@ -805,7 +860,8 @@ impl Notice {
             return None;
         }
         let at = now?;
-        buttons.get_mut(at)?.event(&Event::Key(key)).then_some(at)
+        buttons.get_mut(at)?.event(&Event::Key(key)).then_some(())?;
+        self.action(at)
     }
 }
 
@@ -819,6 +875,8 @@ fn rescue_notices_keep_the_key_and_buttons_in_view() -> windows::core::Result<()
         versions: 12_345,
         files: 4200,
         missing_files: 818,
+        unreadable_files: 91,
+        newer_files: 16,
         length_conflicts: 320,
         damaged_segments: 150,
         newer_segments: 7,

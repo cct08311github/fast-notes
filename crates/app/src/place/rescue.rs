@@ -26,7 +26,7 @@ use super::{aside, failed, move_notice, present, Place, Secret, RECORD, RESTORES
 
 const NAME: &str = "FastNotes-救援-未驗證";
 const COMPLETE: &str = "rescue.ok";
-const MAX_ENTRIES: usize = 10_000;
+pub(super) const MAX_ENTRIES: usize = 10_000;
 const TIME_LIMIT: Duration = Duration::from_secs(300);
 
 /// The separate vault and its new recovery key, to be shown only once.
@@ -57,7 +57,7 @@ impl Rescued {
     }
 }
 
-fn ordinary(path: &Path) -> Result<Metadata> {
+pub(super) fn ordinary(path: &Path) -> Result<Metadata> {
     let meta = fs::symlink_metadata(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => ErrorKind::NotFound.into(),
         _ => failed(e),
@@ -136,11 +136,15 @@ impl Folders {
         Ok(())
     }
 
-    fn create(&mut self, path: &Path) -> Result<()> {
+    fn reserve(path: &Path) -> Result<()> {
         fs::create_dir(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => ErrorKind::Exists.into(),
             _ => failed(e),
-        })?;
+        })
+    }
+
+    fn create(&mut self, path: &Path) -> Result<()> {
+        Self::reserve(path)?;
         self.hold(path)
     }
 }
@@ -421,6 +425,18 @@ impl Place {
         password: &str,
         stop: Arc<AtomicBool>,
     ) -> Result<Rescued> {
+        self.rescue_with(parent, secret, password, stop, || {})
+    }
+
+    /// Notify the caller as soon as this attempt owns the destination name.
+    pub(crate) fn rescue_with(
+        &self,
+        parent: &Path,
+        secret: &Secret,
+        password: &str,
+        stop: Arc<AtomicBool>,
+        created: impl FnOnce(),
+    ) -> Result<Rescued> {
         let deadline = Cell::new(Some(Instant::now() + TIME_LIMIT));
         let mut source = Source {
             root: &self.root,
@@ -469,7 +485,9 @@ impl Place {
         check_stop(&stop)?;
         // Reserve each folder exclusively before the ordinary vault writer
         // can use it, and retain the handles through the completion marker.
-        folders.create(&root)?;
+        Folders::reserve(&root)?;
+        created();
+        folders.hold(&root)?;
         folders.create(&place.vault)?;
         folders.create(&place.anchors)?;
         for sub in ["live", "hist", "recovered", "att"] {

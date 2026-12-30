@@ -175,9 +175,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     pub fn warning(&self) -> Option<String> {
         let mine = &self.vaults.mine;
         let mut said: Vec<String> = Vec::new();
-        if self.vaults.rescued {
+        if self.vaults.selected_rescue || mine.settings().rescued {
             said.push("救援庫未驗證，內容可能不完整或不是最新版".into());
-        } else if !mine.findings().read_only.is_empty()
+        }
+        if !self.vaults.selected_rescue
+            && !mine.findings().read_only.is_empty()
             && !mine.findings().read_only.contains(&Reason::NewerHeader)
         {
             said.push("若無合適備份，請鎖定後到主密碼頁選「救援到新庫」".into());

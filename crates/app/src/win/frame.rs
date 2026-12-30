@@ -165,6 +165,8 @@ enum Done {
     Restored(Notes, Restored),
     /// Wrote and checked a new vault without opening it for use.
     Rescued(Box<Rescued>),
+    /// Failed after reserving the destination. Never retry the same folder.
+    IncompleteRescue(Error),
     /// Checked the marker of an existing rescue, without unlocking it.
     Selected(std::result::Result<Place, Error>),
     /// Restored one, which then did not open.
@@ -649,8 +651,12 @@ impl App {
                         Ask::RescueKey => Secret::Recovery(secret),
                         _ => Secret::Password(secret),
                     };
-                    let rescued = place.rescue(&parent, &secret, &new, stop)?;
-                    Ok(Done::Rescued(Box::new(rescued)))
+                    let mut created = false;
+                    match place.rescue_with(&parent, &secret, &new, stop, || created = true) {
+                        Ok(rescued) => Ok(Done::Rescued(Box::new(rescued))),
+                        Err(error) if created => Ok(Done::IncompleteRescue(error)),
+                        Err(error) => Err(error),
+                    }
                 }
             }
         });
@@ -817,17 +823,19 @@ impl App {
                 .is_some_and(|r| r.stop.load(Ordering::Relaxed))
     }
 
-    fn rescue_refused(&mut self, mut kind: ErrorKind) {
+    fn rescue_refused(&mut self, mut kind: ErrorKind, created: bool) {
         // An error may already be waiting in the queue when Esc arrives.
         // Always leave the form on stop, so a retry gets a fresh flag.
         if self.rescue_stopped() {
             kind = ErrorKind::Cancelled;
-        } else if matches!(
-            kind,
-            ErrorKind::WrongSecretOrDamaged
-                | ErrorKind::BadRecoveryKey
-                | ErrorKind::PasswordTooShort
-        ) {
+        } else if !created
+            && matches!(
+                kind,
+                ErrorKind::WrongSecretOrDamaged
+                    | ErrorKind::BadRecoveryKey
+                    | ErrorKind::PasswordTooShort
+            )
+        {
             return self.ask(self.asked, Some(explain_store(kind)));
         }
         note("Rescue", kind);
@@ -843,17 +851,15 @@ impl App {
             ErrorKind::OutOfMemory => "救援時記憶體不足，請關閉其他程式再試。",
             ErrorKind::NewerVersion => "有檔案標示較新版本，請先更新程式。",
             ErrorKind::TooLarge => "超出可安全處理的範圍，救援未完成。",
-            ErrorKind::TimedOut => "原庫掃描超過五分鐘，已停止。請檢查磁碟讀取狀況。",
+            ErrorKind::TimedOut => {
+                "原庫掃描超過五分鐘，未建立新庫。請先保留原庫，再從正常磁碟上的完整副本重試。"
+            }
             _ => "救援未完成，請檢查原庫或另選本機資料夾。",
         };
-        let advice = match kind {
-            ErrorKind::Exists
-            | ErrorKind::Unusable
-            | ErrorKind::TimedOut
-            | ErrorKind::TooLarge
-            | ErrorKind::Locked
-            | ErrorKind::NewerVersion => "",
-            _ => "若留下未完成的資料夾，請保留並另選位置重試。",
+        let advice = match created {
+            true => "請保留未完成的資料夾，另選位置重試。",
+            false if kind == ErrorKind::Cancelled => "未建立新庫，可以使用原位置或另選位置重試。",
+            false => "",
         };
         self.leave_rescue(Some(&format!("{why}{advice}")));
     }
@@ -998,7 +1004,8 @@ impl App {
             Box::new(Work::new(notes, place, panes, zone_ms(), carried))
         };
         match done {
-            Err(error) if self.rescue.is_some() => self.rescue_refused(error.kind),
+            Err(error) if self.rescue.is_some() => self.rescue_refused(error.kind, false),
+            Ok(Done::IncompleteRescue(error)) => self.rescue_refused(error.kind, true),
             Err(error) => self.refused("", error, false),
             Ok(Done::Selected(_)) if self.rescue_stopped() => {
                 self.leave_rescue(Some("已停止檢查救援庫。"));
@@ -1546,6 +1553,12 @@ impl App {
     }
 
     fn wheel(&mut self, screen: LPARAM, notches: f32) {
+        if let Screen::Notice(notice) = &mut self.screen {
+            if notches != 0.0 {
+                notice.page(notches < 0.0);
+            }
+            return;
+        }
         let mut at = POINT {
             x: i32::from(screen.0 as u16 as i16),
             y: i32::from((screen.0 >> 16) as u16 as i16),
