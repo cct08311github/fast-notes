@@ -2070,6 +2070,7 @@ fn the_overview_names_a_folder_only_if_there_are_files_to_keep() {
     drop(begun(&root));
     let name = "before-restore-12345678901234567890";
     for old in [false, true] {
+        let sections = if old { 1 } else { 8 };
         let mut record = format!("{name}\n");
         if old {
             let folder = root.join(name).join("vault");
@@ -2081,8 +2082,10 @@ fn the_overview_names_a_folder_only_if_there_are_files_to_keep() {
                 }
             }
         } else {
+            // Four short notices fit on some Windows fonts. Use all eight
+            // allowed sections without introducing any files to keep.
             record += &"missing\n".repeat(50);
-            record = record.repeat(4);
+            record = record.repeat(sections);
         }
         let mark = root.join("data/restored");
         std::fs::write(&mark, record).unwrap();
@@ -2094,7 +2097,8 @@ fn the_overview_names_a_folder_only_if_there_are_files_to_keep() {
         assert!(says("第 1／"), "{:?}", told());
         assert_eq!(says("before-restore-"), old);
         let mut seen = String::new();
-        for _ in 0..40 {
+        // The overview and up to eight sentences for each missing-only section.
+        for _ in 0..=8 * 8 {
             let words = told().unwrap();
             assert_eq!(showing(), "left");
             assert!(mark.is_file());
@@ -2107,7 +2111,8 @@ fn the_overview_names_a_folder_only_if_there_are_files_to_keep() {
                 break;
             }
         }
-        assert!(seen.contains("另外還有 47 個團隊空間"));
+        assert_eq!(seen.matches("另外還有 47 個團隊空間").count(), sections);
+        assert_eq!(seen.matches("到「共用」頁").count(), sections);
         assert_eq!(seen.contains(name), old);
         assert_eq!(seen.contains(&format!("{}02", "W".repeat(62))), old);
         assert!(!seen.contains(&format!("{}03", "W".repeat(62))));
@@ -2244,6 +2249,9 @@ fn a_long_warning_is_all_there_on_the_smallest_window() {
     assert!(says("第 2／"), "{:?}", told());
     frame.resize(1000, 720);
     assert_eq!(notice_places().unwrap().len(), 2);
+    frame.resize(300, 200);
+    assert_eq!(frame.inside(), (wide, high));
+    assert_eq!(notice_places().unwrap().len(), 4);
     // The focused button was clicked and then disappeared. No Tab is needed.
     understood(&frame);
 
