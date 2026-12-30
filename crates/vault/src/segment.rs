@@ -597,6 +597,8 @@ fn parse_plaintext(plain: &[u8]) -> Result<Parsed> {
 struct Source<'a, D: Disk> {
     disk: &'a mut D,
     file: D::File,
+    /// When rescuing, distinguish new read gaps from damage already on disk.
+    rescue: bool,
     /// Nothing at or after this offset is looked at.
     end: u64,
     header: [u8; FILE_HEADER_LEN],
@@ -613,7 +615,14 @@ struct Opened {
 impl<D: Disk> Source<'_, D> {
     fn exact(&mut self, offset: u64, out: &mut [u8]) -> Result<()> {
         if self.disk.read_at(&self.file, offset, out)? != out.len() {
-            return Err(Error::at(ErrorKind::Damaged, offset));
+            // The length was checked before re-reading a candidate. EOF
+            // now means we could not finish checking these bytes.
+            let kind = if self.rescue {
+                ErrorKind::Io
+            } else {
+                ErrorKind::Damaged
+            };
+            return Err(Error::at(kind, offset));
         }
         Ok(())
     }
@@ -686,7 +695,7 @@ impl<D: Disk> Source<'_, D> {
     /// still authenticates. The bytes tried are at most four times the file; no
     /// file this program wrote needs that many, so running out counts as yes.
     fn later_record(&mut self, from: u64, current: u64) -> Result<bool> {
-        let scan = self.scan(from, 0, false, |parsed| Ok(parsed.number > current))?;
+        let scan = self.scan(from, 0, |parsed| Ok(parsed.number > current))?;
         Ok(scan.stopped || scan.limited)
     }
 
@@ -696,9 +705,9 @@ impl<D: Disk> Source<'_, D> {
         &mut self,
         from: u64,
         shift: u64,
-        rescue: bool,
         mut visit: impl FnMut(Parsed) -> Result<bool>,
     ) -> Result<Scan> {
+        let rescue = self.rescue;
         // A saved tail starts at a different offset in its original segment.
         self.end.checked_add(shift).ok_or(ErrorKind::Damaged)?;
         let mut scan = Scan::default();
@@ -875,10 +884,11 @@ pub fn rescue_segment<D: Disk>(
         end: disk.len(&file)?,
         key: sub_key(mk, vault, Purpose::Segment, &header.segment)?,
         header: bytes,
+        rescue: true,
         disk,
         file,
     };
-    source.scan(from, shift, true, |parsed| {
+    source.scan(from, shift, |parsed| {
         if parsed.kind != COMMIT
             && matches!(parsed.record.kind, RecordKind::Put | RecordKind::Delete)
         {
@@ -958,6 +968,7 @@ pub fn first_transaction<D: Disk>(
         end: disk.len(&file)?,
         key: sub_key(mk, vault, Purpose::Segment, &header.segment)?,
         header: header_bytes,
+        rescue: false,
         disk,
         file,
     };
@@ -988,6 +999,7 @@ pub fn read_segment<D: Disk>(
         end: committed.map_or(len, |c| c.min(len)),
         key: sub_key(mk, vault, Purpose::Segment, &header.segment)?,
         header: header_bytes,
+        rescue: false,
         disk,
         file,
     };

@@ -56,6 +56,8 @@ struct Faulty {
     synced: Vec<PathBuf>,
     // A file can shrink between the length query and the first read.
     extra_length: u64,
+    // Short reads at this offset after the given number of successful reads there.
+    short_read: Option<(u64, usize)>,
 }
 
 impl Faulty {
@@ -65,6 +67,7 @@ impl Faulty {
             rule: Box::new(|_, _, _| None),
             synced: Vec::new(),
             extra_length: 0,
+            short_read: None,
         }
     }
 
@@ -101,6 +104,15 @@ impl Disk for Faulty {
     }
     fn read_at(&mut self, file: &Self::File, at: u64, out: &mut [u8]) -> Result<usize> {
         self.check(Op::Read(at), &file.1)?;
+        if let Some((offset, skip)) = &mut self.short_read {
+            if *offset == at {
+                if *skip == 0 {
+                    let half = out.len() / 2;
+                    return self.disk.read_at(&file.0, at, &mut out[..half]);
+                }
+                *skip -= 1;
+            }
+        }
         self.disk.read_at(&file.0, at, out)
     }
     fn write_at(&mut self, file: &Self::File, at: u64, data: &[u8]) -> Result<()> {
@@ -386,6 +398,45 @@ fn rescue_keeps_verified_records_before_an_unexpected_end_of_file() {
         let replay = read_segment(&mut source, &path, &v.u.key, &id, 0, None);
         assert!(matches!(replay, Err(e) if e.kind == ErrorKind::Damaged));
         assert_eq!(source.disk.bytes(&path), Some(&bytes[..end]));
+    }
+}
+
+#[test]
+fn an_early_eof_while_rereading_a_candidate_counts_as_a_read_failure() {
+    use fastnotes_vault::segment::{first_transaction, rescue_segment, RECORDS_START};
+
+    let mut disk = MemDisk::default();
+    let v = Vault::personal(&mut disk, "candidate-short");
+    let (_, mut writer) = v.writer(&mut disk);
+    writer
+        .commit(
+            &mut disk,
+            &v.u.key,
+            &[record(1, b"candidate", vec![])],
+            &At(NOW),
+            &mut SystemRng,
+        )
+        .unwrap();
+    let path = segment_path(&v.l, &writer);
+    let id = v.u.header.vault();
+    for (at, skip) in [(RECORDS_START, 1), (RECORDS_START + 40, 0)] {
+        let mut source = Faulty::new(disk.clone());
+        source.short_read = Some((at, skip));
+        let mut count = 0;
+        let scan = rescue_segment(&mut source, &path, &v.u.key, &id, |_| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 0);
+        assert!(scan.damaged && scan.read_failed && !scan.limited, "{at}");
+        assert_eq!(source.disk.bytes(&path), disk.bytes(&path));
+        // Ordinary replay still treats a short prefix/body as damaged.
+        source.short_read = Some((at, 0));
+        assert_eq!(
+            first_transaction(&mut source, &path, &v.u.key, &id).unwrap(),
+            None
+        );
     }
 }
 

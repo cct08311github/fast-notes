@@ -923,8 +923,12 @@ impl Place {
         };
         // Stop at the previous record or its sentinel. An incomplete or
         // unknown instruction in this one might be a move: keep the mark.
+        let mut complete = bytes.len() as u64 <= MOST_RECORD;
         while let Some(line) = lines.next() {
             if aside(line).is_some() {
+                // Beyond the limit we need the newline too: the name
+                // itself might have been cut off after its first digit.
+                complete |= lines.next().is_some();
                 break;
             }
             if matches!(line, b"" | b"\xff") {
@@ -943,7 +947,8 @@ impl Place {
                 _ => return false,
             }
         }
-        matches!(present(&self.data), Ok(true))
+        complete
+            && matches!(present(&self.data), Ok(true))
             && matches!(present(&self.root.join(name)), Ok(false))
     }
 
@@ -1268,8 +1273,7 @@ impl Place {
 
     /// Whether a restore is still to be gone on with.
     pub fn unfinished(&self) -> bool {
-        let marked = self.marked().map_err(|e| failed(e));
-        marked.unwrap_or(false)
+        self.pending_copy().unwrap_or(false)
     }
 
     /// Whether a mark is there, new or old. An old one next to `data` is of an older
@@ -1280,8 +1284,9 @@ impl Place {
             || (is_file(&there.join(WHOLE))? && !present(&self.root.join("data"))?))
     }
 
-    /// Checked under the restore lock. An invalid legacy mark on its own
-    /// is not a pending copy. Keep the folder: put_over sets it aside.
+    /// A hint for display. Before writing, check under the restore lock.
+    /// An invalid legacy mark on its own is not a pending copy. Keep
+    /// the folder: put_over sets it aside.
     fn pending_copy(&self) -> Result<bool, Error> {
         if !self.marked().map_err(|e| failed(e))? {
             return Ok(false);
@@ -2749,6 +2754,12 @@ mod tests {
         std::fs::write(staging.join(WHOLE), "junk").unwrap();
         assert!(!place.settle().unwrap());
         assert!(place.is_empty().unwrap());
+        assert!(!place.unfinished());
+        std::fs::create_dir(staging.join("anchors")).unwrap();
+        assert!(place.unfinished());
+        assert!(matches!(place.restore(&found, &secret), Err(e) if e.kind == ErrorKind::Io));
+        assert!(!place.data.exists() && staging.join("anchors").is_dir());
+        std::fs::rename(staging.join("anchors"), root.join("held-anchors")).unwrap();
         place.restore(&found, &secret).unwrap();
         place.unlock(&secret).unwrap();
         let saved = set_aside(&root)
@@ -2792,6 +2803,36 @@ mod tests {
         assert!(place.settle_by(&mut cut_at(0)).is_err());
         assert!(place.unfinished() && all(&place.data, "here"));
         assert!(all(&place.root.join("before-restore-1"), "earlier"));
+    }
+
+    #[test]
+    fn an_unfinished_first_section_keeps_the_restore_mark() {
+        // The bounded read ends right after a full line, just before the
+        // rest of this section. Do not mistake that boundary for EOF.
+        let prefix = format!("before-restore-1\n{}", "missing\n".repeat(8190));
+        assert_eq!(prefix.len() as u64, MOST_RECORD + 1);
+        let cut_name = format!(
+            "before-restore-1\n{}before-restore-2",
+            "missing\n".repeat(8188)
+        );
+        assert_eq!(cut_name.len(), prefix.len());
+        for (i, record) in [
+            format!("{prefix}moved\n"),
+            format!("{prefix}unclear\n"),
+            format!("{prefix}unknown\n"),
+            format!("{cut_name}x\n"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut place = stopped(&format!("unread-after-limit-{i}"));
+            let mark = place.next().root.join(RECORD);
+            std::fs::write(&mark, &record).unwrap();
+            assert!(place.settle_by(&mut cut_at(0)).is_err());
+            assert!(place.unfinished());
+            assert_eq!(std::fs::read_to_string(mark).unwrap(), record);
+            assert!(all(&place.data, "here") && all(&place.next().root, "restored"));
+        }
     }
 
     #[test]

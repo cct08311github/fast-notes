@@ -1182,7 +1182,9 @@ impl App {
                     false => "",
                 };
                 match place.unfinished() {
-                    true => format!("{done}{why}{close}還原還沒搬完，下次開啟程式會接著完成。"),
+                    true => format!(
+                        "{done}{why}{close}還原尚未完成，請保留檔案。下次開啟程式會再檢查。"
+                    ),
                     false => format!("{done}{why}{close}"),
                 }
             };
