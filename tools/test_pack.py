@@ -9,7 +9,7 @@ import pack
 
 # Scratch folders stay inside the project.
 WORK = Path(__file__).resolve().parent.parent / ".work"
-ZIP = "FastNotes-1.2.3-win-x64.zip"
+ZIP = "FastNotes-1.2.3.4-win-x64.zip"
 NAMES = ["FastNotes/FastNotes.exe", "FastNotes/LICENSE.txt", "FastNotes/THIRD-PARTY-LICENSES.txt",
          "FastNotes/licenses/Unicode.txt"]
 
@@ -23,6 +23,8 @@ class Pack(unittest.TestCase):
         (self.root / "tools").mkdir()
         (self.root / "licenses").mkdir()
         (self.root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n', encoding="utf-8")
+        (self.root / ".cargo").mkdir()
+        self.number("1.2.3.4")
         for name in ["LICENSE", "THIRD-PARTY-LICENSES.txt", "licenses/Unicode.txt"]:
             (self.root / name).write_bytes(name.encode())
         self.program = self.root / "fastnotes-trial.exe"
@@ -31,6 +33,10 @@ class Pack(unittest.TestCase):
 
     def notes(self, text):
         (self.root / "tools" / "release-notes.md").write_bytes(text.encode("utf-8"))
+
+    def number(self, version):
+        text = f'[env]\nFAST_VERSION = {{ value = "{version}", force = true }}\n'
+        (self.root / ".cargo" / "config.toml").write_text(text, encoding="utf-8")
 
     def guide(self):
         (self.root / "tools" / "使用說明.txt").write_bytes(b"guide")
@@ -54,7 +60,7 @@ class Pack(unittest.TestCase):
             self.assertEqual(archive.read("FastNotes/FastNotes.exe"), b"program")
             self.assertEqual({i.date_time for i in archive.infolist()}, {(2020, 1, 1, 0, 0, 0)})
         self.assertEqual((out / (ZIP + ".sha256")).read_bytes(), f"{hashlib.sha256(data).hexdigest()}  {ZIP}\n".encode())
-        self.assertEqual((out / "version.txt").read_bytes(), b"1.2.3\n")
+        self.assertEqual((out / "version.txt").read_bytes(), b"1.2.3.4\n")
         self.assertEqual((out / "release-notes.md").read_bytes(), "## 尚未發佈\n\ntext\n".encode("utf-8"))
         self.assertEqual((self.run_pack("again") / ZIP).read_bytes(), data)
 
@@ -65,21 +71,35 @@ class Pack(unittest.TestCase):
 
     def test_a_heading_with_the_version_with_or_without_a_title(self):
         self.guide()
-        for number, text in enumerate(["## 1.2.3\n", "## 1.2.3\r\ntext\r\n", "## 1.2.3\u3000標題\n"]):
+        for number, text in enumerate(["## 1.2.3.4\n", "## 1.2.3.4\r\ntext\r\n", "## 1.2.3.4\u3000標題\n"]):
             with self.subTest(text=text):
                 self.notes(text)
                 self.assertTrue((self.run_pack(f"out{number}") / ZIP).is_file())
 
     def test_a_release_needs_the_guide(self):
-        self.notes("## 1.2.3\n")
+        self.notes("## 1.2.3.4\n")
         self.refused("needs tools")
 
     def test_any_other_heading_is_refused(self):
         self.guide()
-        for text in ["## 1.2.4\n", "## 1.2.30\n", "## 1.2.3 title\n", "\ufeff## 1.2.3\n", "## 尚未發佈 \n", "# 1.2.3\n", ""]:
+        for text in ["## 1.2.3\n", "## 1.2.3.5\n", "## 1.2.3.40\n", "## 1.2.3.4 title\n", "\ufeff## 1.2.3.4\n", "## 尚未發佈 \n", "# 1.2.3\n", ""]:
             with self.subTest(text=text):
                 self.notes(text)
                 self.refused("release notes")
+
+    def test_the_version_has_four_parts(self):
+        for version in ["1.2.3", "1.2.3.4.5", "1.2.3.04", "1.2.3.65536", "1.2.3.x"]:
+            with self.subTest(version=version):
+                self.number(version)
+                self.refused("not A.B.C.D")
+
+    def test_the_version_begins_as_in_cargo(self):
+        self.number("1.2.4.0")
+        self.refused("does not begin with")
+
+    def test_a_missing_version_file_is_refused(self):
+        (self.root / ".cargo" / "config.toml").unlink()
+        self.refused("no version in")
 
     def test_the_program_and_the_licences_must_be_there(self):
         self.program.unlink()

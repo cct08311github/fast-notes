@@ -2284,7 +2284,7 @@ pub fn open() -> std::result::Result<(), String> {
         .ok_or("LOCALAPPDATA is not set")?;
     let root = root.join("FastNotes");
     // Without it the notes work as well. Crashes are noted by what `leave_no_copy` set.
-    fast_log::start(&root, env!("CARGO_PKG_VERSION"));
+    fast_log::start(&root, env!("FAST_VERSION"));
     let run = || -> Result<()> {
         let hwnd = create(&root)?;
         // SAFETY: a window of this thread, and `message` outlives the calls.
