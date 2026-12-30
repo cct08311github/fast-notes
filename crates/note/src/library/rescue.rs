@@ -192,6 +192,19 @@ pub struct Report {
 }
 
 #[test]
+fn a_rescue_with_no_known_omissions_still_warns_of_possible_gaps() {
+    let report = Report {
+        versions: 1,
+        ..Report::default()
+    };
+    let words = report.summary();
+    assert!(words.contains("可能有缺損"));
+    assert!(words.contains("請保留原庫"));
+    assert!(words.contains("未帶回附件 0"));
+    assert!(!words.contains("個缺損分段"));
+}
+
+#[test]
 fn omitted_attachments_say_which_ones_may_be_retried() {
     let mut report = Report::default();
     for kind in [
@@ -221,7 +234,7 @@ impl Report {
     /// Also kept encrypted in the new vault, with no path or original content.
     pub fn summary(&self) -> String {
         let mut words = format!(
-            "救援結果未驗證，可能有舊版、已刪除或未存完的內容。請保留原庫，不含尚未收進庫的速記與團隊資料。救出 {} 筆物件版本、{} 個附件。略過記錄 {}，未帶回附件 {}。",
+            "救援結果未驗證，可能有缺損、舊版、已刪除或未存完的內容。請保留原庫。不含未併入的速記與團隊資料。救出 {} 筆物件版本、{} 個附件。略過記錄 {}，未帶回附件 {}。",
             self.versions, self.files, self.rejected, self.missing_files
         );
         if self.unreadable_files != 0 {
