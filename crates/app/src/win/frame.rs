@@ -639,6 +639,15 @@ impl App {
                         };
                         Done::Changed(notes)
                     }
+                    // Both checks precede the first write to a header.
+                    Err(error)
+                        if matches!(
+                            error.kind,
+                            ErrorKind::NewerVersion | ErrorKind::PasswordTooShort
+                        ) =>
+                    {
+                        return Err(error)
+                    }
                     Err(error) => Done::Unsure(error),
                 })
             };
@@ -748,10 +757,7 @@ impl App {
     }
 
     fn failed(&mut self, kind: ErrorKind, why: &str) {
-        self.screen = Screen::Notice(match kind {
-            ErrorKind::NewerVersion => Notice::newer(why),
-            _ => Notice::failed(why, !self.place.is_rescue()),
-        });
+        self.screen = Screen::Notice(Notice::failed(kind, why, !self.place.is_rescue()));
     }
 
     /// Check the actual buttons again. Other messages can arrive while choosing a folder.
@@ -765,7 +771,7 @@ impl App {
             )
             && match &self.screen {
                 Screen::Ask(gate) => gate.offers(which),
-                Screen::Notice(notice) => notice.offers_rescue(),
+                Screen::Notice(notice) => notice.offers(which),
                 _ => false,
             }
     }
@@ -1194,6 +1200,12 @@ impl App {
     /// `done` is what to say first of a restore. `old_layout` if it was refused only
     /// because an older layout could not be moved yet.
     fn refused(&mut self, done: &str, error: Error, old_layout: bool) {
+        if error.kind == ErrorKind::LinkedData && self.kept.is_none() {
+            return self.failed(error.kind, explain_store(error.kind));
+        }
+        if error.kind == ErrorKind::NewerVersion && self.asked.changes() {
+            return self.failed(error.kind, &maybe_changed(error.kind));
+        }
         if self.asked.restores() {
             let why = match self.found.as_deref() {
                 Some(found) => found.why(error.kind),

@@ -7,6 +7,7 @@ use fast_ui::paint::{Font, Painter, Rect, Text};
 use fast_ui::theme::{CONTROL, GAP};
 use fast_ui::widgets::{next_focus, Button, ButtonKind, Card, CardKind, Field, FieldAction, Focus};
 use fastnotes_vault::quick::MIN_SHORT_CHARS;
+use fastnotes_vault::ErrorKind;
 use windows::Win32::UI::WindowsAndMessaging::WHEEL_DELTA;
 use zeroize::Zeroizing;
 
@@ -197,7 +198,8 @@ impl Gate {
             Ask::Password | Ask::Recovery | Ask::Quick => "解鎖",
             Ask::Restore | Ask::RestoreKey => "還原",
             Ask::Rescue | Ask::RescueKey => "開始救援",
-            Ask::Change | Ask::ChangeByKey => "更改主密碼",
+            Ask::Change => "更改主密碼",
+            Ask::ChangeByKey => "設定新的主密碼",
             Ask::Jot => "記下",
         };
         let other = match ask.by_key() || ask == Ask::Quick {
@@ -562,7 +564,7 @@ fn says(ask: Ask, about: &str) -> (&'static str, String) {
         ),
         Ask::Change | Ask::ChangeByKey => (
             if ask == Ask::Change { "更改主密碼" } else { "設定新的主密碼" },
-            "復原金鑰不變，原來抄下的仍然有效。更改前做的備份，還是要用當時的主密碼或復原金鑰開啟。".into(),
+            "更改後短密碼會清除，復原金鑰不變。舊備份仍要用備份當時的主密碼或復原金鑰開啟。".into(),
         ),
         Ask::Rescue | Ask::RescueKey => (
             "救援到新庫",
@@ -595,7 +597,10 @@ pub enum Then {
         said: Option<String>,
     },
     /// Close, with the option of choosing a folder only at the original vault.
-    Close { original: Option<String> },
+    Close {
+        original: Option<String>,
+        rescue: bool,
+    },
 }
 
 /// Something that has to be read before going on.
@@ -686,40 +691,30 @@ impl Notice {
         Notice::new(card, None, then)
     }
 
-    /// A newer version, or damage to the version field. Neither is a
-    /// reason to offer to replace this vault with an older backup.
-    pub fn newer(reason: &str) -> Notice {
-        let card = Card::new(
-            CardKind::Error,
-            "無法開啟筆記",
-            reason,
-            "請保留整個筆記庫，更新後再試。",
-            vec![Button::new("關閉", ButtonKind::Primary)],
-        );
-        Notice::new(card, None, Then::Close { original: None })
-    }
-
     /// Tells why there is nothing to open.
-    pub fn failed(reason: &str, original: bool) -> Notice {
+    pub fn failed(kind: ErrorKind, reason: &str, original: bool) -> Notice {
+        let restore = original && kind != ErrorKind::LinkedData;
+        let rescue = restore && kind != ErrorKind::NewerVersion;
         let mut buttons = vec![Button::new("關閉", ButtonKind::Primary)];
-        if original {
+        if restore {
             buttons.push(Button::new("從備份還原", ButtonKind::Normal));
+        }
+        if rescue {
             buttons.push(Button::new("救援到新庫", ButtonKind::Normal));
             buttons.push(Button::new("開啟救援庫", ButtonKind::Normal));
         }
-        let card = Card::new(
-            CardKind::Error,
-            "無法開啟筆記",
-            reason,
-            if original {
-                "可從備份還原，或將能讀到的內容救援到新庫。"
-            } else {
-                "請重新啟動程式，選擇其他救援庫，或從原庫重新救援。"
-            },
-            buttons,
-        );
-        let original = original.then(|| reason.to_owned());
-        Notice::new(card, None, Then::Close { original })
+        let next = match kind {
+            ErrorKind::LinkedData => "請勿刪除連結指向的檔案。",
+            ErrorKind::NewerVersion if restore => {
+                "請保留整個筆記庫。更新後仍打不開時，可選「從備份還原」。"
+            }
+            ErrorKind::NewerVersion => "請保留整個筆記庫，更新後再試。",
+            _ if original => "可從備份還原，或將能讀到的內容救援到新庫。",
+            _ => "請重新啟動程式，選擇其他救援庫，或從原庫重新救援。",
+        };
+        let card = Card::new(CardKind::Error, "無法開啟筆記", reason, next, buttons);
+        let original = restore.then(|| reason.to_owned());
+        Notice::new(card, None, Then::Close { original, rescue })
     }
 
     fn new(mut card: Card, key: Option<Zeroizing<String>>, then: Then) -> Notice {
@@ -734,9 +729,18 @@ impl Notice {
         }
     }
 
-    /// Whether the buttons for a rescue are on this notice.
-    pub fn offers_rescue(&self) -> bool {
-        matches!(self.then, Then::Close { original: Some(_) })
+    /// A folder choice must still be offered when the dialog returns.
+    pub fn offers(&self, which: Answer) -> bool {
+        match self.then {
+            Then::Close {
+                original: Some(_),
+                rescue,
+            } => {
+                which == Answer::Restore
+                    || (rescue && matches!(which, Answer::Rescue | Answer::OpenRescued))
+            }
+            _ => false,
+        }
     }
 
     /// Keep the reason for opening this notice. Only the last failed
@@ -744,6 +748,7 @@ impl Notice {
     pub fn folder_refused(&mut self, why: &str) {
         if let Then::Close {
             original: Some(reason),
+            ..
         } = &self.then
         {
             self.card.reason = format!("{reason}\n{why}");
@@ -959,17 +964,21 @@ fn rescue_notices_keep_the_key_and_buttons_in_view() -> windows::core::Result<()
     let full = saved.words();
     let key_size = renderer.measure_sensitive(&saved.key, Font::Mono, None);
     let mut result = Notice::rescued(full.clone(), saved.brief(), saved.key);
-    let mut failed = Notice::failed(&"字".repeat(35), true);
+    let mut failed = Notice::failed(ErrorKind::Damaged, &"字".repeat(35), true);
     failed.folder_refused("請換一個資料夾。");
     failed.folder_refused(&"字".repeat(45));
     assert!(!failed.card.reason.contains("請換"));
     assert_eq!(failed.card.reason.chars().count(), 81);
     assert_eq!(failed.card.buttons.len(), 4);
-    let mut selected = Notice::failed(&"字".repeat(80), false);
+    let mut selected = Notice::failed(ErrorKind::Damaged, &"字".repeat(80), false);
     assert_eq!(selected.card.buttons.len(), 1);
-    let mut newer = Notice::newer("檔案標示較新版本。");
-    assert_eq!(newer.card.buttons.len(), 1);
-    assert!(!newer.offers_rescue());
+    let mut newer = Notice::failed(ErrorKind::NewerVersion, "檔案標示較新版本。", true);
+    assert_eq!(newer.card.buttons.len(), 2);
+    assert!(newer.offers(Answer::Restore));
+    assert!(!newer.offers(Answer::Rescue) && !newer.offers(Answer::OpenRescued));
+    let external = Notice::failed(ErrorKind::NewerVersion, "檔案標示較新版本。", false);
+    assert_eq!(external.card.buttons.len(), 1);
+    assert!(!external.offers(Answer::Restore));
 
     // The smallest size is the client area on a 1024 x 768 display at 200%.
     // Grow again to check that fitting a short window did not discard details.

@@ -1239,9 +1239,43 @@ fn still_locked(frame: &Frame) {
 }
 
 #[test]
-fn a_newer_header_offers_only_an_update_and_never_a_restore() {
+fn a_data_junction_only_offers_to_close_and_leaves_the_target_alone() {
+    let root = folder("frame-data-junction");
+    let notes = root.join("notes");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("kept"), "花園").unwrap();
+    let made = std::process::Command::new("cmd.exe")
+        .current_dir(&root)
+        .args(["/d", "/c", "mklink", "/j", r"notes\data", "outside"])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let before = originals(&outside);
+    let _frame = Frame::new(&notes);
+    assert_eq!(showing(), "failed");
+    assert!(
+        says("data") && says("連結") && says("實體資料夾"),
+        "{:?}",
+        told()
+    );
+    assert!(!says("損壞") && !says("還原") && !says("救援"));
+    assert_eq!(notice_places().unwrap().len(), 2); // Card and Close.
+    assert_eq!(rescue_choices(), (false, false));
+    restore_out_of(&root);
+    rescue_into(&root);
+    open_rescued(&root);
+    assert_eq!(showing(), "failed");
+    assert!(originals(&outside) == before);
+}
+
+#[test]
+fn a_newer_header_offers_an_update_and_confirmed_restore_but_no_rescue() {
     let root = folder("frame-newer-header");
     let notes = root.join("notes");
+    let backups = root.join("backups");
+    backed_up_by(&root.join("source"), PASSWORD, &backups, "花園");
     let place = Place::new(&notes, 256 << 20);
     let (made, _) = place.create(PASSWORD).unwrap();
     let (layout, _) = made.mine.source();
@@ -1260,13 +1294,19 @@ fn a_newer_header_offers_only_an_update_and_never_a_restore() {
     answer_password(&frame);
     frame.until_shown("failed");
     assert!(says("更新程式") && says("標頭也可能損壞"), "{:?}", told());
-    assert!(!says("還原") && !says("救援"));
+    assert!(says("保留") && says("從備份還原") && !says("救援"));
+    assert_eq!(notice_places().unwrap().len(), 3); // Card, Close and Restore.
     assert_eq!(rescue_choices(), (false, false));
-    restore_out_of(&root);
     rescue_into(&root);
     open_rescued(&root);
     assert_eq!(showing(), "failed");
+    restore_out_of(&backups);
+    frame.until_shown("restore");
+    assert!(says("保留"));
     assert!(originals(&notes) == before);
+    answer_password(&frame);
+    frame.until_shown("notes");
+    assert_eq!(frame.read(3), "花園");
 }
 
 #[test]
@@ -1987,6 +2027,11 @@ fn a_lock_while_changing_the_password_still_tells_of_it() {
     (0..5).for_each(|_| frame.key(VK_TAB, false));
     frame.key(VK_RETURN, false);
     assert_eq!(showing(), "change");
+    assert!(
+        says("短密碼") && says("復原金鑰不變") && says("當時的主密碼"),
+        "{:?}",
+        told()
+    );
     frame.write(0, PASSWORD);
     frame.write(1, "another long password");
     frame.write(10, "another long password");

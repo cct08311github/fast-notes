@@ -986,15 +986,29 @@ impl Place {
         })
     }
 
+    /// Check the entry itself, including when its target no longer exists.
+    fn restore_folder(&self, folder: &Path) -> Result<bool, Error> {
+        let Some(meta) = looked(folder).map_err(failed)? else {
+            return Ok(false);
+        };
+        if rescue::is_link(&meta) {
+            if folder == self.data && self.data != self.root {
+                return Err(ErrorKind::LinkedData.into());
+            }
+            return Err(ErrorKind::Damaged.into());
+        }
+        if !meta.is_dir() {
+            return Err(ErrorKind::Damaged.into());
+        }
+        Ok(true)
+    }
+
     /// Check the roots before looking for marks or taking a lock through
     /// them. A junction must not redirect a restore to a different tree.
     fn restore_paths(&self) -> Result<(), Error> {
         for folder in [&self.data, &self.next().root] {
-            if !present(folder).map_err(failed)? {
+            if !self.restore_folder(folder)? {
                 continue;
-            }
-            if !rescue::ordinary(folder)?.is_dir() {
-                return Err(ErrorKind::Damaged.into());
             }
             #[cfg(windows)]
             for name in [RECORD, WHOLE] {
@@ -1597,6 +1611,7 @@ impl Place {
 
     /// Whether there is anything of a vault here, whole or not.
     pub fn is_empty(&self) -> Result<bool, Error> {
+        self.restore_folder(&self.data)?;
         match std::fs::read_dir(&self.vault) {
             // The lock file alone is left by a vault that was never made.
             Ok(mut entries) => Ok(entries.all(|entry| {
@@ -1690,6 +1705,8 @@ impl Place {
 
     /// Opens the vault, of which nothing is read yet.
     pub fn open(&self, secret: &Secret) -> Result<Opened, Error> {
+        // The data directory may have changed while the form was open.
+        self.restore_folder(&self.data)?;
         let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
         let (layout, unlocked) = self.header(&mut RealDisk, secret, false)?;
         Ok(Opened {
@@ -2374,20 +2391,63 @@ mod tests {
                     .unwrap();
                 assert!(made.status.success(), "{name}");
             }
-            assert!(
-                matches!(place.settle(), Err(e) if e.kind == ErrorKind::Damaged),
-                "{name}"
-            );
-            assert_eq!(
-                place.restore(&found, &secret).unwrap_err().kind,
-                ErrorKind::Damaged
-            );
+            let kind = place.settle().unwrap_err().kind;
+            if name == "data" {
+                assert_eq!(kind, ErrorKind::LinkedData);
+                let why = explain_store(kind);
+                assert!(why.contains("data") && why.contains("連結"), "{why}");
+                assert!(why.contains("實體資料夾") && !why.contains("損壞"), "{why}");
+                assert!(!why.contains("還原") && !why.contains("救援"), "{why}");
+                assert_eq!(place.is_empty().unwrap_err().kind, kind);
+                assert!(matches!(place.open(&secret), Err(e) if e.kind == kind));
+            } else {
+                assert_eq!(kind, ErrorKind::Damaged, "{name}");
+            }
+            assert_eq!(place.restore(&found, &secret).unwrap_err().kind, kind);
             assert!(place.create(PASSWORD).is_err());
             place.dismiss();
             assert!(fs::symlink_metadata(&link).is_ok() && set_aside(&root).is_empty());
             assert!(all(&other, "original") && !other.join("vault/vault.lock").exists());
             assert_eq!(fs::read(record).unwrap(), b"before-restore-1\n");
+            if name == "data" {
+                // A broken link still occupies the name. Putting the real folder back works.
+                fs::rename(&other, root.join("kept")).unwrap();
+                assert_eq!(place.settle().unwrap_err().kind, ErrorKind::LinkedData);
+                fs::rename(&link, root.join("pointer")).unwrap();
+                fs::rename(root.join("kept"), &link).unwrap();
+                assert!(!place.settle().unwrap() && all(&link, "original"));
+            }
         }
+    }
+
+    #[test]
+    fn a_broken_version_can_be_restored_without_discarding_the_original() {
+        let (found, secret) = backed("restore-version-backup");
+        let root = fresh("restore-version");
+        let place = Place::new(&root, 256 << 20);
+        let (notes, _) = place.create(PASSWORD).unwrap();
+        let (layout, _) = notes.mine.source();
+        drop(notes);
+        let mut originals = Vec::new();
+        for path in [
+            layout.header.first,
+            layout.header.second,
+            layout.header.outside,
+        ] {
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[4..6].copy_from_slice(&[255, 127]);
+            std::fs::write(&path, &bytes).unwrap();
+            originals.push((path, bytes));
+        }
+        assert!(matches!(place.open(&secret), Err(e) if e.kind == ErrorKind::NewerVersion));
+        place.restore(&found, &secret).unwrap();
+        let kept = set_aside(&root);
+        assert_eq!(kept.len(), 1);
+        for (path, bytes) in originals {
+            let original = kept[0].join(path.strip_prefix(&place.data).unwrap());
+            assert!(std::fs::read(original).unwrap() == bytes);
+        }
+        assert!(place.unlock(&secret).is_ok());
     }
 
     #[test]

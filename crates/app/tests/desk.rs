@@ -310,6 +310,17 @@ fn a_newer_header_calls_for_an_update_instead_of_rescue() {
     fs::write(header, bytes).unwrap();
     let words = warning();
     assert!(words.contains("更新程式") && !words.contains("救援到新庫"));
+    assert!(words.contains("標頭也可能損壞"), "{words}");
+
+    // A readable copy permits viewing, but no password change can start.
+    let mut vault = place.open(&secret).unwrap();
+    let error = place
+        .change_password(&mut vault, "another long password")
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NewerVersion);
+    drop(vault);
+    let old = Secret::Password(Zeroizing::new("long enough password".into()));
+    assert!(place.unlock(&old).is_ok());
 }
 
 #[test]

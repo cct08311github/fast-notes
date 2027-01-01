@@ -22,6 +22,8 @@ pub enum ErrorKind {
     BadRecoveryKey,
     /// Written by a newer version; nothing was changed.
     NewerVersion,
+    /// The managed data directory is a link or another reparse point.
+    LinkedData,
     /// Bytes that do not form what they should.
     Damaged,
     /// Larger than the format allows.
