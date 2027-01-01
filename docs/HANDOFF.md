@@ -1,6 +1,6 @@
 # FastNotes 交接
 
-**接力棒：** 進行中（送審凍結），Codex，2027-01-01 19:25 +08:00。[#15 登記](https://github.com/cct08311github/fast-notes/issues/15#issuecomment-8269939449)，工作分支 `codex/15-data-folder-message`。已整合至 `main` 的話，請由最新主線接手。
+**接力棒：** 進行中，Codex，2027-01-01 21:15 +08:00。[#11 登記](https://github.com/cct08311github/fast-notes/issues/11#issuecomment-8281802505)，工作分支 `codex/11-library-stalls`。由已發佈 0.1.0.1 的主線 `08d89b4` 接手，僅處理大型筆記庫的視窗停頓。
 
 ## 0.1.0.1 修補範圍
 
