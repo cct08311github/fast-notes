@@ -202,7 +202,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                     Some(ms) if self.is_out() => {
                         format!("上次連上：{}，重新加入後才能送出修改", self.time(ms))
                     }
-                    Some(ms) if self.unsent() => {
+                    Some(ms) if self.kept_as_reader().next().is_some() => {
+                        format!("上次連上：{}，有修改只留在這台電腦", self.time(ms))
+                    }
+                    Some(ms) if self.waiting_to_send() => {
                         format!("上次連上：{}，還有修改等著送出", self.time(ms))
                     }
                     Some(ms) => format!("上次連上：{}，修改都已送出", self.time(ms)),

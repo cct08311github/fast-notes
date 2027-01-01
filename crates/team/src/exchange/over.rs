@@ -111,11 +111,17 @@ impl Exchange {
         }
         // What is here already does not have to be said again.
         left.retain(|(id, pending)| {
+            let states = library.states(*id);
+            // A copy may have a newer version instead of the one that was deleted.
+            // Leave the deletion beside it, but not a deletion of an unshared draft.
+            if pending.object.is_none() && pending.parents.is_empty() && states.is_empty() {
+                return false;
+            }
             let own = |(version, content): (Option<VersionId>, Option<&Object>)| {
                 let here = version.is_none_or(|version| version.seat == self.seat());
                 (here || !same) && content == pending.object.as_ref()
             };
-            !library.states(*id).into_iter().any(own)
+            !states.into_iter().any(own)
         });
         if library
             .pending()
@@ -379,8 +385,6 @@ impl Exchange {
             };
             left.insert(id, pending);
         }
-        // Who deleted what nobody else has leaves nothing to say.
-        left.retain(|_, pending| pending.object.is_some() || !pending.parents.is_empty());
         Ok((left.into_iter().collect(), unread))
     }
 }

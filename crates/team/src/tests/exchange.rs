@@ -1120,6 +1120,21 @@ fn who_sends_very_much_in_attachments_is_not_followed_without_asking() {
 }
 
 #[test]
+fn all_wanted_attachments_must_fit_before_any_are_brought() {
+    let (_, mut all) = team(1);
+    all[0].attach(NOTE, "plan");
+    all[0].attach(NOTE, "file");
+    all[1].exchange.brought.0 = (1 << 30) - 4;
+    everyone(&mut all);
+    assert_eq!(all[1].exchange.troubles(), [Trouble::MuchFiles(8)]);
+    assert_eq!(all[1].exchange.lacking(), 2);
+    all[1].exchange.allow_files();
+    everyone(&mut all);
+    assert!(all[1].has_all_files());
+    assert_eq!(all[1].exchange.brought, (0, 0));
+}
+
+#[test]
 fn many_attachments_go_in_several_trips() {
     let (_, mut all) = team(1);
     let big = |n: u8| (format!("{n}"), Zeroizing::new(vec![n; 20 << 20]));

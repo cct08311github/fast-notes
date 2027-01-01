@@ -183,25 +183,25 @@ fn events(team: &TeamSnapshot, note: &NoteWork, id: Id, found: &mut Vec<Event>) 
 fn carried(
     team: &TeamSnapshot,
     series: &str,
-    now: (Date, Option<&str>, Id),
+    now: (Date, Option<&str>),
     today: Date,
 ) -> Vec<TaskView> {
     // Within a day those without a time come last, as on the page of the day.
-    let order = |date: Date, time: Option<&'_ str>, id: Id| {
-        (date, time.is_none(), time.map(str::to_string), id)
-    };
-    let now = order(now.0, now.1, now.2);
+    fn order(date: Date, time: Option<&str>) -> (Date, bool, Option<&str>) {
+        (date, time.is_none(), time)
+    }
+    let now = order(now.0, now.1);
     let earlier = team.notes().filter_map(|note| match &note.kind {
         NoteKind::Meeting {
             date,
             series: Some(found),
             time,
-        } if found == series => Some((order(*date, time.as_deref(), note.id), note)),
+        } if found == series => Some((order(*date, time.as_deref()), note)),
         _ => None,
     });
     let previous = earlier
         .filter(|(at, _)| *at < now)
-        .max_by(|(a, _), (b, _)| a.cmp(b));
+        .max_by_key(|(at, note)| (*at, note.id));
     let Some((_, note)) = previous else {
         return Vec::new();
     };
@@ -243,7 +243,7 @@ pub fn meeting(team: &TeamSnapshot, id: Id, today: Date) -> Option<MeetingView> 
         item.heading.is_some()
             || !(item.tasks.is_empty() && item.decisions.is_empty() && item.risks.is_empty())
     });
-    let now = (*date, time.as_deref(), id);
+    let now = (*date, time.as_deref());
     Some(MeetingView {
         id,
         title: note.title.clone(),

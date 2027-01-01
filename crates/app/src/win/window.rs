@@ -607,6 +607,12 @@ pub fn replace(text: String, names: Names, locked: bool) -> bool {
 /// Shows the text after someone else changed it; see [`View::refresh`].
 pub fn refresh(text: String, names: Names, locked: bool) -> bool {
     with(|app| {
+        if app.view.locked == locked && app.view.editor.text() == text {
+            // A new name needs a new layout, not a new editor or undo history.
+            app.view.rename(names);
+            app.repaint();
+            return true;
+        }
         let shown = app.view.refresh(text, names).is_ok();
         app.view.locked = locked;
         app.told = app.view.version;
@@ -641,6 +647,7 @@ pub fn files(marks: &str, count: usize) -> bool {
 pub fn go_to(line: usize) {
     with(|app| {
         app.view.set_caret(line);
+        app.view.reveal();
         app.repaint();
     });
 }

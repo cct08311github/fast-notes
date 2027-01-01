@@ -1077,7 +1077,11 @@ impl Work {
                     self.close_page();
                     news = Some("這則筆記剛被同事刪除".to_string());
                 }
-                After::Follow => self.follow(),
+                After::Follow => {
+                    // A linked note may have a new name even if this one did not change.
+                    let names = !arrival.changed.is_empty() || arrival.joined || failed.is_some();
+                    self.follow(names);
+                }
                 After::Keep => {}
             }
         }
@@ -1121,7 +1125,7 @@ impl Work {
     }
 
     /// Shows the open note as it is stored now, with the caret where it was.
-    fn follow(&mut self) {
+    fn follow(&mut self, names_may_have_changed: bool) {
         let open = self.desk.open_note();
         let Some(note) = open.and_then(|id| self.desk.vaults().note(id)) else {
             return;
@@ -1129,7 +1133,7 @@ impl Work {
         let (title, text) = (note.title.clone(), note.text.clone());
         let locked = self.locked();
         let shown = window::with_view(|view| (view.editor.text() == text, view.locked));
-        if shown != Some((true, locked)) {
+        if names_may_have_changed || shown != Some((true, locked)) {
             let names = self.desk.names().clone();
             if !window::refresh(text, names, locked) {
                 self.desk.abandon();

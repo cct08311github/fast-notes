@@ -975,7 +975,7 @@ impl Opened {
             disk.sync_dir(&layout.root)?;
         }
         if let Some(path) = self.tidy.torn.take() {
-            save_tail(disk, layout, &path, &self.position, now_ms)?;
+            save_tail(disk, layout, unlocked, &path, &self.position, now_ms)?;
         }
         for path in self.tidy.stray.drain(..) {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -1035,6 +1035,7 @@ impl Opened {
 fn save_tail<D: Disk>(
     disk: &mut D,
     layout: &Layout,
+    unlocked: &Unlocked,
     path: &Path,
     position: &Position,
     now_ms: u64,
@@ -1058,9 +1059,15 @@ fn save_tail<D: Disk>(
     }
     let file = disk.open_to_read(path)?;
     let len = disk.len(&file)?;
+    // The first of the two copies need not be the one that opened.
+    let (segment, bytes) =
+        crate::segment::read_header(disk, &file, &unlocked.key, &unlocked.header.vault())?;
+    if segment.segment != position.segment || len < position.len {
+        return Err(ErrorKind::Damaged.into());
+    }
     let mut head = [0u8; FILE_HEADER_LEN + 8];
     let (header, offset) = head.split_at_mut(FILE_HEADER_LEN);
-    disk.read_at(&file, 0, header)?;
+    header.copy_from_slice(&bytes);
     offset.copy_from_slice(&position.len.to_le_bytes());
     let to = layout.recovered.join(format!("{now_ms:016x}{same}"));
     let new = layout.recovered.join(format!("{now_ms:016x}{unfinished}"));
@@ -1072,7 +1079,7 @@ fn save_tail<D: Disk>(
         while from < len {
             let n = disk.read_at(&file, from, &mut chunk)?;
             if n == 0 {
-                break;
+                return Err(ErrorKind::Damaged.into());
             }
             disk.write_at(&out, at, chunk.get(..n).unwrap_or_default())?;
             from += n as u64;

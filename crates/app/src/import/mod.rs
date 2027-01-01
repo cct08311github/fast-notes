@@ -739,7 +739,7 @@ fn too_many_lines(text: &str) -> bool {
 fn opened(files: Vec<Source>, report: &mut Report) -> (Vec<Source>, Shown) {
     let mut room = LARGEST;
     let mut out: Vec<Source> = Vec::new();
-    let mut shown = Shown::default();
+    let mut shown = Shown::for_import(&files);
     for file in files {
         if skipped(&file.name) {
             continue;
@@ -752,7 +752,7 @@ fn opened(files: Vec<Source>, report: &mut Report) -> (Vec<Source>, Shown) {
             }
         };
         match ending(&file.name) {
-            "md" | "markdown" | "txt" | "json" => {}
+            "md" | "markdown" | "txt" | "json" if !shown.attachment(&file.name) => {}
             // What Logseq keeps about itself.
             "edn" | "css" | "js" | "org" if format!("/{}", file.name).contains("/logseq/") => {
                 continue

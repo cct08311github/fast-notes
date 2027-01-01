@@ -191,7 +191,11 @@ fn changed(
     if rows == 0 || columns == 0 || rows.saturating_mul(columns) > ALIKE {
         return;
     }
-    let line = |(texts, names, _): Lines<'_>, other: Lines<'_>, at: usize| {
+    fn line<'a>(
+        (texts, names, _): Lines<'a>,
+        other: Lines<'_>,
+        at: usize,
+    ) -> Option<(bool, (&'a str, usize))> {
         let mut text = texts.get(at)?.as_str();
         let name = *names.get(at)?;
         if let Some(name) = name {
@@ -203,13 +207,22 @@ fn changed(
             let bare = text.strip_suffix(name.as_str());
             text = bare.and_then(|bare| bare.strip_suffix('^'))?;
         }
-        let words: Vec<char> = text.trim().chars().take(400).collect();
-        Some((name.is_some(), words))
-    };
+        // Keep the whole line by reference. A short sample can miss the common
+        // ending or mistake a common beginning for most of a much longer line.
+        let words = text.trim();
+        Some((name.is_some(), (words, words.chars().count())))
+    }
     let olds: Vec<_> = (from.0..to.0).map(|at| line(old, new, at)).collect();
     let news: Vec<_> = (from.1..to.1).map(|at| line(new, old, at)).collect();
     let worth = |i: usize, j: usize| match (olds.get(i), news.get(j)) {
-        (Some(Some((one, a))), Some(Some((other, b)))) if !(*one && *other) => alike(a, b),
+        (Some(Some((one, a))), Some(Some((other, b)))) if !(*one && *other) => {
+            if one != other && a.1 == 0 && b.1 == 0 {
+                // Only a name was added to or removed from a blank line.
+                1
+            } else {
+                alike(*a, *b)
+            }
+        }
         _ => 0,
     };
     // Counted once, as the table asks for each of them again.
@@ -224,11 +237,14 @@ fn changed(
 
 /// How much of two lines is the same at the start and at the end, if it is at least half
 /// of the longer one.
-fn alike(a: &[char], b: &[char]) -> u32 {
-    let (long, short) = (a.len().max(b.len()), a.len().min(b.len()));
-    let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    let ends = a.iter().rev().zip(b.iter().rev());
-    let end = ends.take_while(|(x, y)| x == y).count().min(short - start);
+fn alike((a, x): (&str, usize), (b, y): (&str, usize)) -> u32 {
+    let (long, short) = (x.max(y), x.min(y));
+    if short == 0 || short * 2 < long {
+        return 0;
+    }
+    let start = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+    let ends = a.chars().rev().zip(b.chars().rev());
+    let end = ends.take(short - start).take_while(|(x, y)| x == y).count();
     let same = start + end;
     if same > 0 && same * 2 >= long {
         same as u32

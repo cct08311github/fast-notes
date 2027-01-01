@@ -15,7 +15,7 @@ use crate::error::disk_failed;
 use crate::header::{self, Header, HeaderPaths, Kind, Unlocked, HEADER_LEN};
 use crate::keys::{sub_key, MasterKey, Purpose};
 use crate::mark::MARK_LEN;
-use crate::open::{open, open_for_backup, save_mark, Layout, MarkCheck};
+use crate::open::{open, open_for_backup, save_mark, Layout};
 use crate::recovery::RecoveryKey;
 use crate::segment::{file_name, Chain};
 use crate::{Error, ErrorKind, Id, Result, FORMAT_VERSION};
@@ -23,7 +23,7 @@ use crate::{Error, ErrorKind, Id, Result, FORMAT_VERSION};
 const MAGIC: &[u8; 4] = b"FNBK";
 const FILE: usize = 57;
 const MAC: usize = 32;
-/// The largest list that is read.
+/// The largest list that can be written or read, including the tag.
 const MAX_LIST: u64 = 256 << 20;
 /// Backups are kept for this many days that have one.
 pub const DAYS: usize = 30;
@@ -289,21 +289,49 @@ fn holds<D: Disk>(disk: &mut D, path: &Path, len: u64, hash: &Hash) -> Result<Op
     Ok(Some(pass(disk, &file, len, |_, _, _| Ok(()))? == *hash))
 }
 
-/// Writes a new file under another name, checks it, and renames it.
+/// Never remove another writer's temporary file, even if it looks abandoned.
+fn reserve_file<D: Disk>(
+    disk: &mut D,
+    name: impl Fn(u32) -> PathBuf,
+) -> Result<(PathBuf, D::File)> {
+    let mut number = 0u32;
+    loop {
+        let path = name(number);
+        match disk.create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind == ErrorKind::Exists => {}
+            Err(e) => return Err(e),
+        }
+        number = number.checked_add(1).ok_or(ErrorKind::Overflow)?;
+    }
+}
+
+/// Without a lock another writer can repair the pool at any time. Moving
+/// the old name away could then take a good file out of a completed backup.
+fn preserve_unlocked<D: Disk>(disk: &mut D, path: &Path) -> Result<()> {
+    let old = disk.open_to_read(path)?;
+    let len = disk.len(&old)?;
+    let (aside, out) = reserve_file(disk, |n| attachment::aside(path, n))?;
+    let hash = pass(disk, &old, len, |disk, at, piece| {
+        disk.write_at(&out, at, piece)
+    })?;
+    disk.sync_file(&out)?;
+    drop(out);
+    if holds(disk, &aside, len, &hash)? != Some(true) {
+        return Err(disk_failed("ReadBack"));
+    }
+    sync_parent(disk, &aside)
+}
+
+/// Writes the reserved `.new` file, checks it, and renames it.
 fn place_new<D: Disk>(
     disk: &mut D,
     path: &Path,
+    (new, file): (PathBuf, D::File),
     len: u64,
     hash: &Hash,
     write: impl FnOnce(&mut D, &D::File) -> Result<()>,
 ) -> Result<()> {
-    let new = path.with_extension("new");
-    match disk.remove(&new) {
-        Ok(()) => {}
-        Err(e) if e.kind == ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let file = disk.create_new(&new)?;
     write(disk, &file)?;
     disk.sync_file(&file)?;
     drop(file);
@@ -356,8 +384,13 @@ fn store<D: Disk>(
     match holds(disk, &to, len, &hash).map_err(Fail::Other)? {
         Some(true) => return Ok(hash),
         Some(false) => {
-            disk.rename(&to, &to.with_extension("bad"))
-                .map_err(Fail::Other)?;
+            if done.no_lock {
+                preserve_unlocked(disk, &to).map_err(Fail::Other)?;
+            } else {
+                let aside = unused(disk, &to).map_err(Fail::Other)?;
+                disk.rename(&to, &aside).map_err(Fail::Other)?;
+                sync_parent(disk, &to).map_err(Fail::Other)?;
+            }
             done.repaired += 1;
         }
         None => {}
@@ -366,9 +399,14 @@ fn store<D: Disk>(
     disk.create_dir(&dir).map_err(Fail::Other)?;
     sync_parent(disk, &dir).map_err(Fail::Other)?;
     sync_parent(disk, &folder.join("pool")).map_err(Fail::Other)?;
+    let out = reserve_file(disk, |n| match n {
+        0 => to.with_extension("new"),
+        n => to.with_extension(format!("{n}.new")),
+    })
+    .map_err(Fail::Other)?;
     // Which side failed, the reading or the writing.
     let mut source = false;
-    place_new(disk, &to, len, &hash, |disk, out| {
+    place_new(disk, &to, out, len, &hash, |disk, out| {
         let mut writing = false;
         let copied = pass(disk, &file, len, |disk, at, piece| {
             disk.write_at(out, at, piece)
@@ -424,9 +462,8 @@ fn part<D: Disk>(
     // What is committed can be told apart from what is being written.
     let writable = opened.as_ref().filter(|o| o.findings.read_only.is_empty());
     let sound = writable.filter(|o| !o.findings.history_incomplete);
-    let calm = sound.is_some_and(|o| {
-        o.clock_agrees(now_ms) && !matches!(o.findings.mark, MarkCheck::Older | MarkCheck::Replaced)
-    });
+    let calm =
+        sound.is_some_and(|o| o.clock_agrees(now_ms) && !o.needs_confirmation(source.unlocked));
     done.raw |= sound.is_none();
     let mut as_they_are = Vec::new();
     if let Some(o) = writable {
@@ -450,7 +487,7 @@ fn part<D: Disk>(
         let dir = layout.attachments.join(format!("{prefix:02x}"));
         as_they_are.push((FileKind::Attachment, dir));
     }
-    let mut unlisted = BTreeSet::new();
+    let mut accounted = BTreeSet::new();
     for (kind, dir) in as_they_are {
         let extension = match kind {
             FileKind::Attachment => "fna",
@@ -464,7 +501,7 @@ fn part<D: Disk>(
                 if kind == FileKind::Attachment {
                     let needed = source.attachments.needed.iter();
                     let there = needed.filter(|id| attachment::path(layout, id).starts_with(&dir));
-                    unlisted.extend(there.copied());
+                    accounted.extend(there.copied());
                 }
                 continue;
             }
@@ -473,24 +510,31 @@ fn part<D: Disk>(
             let Some(id) = named(&path, extension) else {
                 continue;
             };
+            if kind == FileKind::Attachment && path != attachment::path(layout, &id) {
+                // Restore uses the id to choose one destination. A second
+                // copy filed elsewhere must not make the list unrestorable.
+                done.damaged += 1;
+                accounted.insert(id);
+                continue;
+            }
             match disk.open_to_read(&path).and_then(|file| disk.len(&file)) {
                 Ok(len) => files.push((kind, id, path, len)),
                 Err(e) => {
                     skip(kind, Fail::Source(e), done)?;
-                    unlisted.insert(id);
+                    if kind == FileKind::Attachment {
+                        accounted.insert(id);
+                    }
                 }
             }
         }
     }
     let mut entries = Vec::with_capacity(files.len());
     let known = source.attachments;
-    if sound.is_some() {
-        let there = files.iter().filter(|file| file.0 == FileKind::Attachment);
-        let mut there: BTreeSet<Id> = there.map(|file| file.1).collect();
-        // Those are counted already.
-        there.append(&mut unlisted);
-        done.damaged += known.needed.difference(&there).count();
-    }
+    // The caller knows which attachments are needed even when history is missing.
+    // Do not count an unreadable attachment or folder twice.
+    let there = files.iter().filter(|file| file.0 == FileKind::Attachment);
+    accounted.extend(there.map(|file| file.1));
+    done.damaged += known.needed.difference(&accounted).count();
     // What the Checkpoint says of the files of older versions.
     let history: BTreeMap<Id, &Listed> = sound
         .iter()
@@ -498,8 +542,8 @@ fn part<D: Disk>(
         .map(|listed| (listed.segment, listed))
         .collect();
     for (kind, id, path, len) in files {
-        // A vault that is copied as it is keeps old backups anyway.
-        let mut check = (kind == FileKind::Attachment && sound.is_some())
+        // Attachments can still be checked independently of missing history.
+        let mut check = (kind == FileKind::Attachment)
             .then(|| Check::new(source.unlocked, known.keys.get(&id), id, len));
         let hash = match store(disk, folder, &path, len, check.as_mut(), done) {
             Ok(hash) => hash,
@@ -559,6 +603,50 @@ fn skip(kind: FileKind, fail: Fail, done: &mut Done) -> std::result::Result<(), 
     Ok(())
 }
 
+/// Size on disk (§15.8), checked before allocating or reserving a list.
+fn list_len(file_counts: impl Iterator<Item = usize>) -> Result<usize> {
+    let mut len = MAGIC.len() + 2 + 16 + 8 + 4 + 4 + MAC;
+    for files in file_counts {
+        len = len
+            .saturating_add(HEADER_LEN + 8 + 32 + 4 + 4)
+            .saturating_add(files.saturating_mul(FILE));
+        if len > MAX_LIST as usize {
+            return Err(ErrorKind::TooLarge.into());
+        }
+    }
+    Ok(len)
+}
+
+/// Reserve the staging name before checking the final name, even on a share
+/// without locks. The time also identifies the list when choosing a restore.
+/// Never move it outside the same second (in particular, into another day).
+fn reserve_list<D: Disk>(
+    disk: &mut D,
+    folder: &Path,
+    day: u32,
+    now_ms: u64,
+) -> Result<(PathBuf, D::File, u64)> {
+    let mut time = now_ms;
+    while time / 1000 == now_ms / 1000 {
+        let list = folder.join(format!("{day:08}-{time:016x}.fnl"));
+        let new = list.with_extension("new");
+        match disk.create_new(&new) {
+            Ok(file) => match disk.open_to_read(&list) {
+                Err(e) if e.kind == ErrorKind::NotFound => return Ok((list, file, time)),
+                other => {
+                    drop(file);
+                    disk.remove(&new)?;
+                    other?;
+                }
+            },
+            Err(e) if e.kind == ErrorKind::Exists => {}
+            Err(e) => return Err(e),
+        }
+        time = time.checked_add(1).ok_or(ErrorKind::Overflow)?;
+    }
+    Err(ErrorKind::Exists.into())
+}
+
 /// Makes a backup of the personal vault and the team vaults that belong to it.
 /// Committing may go on meanwhile; compacting and changing the password not.
 /// A team vault that cannot be read is left out, as with `incomplete`.
@@ -610,12 +698,14 @@ pub fn back_up<D: Disk>(
     let (part, well) = part(disk, &folder, personal, now_ms, &mut done).map_err(Fail::error)?;
     calm &= well;
     parts.insert(0, part);
-    let mut body = Vec::new();
+    let len = list_len(parts.iter().map(|part| part.files.len()))?;
+    let (list, reserved, time) = reserve_list(disk, &folder, day, now_ms)?;
+    let mut body = Vec::with_capacity(len);
     body.extend_from_slice(MAGIC);
     // An older application must reject the list before starting a restore.
     body.extend_from_slice(&personal.unlocked.header.version().to_le_bytes());
     body.extend_from_slice(&vault);
-    body.extend_from_slice(&now_ms.to_le_bytes());
+    body.extend_from_slice(&time.to_le_bytes());
     body.extend_from_slice(&day.to_le_bytes());
     let count = |n: usize| {
         u32::try_from(n)
@@ -654,11 +744,18 @@ pub fn back_up<D: Disk>(
     }
     let tag = mac(personal.unlocked, &body)?.finalize().into_bytes();
     body.extend_from_slice(&tag);
+    if body.len() != len {
+        return Err(ErrorKind::Damaged.into());
+    }
     let hash: Hash = blake3::hash(&body).into();
-    let list = folder.join(format!("{day:08}-{now_ms:016x}.fnl"));
-    place_new(disk, &list, body.len() as u64, &hash, |disk, out| {
-        disk.write_at(out, 0, &body)
-    })?;
+    place_new(
+        disk,
+        &list,
+        (list.with_extension("new"), reserved),
+        len as u64,
+        &hash,
+        |disk, out| disk.write_at(out, 0, &body),
+    )?;
     let whole = done.repaired == 0 && done.damaged == 0 && !done.incomplete;
     if lock.is_some() && calm && whole {
         done.cleared = clear(disk, &folder, personal.unlocked, &list)?;
@@ -1170,4 +1267,22 @@ fn copy<S: Disk, T: Disk>(
         let _ = to.remove(path);
     }
     copied
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_must_fit_with_all_its_parts_and_tag() {
+        // 38 bytes of common fields, a single vault, then the tag (§15.8).
+        let fixed = 38 + HEADER_LEN + 48 + MAC;
+        let files = (MAX_LIST as usize - fixed) / FILE;
+        let size = |counts: &[usize]| list_len(counts.iter().copied());
+        assert_eq!(size(&[files]), Ok(fixed + files * FILE));
+        let too_large = Err(Error::new(ErrorKind::TooLarge));
+        assert_eq!(size(&[files + 1]), too_large);
+        assert_eq!(size(&[files, 0]), too_large);
+        assert_eq!(size(&[usize::MAX]), too_large);
+    }
 }

@@ -649,7 +649,7 @@ impl Notice {
             CardKind::Warning,
             &format!("{which}比上次開啟時舊，或內容不同"),
             &format!("{said}可能是還原了備份，也可能是檔案被換掉。最近的修改也許不在裡面。"),
-            "如果剛還原過備份，可以繼續使用。不確定時請先只看，不會更動任何檔案。",
+            "先只看不會修改筆記，仍會依設定嘗試備份。備份時若仍須確認這份筆記庫或無法完整備份，會保留舊備份。",
             vec![
                 Button::new("先只看，不修改", ButtonKind::Primary),
                 Button::new("繼續使用這份", ButtonKind::Normal),
@@ -780,7 +780,7 @@ impl Notice {
         let rescued = matches!(self.then, Then::Rescued { .. });
         // As much as fits is shown of what may be long.
         let long = rescued || matches!(self.then, Then::Left { .. });
-        let fit = long || matches!(self.then, Then::Close { .. });
+        let fit = long || matches!(self.then, Then::Close { .. } | Then::Older(_));
         let wide = if fit { 600.0 } else { WIDTH + 60.0 };
         let w = wide.min(bounds.w - 8.0 * GAP).max(1.0);
         let x = bounds.x + ((bounds.w - w) / 2.0).floor();

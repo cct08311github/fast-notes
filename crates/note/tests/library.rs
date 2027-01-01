@@ -13,6 +13,7 @@ use fastnotes_core::id::Id;
 use fastnotes_core::search::Query;
 use fastnotes_note::library::*;
 use fastnotes_note::*;
+use fastnotes_vault::backup::{back_up, folder, lists, Attachments, Backup, Source};
 use fastnotes_vault::disk::{Disk, Fault, MemDisk};
 use fastnotes_vault::env::{Clock, CountingRng, Rng};
 use fastnotes_vault::header::new_team;
@@ -528,8 +529,14 @@ fn a_purge_that_fails_anywhere_loses_nothing_saved_after_it() {
     assert!(as_before > 0 && unusable > 4, "{as_before} {unusable}");
 }
 
-/// A disk on which the folders of attachments cannot be synced for a while.
-struct Unsynced(Shared, Rc<Cell<bool>>);
+/// Which folder cannot be synced for a while.
+#[derive(Clone, Copy)]
+enum Block {
+    Root,
+    Attachments,
+}
+
+struct Unsynced(Shared, Rc<Cell<Option<Block>>>);
 
 impl Disk for Unsynced {
     type File = <MemDisk as Disk>::File;
@@ -562,7 +569,12 @@ impl Disk for Unsynced {
         self.0.sync_file(f)
     }
     fn sync_dir(&mut self, dir: &Path) -> fastnotes_vault::Result<()> {
-        if self.1.get() && dir.starts_with(&layout().attachments) {
+        let blocked = match self.1.get() {
+            Some(Block::Root) => dir == layout().root,
+            Some(Block::Attachments) => dir.starts_with(&layout().attachments),
+            None => false,
+        };
+        if blocked {
             return Err(ErrorKind::Io.into());
         }
         self.0.sync_dir(dir)
@@ -583,7 +595,7 @@ impl Disk for Unsynced {
 
 #[test]
 fn what_was_removed_and_not_synced_is_let_go_once_the_folder_is() {
-    let unsynced = Rc::new(Cell::new(false));
+    let unsynced = Rc::new(Cell::new(None));
     let disk = Unsynced(Shared::new(new_vault()), unsynced.clone());
     let unlocked = new_team(&mut CountingRng(0)).unwrap();
     let mut library = Library::open(disk, (), layout(), unlocked, Personal::new(ME)).unwrap();
@@ -598,13 +610,82 @@ fn what_was_removed_and_not_synced_is_let_go_once_the_folder_is() {
             .save(vec![Change::Delete(id)], &Fixed, &mut rng)
             .unwrap();
     }
-    unsynced.set(true);
+    unsynced.set(Some(Block::Attachments));
     assert_eq!(library.purge(&[B], &Fixed, &mut rng).unwrap(), 1);
     library.compact(&Fixed, &mut rng, &never).unwrap();
     assert_eq!(library.purge(&[A], &Fixed, &mut rng).unwrap(), 1);
-    unsynced.set(false);
+    unsynced.set(None);
     library.compact(&Fixed, &mut rng, &never).unwrap();
     assert_eq!(library.purge(&[TAG], &Fixed, &mut rng).unwrap(), 0);
+}
+
+#[test]
+fn the_name_of_the_first_attachment_folder_must_last() {
+    let unsynced = Rc::new(Cell::new(None));
+    let disk = Unsynced(Shared::new(new_vault()), unsynced.clone());
+    let unlocked = new_team(&mut CountingRng(0)).unwrap();
+    let mut library = Library::open(disk, (), layout(), unlocked, Personal::new(ME)).unwrap();
+    library.start_writing(false, &Fixed).unwrap();
+    unsynced.set(Some(Block::Root));
+    let kept = library.keep_file("a", &mut &b"one"[..], &mut Seeded(2));
+    assert_eq!(kept.unwrap_err().kind, ErrorKind::Io);
+    let shared = library.put_sealed(FILE, b"already sealed");
+    assert_eq!(shared.unwrap_err().kind, ErrorKind::Io);
+    unsynced.set(None);
+    library.put_sealed(FILE, b"already sealed").unwrap();
+}
+
+#[test]
+fn a_purge_retry_does_not_remove_a_file_brought_back_from_backup() {
+    let unsynced = Rc::new(Cell::new(None));
+    let mut shared = Shared::new(new_vault());
+    let disk = Unsynced(shared.clone(), unsynced.clone());
+    let unlocked = new_team(&mut CountingRng(0)).unwrap();
+    let mut library = Library::open(disk, (), layout(), unlocked, Personal::new(ME)).unwrap();
+    library.start_writing(false, &Fixed).unwrap();
+    let mut rng = Seeded(2);
+    let file = library.keep_file("a", &mut &b"one"[..], &mut rng).unwrap();
+    let text = format!("[a](a:{})", file.id);
+    let put = |id| vec![Change::Put(id, note("甲", &text))];
+    library.save(put(B), &Fixed, &mut rng).unwrap();
+    library.save_mark().unwrap();
+    let (layout, unlocked) = library.source();
+    let known = Attachments {
+        needed: [file.id.0].into_iter().collect(),
+        ..Attachments::default()
+    };
+    let source = Source {
+        layout: &layout,
+        unlocked: &unlocked,
+        attachments: &known,
+    };
+    let place = Path::new("daily");
+    let made = back_up(&mut shared, place, &source, &[], 20260101, NOW, false).unwrap();
+    assert_eq!(made.damaged, 0);
+    let dir = folder(place, &unlocked.header.vault());
+    let list = lists(&mut shared, &dir).unwrap().remove(0);
+    let backup = Backup::read(&mut shared, &list).unwrap();
+    backup.verify(&unlocked).unwrap();
+    let mut from = shared.0.borrow().clone();
+
+    library
+        .save(vec![Change::Delete(B)], &Fixed, &mut rng)
+        .unwrap();
+    unsynced.set(Some(Block::Attachments));
+    assert_eq!(library.purge(&[B], &Fixed, &mut rng).unwrap(), 1);
+    unsynced.set(None);
+    library
+        .take_file((&backup, 0), (&mut from, &dir), file.id)
+        .unwrap();
+    // The file is needed even before the new reference is committed.
+    assert!(!library.compact(&Fixed, &mut rng, &never).unwrap());
+    assert_eq!(*library.read_file(&file).unwrap(), b"one");
+    library.save(put(A), &Fixed, &mut rng).unwrap();
+    library.compact(&Fixed, &mut rng, &never).unwrap();
+    drop(library);
+    let mut reopened = read(&shared.0.borrow());
+    assert_eq!(reopened.note(A).unwrap().text, text);
+    assert_eq!(*reopened.read_file(&file).unwrap(), b"one");
 }
 
 #[test]

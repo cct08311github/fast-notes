@@ -557,6 +557,37 @@ fn all_of_one_side_has_all_that_it_added() {
 }
 
 #[test]
+fn editing_a_long_line_opposite_a_deletion_checks_both_ends() {
+    for (start, changed, end) in [(0, 201, 202), (0, 400, 400), (30, 401, 371), (401, 401, 0)] {
+        let before = "頭".repeat(start);
+        let after = "尾".repeat(end);
+        let old = format!("{before}{}{after}", "甲".repeat(changed));
+        let new = format!("{before}{}{after}", "乙".repeat(changed));
+        both_ways(
+            &format!("{old}\n保留"),
+            &format!("{new}\n保留"),
+            "保留",
+            &[choice(Some(&new), None), line("保留")],
+        );
+    }
+    // A common prefix can also be less than half, even when the first 400 agree.
+    let old = format!("{}{}\n保留", "頭".repeat(400), "甲".repeat(401));
+    let new = format!("{}{}\n保留", "頭".repeat(400), "乙".repeat(401));
+    assert_eq!(text(&old, &new, "保留"), new);
+    assert_eq!(text(&old, "保留", &new), new);
+}
+
+#[test]
+fn naming_an_empty_line_counts_as_an_edit_opposite_a_deletion() {
+    both_ways(
+        "\n保留",
+        "^a\n保留",
+        "保留",
+        &[choice(Some("^a"), None), line("保留")],
+    );
+}
+
+#[test]
 fn a_name_given_by_one_does_not_double_a_line() {
     let (named, more) = ("買牛奶 ^a", "買牛奶和蛋");
     both_ways("買牛奶", named, "買牛奶", &[line(named)]);
