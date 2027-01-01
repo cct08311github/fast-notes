@@ -213,6 +213,19 @@ fn meetings_of_the_day_and_what_the_last_one_left_open() {
 }
 
 #[test]
+fn meetings_at_the_same_time_do_not_carry_work_from_each_other() {
+    let team = team_of(vec![
+        meet(1, "2026-12-17", "s", "- [ ] earlier"),
+        meet(2, "2026-12-24", "s", "- [ ] one"),
+        meet(3, "2026-12-24", "s", "- [ ] two"),
+    ]);
+    for n in [2, 3] {
+        let view = meeting(&team, id(n), today()).unwrap();
+        assert_eq!(texts(&view.carried), ["earlier"]);
+    }
+}
+
+#[test]
 fn a_meeting_and_a_project_gather_what_is_under_their_headings() {
     let kind = NoteKind::Project { major: true };
     let link = format!("[[n:{}]]", id(7));
@@ -478,10 +491,12 @@ fn a_meeting_without_a_time_is_the_last_of_its_day() {
         at(1, "2026-12-24", Some("09:00"), "- [ ] morning"),
         at(2, "2026-12-24", None, "- [ ] untimed"),
         at(3, "2026-12-24", Some("14:00"), "- [ ] noon"),
+        at(4, "2026-12-24", None, "- [ ] also untimed"),
     ]);
     let carried = |n| meeting(&team, id(n), today()).unwrap().carried;
     assert_eq!(texts(&carried(2)), ["noon"]);
     assert_eq!(texts(&carried(3)), ["morning"]);
+    assert_eq!(texts(&carried(4)), ["noon"]);
 }
 
 #[test]

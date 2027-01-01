@@ -890,6 +890,62 @@ fn a_backup_from_the_first_one_to_restoring_all() {
 }
 
 #[test]
+fn jumping_to_a_task_in_a_long_note_and_finishing_it_keeps_it_in_view() {
+    let root = folder("frame-long-task");
+    let place = Place::new(&root, 256 << 20);
+    let (made, _) = place.create(PASSWORD).unwrap();
+    let mut desk = Desk::new(made, SystemClock, SystemRng, 0);
+    desk.start_writing(false).unwrap();
+    desk.begin(Home::Mine).unwrap();
+    let line = 180;
+    let text = format!("{}- [ ] 整理資料", "背景\n".repeat(line));
+    let now = Instant::now();
+    desk.touched(now);
+    desk.save("長筆記", &text, now).unwrap();
+    assert_eq!(desk.page().items[0].at.line, line);
+    drop(desk);
+
+    let frame = unlocked(&root);
+    let visible = |stage: &str| {
+        with_view(|view| {
+            assert_eq!(view.caret_line(), line, "{stage}");
+            let offset = view.bar.offset();
+            let seen = view
+                .visible()
+                .unwrap_or_else(|error| panic!("{stage} visible failed {:?}", error.code()));
+            let caret = view.caret_area();
+            let size = view.size();
+            assert!(
+                seen.iter().any(|(number, _, _)| *number == line),
+                "{stage} missing line {line} of {} in {:?}..{:?}, size {size:?}, content {}, \
+                 offset {offset} -> {}, caret {caret:?}, target layout {:?}",
+                view.lines(),
+                seen.first().map(|(n, y, row)| (*n, *y, row.height)),
+                seen.last().map(|(n, y, row)| (*n, *y, row.height)),
+                view.content(),
+                view.bar.offset(),
+                view.shape(line, true)
+                    .map(|row| (row.height, row.caret(0, false)))
+                    .map_err(|error| error.code()),
+            );
+            let area = caret.unwrap_or_else(|| panic!("{stage} missing caret"));
+            assert!(
+                area.y >= -1.0 && area.y + area.h <= size.1 + 1.0,
+                "{stage} caret {area:?} outside {size:?}"
+            );
+        })
+        .unwrap();
+    };
+    frame.key(VK_HOME, false);
+    frame.key(VK_RETURN, false);
+    visible("jump");
+    frame.key(VK_1, true);
+    frame.key(VK_SPACE, false);
+    assert!(shown_text().contains("- [x] 整理資料"));
+    visible("finish");
+}
+
+#[test]
 fn the_day_from_a_typed_line_to_a_finished_task() {
     let root = folder("frame-day");
     let frame = begun(&root);
@@ -2022,9 +2078,21 @@ fn a_change_of_the_password_is_told_of_before_an_older_vault_is_gone_on_with() {
     frame.key(VK_RETURN, false);
     frame.until_shown("older");
     assert!(says("主密碼已更改。"), "{:?}", told());
+    assert!(says("依設定嘗試備份") && says("保留舊備份"), "{:?}", told());
+    assert!(!says("不會更動任何檔案"));
     // SAFETY: a window of this thread.
     unsafe { SetWindowPos(frame.0, None, 0, 0, 624, 440, SWP_NOMOVE | SWP_NOZORDER) }.unwrap();
     frame.picture("5-change-older");
+    frame.resize(300, 200);
+    let (wide, high) = frame.inside();
+    // The notice uses logical units, while the client area is in physical pixels.
+    // SAFETY: a window of this thread.
+    let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(frame.0) } as f32 / 96.;
+    assert!(scale > 0.);
+    let bounds = [0., 0., wide / scale, high / scale];
+    for area in notice_places().unwrap() {
+        assert!(within(area, bounds), "{area:?} in {bounds:?}");
+    }
 }
 
 /// Copies a folder with all that is in it.

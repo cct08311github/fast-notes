@@ -42,7 +42,6 @@ pub(super) fn write(
         text: format!("\n{log}"),
     };
 
-    let mut removed = None;
     let mut added = None;
     let repeated = match change.log.kind {
         Some(LogKind::Done) => {
@@ -50,30 +49,12 @@ pub(super) fn write(
             added = next;
             repeated
         }
-        Some(LogKind::Reopen) => {
-            let (repeated, line) = take_next(request, found, line);
-            removed = line;
-            repeated
-        }
+        Some(LogKind::Reopen) => take_next(request, found, line, &mut insert),
         _ => Repeated::No,
     };
 
     let mut edits = Vec::new();
     edits.extend(task_line(text, line, &change));
-    if let Some(gone) = removed.and_then(|n| lines.get(n)).map(Line::range) {
-        let range = match gone.start {
-            0 => 0..gone.end + 1,
-            start => start - 1..gone.end,
-        };
-        if range.start == end {
-            insert.range = range;
-        } else {
-            edits.push(Edit {
-                range,
-                text: String::new(),
-            });
-        }
-    }
     edits.push(insert);
     edits.sort_by_key(|edit| edit.range.start);
 
@@ -193,26 +174,26 @@ fn add_next(
     Ok((Repeated::Added, Some(next)))
 }
 
-/// The number of the next occurrence's line, if nobody has touched it.
-fn take_next(request: &Request, found: &Found, line: &Line) -> (Repeated, Option<usize>) {
+/// Replace an untouched next occurrence with the log, only where it was added.
+fn take_next(request: &Request, found: &Found, line: &Line, insert: &mut Edit) -> Repeated {
     let lines = request.document.lines();
-    let next = following(found);
-    let there = next.and_then(|next| {
-        let named = |l: &Line| l.fields().anchor == Some(next.anchor);
-        Some((next, lines.iter().position(named)?))
-    });
-    let Some((next, number)) = there else {
-        return (Repeated::No, None);
+    let Some(next) = following(found) else {
+        return Repeated::No;
+    };
+    let mut named = lines.iter().enumerate();
+    let Some((number, there)) = named.find(|(_, l)| l.fields().anchor == Some(next.anchor)) else {
+        return Repeated::No;
     };
     let text = request.document.text();
-    let untouched = lines.get(number).is_some_and(|there| {
-        let below = lines.get(number + 1).and_then(depth);
-        text.get(there.range()) == Some(next_line(text, line, &next).as_str())
-            && below <= depth(there)
-    });
-    match untouched {
-        true => (Repeated::Removed, Some(number)),
-        false => (Repeated::AlreadyThere, None),
+    let below = lines.get(number + 1).and_then(depth);
+    if there.range().start == insert.range.end + 1
+        && below <= depth(there)
+        && text.get(there.range()) == Some(next_line(text, line, &next).as_str())
+    {
+        insert.range.end = there.range().end;
+        Repeated::Removed
+    } else {
+        Repeated::AlreadyThere
     }
 }
 

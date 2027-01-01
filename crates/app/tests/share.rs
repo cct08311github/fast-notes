@@ -19,7 +19,7 @@ use fastnotes_core::id::Id;
 use fastnotes_note::library::SaveError;
 use fastnotes_team::folder::Answer;
 use fastnotes_team::roster::Role;
-use fastnotes_vault::env::{SystemClock, SystemRng};
+use fastnotes_vault::env::{Rng, SystemClock, SystemRng};
 use fastnotes_vault::real_disk::RealDisk;
 use fastnotes_vault::ErrorKind;
 use zeroize::Zeroizing;
@@ -1160,6 +1160,13 @@ fn who_may_only_read_is_told_what_was_not_sent() {
     other.type_in("週會", "一\n二\n").unwrap();
     go_on(&mut other);
     assert!(other.desk().troubles()[0].contains("1 則修改"));
+    assert!(other.desk().unsent());
+    let page = other.desk().share_page();
+    let says = |text: &str| page.said.iter().any(|(words, _)| words.contains(text));
+    assert!(says("有修改只留在這台電腦"));
+    assert!(!says("修改都已送出") && !says("還有修改等著送出"));
+    // Local-only changes do not hurry the next sync.
+    assert!(other.desk().pause(true) < other.desk().pause(false));
     assert_eq!(other.text(id).as_deref(), Some("一\n二\n"));
     manager.sync();
     assert_eq!(manager.text(id).as_deref(), Some("一\n"));
@@ -2162,6 +2169,53 @@ fn taking_over_a_short_list_says_that_others_may_stop() {
     let words = explain_share(&ShareError::Behind);
     assert!(words.contains("檢查共用資料夾"), "{words}");
     assert!(words.contains("停止同步"), "{words}");
+}
+
+#[test]
+fn received_names_survive_an_error_sending_local_changes() {
+    // With no other attachments the first attachment prefix stores what arrived,
+    // and the second stores our outgoing changes.
+    struct FailSending(u32);
+    impl Rng for FailSending {
+        fn fill(&mut self, out: &mut [u8]) -> fastnotes_vault::Result<()> {
+            if out.len() == 19 {
+                self.0 += 1;
+                if self.0 == 2 {
+                    return Err(ErrorKind::Random.into());
+                }
+            }
+            SystemRng.fill(out)
+        }
+    }
+
+    let (root, mut manager) = shared("share-send-failed");
+    let mut other = join(&root, &mut manager, "同事", false);
+    let id = manager.write("原名", "甲");
+    let removed = manager.write("將刪除", "乙");
+    manager.sync();
+    other.sync();
+    manager.sync();
+    other.desk().open(id).unwrap();
+    other.type_in("新名", "甲").unwrap();
+    other.desk().delete(removed).unwrap();
+    other.sync();
+    let pending = manager.write("留在這裡", "丙");
+    manager.desk = None;
+    let opened = manager.place.unlock(&password()).unwrap();
+    let mut desk = Desk::new(opened, SystemClock, FailSending(0), 0);
+    desk.start_writing(false).unwrap();
+    assert_eq!(desk.names()[&id], "原名");
+    assert!(desk.names().contains_key(&removed));
+    let brought = desk.trip().unwrap().unwrap().run(move_new);
+    let error = desk.arrive(&manager.place, brought).err().unwrap();
+    assert_eq!(error, SaveError::Store(ErrorKind::Random.into()));
+    assert_eq!(desk.vaults().note(id).unwrap().title, "新名");
+    assert!(desk.vaults().note(removed).is_none());
+    assert!(desk.unsent());
+    assert_eq!(desk.names()[&pending], "留在這裡");
+    assert_eq!(desk.names()[&id], "新名");
+    assert!(!desk.names().contains_key(&removed));
+    assert_eq!(desk.names()[&desk.library().work().owner()], "我");
 }
 
 #[test]

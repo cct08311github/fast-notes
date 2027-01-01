@@ -4,6 +4,7 @@
 mod common;
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
 
 use common::{desk, team_desk, write, TeamDesk, NOW};
 use fastnotes_app::export::{pack, unpack_any, write_archive, ArchiveFormat, Attached, Kept, Room};
@@ -14,6 +15,7 @@ use fastnotes_app::vaults::Home;
 use fastnotes_core::id::Id;
 use fastnotes_core::syntax::{Document, Inline, InlineKind, LineKind, State};
 use fastnotes_note::{Note, Object, Origin};
+use zeroize::Zeroizing;
 
 fn file(name: &str, text: impl AsRef<[u8]>) -> Source {
     Source {
@@ -637,6 +639,71 @@ fn files_go_out_and_come_back_with_the_notes() {
     let (mut new, _) = common::desk();
     assert_eq!(take(&mut new, vec![file("a.json", json)]).left, 3);
     assert_eq!(notes(&new)["甲"].1.text, want);
+}
+
+#[test]
+fn an_archive_keeps_text_files_and_literal_percent_signs_as_attachments() {
+    let (mut original, _) = desk();
+    let data = [
+        ("說明.txt", "first"),
+        ("範例.md", "# second"),
+        ("文件.markdown", "third"),
+        ("資料.json", r#"{"value":4}"#),
+        ("a b.png", "space"),
+        ("a%20b.png", "percent"),
+    ];
+    let picked: Vec<_> = data
+        .iter()
+        .map(|&(name, text)| (name.to_string(), Zeroizing::new(text.as_bytes().to_vec())))
+        .collect();
+    original.begin(Home::Mine).unwrap();
+    let attached = original.attach(&picked).unwrap();
+    let marks: Vec<_> = attached.iter().map(mark).collect();
+    let text = format!("原文\n{}\n結尾", marks.join("\n"));
+    let now = Instant::now();
+    original.touched(now);
+    // This page sorts after its attachments in the ZIP.
+    original.save("龍", &text, now).unwrap();
+    let archive = original.archive(ArchiveFormat::Markdown).unwrap();
+    assert_eq!(archive.lost, 0);
+
+    let (mut new, _) = desk();
+    let report = take(&mut new, vec![file("匯出.ZIP", archive.content)]);
+    assert_eq!(report.added, 1);
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!((report.left, report.note), (0, None));
+    let all = notes(&new);
+    assert_eq!(all.len(), 1);
+    let (id, note) = &all["龍"];
+    assert_eq!(note.files.len(), data.len());
+    new.open(*id).unwrap();
+    let mut ids = HashMap::new();
+    for ((old, new_file), (name, bytes)) in attached.iter().zip(&note.files).zip(data) {
+        assert_eq!(new_file.name, name);
+        assert_eq!(*new.read_file(new_file.id).unwrap(), bytes.as_bytes());
+        ids.insert(old.id, new_file.id);
+    }
+    assert_eq!(note.text, moved(&text, &ids));
+}
+
+#[test]
+fn ordinary_folders_and_other_archives_can_have_notes_under_attachments() {
+    let packed = pack(&[
+        ("page.md", "![a](<附件/a%20b.png>)".as_bytes()),
+        ("附件/a b.png", b"space"),
+        ("附件/other.md", b"other"),
+    ]);
+    let (mut new, _) = desk();
+    let files = vec![
+        file("book.zip", packed),
+        file("folder/附件/readme.txt", "plain"),
+    ];
+    let report = take(&mut new, files);
+    assert_eq!((report.added, report.note), (3, None));
+    let all = notes(&new);
+    assert_eq!(all["page"].1.files[0].name, "a b.png");
+    assert_eq!(all["other"].1.text, "other");
+    assert_eq!(all["readme"].1.text, "plain");
 }
 
 /// A file can say that this program wrote it, so nothing in it is believed.

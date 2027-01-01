@@ -300,7 +300,16 @@ fn a_damaged_pool_file_is_replaced_and_told() {
         .is_err());
     let done = v.back_up(&mut disk, 20260102, NOW + DAY);
     assert_eq!((done.repaired, done.cleared), (1, false));
-    assert!(disk.bytes(&file.with_extension("bad")).is_some());
+    let first = file.with_extension("bad");
+    let saved = disk.bytes(&first).unwrap().to_vec();
+    disk.put(&file, b"damaged again".to_vec());
+    let again = v.back_up(&mut disk, 20260103, NOW + 2 * DAY);
+    assert_eq!((again.repaired, again.cleared), (1, false));
+    assert_eq!(disk.bytes(&first).unwrap(), saved);
+    assert_eq!(
+        disk.bytes(&file.with_extension("bad1")).unwrap(),
+        b"damaged again"
+    );
     backup
         .restore(
             &mut disk,
@@ -312,6 +321,22 @@ fn a_damaged_pool_file_is_replaced_and_told() {
             true,
         )
         .unwrap();
+}
+
+#[test]
+fn unconfirmed_header_copies_keep_the_previous_list() {
+    for (behind, ahead) in [(true, false), (false, true), (false, false)] {
+        let mut disk = MemDisk::default();
+        let mut v = Vault::new(&mut disk, "v");
+        v.put(&mut disk, 1, b"one", vec![], NOW);
+        assert!(v.back_up(&mut disk, 20260101, NOW).cleared);
+        let first = lists(&mut disk, &v.folder()).unwrap().remove(0);
+        v.u.copies.folder_behind = behind;
+        v.u.copies.outside_ahead = ahead;
+        let done = v.back_up(&mut disk, 20260101, NOW + 1);
+        assert_eq!(done.cleared, !behind && !ahead);
+        assert_eq!(disk.bytes(&first).is_some(), behind || ahead);
+    }
 }
 
 /// A vault with a problem is still copied, and the good backups stay.
@@ -479,6 +504,8 @@ struct Guarded {
     disk: MemDisk,
     read_only: bool,
     lock: Option<ErrorKind>,
+    // Another writer finishes the repair just before ours would move its result.
+    competing_repair: Option<Vec<u8>>,
 }
 
 impl Disk for Guarded {
@@ -516,6 +543,13 @@ impl Disk for Guarded {
         self.disk.sync_dir(dir)
     }
     fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        if from.extension().is_some_and(|ext| ext == "fnb") {
+            if let Some(contents) = self.competing_repair.take() {
+                self.disk.put(from, contents);
+                self.disk.rename(from, to)?;
+                return Err(ErrorKind::Io.into());
+            }
+        }
         self.disk.rename(from, to)
     }
     fn remove(&mut self, path: &Path) -> Result<()> {
@@ -563,20 +597,82 @@ fn only_the_one_with_the_lock_writes_and_clears() {
 
     // Where nothing can be locked, backups are made and nothing is cleared.
     disk.lock = Some(ErrorKind::Io);
-    let unfinished = folder.join("20250101-0000000000000001.new");
+    let unfinished = folder.join(format!("20260101-{NOW:016x}.new"));
     disk.disk.put(&unfinished, b"half".to_vec());
-    for now in [NOW, NOW + 1] {
-        let done = back_up(&mut disk, now).unwrap();
+    for _ in 0..2 {
+        let done = back_up(&mut disk, NOW).unwrap();
         assert!(!done.cleared && done.no_lock);
     }
     assert_eq!(lists(&mut disk, &folder).unwrap().len(), 2);
-    assert!(disk.disk.bytes(&unfinished).is_some());
+    assert_eq!(disk.disk.bytes(&unfinished).unwrap(), b"half");
 
     disk.lock = None;
     let done = back_up(&mut disk, NOW + 2).unwrap();
     assert!(done.cleared && !done.no_lock);
     assert_eq!(lists(&mut disk, &folder).unwrap().len(), 1);
     assert!(disk.disk.bytes(&unfinished).is_none());
+}
+
+#[test]
+fn a_share_without_locks_keeps_another_writers_pool_file() {
+    let mut disk = Guarded::default();
+    let v = Vault::new(&mut disk.disk, "v");
+    v.put(&mut disk.disk, 1, b"one", vec![], NOW);
+    v.back_up(&mut disk.disk, 20260101, NOW);
+    let path = pool(&mut disk.disk, &v.folder()).remove(0);
+    let good = disk.disk.bytes(&path).unwrap().to_vec();
+    disk.disk.remove(&path).unwrap();
+    let other = path.with_extension("new");
+    disk.disk.put(&other, b"not finished".to_vec());
+    disk.lock = Some(ErrorKind::Io);
+    let made = back_up(
+        &mut disk,
+        Path::new(PLACE),
+        &v.source(),
+        &[],
+        20260101,
+        NOW + 1,
+        false,
+    )
+    .unwrap();
+    assert!(made.no_lock && !made.cleared);
+    assert_eq!(disk.disk.bytes(&other).unwrap(), b"not finished");
+    assert_eq!(disk.disk.bytes(&path).unwrap(), good);
+}
+
+#[test]
+fn a_share_without_locks_never_moves_a_repaired_pool_file_away() {
+    let mut disk = Guarded::default();
+    let v = Vault::new(&mut disk.disk, "v");
+    v.put(&mut disk.disk, 1, b"one", vec![], NOW);
+    v.back_up(&mut disk.disk, 20260101, NOW);
+    let path = pool(&mut disk.disk, &v.folder()).remove(0);
+    let good = disk.disk.bytes(&path).unwrap().to_vec();
+    disk.disk.put(&path, b"broken".to_vec());
+    disk.disk
+        .put(&path.with_extension("bad"), b"older".to_vec());
+    disk.lock = Some(ErrorKind::Io);
+    disk.competing_repair = Some(good.clone());
+    let made = back_up(
+        &mut disk,
+        Path::new(PLACE),
+        &v.source(),
+        &[],
+        20260101,
+        NOW + 1,
+        false,
+    );
+    assert_eq!(disk.disk.bytes(&path), Some(good.as_slice()));
+    let made = made.unwrap();
+    assert!(made.no_lock && !made.cleared && made.repaired == 1);
+    assert_eq!(
+        disk.disk.bytes(&path.with_extension("bad")).unwrap(),
+        b"older"
+    );
+    assert_eq!(
+        disk.disk.bytes(&path.with_extension("bad1")).unwrap(),
+        b"broken"
+    );
 }
 
 const PASSWORD: &str = "a long enough password";
@@ -660,6 +756,54 @@ fn flip(disk: &mut MemDisk, path: &Path, at: usize) {
     let mut bytes = disk.bytes(path).unwrap().to_vec();
     bytes[at] ^= 1;
     disk.put(path, bytes);
+}
+
+#[test]
+fn a_second_backup_in_the_same_millisecond_cannot_replace_a_good_copy() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let file = attachment::add(&mut disk, &v.l, &v.u, &mut &b"good"[..], &mut SystemRng).unwrap();
+    v.put(&mut disk, 1, b"note", vec![file.id], NOW);
+    let needed = [file.id];
+    assert!(needing(&mut disk, &v, &needed, 20260101, NOW).cleared);
+    let first = lists(&mut disk, &v.folder()).unwrap().remove(0);
+    let bytes = disk.bytes(&first).unwrap().to_vec();
+    disk.remove(&attachment::path(&v.l, &file.id)).unwrap();
+    let done = needing(&mut disk, &v, &needed, 20260101, NOW);
+    assert_eq!((done.damaged, done.cleared), (1, false));
+    let made = lists(&mut disk, &v.folder()).unwrap();
+    assert_eq!(made.len(), 2);
+    assert_eq!(disk.bytes(&first).unwrap(), bytes);
+    let second = Backup::read(&mut disk, &made[1]).unwrap();
+    second.verify(&v.u).unwrap();
+    assert_eq!((second.day, second.time_ms), (20260101, NOW + 1));
+    let backup = Backup::read(&mut disk, &first).unwrap();
+    backup.verify(&v.u).unwrap();
+    let mut from = disk.clone();
+    backup
+        .restore_attachment(&mut from, &v.folder(), 0, &file.id, &mut disk, &v.l, &v.u)
+        .unwrap();
+    let back = attachment::Attachment::open(&mut disk, &v.l, &v.u, &file).unwrap();
+    assert_eq!(*back.chunk(&mut disk, 0).unwrap(), b"good");
+}
+
+#[test]
+fn a_list_collision_cannot_cross_a_second_or_wrap_the_clock() {
+    for (time, kind) in [
+        (NOW + 999, ErrorKind::Exists),
+        (u64::MAX, ErrorKind::Overflow),
+    ] {
+        let mut disk = MemDisk::default();
+        let v = Vault::new(&mut disk, "v");
+        v.back_up(&mut disk, 20260101, time);
+        let first = lists(&mut disk, &v.folder()).unwrap().remove(0);
+        let bytes = disk.bytes(&first).unwrap().to_vec();
+        let place = Path::new(PLACE);
+        let done = back_up(&mut disk, place, &v.source(), &[], 20260101, time, false);
+        assert_eq!(done.unwrap_err().kind, kind);
+        assert_eq!(disk.bytes(&first).unwrap(), bytes);
+        assert_eq!(disk.list(&v.folder()).unwrap(), [first]);
+    }
 }
 
 #[test]
@@ -863,6 +1007,52 @@ fn compacted(disk: &mut MemDisk, v: &Vault) {
         all_history: true,
     };
     compact(disk, &v.l, &v.u, &at, task, NOW, &mut SystemRng, &|| false).unwrap();
+}
+
+#[test]
+fn a_duplicate_attachment_in_another_folder_does_not_prevent_restore() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let file = attachment::add(&mut disk, &v.l, &v.u, &mut &b"keep"[..], &mut SystemRng).unwrap();
+    v.put(&mut disk, 1, b"note", vec![file.id], NOW);
+    assert!(needing(&mut disk, &v, &[file.id], 20260101, NOW).cleared);
+    let path = attachment::path(&v.l, &file.id);
+    let wrong =
+        v.l.attachments
+            .join(format!("{:02x}", file.id[0] ^ 1))
+            .join(path.file_name().unwrap());
+    disk.put(&wrong, disk.bytes(&path).unwrap().to_vec());
+    let made = needing(&mut disk, &v, &[file.id], 20260101, NOW + 1);
+    let all = lists(&mut disk, &v.folder()).unwrap();
+    let backup = Backup::read(&mut disk, all.last().unwrap()).unwrap();
+    let mut other = MemDisk::default();
+    let l = Layout::new(Path::new("new"), Path::new("anchors"), &v.u.header.vault());
+    backup
+        .restore(&mut disk, &v.folder(), 0, &v.u, &mut other, &l, true)
+        .unwrap();
+    let restored = attachment::Attachment::open(&mut other, &l, &v.u, &file).unwrap();
+    assert_eq!(*restored.chunk(&mut other, 0).unwrap(), b"keep");
+    assert_eq!((made.damaged, made.cleared, all.len()), (1, false, 2));
+}
+
+#[test]
+fn missing_history_does_not_hide_a_missing_attachment() {
+    let mut disk = MemDisk::default();
+    let v = Vault::new(&mut disk, "v");
+    let file = attachment::add(&mut disk, &v.l, &v.u, &mut &b"a file"[..], &mut SystemRng).unwrap();
+    v.put(&mut disk, 1, b"one", vec![], NOW);
+    v.put(&mut disk, 1, b"two", vec![file.id], NOW);
+    compacted(&mut disk, &v);
+    let history = disk.list(&v.l.hist).unwrap().remove(0);
+    disk.remove(&history).unwrap();
+    flip(&mut disk, &attachment::path(&v.l, &file.id), 0);
+    let damaged = needing(&mut disk, &v, &[file.id], 20260101, NOW);
+    assert!(damaged.raw && !damaged.cleared);
+    assert_eq!(damaged.damaged, 1);
+    disk.remove(&attachment::path(&v.l, &file.id)).unwrap();
+    let done = needing(&mut disk, &v, &[file.id], 20260101, NOW + 1);
+    assert!(done.raw && !done.cleared);
+    assert_eq!(done.damaged, 1);
 }
 
 #[test]

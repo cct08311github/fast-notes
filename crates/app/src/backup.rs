@@ -29,7 +29,7 @@ use crate::desk::{explain_store, full_time, note, Desk};
 use crate::page::{Of, Page, Row};
 use crate::past::{How, Past, Pasts};
 use crate::place::{wanted, Place, Secret};
-use crate::vaults::Home;
+use crate::vaults::{Home, Origin};
 
 /// Unlocking comes first, then a backup.
 const FIRST: Duration = Duration::from_secs(10);
@@ -61,6 +61,8 @@ pub(crate) struct Backing {
     unread: usize,
     /// The day on which one was made or found last.
     good: Option<Date>,
+    /// A manual request still needs a fresh backup, even on a day that has one.
+    requested: bool,
     /// The team vaults that a backup was made with or found to have, so that one that
     /// cannot be read is not tried over and over.
     tried: BTreeSet<[u8; 16]>,
@@ -150,7 +152,7 @@ struct Days {
 #[derive(Debug)]
 struct Then {
     time_ms: u64,
-    notes: Vec<(Id, Home, u64, Note)>,
+    notes: Vec<(Id, Origin, u64, Note)>,
     copy: Arc<Copy>,
     /// Whether all of the vaults in it could be read.
     whole: bool,
@@ -276,11 +278,15 @@ fn opened<S: Shelf>(
     Library::open(memory, (), layout, own, shelf)
 }
 
-fn notes<S: Shelf>(from: &Library<MemDisk, S>, home: Home) -> Vec<(Id, Home, u64, Note)> {
+fn notes<S: Shelf>(from: &Library<MemDisk, S>, home: Home) -> Vec<(Id, Origin, u64, Note)> {
+    let origin = Origin {
+        home,
+        vault: from.header().vault(),
+    };
     let notes = from
         .objects()
         .filter_map(|(id, object, time_ms)| match object {
-            Object::Note(note) => Some((id, home, time_ms, (**note).clone())),
+            Object::Note(note) => Some((id, origin, time_ms, (**note).clone())),
             _ => None,
         });
     notes.collect()
@@ -359,7 +365,7 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
     /// When the next backup is to be made, if there is a folder for it.
     pub fn backup_at(&self, now: Instant) -> Option<Instant> {
         let backing = self.backing();
-        let done = backing.good == self.today() && !self.to_make_up();
+        let done = !backing.requested && backing.good == self.today() && !self.to_make_up();
         if backing.busy || self.backup_folder().is_empty() || done {
             return None;
         }
@@ -370,11 +376,14 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
     pub fn back_up(&mut self, again: bool) -> Option<Task> {
         let date = self.today()?;
         let now_ms = self.now_ms();
-        self.task(What::Make {
+        let again = again || self.backing().requested;
+        let task = self.task(What::Make {
             date,
             now_ms,
             again,
-        })
+        })?;
+        self.backing_mut().requested = again;
+        Some(task)
     }
 
     /// Begins to read what the notes were at that time.
@@ -440,6 +449,8 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
             Did::Made(date, Ok((done, found))) => {
                 backing.tried.extend(report.held);
                 backing.good = Some(date);
+                backing.requested = false;
+                backing.after = None;
                 (backing.days, backing.unread) = (found.days, found.unread);
                 if let Some(done) = done {
                     if done.repaired > 0 || done.damaged > 0 {
@@ -468,18 +479,15 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
 
     fn changed_since(&self, then: Then) -> Pasts {
         let vaults = self.vaults();
-        // The same id may be in both vaults.
-        let other = |(id, home, _, note): &(Id, Home, u64, Note)| match home {
-            Home::Mine => vaults.mine.note(*id) != Some(note),
-            Home::Team => {
-                let team = vaults.team.as_ref();
-                team.is_some_and(|team| team.note(*id) != Some(note))
-            }
+        let other = |(id, origin, _, note): &(Id, Origin, u64, Note)| {
+            vaults.origin(origin.home) == Some(*origin)
+                && vaults.note_in(origin.home, *id) != Some(note)
         };
         let rows = then.notes.into_iter().filter(other);
-        let rows = rows.map(|(id, home, time_ms, note)| Past {
+        let rows = rows.map(|(id, origin, time_ms, note)| Past {
             id,
-            home,
+            home: origin.home,
+            origin,
             time_ms,
             note,
             how: How::Kept(then.copy.clone()),
@@ -943,14 +951,16 @@ impl Found {
             // In the first folder, what was derived before is of the one shown.
             let before = if number == 0 { 0 } else { tries.derived() };
             let most = (before + DERIVED_HERE).min(MOST_DERIVED);
-            skipped |= lists.len().saturating_sub(from) > MOST_LISTS;
+            // The displayed list already used one slot in its own folder.
+            let limit = MOST_LISTS - usize::from(folder == here);
+            skipped |= lists.len().saturating_sub(from) > limit;
             // Whether a list that is newer than the chosen one was not tried.
             let newer = std::cell::Cell::new(false);
             let untried = || {
                 newer.set(true);
                 untried();
             };
-            for (at, list) in lists.iter().enumerate().skip(from).take(MOST_LISTS) {
+            for (at, list) in lists.iter().enumerate().skip(from).take(limit) {
                 let Ok(chosen) = Backup::read(&mut RealDisk, list) else {
                     untried();
                     continue;
@@ -1398,8 +1408,13 @@ mod trying {
         assert!(found
             .why(refused.kind)
             .starts_with("這份備份不是用這個密碼建立的。"));
-        // More of them than are looked at in one folder.
-        let found = Found::newest(vec![list; MOST_LISTS + 2], None).unwrap();
+        // The limit includes the list on the screen. No more is left at exactly 40.
+        let found = Found::newest(vec![list.clone(); MOST_LISTS], None).unwrap();
+        let refused = found.opened_by(&secret, MEMORY).unwrap_err();
+        assert!(found
+            .why(refused.kind)
+            .starts_with("這份備份不是用這個密碼建立的。"));
+        let found = Found::newest(vec![list; MOST_LISTS + 1], None).unwrap();
         let refused = found.opened_by(&secret, MEMORY).unwrap_err();
         assert_eq!(found.why(refused.kind), NOT_ALL);
     }

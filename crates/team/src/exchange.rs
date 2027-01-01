@@ -464,9 +464,7 @@ impl Exchange {
         troubles.extend(waits.map(|(seat, wait)| Trouble::Waits(*seat, *wait)));
         troubles.extend(self.much().map(Trouble::Much));
         troubles.extend(self.unsent.keys().map(|id| Trouble::Unsent(*id)));
-        if self.is_much_files() {
-            let wanted = self.wanted().map(|file| file.len);
-            let len = wanted.fold(0, u64::saturating_add);
+        if let Some(len) = self.much_files() {
             troubles.push(Trouble::MuchFiles(len));
         }
         if !self.spoiled.is_empty() {
@@ -632,18 +630,22 @@ impl Exchange {
         later.chain(rest).take(MOST_WANTED).cloned().collect()
     }
 
-    fn is_much_files(&self) -> bool {
-        let (len, agreed) = self.brought;
-        let most = MOST_BYTES.max(agreed);
-        let next = self.wanted().next().map(|file| file.len);
-        next.is_some_and(|next| len.saturating_add(next) > most)
+    fn wanted_len(&self) -> u64 {
+        let wanted = self.wanted().map(|file| file.len);
+        wanted.fold(0, u64::saturating_add)
+    }
+
+    /// Ask about everything still wanted, even what will not come on this trip.
+    fn much_files(&self) -> Option<u64> {
+        let (brought, agreed) = self.brought;
+        let remaining = MOST_BYTES.max(agreed).saturating_sub(brought);
+        let wanted = self.wanted_len();
+        (wanted > remaining).then_some(wanted)
     }
 
     /// Brings all attachments that are wanted now, however much they are.
     pub fn allow_files(&mut self) {
-        let wanted = self.wanted().map(|file| file.len);
-        let coming = wanted.fold(0, u64::saturating_add);
-        self.brought.1 = self.brought.0.saturating_add(coming);
+        self.brought.1 = self.brought.0.saturating_add(self.wanted_len());
     }
 
     /// How many attachments are not in this vault.
@@ -825,9 +827,9 @@ impl Exchange {
             skip,
             forks: self.forks.keys().cloned().collect(),
             invites,
-            get: match self.is_much_files() {
-                true => Vec::new(),
-                false => self.asked_next(),
+            get: match self.much_files() {
+                Some(_) => Vec::new(),
+                None => self.asked_next(),
             },
             fill,
             look,

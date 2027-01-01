@@ -28,6 +28,13 @@ pub enum Home {
     Team,
 }
 
+/// The vault an earlier state came from. A new team can take the old team's place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Origin {
+    pub(crate) home: Home,
+    pub(crate) vault: [u8; 16],
+}
+
 /// The vaults that are open.
 #[derive(Debug)]
 pub struct Vaults<D: Disk> {
@@ -154,6 +161,30 @@ impl<D: Disk> Vaults<D> {
     pub fn note(&self, id: Id) -> Option<&Note> {
         let team = || self.team.as_ref()?.note(id);
         self.mine.note(id).or_else(team)
+    }
+
+    /// Which vault is currently open here.
+    pub(crate) fn origin(&self, home: Home) -> Option<Origin> {
+        let vault = match home {
+            Home::Mine => self.mine.header().vault(),
+            Home::Team => self.team.as_ref()?.header().vault(),
+        };
+        Some(Origin { home, vault })
+    }
+
+    /// The vault of a page, history row or undo step matters even if ids coincide.
+    pub(crate) fn object_in(&self, home: Home, id: Id) -> Option<&Object> {
+        match home {
+            Home::Mine => self.mine.object(id),
+            Home::Team => self.team.as_ref()?.object(id),
+        }
+    }
+
+    pub(crate) fn note_in(&self, home: Home, id: Id) -> Option<&Note> {
+        match home {
+            Home::Mine => self.mine.note(id),
+            Home::Team => self.team.as_ref()?.note(id),
+        }
     }
 
     /// When an object was last saved, in UTC milliseconds.

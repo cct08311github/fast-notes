@@ -30,7 +30,8 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let ids = team.flat_map(|team| team.open_choices());
         let ids = ids.filter(|id| self.has_choice(**id));
         let ids = ids.filter(|id| self.vaults().may_change(Home::Team, **id, None));
-        let named = ids.filter_map(|id| Some((*id, title_of(self.vaults().note(*id)?))));
+        let named =
+            ids.filter_map(|id| Some((*id, title_of(self.vaults().note_in(Home::Team, *id)?))));
         let mut named: Vec<_> = named.collect();
         named.sort_by(|a, b| a.1.cmp(&b.1));
         named
@@ -45,7 +46,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// Whether there is something to choose in the open note.
     pub fn is_undecided(&self) -> bool {
-        self.open_note().is_some_and(|id| self.has_choice(id))
+        self.page_origin()
+            .is_some_and(|origin| origin.home == Home::Team)
+            && self.open_note().is_some_and(|id| self.has_choice(id))
     }
 
     /// Whether there is something to choose from in a note. One can still count as open
@@ -61,6 +64,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     pub fn choices(&self) -> Result<Pasts, Error> {
         let none = || Error::new(ErrorKind::NotFound);
         let id = self.open_note().ok_or_else(none)?;
+        let origin = self
+            .page_origin()
+            .filter(|origin| origin.home == Home::Team)
+            .ok_or_else(none)?;
         let team = self.vaults().team.as_ref().ok_or_else(none)?;
         let (states, joined) = (team.states(id), team.joined(id));
         let seen = Seen {
@@ -80,6 +87,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             Past {
                 id,
                 home: Home::Team,
+                origin,
                 time_ms: 0,
                 note,
                 how: How::Version {
