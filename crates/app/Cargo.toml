@@ -4,10 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+default-run = "fastnotes"
+
+[[bin]]
+name = "fastnotes"
+path = "src/main.rs"
 
 [[bin]]
 name = "fastnotes-trial"
-path = "src/main.rs"
+path = "src/trial.rs"
+required-features = ["trial"]
 
 [dependencies]
 fast-log = { workspace = true }
@@ -28,6 +34,8 @@ zeroize = "=1.8.2"
 # What only tests may do; the tests ask for it through the line below.
 [features]
 test-hooks = []
+# Sample and measurement commands for the separate screen trial.
+trial = []
 
 [dev-dependencies]
 fastnotes-app = { path = ".", features = ["test-hooks"] }
