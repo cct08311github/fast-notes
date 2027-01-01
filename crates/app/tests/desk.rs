@@ -324,6 +324,44 @@ fn a_newer_header_calls_for_an_update_instead_of_rescue() {
 }
 
 #[test]
+fn refusing_a_change_leaves_all_header_copies_as_found() {
+    use std::fs;
+
+    let root = folder("change-unwritten");
+    let place = Place::new(&root, 256 << 20);
+    let (made, _) = place.create("long enough password").unwrap();
+    let (layout, _) = made.mine.source();
+    drop(made);
+    let copies = [
+        layout.header.first,
+        layout.header.second,
+        layout.header.outside,
+    ];
+    let read = || copies.each_ref().map(|p| fs::read(p).unwrap());
+    let original = read();
+    let old = Secret::Password(Zeroizing::new("long enough password".into()));
+    let new = Secret::Password(Zeroizing::new("another long password".into()));
+    let check = |password: &str, kind| {
+        let before = read();
+        let mut vault = place.open(&old).unwrap();
+        let error = place.change_password(&mut vault, password).unwrap_err();
+        assert_eq!(error.kind, kind);
+        drop(vault);
+        assert!(read() == before);
+        assert!(place.open(&new).is_err());
+        assert!(place.open(&old).is_ok());
+    };
+    check("short", ErrorKind::PasswordTooShort);
+    for (path, bytes) in copies.iter().zip(&original) {
+        let mut future = bytes.clone();
+        future[4..6].copy_from_slice(&[255, 127]);
+        fs::write(path, future).unwrap();
+        check("another long password", ErrorKind::NewerVersion);
+        fs::write(path, bytes).unwrap();
+    }
+}
+
+#[test]
 fn generic_store_errors_do_not_suggest_unavailable_rescue_buttons() {
     for kind in [ErrorKind::Unusable, ErrorKind::Damaged] {
         let words = fastnotes_app::desk::explain_store(kind);

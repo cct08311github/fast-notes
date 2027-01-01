@@ -992,7 +992,7 @@ impl Place {
             return Ok(false);
         };
         if rescue::is_link(&meta) {
-            if folder == self.data && self.data != self.root {
+            if folder == self.data {
                 return Err(ErrorKind::LinkedData.into());
             }
             return Err(ErrorKind::Damaged.into());
@@ -2396,10 +2396,15 @@ mod tests {
                 assert_eq!(kind, ErrorKind::LinkedData);
                 let why = explain_store(kind);
                 assert!(why.contains("data") && why.contains("連結"), "{why}");
+                assert!(why.contains("原庫") && why.contains("所選資料夾"), "{why}");
                 assert!(why.contains("實體資料夾") && !why.contains("損壞"), "{why}");
                 assert!(!why.contains("還原") && !why.contains("救援"), "{why}");
                 assert_eq!(place.is_empty().unwrap_err().kind, kind);
                 assert!(matches!(place.open(&secret), Err(e) if e.kind == kind));
+                // An already selected, flat vault can also be replaced by a link.
+                let flat = Place::of(&link, 256 << 20);
+                assert_eq!(flat.is_empty().unwrap_err().kind, kind);
+                assert!(matches!(flat.open(&secret), Err(e) if e.kind == kind));
             } else {
                 assert_eq!(kind, ErrorKind::Damaged, "{name}");
             }

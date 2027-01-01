@@ -185,6 +185,8 @@ enum Done {
     Another(Found),
     /// Changed the master password, and then opened the notes or not.
     Changed(std::result::Result<Notes, Error>),
+    /// A copy opened, but another header prevented any change.
+    Unchanged,
     /// Tried to change it, and it may be the old one or the new one.
     Unsure(Error),
     /// Found that the secret is the one of the notes that are kept.
@@ -640,14 +642,8 @@ impl App {
                         Done::Changed(notes)
                     }
                     // Both checks precede the first write to a header.
-                    Err(error)
-                        if matches!(
-                            error.kind,
-                            ErrorKind::NewerVersion | ErrorKind::PasswordTooShort
-                        ) =>
-                    {
-                        return Err(error)
-                    }
+                    Err(error) if error.kind == ErrorKind::NewerVersion => Done::Unchanged,
+                    Err(error) if error.kind == ErrorKind::PasswordTooShort => return Err(error),
                     Err(error) => Done::Unsure(error),
                 })
             };
@@ -1137,6 +1133,11 @@ impl App {
                 self.quick = None;
                 let words = changed_but_shut(error.kind);
                 self.ask(Ask::Password, Some(&words));
+            }
+            Ok(Done::Unchanged) => {
+                let why = maybe_changed(ErrorKind::NewerVersion);
+                let words = format!("{why}可按「取消」，用原主密碼或復原金鑰開啟檢視。");
+                self.ask(self.asked, Some(&words));
             }
             Ok(Done::Unsure(error)) => {
                 self.quick = None;

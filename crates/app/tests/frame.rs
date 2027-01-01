@@ -1271,6 +1271,39 @@ fn a_data_junction_only_offers_to_close_and_leaves_the_target_alone() {
 }
 
 #[test]
+fn a_readable_header_allows_viewing_even_when_a_change_was_refused() {
+    let root = folder("frame-change-readable");
+    let frame = begun(&root);
+    frame.lock();
+    let header = root.join("data/vault/vault.hdr");
+    let mut bytes = std::fs::read(&header).unwrap();
+    bytes[4..6].copy_from_slice(&[255, 127]);
+    std::fs::write(&header, bytes).unwrap();
+    let before = originals(&root);
+    (0..5).for_each(|_| frame.key(VK_TAB, false));
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "change");
+    frame.write(0, PASSWORD);
+    frame.write(1, NEW_PASSWORD);
+    frame.write(10, NEW_PASSWORD);
+    frame.focus(frame.control(10));
+    frame.key(VK_RETURN, false);
+    frame.until("refused change", || says("主密碼未更改"));
+    assert_eq!(showing(), "change");
+    assert!(says("原主密碼") && says("更新程式"), "{:?}", told());
+    assert!(!says("無法開啟筆記") && !says("還原") && !says("救援"));
+    restore_out_of(&root);
+    assert_eq!(showing(), "change");
+    assert!(originals(&root) == before);
+    // Three fields, Change, Other, then Cancel.
+    (0..5).for_each(|_| frame.key(VK_TAB, false));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("password");
+    answer_password(&frame);
+    frame.until_shown("notes");
+}
+
+#[test]
 fn a_newer_header_offers_an_update_and_confirmed_restore_but_no_rescue() {
     let root = folder("frame-newer-header");
     let notes = root.join("notes");
