@@ -1205,6 +1205,8 @@ impl App {
             return self.failed(error.kind, explain_store(error.kind));
         }
         if error.kind == ErrorKind::NewerVersion && self.asked.changes() {
+            // Gate only offers Change on a closed vault, never over unsaved notes.
+            debug_assert!(self.kept.is_none());
             return self.failed(error.kind, &maybe_changed(error.kind));
         }
         if self.asked.restores() {

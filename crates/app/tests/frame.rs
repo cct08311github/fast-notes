@@ -1238,6 +1238,15 @@ fn still_locked(frame: &Frame) {
     assert!(!says("種下向日葵"));
 }
 
+fn link_data(root: &Path) {
+    let made = std::process::Command::new("cmd.exe")
+        .current_dir(root)
+        .args(["/d", "/c", "mklink", "/j", r"notes\data", "outside"])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+}
+
 #[test]
 fn a_data_junction_only_offers_to_close_and_leaves_the_target_alone() {
     let root = folder("frame-data-junction");
@@ -1246,17 +1255,12 @@ fn a_data_junction_only_offers_to_close_and_leaves_the_target_alone() {
     std::fs::create_dir_all(&notes).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("kept"), "花園").unwrap();
-    let made = std::process::Command::new("cmd.exe")
-        .current_dir(&root)
-        .args(["/d", "/c", "mklink", "/j", r"notes\data", "outside"])
-        .output()
-        .unwrap();
-    assert!(made.status.success());
+    link_data(&root);
     let before = originals(&outside);
     let _frame = Frame::new(&notes);
     assert_eq!(showing(), "failed");
     assert!(
-        says("data") && says("連結") && says("實體資料夾"),
+        says("data") && says("連結本身改名") && says("實體資料夾"),
         "{:?}",
         told()
     );
@@ -1267,6 +1271,26 @@ fn a_data_junction_only_offers_to_close_and_leaves_the_target_alone() {
     rescue_into(&root);
     open_rescued(&root);
     assert_eq!(showing(), "failed");
+    assert!(originals(&outside) == before);
+}
+
+#[test]
+fn a_junction_put_in_place_while_asking_does_not_redirect_the_unlock() {
+    let root = folder("frame-data-junction-late");
+    let notes = root.join("notes");
+    let outside = root.join("outside");
+    let place = Place::new(&notes, 256 << 20);
+    drop(place.create(PASSWORD).unwrap());
+    let frame = Frame::new(&notes);
+    assert_eq!(showing(), "password");
+    std::fs::rename(notes.join("data"), &outside).unwrap();
+    link_data(&root);
+    let before = originals(&outside);
+    answer_password(&frame);
+    frame.until_shown("failed");
+    assert!(says("連結本身改名") && !says("損壞"), "{:?}", told());
+    assert_eq!(notice_places().unwrap().len(), 2);
+    assert_eq!(rescue_choices(), (false, false));
     assert!(originals(&outside) == before);
 }
 
@@ -1301,6 +1325,69 @@ fn a_readable_header_allows_viewing_even_when_a_change_was_refused() {
     frame.until_shown("password");
     answer_password(&frame);
     frame.until_shown("notes");
+}
+
+#[test]
+fn changing_by_key_is_refused_before_writing_if_a_header_is_newer() {
+    let root = folder("frame-change-by-key");
+    let place = Place::new(&root, 256 << 20);
+    let (made, key) = place.create(PASSWORD).unwrap();
+    drop(made);
+    // Open the form before the header changes, while Jot is still offered.
+    let frame = Frame::new(&root);
+    let header = root.join("data/vault/vault.hdr");
+    let mut bytes = std::fs::read(&header).unwrap();
+    bytes[4..6].copy_from_slice(&[255, 127]);
+    std::fs::write(&header, bytes).unwrap();
+    let before = originals(&root);
+    (0..5).for_each(|_| frame.key(VK_TAB, false));
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "change");
+    (0..4).for_each(|_| frame.key(VK_TAB, false));
+    frame.key(VK_RETURN, false);
+    frame.write(0, &key);
+    frame.write(1, NEW_PASSWORD);
+    frame.write(10, NEW_PASSWORD);
+    frame.focus(frame.control(10));
+    frame.key(VK_RETURN, false);
+    frame.until("refused change by key", || says("主密碼未更改"));
+    assert_eq!(showing(), "change");
+    assert!(says("更新程式") && !says("還原") && !says("救援"));
+    assert!(originals(&root) == before);
+}
+
+#[test]
+fn no_readable_header_stops_a_password_change_before_the_first_write() {
+    let root = folder("frame-change-none-readable");
+    let place = Place::new(&root, 256 << 20);
+    let (made, _) = place.create(PASSWORD).unwrap();
+    let (layout, _) = made.mine.source();
+    drop(made);
+    let frame = Frame::new(&root);
+    (0..5).for_each(|_| frame.key(VK_TAB, false));
+    frame.key(VK_RETURN, false);
+    assert_eq!(showing(), "change");
+    for path in [
+        layout.header.first,
+        layout.header.second,
+        layout.header.outside,
+    ] {
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[4..6].copy_from_slice(&[255, 127]);
+        std::fs::write(path, bytes).unwrap();
+    }
+    let before = originals(&root);
+    frame.write(0, PASSWORD);
+    frame.write(1, NEW_PASSWORD);
+    frame.write(10, NEW_PASSWORD);
+    frame.focus(frame.control(10));
+    frame.key(VK_RETURN, false);
+    frame.until_shown("failed");
+    assert!(says("主密碼未更改") && says("更新程式"), "{:?}", told());
+    assert!(says("從備份還原") && !says("救援"));
+    assert_eq!(notice_places().unwrap().len(), 3);
+    assert_eq!(rescue_choices(), (false, false));
+    assert!(originals(&root) == before);
 }
 
 #[test]
