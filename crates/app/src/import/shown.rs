@@ -8,7 +8,8 @@ use fastnotes_core::id::Id;
 use fastnotes_note::File;
 use fastnotes_vault::Error;
 
-use super::{short, Maker, Report, Source};
+use super::{ending, markdown, short, Maker, Report, Source};
+use crate::export::FILES;
 
 /// How large they are together.
 pub const LARGEST: usize = crate::files::LARGEST;
@@ -17,6 +18,8 @@ pub const LARGEST: usize = crate::files::LARGEST;
 #[derive(Default)]
 pub struct Shown {
     files: Vec<One>,
+    /// Packed folders with only FastNotes Markdown pages at the top.
+    exports: HashSet<String>,
     /// How large they are together.
     size: usize,
     /// By the whole name, and by the last part of it, both in small letters.
@@ -73,6 +76,44 @@ struct One {
 }
 
 impl Shown {
+    /// Look at the pages first, as the attachments may come before them in the ZIP.
+    pub fn for_import(files: &[Source]) -> Self {
+        let mut packed = HashMap::new();
+        for file in files {
+            let Some((folder, name)) = file.name.rsplit_once('/') else {
+                continue;
+            };
+            if ending(folder) == "zip" {
+                let ours =
+                    name.ends_with(".md") && file.bytes.as_deref().is_ok_and(markdown::exported);
+                *packed.entry(folder).or_insert(true) &= ours;
+            }
+        }
+        let exports = packed
+            .into_iter()
+            .filter(|(_, ours)| *ours)
+            .map(|(folder, _)| folder.to_string())
+            .collect();
+        Self {
+            exports,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a page is at the top of such a ZIP.
+    pub fn exported(&self, page: &str) -> bool {
+        page.rsplit_once('/')
+            .is_some_and(|(folder, _)| self.exports.contains(folder))
+    }
+
+    /// Files in this folder are attachments even if their extension is that of a note.
+    pub fn attachment(&self, path: &str) -> bool {
+        let folder = path
+            .rsplit_once('/')
+            .and_then(|(dir, _)| dir.rsplit_once('/'));
+        folder.is_some_and(|(root, name)| name == FILES && self.exports.contains(root))
+    }
+
     /// Has this file ready for the notes. One that was not read, so that it is empty, or
     /// for which there is no room is only told of.
     pub fn add(&mut self, file: Source) {
@@ -108,8 +149,15 @@ impl Shown {
         if target.contains("://") {
             return None;
         }
-        let target = decoded(target).replace('\\', "/").to_lowercase();
         let folder = page.rsplit_once('/').map_or("", |(folder, _)| folder);
+        if self.exports.contains(folder) {
+            // The exporter writes a literal path, including any spaces and percent signs.
+            let path = format!("{folder}/{target}").to_lowercase();
+            let at = *self.paths.get(&path)?;
+            self.files.get(at)?.bytes.as_ref()?;
+            return Some(at);
+        }
+        let target = decoded(target).replace('\\', "/").to_lowercase();
         let beside = joined(&folder.to_lowercase(), &target);
         let beside = beside.and_then(|path| self.paths.get(&path));
         let whole = || self.paths.get(target.trim_start_matches('/'));

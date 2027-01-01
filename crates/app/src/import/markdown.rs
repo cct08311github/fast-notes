@@ -57,6 +57,35 @@ struct Line {
     also: Vec<String>,
 }
 
+/// The header written by the Markdown archive exporter. It identifies the layout
+/// only. An id alone is common in other Markdown collections.
+pub(super) fn exported(bytes: &[u8]) -> bool {
+    let mut head = bytes.split(|&b| b == b'\n');
+    let keys = [
+        "title: ",
+        "kind: ",
+        "tags: ",
+        "aliases: ",
+        "space: ",
+        "created: ",
+        "changed: ",
+    ];
+    if head.next() != Some(b"---".as_slice()) {
+        return false;
+    }
+    for key in keys {
+        let field = head
+            .next()
+            .is_some_and(|line| line.starts_with(key.as_bytes()));
+        if !field {
+            return false;
+        }
+    }
+    let id = head.next().and_then(|line| std::str::from_utf8(line).ok());
+    let id = id.and_then(|line| line.strip_prefix("id: \"")?.strip_suffix('"'));
+    id.and_then(Id::parse).is_some() && head.next() == Some(b"---".as_slice())
+}
+
 /// Reads one file.
 pub fn read(file: &Source, text: &str, now: u64) -> Found {
     let mut head = Head::default();
@@ -1188,7 +1217,8 @@ impl Writer<'_, '_> {
             if self.file(label, target)? {
                 return Ok(());
             }
-            if let Some(first) = before_blank(target) {
+            let first = before_blank(target).filter(|_| !self.names.shown.exported(self.page));
+            if let Some(first) = first {
                 if self.file(label, first)? {
                     return Ok(());
                 }

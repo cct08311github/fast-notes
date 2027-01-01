@@ -900,7 +900,7 @@ pub fn rescue_segment<D: Disk>(
 
 /// Both copies are checked. They must agree if both authenticate. A copy
 /// that claims a newer version only counts when neither authenticates.
-fn read_header<D: Disk>(
+pub(crate) fn read_header<D: Disk>(
     disk: &mut D,
     file: &D::File,
     mk: &MasterKey,

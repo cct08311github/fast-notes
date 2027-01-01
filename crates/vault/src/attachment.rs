@@ -123,6 +123,13 @@ pub fn add<D: Disk>(
     add_as(disk, layout, unlocked, id, read, rng)?.ok_or(ErrorKind::Io.into())
 }
 
+/// The first file may also have created both its bucket and `att/`.
+fn sync_folders<D: Disk>(disk: &mut D, layout: &Layout, folder: &Path) -> Result<()> {
+    disk.sync_dir(folder)?;
+    disk.sync_dir(&layout.attachments)?;
+    disk.sync_dir(&layout.root)
+}
+
 /// A new file, even when rescue must keep the id that the text refers to.
 fn add_as<D: Disk>(
     disk: &mut D,
@@ -141,8 +148,7 @@ fn add_as<D: Disk>(
             return Ok(None);
         };
         disk.sync_file(&file)?;
-        disk.sync_dir(&folder)?;
-        disk.sync_dir(&layout.attachments)?;
+        sync_folders(disk, layout, &folder)?;
         Ok(Some(Stored { id, len }))
     });
     if !matches!(written, Ok(Some(_))) {
@@ -619,8 +625,7 @@ pub fn put<D: Disk>(disk: &mut D, layout: &Layout, id: &Id, file: &[u8]) -> Resu
         let _ = disk.remove(&new);
         return Err(error);
     }
-    disk.sync_dir(&folder)?;
-    disk.sync_dir(&layout.attachments)
+    sync_folders(disk, layout, &folder)
 }
 
 /// The whole file of an attachment of this clear length, as it is on the disk.

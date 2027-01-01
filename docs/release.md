@@ -55,7 +55,8 @@
 
 ## 這個工具要注意的事
 
-- 打包時把 `fastnotes-trial.exe` 改名為 `FastNotes.exe`。正式版前要先處理測試用的 `--measure`、`--png`、`--trial`。
+- 下載版用 `cargo build --locked --release -p fastnotes-app --bin fastnotes` 另行建置。只打包 `target/release/fastnotes.exe`，符號檔用同次建置的 `fastnotes.pdb`。Windows 檢查會直接測試 ZIP 內的程式，帶入試作參數應以代碼 2 結束，且不寫出檔案。
+- [畫面試作](screen-trial.md)的 `fastnotes-trial.exe` 使用獨立的 `trial` 功能，僅供測試。兩次建置均不得啟用 `test-hooks`。
 - 正式版一定要有 `tools/使用說明.txt`，缺少時打包會失敗。功能有變時一起更新。
 - PR 只貼 `check` 時不會打包。改了版本說明的標題，要貼 `check-release` 或手動執行 `ci.yml` 才檢查得到。
 - 相依套件或工具鏈有變動時，執行 `cargo fetch --locked` 和 `python3 tools/licences.py` 更新 `THIRD-PARTY-LICENSES.txt`。

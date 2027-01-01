@@ -27,6 +27,7 @@ use super::times;
 use super::view::{Held, View};
 use crate::decide::{drops_char, typed_text, Redraws};
 use crate::paragraph::Names;
+#[cfg(feature = "trial")]
 use crate::sample;
 use fastnotes_core::id::Id;
 
@@ -607,6 +608,12 @@ pub fn replace(text: String, names: Names, locked: bool) -> bool {
 /// Shows the text after someone else changed it; see [`View::refresh`].
 pub fn refresh(text: String, names: Names, locked: bool) -> bool {
     with(|app| {
+        if app.view.locked == locked && app.view.editor.text() == text {
+            // A new name needs a new layout, not a new editor or undo history.
+            app.view.rename(names);
+            app.repaint();
+            return true;
+        }
         let shown = app.view.refresh(text, names).is_ok();
         app.view.locked = locked;
         app.told = app.view.version;
@@ -641,6 +648,7 @@ pub fn files(marks: &str, count: usize) -> bool {
 pub fn go_to(line: usize) {
     with(|app| {
         app.view.set_caret(line);
+        app.view.reveal();
         app.repaint();
     });
 }
@@ -741,6 +749,7 @@ pub fn create_in(
 }
 
 /// Opens the window with the sample and runs until it is closed.
+#[cfg(feature = "trial")]
 pub fn open(fixed: Option<Theme>, caret: Option<usize>) -> Result<()> {
     let hwnd = create(sample::text(), sample::names(), fixed)?;
     with_view(|view| {

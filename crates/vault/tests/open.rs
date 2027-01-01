@@ -426,6 +426,31 @@ fn an_unfinished_end_is_put_aside() {
     assert_eq!(contents(&opened).len(), model.len() + 1);
 }
 
+#[test]
+fn an_unfinished_end_uses_the_header_copy_that_opened() {
+    let (mut disk, u, l, _) = sample();
+    let position = open(&mut disk, &l, &u).unwrap().position;
+    let path = l.live.join(file_name(&position.segment));
+    let mut bytes = disk.bytes(&path).unwrap().to_vec();
+    let good = bytes[..FILE_HEADER_LEN].to_vec();
+    bytes[0] ^= 1;
+    bytes.extend_from_slice(b"FNR1 half a record");
+    disk.put(&path, bytes.clone());
+    let mut opened = open(&mut disk, &l, &u).unwrap();
+    assert!(opened.findings.torn);
+    opened.start_writing(&mut disk, &l, &u, false, NOW).unwrap();
+    let kept = disk.list(&l.recovered).unwrap();
+    assert_eq!(kept.len(), 1);
+    let tail = disk.bytes(&kept[0]).unwrap();
+    assert_eq!(tail[..FILE_HEADER_LEN], good);
+    assert_eq!(
+        tail[FILE_HEADER_LEN..FILE_HEADER_LEN + 8],
+        position.len.to_le_bytes()
+    );
+    assert_eq!(&tail[FILE_HEADER_LEN + 8..], b"FNR1 half a record");
+    assert_eq!(disk.bytes(&path).unwrap(), bytes);
+}
+
 /// Writes generation 2 as a compaction will: a base, a history segment and
 /// the Checkpoint that lists them.
 fn compact(disk: &mut MemDisk, l: &Layout, u: &Unlocked) -> (PathBuf, PathBuf, PathBuf) {

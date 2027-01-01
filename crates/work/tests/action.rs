@@ -187,6 +187,21 @@ fn reopening_takes_an_untouched_next_one_away() {
         },
     )
     .unwrap();
+    assert_eq!(open.repeat, Repeated::AlreadyThere);
+    assert_eq!(tasks(&open.after).len(), 2);
+}
+
+#[test]
+fn reopening_keeps_a_next_occurrence_moved_under_another_heading() {
+    let text = base().replace(" by:", " rep:weekly by:");
+    let done = run(&case(&text), Action::Finish).unwrap();
+    let (first, next) = done.after.rsplit_once('\n').unwrap();
+    let moved = format!("# [[n:{NOTE}]]\n{first}\n# [[n:{GONE}]]\n{next}");
+    let mut back = case(&moved);
+    (back.line, back.signed, back.name) = (1, &[("n1", ANN)], "n2");
+    let open = run(&back, reopen_without_reason()).unwrap();
+    assert_eq!(open.repeat, Repeated::AlreadyThere);
+    assert!(open.after.ends_with(&format!("# [[n:{GONE}]]\n{next}")));
     assert_eq!(tasks(&open.after).len(), 2);
 }
 

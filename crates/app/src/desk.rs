@@ -22,7 +22,7 @@ use crate::backup::Backing;
 use crate::paragraph::Names;
 use crate::share::Sharing;
 use crate::tidy::Tidying;
-use crate::vaults::{Home, Vaults};
+use crate::vaults::{Home, Origin, Vaults};
 
 /// Most notes listed; the search still counts the rest.
 const LISTED: usize = 500;
@@ -44,7 +44,7 @@ const UNNAMED: &str = "未命名的筆記";
 /// The note that is open.
 struct Page {
     id: Id,
-    home: Home,
+    origin: Origin,
     /// Changes that are not stored: when the first and the last were made.
     dirty: Option<(Instant, Instant)>,
     /// Not before this, after a failure.
@@ -67,7 +67,7 @@ pub struct Row {
 /// Objects before and after something was done to them at once. The first one is what the
 /// user did it to.
 struct Step {
-    home: Home,
+    origin: Origin,
     parts: Vec<Part>,
 }
 
@@ -118,10 +118,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             backing: Backing::begin(),
             tidying: Tidying::default(),
         };
-        desk.name_all();
-        desk.names
-            .insert(desk.vaults.mine.work().owner(), "我".into());
-        desk.list();
+        desk.relist();
         desk
     }
 
@@ -250,7 +247,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if self
             .last
             .as_ref()
-            .is_some_and(|step| step.home == Home::Team)
+            .is_some_and(|step| step.origin.home == Home::Team)
         {
             self.last = None;
         }
@@ -379,14 +376,15 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
             return None;
         }
         // What is not a note must not be opened, or typing would write over it.
-        self.vaults.note(id)?;
+        let home = self.vaults.home(id)?;
+        self.vaults.note_in(home, id)?;
         self.page = Some(Page {
             id,
-            home: self.vaults.home(id)?,
+            origin: self.vaults.origin(home)?,
             dirty: None,
             after: None,
         });
-        self.vaults.note(id)
+        self.vaults.note_in(home, id)
     }
 
     /// Opens a new note, which is stored in this vault once something is written in it.
@@ -398,7 +396,10 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let id = new_id(&mut self.rng)?;
         self.page = Some(Page {
             id,
-            home,
+            origin: self
+                .vaults
+                .origin(home)
+                .ok_or(Error::new(ErrorKind::NotFound))?,
             dirty: None,
             after: None,
         });
@@ -407,7 +408,13 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// Which vault the open note is in, or will be.
     pub fn home(&self) -> Option<Home> {
-        self.page.as_ref().map(|page| page.home)
+        self.page.as_ref().map(|page| page.origin.home)
+    }
+
+    /// The vault of the page, if it is still here.
+    pub(crate) fn page_origin(&self) -> Option<Origin> {
+        let origin = self.page.as_ref()?.origin;
+        (self.vaults.origin(origin.home) == Some(origin)).then_some(origin)
     }
 
     /// Something in the open note was changed.
@@ -443,8 +450,12 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let Some(page) = self.page.as_mut().filter(|page| page.dirty.is_some()) else {
             return Ok(());
         };
-        let (id, home) = (page.id, page.home);
-        let mut note = match self.vaults.note(id) {
+        let (id, home) = (page.id, page.origin.home);
+        if self.vaults.origin(home) != Some(page.origin) {
+            page.after = Some(now + AGAIN);
+            return Err(Error::new(ErrorKind::NotFound).into());
+        }
+        let mut note = match self.vaults.note_in(home, id) {
             Some(note) if note.title == title && note.text == text => {
                 page.dirty = None;
                 return Ok(());
@@ -455,7 +466,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
                 return Ok(());
             }
             // Something else has this id now, as when it was taken into another note.
-            None if self.vaults.object(id).is_some() => {
+            None if self.vaults.object_in(home, id).is_some() => {
                 page.after = Some(now + AGAIN);
                 return Err(SaveError::Taken);
             }
@@ -500,6 +511,15 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         self.names.extend(names);
     }
 
+    /// The vaults may have changed without a complete list of what changed.
+    pub(crate) fn relist(&mut self) {
+        self.names.clear();
+        self.name_all();
+        self.names
+            .insert(self.vaults.mine.work().owner(), "我".into());
+        self.list();
+    }
+
     /// Stores all of these or none.
     pub(crate) fn change(&mut self, home: Home, changes: Vec<Change>) -> Result<(), SaveError> {
         let changed: Vec<Id> = changes.iter().map(Change::id).collect();
@@ -528,12 +548,24 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         self.list();
     }
 
+    /// The current page keeps its own vault when undo brings another note back.
+    fn deletion_home(&self, id: Id) -> Result<Option<Home>, Error> {
+        if self.open_note() != Some(id) {
+            return Ok(self.vaults.home(id));
+        }
+        let home = self
+            .page_origin()
+            .ok_or(Error::new(ErrorKind::NotFound))?
+            .home;
+        Ok(self.vaults.object_in(home, id).map(|_| home))
+    }
+
     /// Deletes a note, whether stored or only begun.
     pub fn delete(&mut self, id: Id) -> Result<(), SaveError> {
         if self.keeps(id) {
             return Err(Error::new(ErrorKind::ReadOnly).into());
         }
-        if let Some(home) = self.vaults.home(id) {
+        if let Some(home) = self.deletion_home(id)? {
             self.steps(home, vec![Change::Delete(id)])?;
         }
         if self.open_note() == Some(id) {
@@ -545,7 +577,11 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
     /// Whether a note cannot be deleted: tasks and logs say with the id of a person whose
     /// they are.
     pub fn keeps(&self, id: Id) -> bool {
-        let note = self.vaults.note(id);
+        let note = self
+            .deletion_home(id)
+            .ok()
+            .flatten()
+            .and_then(|home| self.vaults.note_in(home, id));
         note.is_some_and(|note| matches!(note.kind, NoteKind::Person { .. }))
     }
 
@@ -563,14 +599,18 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// The same for several objects at once.
     pub(crate) fn steps(&mut self, home: Home, changes: Vec<Change>) -> Result<(), SaveError> {
+        let origin = self
+            .vaults
+            .origin(home)
+            .ok_or(Error::new(ErrorKind::ReadOnly))?;
         let parts = changes.iter().map(|change| {
             let (id, after) = (change.id(), change.object().cloned());
-            let before = self.vaults.object(id).cloned();
+            let before = self.vaults.object_in(home, id).cloned();
             Part { id, before, after }
         });
         let parts = parts.collect();
         self.change(home, changes)?;
-        self.last = Some(Step { home, parts });
+        self.last = Some(Step { origin, parts });
         Ok(())
     }
 
@@ -585,20 +625,21 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         let Some(step) = self.last.take() else {
             return Ok(None);
         };
-        let same = |part: &Part| self.vaults.object(part.id) == part.after.as_ref();
-        if !step.parts.iter().all(same) {
+        let home = step.origin.home;
+        let same = |part: &Part| self.vaults.object_in(home, part.id) == part.after.as_ref();
+        if self.vaults.origin(home) != Some(step.origin) || !step.parts.iter().all(same) {
             return Ok(None);
         }
         let back = step.parts.iter().map(|part| match part.before.clone() {
             Some(object) => Change::Put(part.id, object),
             None => Change::Delete(part.id),
         });
-        if let Err(error) = self.change(step.home, back.collect()) {
+        if let Err(error) = self.change(home, back.collect()) {
             self.last = Some(step);
             return Err(error);
         }
         let gone = |part: &&Part| part.before.is_none() && self.open_note() == Some(part.id);
-        if step.parts.iter().any(|part| gone(&part)) {
+        if self.home() == Some(home) && step.parts.iter().any(|part| gone(&part)) {
             self.page = None;
         }
         Ok(step.parts.first().map(|part| part.id))
@@ -919,10 +960,6 @@ fn trouble(
     // Those are neither damaged nor left by a change of the password that was cut short.
     let put_back = copies.folder_behind || renewed;
     let newer = findings.read_only.contains(&Reason::NewerHeader);
-    let known = matches!(
-        findings.mark,
-        MarkCheck::Same | MarkCheck::Older | MarkCheck::Replaced
-    );
     let parts = [
         (newer, "筆記庫標示較新版本，標頭也可能損壞，請先更新程式"),
         (
@@ -930,8 +967,12 @@ fn trouble(
             "筆記庫的檔案不完整或被動過，請從備份還原",
         ),
         (
-            !known,
+            findings.mark == MarkCheck::Missing,
             "這台電腦沒有筆記庫上次的紀錄，無法確認它是不是最新的",
+        ),
+        (
+            findings.mark == MarkCheck::Unusable,
+            "筆記庫上次的紀錄無法使用，目前無法確認筆記庫是不是最新的",
         ),
         (
             findings.history_incomplete,
@@ -961,6 +1002,28 @@ fn trouble(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_and_an_unusable_mark_have_different_warnings() {
+        let words = |mark| {
+            let findings = Findings {
+                read_only: Vec::new(),
+                torn: false,
+                history_incomplete: false,
+                mark,
+            };
+            trouble(&findings, &Copies::default(), false).collect::<Vec<_>>()
+        };
+        let missing = words(MarkCheck::Missing);
+        let unusable = words(MarkCheck::Unusable);
+        assert_eq!((missing.len(), unusable.len()), (1, 1));
+        assert!(missing[0].contains("沒有筆記庫上次的紀錄"));
+        assert!(unusable[0].contains("紀錄無法使用"));
+        assert!(missing[0].contains("無法確認") && unusable[0].contains("無法確認"));
+        for mark in [MarkCheck::Same, MarkCheck::Older, MarkCheck::Replaced] {
+            assert!(words(mark).is_empty());
+        }
+    }
 
     #[test]
     fn a_changed_password_is_not_told_with_nothing_changed() {

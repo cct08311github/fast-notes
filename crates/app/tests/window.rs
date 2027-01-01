@@ -352,6 +352,28 @@ fn the_line_above_the_top_one_is_drawn_where_it_is_seen() {
 }
 
 #[test]
+fn a_new_link_name_preserves_the_selection_and_undo_in_unchanged_text() {
+    let mut names = sample::names();
+    let id = names
+        .iter()
+        .find_map(|(id, name)| (name == "展示流程草稿").then_some(*id))
+        .unwrap();
+    let source = format!("第一行\n[[n:{id}]]");
+    let w = Window::new(&source);
+    w.write("新");
+    w.key(VK_LEFT, false, true);
+    let before = w.view(|view| view.editor.selection());
+    let shown = || w.view(|view| view.line(1).unwrap().paragraph.text.clone());
+    assert_eq!(shown(), "展示流程草稿");
+    names.insert(id, "正式流程".into());
+    assert!(fastnotes_app::win::window::refresh(w.text(), names, false));
+    assert_eq!(shown(), "正式流程");
+    assert_eq!(w.view(|view| view.editor.selection()), before);
+    w.key(VK_Z, true, false);
+    assert_eq!(w.text(), source);
+}
+
+#[test]
 fn a_refresh_keeps_what_is_seen() {
     // Narrow letters, so that lines are lower than guessed from their length.
     let words = "i ".repeat(150);

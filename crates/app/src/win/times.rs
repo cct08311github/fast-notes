@@ -27,6 +27,7 @@ pub fn so_far(phase: usize) -> Duration {
 }
 
 /// Everything counted since the last call.
+#[cfg(feature = "trial")]
 pub fn take() -> [Duration; PHASES] {
     SPENT.with(|s| std::array::from_fn(|i| s[i].take()))
 }

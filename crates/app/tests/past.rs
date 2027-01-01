@@ -12,8 +12,8 @@ use common::{desk, team_desk, write, write_in, Hands, TeamDesk, BOSS, HOUR, NOW,
 use fastnotes_app::desk::Desk;
 use fastnotes_app::vaults::{Home, Vaults};
 use fastnotes_core::id::Id;
-use fastnotes_note::library::Library;
-use fastnotes_note::{Personal, Shelf, Team};
+use fastnotes_note::library::{Change, Library};
+use fastnotes_note::{Note, Object, Personal, Shelf, Team};
 use fastnotes_vault::disk::{MemDisk, Until};
 use fastnotes_vault::env::{CountingRng, SystemRng};
 use fastnotes_vault::header::new_team;
@@ -80,6 +80,143 @@ fn deleted_notes_come_back_to_where_they_were() {
     let told = desk.tell_past(gone.rows.iter().find(|p| p.id == team).unwrap());
     assert_eq!(told, ("大家的".into(), "團隊　今天 08:00 刪除".into()));
     assert!(desk.deleted().unwrap().rows.is_empty());
+}
+
+fn same_id(seed: u8) -> (Desk<Until<MemDisk>, Hands, SystemRng>, Id) {
+    let mut vaults = Vaults::alone(stoppable(seed, Personal::new(Id([9; 16])), Arc::default()));
+    let mut team = stoppable(1, Team::new(BOSS, BOSS), Arc::default());
+    let clock = Hands(Default::default());
+    clock.0.set(NOW);
+    vaults.mine.start_writing(false, &clock).unwrap();
+    team.start_writing(false, &clock).unwrap();
+    vaults.team = Some(team);
+    let id = Id([8; 16]);
+    for (home, title) in [(Home::Mine, "自己"), (Home::Team, "團隊")] {
+        let mut note = Note::new(NOW);
+        note.title = title.into();
+        let put = Change::Put(id, Object::Note(Box::new(note)));
+        vaults
+            .save(home, vec![put], &clock, &mut SystemRng)
+            .unwrap();
+    }
+    (Desk::new(vaults, clock, SystemRng, TAIPEI), id)
+}
+
+#[test]
+fn undo_stays_in_one_vault_even_when_both_have_the_same_id() {
+    let (mut desk, id) = same_id(0);
+    desk.delete(id).unwrap();
+    assert_eq!(desk.vaults().home(id), Some(Home::Team));
+    assert_eq!(desk.undo().unwrap(), Some(id));
+    assert_eq!(desk.library().note(id).unwrap().title, "自己");
+
+    // Restore each deleted note, then undo only the team restore.
+    desk.delete(id).unwrap();
+    desk.delete(id).unwrap();
+    let gone = desk.deleted().unwrap();
+    let from = |home| gone.rows.iter().find(|past| past.home == home).unwrap();
+    desk.bring_back(from(Home::Mine)).unwrap();
+    desk.open(id).unwrap();
+    desk.bring_back(from(Home::Team)).unwrap();
+    assert_eq!(desk.undo().unwrap(), Some(id));
+    assert!(desk.vaults().team.as_ref().unwrap().note(id).is_none());
+    assert_eq!(desk.library().note(id).unwrap().title, "自己");
+    assert_eq!(desk.home(), Some(Home::Mine));
+}
+
+#[test]
+fn wiping_a_row_from_another_vault_leaves_history_and_undo_alone() {
+    let (mut old, id) = same_id(0);
+    old.delete(id).unwrap();
+    old.delete(id).unwrap();
+    let gone = old.deleted().unwrap();
+    assert_eq!(gone.rows.len(), 2);
+    for mut stale in gone.rows {
+        let (mut desk, _) = same_id(2);
+        desk.delete(id).unwrap();
+        stale.home = Home::Mine;
+        assert_eq!(
+            desk.wipe(&stale).unwrap_err().kind,
+            fastnotes_vault::ErrorKind::NotFound
+        );
+        assert_eq!(desk.deleted().unwrap().rows.len(), 1);
+        assert_eq!(desk.undo().unwrap(), Some(id));
+        assert_eq!(desk.library().note(id).unwrap().title, "自己");
+    }
+}
+
+#[test]
+fn the_open_team_note_keeps_its_vault_when_a_personal_note_comes_back() {
+    let (mut desk, id) = same_id(0);
+    desk.delete(id).unwrap();
+    assert_eq!(desk.open(id).unwrap().title, "團隊");
+    assert_eq!(desk.undo().unwrap(), Some(id));
+    assert_eq!(desk.home(), Some(Home::Team));
+    let now = Instant::now();
+    desk.touched(now);
+    desk.save("自己", "", now).unwrap();
+    let team = desk.vaults().team.as_ref().unwrap();
+    assert_eq!(team.note(id).unwrap().title, "自己");
+    desk.touched(now);
+    desk.save("共用", "更新", now).unwrap();
+    assert_eq!(desk.library().note(id).unwrap().title, "自己");
+    desk.delete(id).unwrap();
+    assert_eq!(desk.vaults().home(id), Some(Home::Mine));
+    assert!(desk.vaults().team.as_ref().unwrap().note(id).is_none());
+    assert_eq!(desk.undo().unwrap(), Some(id));
+    assert_eq!(
+        desk.vaults().team.as_ref().unwrap().note(id).unwrap().text,
+        "更新"
+    );
+}
+
+#[test]
+fn a_team_replacement_does_not_receive_the_open_pages_edits() {
+    let (mut desk, id) = same_id(0);
+    desk.delete(id).unwrap();
+    desk.open(id).unwrap();
+    let now = Instant::now();
+    desk.touched(now);
+    let mut other = stoppable(2, Team::new(BOSS, BOSS), Arc::default());
+    other
+        .start_writing(false, &Hands(Default::default()))
+        .unwrap();
+    desk.join(other);
+    assert!(desk.save("原團隊", "更新", now).is_err());
+    assert!(desk.unsaved());
+    assert!(desk.delete(id).is_err());
+    assert!(desk.vaults().team.as_ref().unwrap().note(id).is_none());
+}
+
+#[test]
+fn neither_undo_nor_a_selected_deletion_can_restore_into_a_replacement_team() {
+    let mut vaults = Vaults::alone(stoppable(0, Personal::new(Id([9; 16])), Arc::default()));
+    vaults.team = Some(stoppable(1, Team::new(BOSS, BOSS), Arc::default()));
+    let clock = Hands(Default::default());
+    clock.0.set(NOW);
+    let mut desk = Desk::new(vaults, clock.clone(), SystemRng, TAIPEI);
+    desk.start_writing(false).unwrap();
+    let id = desk.begin(Home::Team).unwrap();
+    let now = Instant::now();
+    desk.touched(now);
+    desk.save("舊團隊", "內容", now).unwrap();
+    desk.delete(id).unwrap();
+    let gone = desk.deleted().unwrap().rows.pop().unwrap();
+    assert_eq!((gone.home, gone.id), (Home::Team, id));
+    let mut other = stoppable(2, Team::new(BOSS, BOSS), Arc::default());
+    other.start_writing(false, &clock).unwrap();
+    desk.join(other);
+    assert_eq!(desk.undo().unwrap(), None);
+    assert!(desk.vaults().note(id).is_none());
+    assert_eq!(desk.tell_past(&gone).1, "原來的筆記庫尚未開啟");
+    assert!(desk.tell_change(&gone).contains("無法取回"));
+    assert_eq!(
+        desk.bring_back(&gone),
+        Err(fastnotes_note::library::SaveError::Store(
+            fastnotes_vault::ErrorKind::NotFound.into()
+        ))
+    );
+    assert!(desk.vaults().note(id).is_none());
 }
 
 #[test]

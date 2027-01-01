@@ -805,8 +805,9 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         }
         writer.commit(&mut self.disk, &self.unlocked.key, &records, clock, rng)?;
         self.places.append(&mut places);
-        let files = records.iter().flat_map(|record| &record.attachments);
-        self.named.extend(files.copied().map(Id));
+        for file in records.iter().flat_map(|record| &record.attachments) {
+            self.keep_named(Id(*file));
+        }
         let taken = stored
             .into_iter()
             .map(|part| self.shelf.take(part, time_ms));
@@ -815,6 +816,17 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             _ => None,
         });
         Ok(parts.collect())
+    }
+
+    /// A purge may still be waiting to remove the old file at this path.
+    /// A new reference or a file just brought back cancels that retry,
+    /// even if the id was already known before the purge.
+    fn keep_named(&mut self, id: Id) {
+        self.named.insert(id);
+        if !self.left.is_empty() {
+            let active = attachment::path(&self.layout, &id.0);
+            self.left.retain(|path| path != &active);
+        }
     }
 
     /// Stores a file, for something that is saved with it afterwards.
@@ -829,7 +841,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         }
         let Stored { id, len } =
             attachment::add(&mut self.disk, &self.layout, &self.unlocked, bytes, rng)?;
-        self.named.insert(Id(id));
+        self.keep_named(Id(id));
         Ok(File {
             id: Id(id),
             len,
@@ -858,7 +870,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
             return Err(ErrorKind::ReadOnly.into());
         }
         attachment::put(&mut self.disk, &self.layout, &id.0, sealed)?;
-        self.named.insert(id);
+        self.keep_named(id);
         Ok(())
     }
 
@@ -886,7 +898,7 @@ impl<D: Disk, S: Shelf> Library<D, S> {
         let (disk, layout) = (&mut self.disk, &self.layout);
         let unlocked = &self.unlocked;
         backup.restore_attachment(from, folder, part, &id.0, disk, layout, unlocked)?;
-        self.named.insert(id);
+        self.keep_named(id);
         Ok(())
     }
 

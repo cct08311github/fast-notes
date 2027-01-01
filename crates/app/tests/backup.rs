@@ -19,6 +19,8 @@ use fastnotes_app::place::{Place, Secret};
 use fastnotes_app::share::Standing;
 use fastnotes_app::vaults::Home;
 use fastnotes_core::id::Id;
+use fastnotes_note::library::{Change, SaveError};
+use fastnotes_note::Object;
 use fastnotes_vault::attachment::{self, Shared as Sealed};
 use fastnotes_vault::env::{Clock, SystemClock, SystemRng};
 use fastnotes_vault::inbox::MAX_FILE;
@@ -202,6 +204,43 @@ fn a_backup_that_fails_is_told_and_tried_again() {
     let mut desk = unlock(&place);
     desk.backed_up(report);
     assert_eq!(desk.tell_backup(), None);
+}
+
+#[test]
+fn a_failed_manual_backup_is_retried_even_after_todays_success() {
+    let root = folder("backup-again-today");
+    let (place, mut desk, _) = begun(&root.join("notes"));
+    let backups = root.join("backups");
+    let away = root.join("away");
+    let id = write(&mut desk, Home::Mine, "記錄", "第一次");
+    desk.back_up_to(&place, &backups).unwrap();
+    make(&mut desk);
+    assert_eq!(desk.backup_at(Instant::now()), None);
+    desk.open(id).unwrap();
+    type_in(&mut desk, "記錄", "第二次");
+
+    std::fs::rename(&backups, &away).unwrap();
+    std::fs::write(&backups, "").unwrap();
+    let before = Instant::now();
+    make(&mut desk);
+    let after = Instant::now();
+    let delay = Duration::from_secs(10 * 60);
+    let due = desk.backup_at(after).unwrap();
+    assert!((before + delay..=after + delay).contains(&due));
+    assert_eq!(desk.tell_backup(), Some("備份沒有成功"));
+    std::fs::remove_file(&backups).unwrap();
+    std::fs::rename(&away, &backups).unwrap();
+
+    // Reading the previous backup must neither cancel nor satisfy the request.
+    let old = days(&desk, &place)[0];
+    assert_eq!(look(&mut desk, old).rows[0].note.text, "第一次");
+    assert_eq!(desk.backup_at(after), Some(due));
+    let report = desk.back_up(false).unwrap().run();
+    assert!(desk.backed_up(report).is_none());
+    assert_eq!(desk.tell_backup(), None);
+    assert_eq!(desk.backup_at(Instant::now()), None);
+    let latest = days(&desk, &place)[0];
+    assert!(look(&mut desk, latest).rows.is_empty());
 }
 
 #[test]
@@ -711,15 +750,40 @@ fn a_note_of_each_side_with_one_id_is_compared_with_its_own() {
     let then = days(&desk, &place)[0];
     let mut pasts = look(&mut desk, then);
     let mut past = pasts.rows.pop().unwrap();
-    // The old one goes to the team, under the id it has.
+    // A backup row cannot be redirected by changing the home it displays.
     past.home = Home::Team;
     desk.abandon();
-    desk.bring_back(&past).unwrap();
-    std::thread::sleep(Duration::from_millis(5));
+    let refused = Err(SaveError::Store(ErrorKind::NotFound.into()));
+    assert_eq!(desk.bring_back(&past), refused);
+    drop(desk);
+
+    // Set up the collision directly in the test vault.
+    let mut opened = place.unlock(&secret()).unwrap();
+    let team = opened.team.as_mut().unwrap();
+    team.start_writing(false, &SystemClock).unwrap();
+    let old = Change::Put(id, Object::Note(Box::new(past.note)));
+    team.save(vec![old], &SystemClock, &mut SystemRng).unwrap();
+    drop(opened);
+    let mut desk = unlock(&place);
     make(&mut desk);
     let now = days(&desk, &place)[0];
     let differ = look(&mut desk, now).rows;
     assert!(differ.is_empty(), "{}", differ.len());
+    drop(desk);
+
+    // Only the personal note remains. It is not the team note's current version.
+    let mut opened = place.unlock(&secret()).unwrap();
+    let team = opened.team.as_mut().unwrap();
+    team.start_writing(false, &SystemClock).unwrap();
+    team.save(vec![Change::Delete(id)], &SystemClock, &mut SystemRng)
+        .unwrap();
+    drop(opened);
+    let mut desk = started(&place);
+    let rows = look(&mut desk, now).rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].home, Home::Team);
+    assert!(desk.tell_past(&rows[0]).1.starts_with("現在沒有這則"));
+    assert!(desk.tell_change(&rows[0]).is_empty());
 }
 
 /// The one list in a folder of backups.
@@ -911,10 +975,18 @@ fn a_backup_without_the_team_space_keeps_old_ones() {
     let backups = root.join("backups");
     let (place, mut desk, _) = begun(&root.join("notes"));
     desk.found(&place).unwrap();
-    write(&mut desk, Home::Team, "團隊的", "一\n");
+    let mine = write(&mut desk, Home::Mine, "自己的", "一\n");
+    let team = write(&mut desk, Home::Team, "團隊的", "一\n");
     desk.back_up_to(&place, &backups).unwrap();
     make(&mut desk);
     assert_eq!((desk.tell_backup(), days(&desk, &place).len()), (None, 1));
+    let first = days(&desk, &place)[0];
+    desk.open(team).unwrap();
+    type_in(&mut desk, "團隊的", "二\n");
+    let stale = look(&mut desk, first).rows.pop().unwrap();
+    assert_eq!(stale.id, team);
+    desk.open(mine).unwrap();
+    type_in(&mut desk, "自己的", "二\n");
     drop(desk);
 
     std::fs::rename(root.join("notes/data/spaces"), root.join("notes/away")).unwrap();
@@ -930,6 +1002,28 @@ fn a_backup_without_the_team_space_keeps_old_ones() {
     // The day has its backup, and the earlier one is still there.
     assert_eq!(desk.backup_at(Instant::now()), None);
     assert_eq!(days(&desk, &place).len(), 2);
+    drop(desk);
+
+    // Restore the incomplete backup elsewhere and replace the missing team.
+    let target = Place::new(&root.join("new"), 256 << 20);
+    let last = Found::look(&backups).unwrap();
+    assert_eq!(target.restore(&last, &secret()).unwrap().missing.len(), 1);
+    let mut desk = started(&target);
+    desk.found(&target).unwrap();
+    let other = write(&mut desk, Home::Team, "新團隊", "三\n");
+    desk.abandon();
+
+    // The old team is neither offered nor writable, even via an old selection.
+    let then = look(&mut desk, first);
+    assert!(then.whole);
+    assert_eq!(then.rows.len(), 1);
+    assert_eq!(then.rows[0].id, mine);
+    let refused = Err(SaveError::Store(ErrorKind::NotFound.into()));
+    assert_eq!(desk.bring_back(&stale), refused);
+    assert_eq!(text(&desk, team), None);
+    assert_eq!(text(&desk, other), Some("三\n"));
+    desk.bring_back(&then.rows[0]).unwrap();
+    assert_eq!(text(&desk, mine), Some("一\n"));
 }
 
 /// Unlocked anew, and the backup of the day is asked for as the window does.

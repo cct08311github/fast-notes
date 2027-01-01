@@ -23,7 +23,7 @@ impl Drop for Running {
 }
 
 fn start(folder: &Path) -> Running {
-    let mut program = Command::new(env!("CARGO_BIN_EXE_fastnotes-trial"));
+    let mut program = Command::new(env!("CARGO_BIN_EXE_fastnotes"));
     Running(program.env("LOCALAPPDATA", folder).spawn().unwrap())
 }
 

@@ -912,6 +912,21 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
 
     /// Whether something was written that the others do not have yet.
     pub fn unsent(&self) -> bool {
+        self.kept_as_reader().next().is_some() || self.waiting_to_send()
+    }
+
+    /// Local edits left behind when the seat became read-only.
+    fn kept_as_reader(&self) -> impl Iterator<Item = Id> + '_ {
+        let vaults = self.vaults();
+        let exchange = vaults.sharing.exchange.as_ref();
+        let reader = exchange.is_some_and(|exchange| !exchange.may_write());
+        let team = vaults.team.as_ref().filter(|_| reader);
+        team.into_iter()
+            .flat_map(|team| team.pending().map(|(id, _)| id))
+    }
+
+    /// Work for a future trip, excluding changes that can only stay here.
+    fn waiting_to_send(&self) -> bool {
         let vaults = self.vaults();
         let both = vaults.team.as_ref().zip(vaults.sharing.exchange.as_ref());
         both.is_some_and(|(team, exchange)| {
@@ -938,7 +953,7 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         });
         Some(match active {
             _ if sharing.failed.is_some() || sharing.asking_failed.is_some() => FAILED,
-            _ if !held && self.unsent() => UNSENT,
+            _ if !held && self.waiting_to_send() => UNSENT,
             true => ACTIVE,
             false => QUIET,
         })
@@ -1076,11 +1091,9 @@ impl<D: Disk, C: Clock, R: Rng> Desk<D, C, R> {
         if self.keeps_one(false) {
             said.push(GONE.into());
         }
-        if let Some((team, exchange)) = self.vaults().team.as_ref().zip(sharing.exchange.as_ref()) {
-            let kept = team.pending().count();
-            if kept > 0 && !exchange.may_write() {
-                said.push(format!("有 {kept} 則修改在改成只能看以前沒送出，只留在這台電腦。要送給同事，請主管改回可以修改。"));
-            }
+        let kept = self.kept_as_reader().count();
+        if kept > 0 {
+            said.push(format!("有 {kept} 則修改在改成只能看以前沒送出，只留在這台電腦。要送給同事，請主管改回可以修改。"));
         }
         if sharing.strange {
             said.push("那份邀請是另一個團隊的，沒有加入。這台電腦仍在原來的團隊空間。".into());
@@ -1537,7 +1550,10 @@ impl<C: Clock, R: Rng> Desk<RealDisk, C, R> {
         }
         let mut arrival = Arrival::default();
         for part in brought.0 {
-            let part = self.arrive_part(place, part)?;
+            // Receiving can have stored new names or deletions before sending fails.
+            let part = self
+                .arrive_part(place, part)
+                .inspect_err(|_| self.relist())?;
             arrival.changed.extend(part.changed);
             arrival.again |= part.again;
             arrival.joined |= part.joined;

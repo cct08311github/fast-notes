@@ -48,7 +48,10 @@ jobs:
       # The tests turn test-hooks on, which can hide what the program itself lacks.
       - name: Lint the program as it is given out
         if: runner.os == 'Windows'
-        run: cargo clippy --locked -p fastnotes-app -- -D warnings
+        run: cargo clippy --locked -p fastnotes-app --bin fastnotes -- -D warnings
+      - name: Lint the separate screen trial
+        if: runner.os == 'Windows' && env.FULL == 'true'
+        run: cargo clippy --locked -p fastnotes-app --features trial --bin fastnotes-trial -- -D warnings
       # A test breaks the program on purpose, to see that nothing of its memory is left.
       - name: Keep the memory of programs that break
         if: runner.os == 'Windows'
@@ -90,7 +93,7 @@ jobs:
           }
       # The program is given out, so it must not tell where it was built. The name of its
       # symbols file is cut to size by crates/app/build.rs.
-      - name: Build the screen trial
+      - name: Build the download and the screen trial separately
         if: runner.os == 'Windows' && env.FULL == 'true'
         shell: pwsh
         run: |
@@ -104,7 +107,20 @@ jobs:
           )
           # Unlike RUSTFLAGS, this one is not split at spaces.
           $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
-          cargo build --locked --release -p fastnotes-app
+          foreach ($bin in "fastnotes", "fastnotes-trial") {
+            $extra = @()
+            if ($bin -eq "fastnotes-trial") { $extra = @("--features", "trial") }
+            $built = cargo build --locked --release -p fastnotes-app --bin $bin @extra --message-format=json-render-diagnostics
+            if ($LASTEXITCODE -ne 0) { throw "could not build $bin" }
+            $parts = $built | ForEach-Object { $_ | ConvertFrom-Json -AsHashtable } |
+              Where-Object { $_.reason -eq "compiler-artifact" }
+            foreach ($name in "fastnotes_app", "fastnotes_vault", $bin) {
+              $part = @($parts | Where-Object { $_.target.name -ceq $name })
+              if ($part.Count -ne 1 -or $part[0].features -contains "test-hooks") { throw "unexpected build of $name" }
+              $trial = $bin -eq "fastnotes-trial" -and $name -ne "fastnotes_vault"
+              if (($part[0].features -contains "trial") -ne $trial) { throw "unexpected trial setting for $name" }
+            }
+          }
       # C code and env! are not reached by the remapping, so the result itself is searched.
       - name: Look for paths of this machine in the program
         if: runner.os == 'Windows' && env.FULL == 'true'
@@ -112,18 +128,20 @@ jobs:
         run: |
           # One character for each byte, so that text of any encoding can be searched for.
           $latin = [System.Text.Encoding]::Latin1
-          $program = $latin.GetString([System.IO.File]::ReadAllBytes("$env:GITHUB_WORKSPACE\target\release\fastnotes-trial.exe"))
           $folders = @{
             "the working folder" = $env:GITHUB_WORKSPACE
             "the user folder" = $env:USERPROFILE
             "the cargo folder" = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
           }
-          $found = foreach ($name in $folders.Keys) {
-            foreach ($path in $folders[$name].Replace('/', '\'), $folders[$name].Replace('\', '/')) {
-              foreach ($encoding in [System.Text.Encoding]::UTF8, [System.Text.Encoding]::Unicode) {
-                $needle = $latin.GetString($encoding.GetBytes($path))
-                if ($program.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                  "$name ($($encoding.WebName))"
+          $found = foreach ($bin in "fastnotes", "fastnotes-trial") {
+            $program = $latin.GetString([System.IO.File]::ReadAllBytes("$env:GITHUB_WORKSPACE\target\release\$bin.exe"))
+            foreach ($name in $folders.Keys) {
+              foreach ($path in $folders[$name].Replace('/', '\'), $folders[$name].Replace('\', '/')) {
+                foreach ($encoding in [System.Text.Encoding]::UTF8, [System.Text.Encoding]::Unicode) {
+                  $needle = $latin.GetString($encoding.GetBytes($path))
+                  if ($program.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    "$bin names $name ($($encoding.WebName))"
+                  }
                 }
               }
             }
@@ -132,15 +150,18 @@ jobs:
       # The release job publishes exactly these files. Refuses release notes that do not fit the version.
       - name: Pack the download
         if: runner.os == 'Windows' && env.FULL == 'true'
-        run: python -X utf8 tools/pack.py target/release/fastnotes-trial.exe release
+        run: python -X utf8 tools/pack.py target/release/fastnotes.exe release
+      - name: Check that the packed program rejects trial arguments
+        if: runner.os == 'Windows' && env.FULL == 'true'
+        run: python -X utf8 tools/check_download.py
       # Names the calls that a log from this very build has in it (see log/SPEC.md of fast-common).
       - if: runner.os == 'Windows' && env.FULL == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: symbols
           path: |
-            target/release/fastnotes-trial.exe
-            target/release/fastnotes_trial.pdb
+            target/release/fastnotes.exe
+            target/release/fastnotes.pdb
           if-no-files-found: error
           retention-days: 90
       # The program has no console, so each run is waited for and its code checked.

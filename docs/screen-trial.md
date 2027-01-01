@@ -39,7 +39,7 @@
 排版約 0.4 ms，行高索引低於 0.05 ms。Page Down 的排版約 4.3 ms，因為整頁都是新行。
 啟動時間中 10,000 行比範例快，推測是範例先量、含磁碟冷啟動，不代表長筆記較快。
 
-重新量測：`cargo build --locked --release -p fastnotes-app`，再執行
+要重新量測，先執行 `cargo build --locked --release -p fastnotes-app --features trial --bin fastnotes-trial`，再執行
 `target\release\fastnotes-trial.exe --measure measure.txt`（會開視窗數十秒）。
 
 ## 中文粗體字型
@@ -65,8 +65,8 @@ crates/app：程式 4,104 行、測試 1,210 行。
 
 ## 如何執行與試用
 
-從 Actions 的 `screen-trial` 產出物取得 `fastnotes-trial.exe` 直接執行（內容為虛構範例）。
-參數：`--theme light|dark|contrast`、`--png FILE`、`--measure FILE`。
+從 Actions 的 `screen-trial` 產出物取得 `fastnotes-trial.exe`。直接執行或帶 `--trial yes` 都會開啟虛構範例，不會開啟個人筆記庫。
+可用 `--theme light|dark|contrast` 選色、`--png FILE` 存圖，或用 `--measure FILE` 量測。下載版 `FastNotes.exe` 不接受參數。
 
 請用真的輸入法試：
 

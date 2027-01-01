@@ -178,6 +178,34 @@ fn what_the_owner_never_had_is_sent_again() {
 }
 
 #[test]
+fn deleting_an_older_version_stays_a_choice_after_rebuilding() {
+    let (_, mut all) = team(1);
+    all[0].write(NOTE, "one\n");
+    everyone(&mut all);
+    // This change was made into a file here, but nobody else has it.
+    all[1].write(MADE, "draft\n");
+    assert!(all[1].trip());
+    assert!(!all[1].exchange.is_uploaded());
+    all[1].save(Change::Delete(MADE));
+    all[1].save(Change::Delete(NOTE));
+
+    // Only the newer version is in the copy. The member never saw it before deleting.
+    let mut old = all.remove(0);
+    old.write(NOTE, "two\n");
+    old.sync();
+    let mut new = build(&mut old, &seats(&all));
+    new.sync();
+    let mut team = [new, follow(&mut all[0])];
+    everyone(&mut team);
+    for one in &mut team {
+        one.again();
+        assert_eq!(states(one, NOTE), ["", "two\n"]);
+        assert!(one.library.open_choices().contains(&NOTE));
+        assert!(one.library.states(MADE).is_empty());
+    }
+}
+
+#[test]
 fn a_copy_that_was_not_finished_goes_on() {
     let (folder, mut all) = team(1);
     all[1].attach(NOTE, "plan");
