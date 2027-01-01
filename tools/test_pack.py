@@ -6,6 +6,7 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pack
+import check_download
 
 # Scratch folders stay inside the project.
 WORK = Path(__file__).resolve().parent.parent / ".work"
@@ -27,7 +28,7 @@ class Pack(unittest.TestCase):
         self.number("1.2.3.4")
         for name in ["LICENSE", "THIRD-PARTY-LICENSES.txt", "licenses/Unicode.txt"]:
             (self.root / name).write_bytes(name.encode())
-        self.program = self.root / "fastnotes-trial.exe"
+        self.program = self.root / "fastnotes.exe"
         self.program.write_bytes(b"program")
         self.notes("## 尚未發佈\n\ntext\n")
 
@@ -101,9 +102,49 @@ class Pack(unittest.TestCase):
         (self.root / ".cargo" / "config.toml").unlink()
         self.refused("no version in")
 
+    def test_the_screen_trial_cannot_be_packed_as_the_download(self):
+        self.program = self.root / "fastnotes-trial.exe"
+        self.program.write_bytes(b"screen trial")
+        self.refused("expected fastnotes.exe")
+
+    def test_the_packed_program_is_checked_before_release(self):
+        self.run_pack()
+        built = self.root / "target" / "release"
+        built.mkdir(parents=True)
+        download = built / "fastnotes.exe"
+        trial = built / "fastnotes-trial.exe"
+        trial.write_bytes(b"program")
+        download.write_bytes(b"program")
+        with patch.object(check_download.subprocess, "run") as run:
+            with self.assertRaisesRegex(SystemExit, "unexpected program"):
+                check_download.check(self.root)
+            trial.write_bytes(b"trial")
+            download.write_bytes(b"different")
+            with self.assertRaisesRegex(SystemExit, "unexpected program"):
+                check_download.check(self.root)
+            run.assert_not_called()
+            download.write_bytes(b"program")
+            run.return_value.returncode = 2
+            with contextlib.redirect_stdout(io.StringIO()):
+                check_download.check(self.root)
+            self.assertEqual([call.args[0][1] for call in run.call_args_list],
+                             ["--trial", "--png", "--measure", "--first-frame"])
+            run.return_value.returncode = 0
+            with self.assertRaisesRegex(SystemExit, "did not reject"):
+                check_download.check(self.root)
+            run.return_value.returncode = 2
+
+            def leaves_a_file(command, **kwargs):
+                (Path(kwargs["cwd"]) / "unexpected").write_bytes(b"output")
+                return run.return_value
+
+            run.side_effect = leaves_a_file
+            with self.assertRaisesRegex(SystemExit, "did not reject"):
+                check_download.check(self.root)
+
     def test_the_program_and_the_licences_must_be_there(self):
         self.program.unlink()
-        self.refused("fastnotes-trial.exe")
+        self.refused("fastnotes.exe")
         self.program.write_bytes(b"program")
         (self.root / "THIRD-PARTY-LICENSES.txt").unlink()
         self.refused("THIRD-PARTY-LICENSES.txt")

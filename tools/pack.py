@@ -1,5 +1,5 @@
 """Packs the download of FastNotes:
-  pack.py <program> <output folder>
+  pack.py <path to fastnotes.exe> <output folder>
 
 Writes FastNotes-<version>-win-x64.zip with the program as FastNotes/FastNotes.exe, the licences and, when there is
 one, tools/使用說明.txt; then its .sha256, version.txt and a copy of tools/release-notes.md. The notes must be headed
@@ -60,6 +60,8 @@ def plain(path):
 
 def contents(program, title):
     """(name in the download, content) of every file."""
+    if program.name.lower() != "fastnotes.exe":
+        sys.exit("not packed: expected fastnotes.exe")
     files = [
         ("FastNotes.exe", plain(program)),
         ("LICENSE.txt", plain(ROOT / "LICENSE")),

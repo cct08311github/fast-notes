@@ -27,6 +27,7 @@ use super::times;
 use super::view::{Held, View};
 use crate::decide::{drops_char, typed_text, Redraws};
 use crate::paragraph::Names;
+#[cfg(feature = "trial")]
 use crate::sample;
 use fastnotes_core::id::Id;
 
@@ -748,6 +749,7 @@ pub fn create_in(
 }
 
 /// Opens the window with the sample and runs until it is closed.
+#[cfg(feature = "trial")]
 pub fn open(fixed: Option<Theme>, caret: Option<usize>) -> Result<()> {
     let hwnd = create(sample::text(), sample::names(), fixed)?;
     with_view(|view| {

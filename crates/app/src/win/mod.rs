@@ -5,7 +5,9 @@ pub mod crash;
 pub(crate) mod folder;
 pub mod frame;
 pub mod layout;
+#[cfg(feature = "trial")]
 mod measure;
+#[cfg(feature = "trial")]
 mod png;
 mod says;
 mod times;
@@ -13,7 +15,7 @@ pub mod view;
 pub mod window;
 
 use fast_ui::d2d::system_theme;
-use fast_ui::theme::{SystemColors, Theme, DARK, LIGHT};
+use fast_ui::theme::{Theme, DARK, LIGHT};
 use windows::core::{w, PCWSTR};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
@@ -60,18 +62,23 @@ fn tell_failure(error: &str) {
     };
 }
 
-/// Opens the notes. With `--trial yes` it opens the sample instead, and with
-/// `--png FILE` it draws the sample to a file.
+/// Opens the notes and reports a failure to start even without a console.
+pub fn run() -> Result<(), String> {
+    crash::leave_no_copy();
+    frame::open().inspect_err(|error| tell_failure(error))
+}
+
+/// Opens the sample, or draws it to a file with `--png FILE`.
 ///
 /// With `--measure FILE` it times the window on a long note and writes a table.
 ///
 /// Also `--theme light|dark|contrast`, `--scale S` `--caret LINE` (from 1) and
 /// `--select FIRST-LAST` (lines) and `--compose LINE` (a composition, for a picture).
-pub fn run(args: Vec<String>) -> Result<(), String> {
+#[cfg(feature = "trial")]
+pub fn trial(args: Vec<String>) -> Result<(), String> {
+    use fast_ui::theme::SystemColors;
+
     crash::leave_no_copy();
-    if args.is_empty() {
-        return frame::open().inspect_err(|error| tell_failure(error));
-    }
     let mut args = args.into_iter();
     let (mut file, mut theme, mut scale, mut caret) = (None, None, 1.0f32, None);
     let (mut select, mut compose) = (None, None);

@@ -25,6 +25,7 @@ pub mod paragraph;
 pub mod past;
 pub mod place;
 pub mod relate;
+#[cfg(any(feature = "trial", feature = "test-hooks"))]
 pub mod sample;
 pub mod share;
 pub mod summary;
