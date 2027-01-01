@@ -1238,10 +1238,10 @@ fn still_locked(frame: &Frame) {
     assert!(!says("種下向日葵"));
 }
 
-fn link_data(root: &Path) {
+fn link_data(root: &Path, name: &str) {
     let made = std::process::Command::new("cmd.exe")
         .current_dir(root)
-        .args(["/d", "/c", "mklink", "/j", r"notes\data", "outside"])
+        .args(["/d", "/c", "mklink", "/j", name, "outside"])
         .output()
         .unwrap();
     assert!(made.status.success());
@@ -1249,18 +1249,23 @@ fn link_data(root: &Path) {
 
 #[test]
 fn a_data_junction_only_offers_to_close_and_leaves_the_target_alone() {
-    let root = folder("frame-data-junction");
+    check_junction_at_start("frame-data-junction", r"notes\data");
+    check_junction_at_start("frame-vault-junction", r"notes\data\vault");
+}
+
+fn check_junction_at_start(name: &str, link: &str) {
+    let root = folder(name);
     let notes = root.join("notes");
     let outside = root.join("outside");
-    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::create_dir_all(root.join(link).parent().unwrap()).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("kept"), "花園").unwrap();
-    link_data(&root);
+    link_data(&root, link);
     let before = originals(&outside);
     let _frame = Frame::new(&notes);
     assert_eq!(showing(), "failed");
     assert!(
-        says("data") && says("連結本身改名") && says("實體資料夾"),
+        says("data") && says("vault") && says("連結本身改名") && says("實體資料夾"),
         "{:?}",
         told()
     );
@@ -1276,15 +1281,20 @@ fn a_data_junction_only_offers_to_close_and_leaves_the_target_alone() {
 
 #[test]
 fn a_junction_put_in_place_while_asking_does_not_redirect_the_unlock() {
-    let root = folder("frame-data-junction-late");
+    check_junction_while_asking("frame-data-junction-late", r"notes\data");
+    check_junction_while_asking("frame-vault-junction-late", r"notes\data\vault");
+}
+
+fn check_junction_while_asking(name: &str, link: &str) {
+    let root = folder(name);
     let notes = root.join("notes");
     let outside = root.join("outside");
     let place = Place::new(&notes, 256 << 20);
     drop(place.create(PASSWORD).unwrap());
     let frame = Frame::new(&notes);
     assert_eq!(showing(), "password");
-    std::fs::rename(notes.join("data"), &outside).unwrap();
-    link_data(&root);
+    std::fs::rename(root.join(link), &outside).unwrap();
+    link_data(&root, link);
     let before = originals(&outside);
     answer_password(&frame);
     frame.until_shown("failed");

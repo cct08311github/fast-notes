@@ -860,7 +860,7 @@ fn store_words(kind: ErrorKind) -> &'static str {
         ErrorKind::ReadOnly => "筆記庫目前只能看，不能修改。",
         ErrorKind::NewerVersion => "筆記庫標示較新版本，標頭也可能損壞。請先更新程式。",
         ErrorKind::LinkedData => {
-            "筆記資料夾是連結或重新分析點。請關閉程式，保留原始資料。若原庫的 data 是連結，只將連結本身改名，再把完整的實體資料夾複製到原位。另開的庫請確認所選資料夾是實體資料夾。"
+            "筆記資料夾是連結或重新分析點。請關閉程式，保留原始資料。若原庫的 data 或 vault 是連結，只將連結本身改名，再把完整的實體資料夾複製到原位。另開的庫請確認所選資料夾和其中的 vault 都是實體資料夾。"
         }
         ErrorKind::OutOfMemory => "記憶體不足，請先關閉其他程式。",
         ErrorKind::Unusable | ErrorKind::Damaged => "筆記庫損壞，無法開啟。檔案都保留著。",

@@ -90,6 +90,7 @@ const TEMPLATES: [(&str, &[u8]); 3] = [
 /// A vault that was unlocked, of which nothing is read yet.
 pub struct Opened {
     lock: Lock,
+    folders: rescue::Folders,
     layout: Layout,
     unlocked: Unlocked,
 }
@@ -415,8 +416,7 @@ impl Place {
         own: Unlocked,
         steps: &mut dyn Steps,
     ) -> Result<Restored, Error> {
-        std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
-        let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
+        let (lock, folders) = self.lock_vault(&mut RealDisk, true)?;
         let had = self.has_notes()?;
         let there = self.next();
         self.clear_next(steps)?;
@@ -435,7 +435,7 @@ impl Place {
         })?;
         // Once marked, only the normal swap and restart protocol applies.
         // Windows needs the files closed before either rename.
-        drop((stage, lock));
+        drop((stage, lock, folders));
         let done = steps.sync(&there.root).and_then(|()| self.swap(steps));
         if let Err(error) = done {
             // With nothing set aside, the next start must not restore by surprise.
@@ -992,7 +992,7 @@ impl Place {
             return Ok(false);
         };
         if rescue::is_link(&meta) {
-            if folder == self.data {
+            if folder == self.data || folder == self.vault {
                 return Err(ErrorKind::LinkedData.into());
             }
             return Err(ErrorKind::Damaged.into());
@@ -1003,12 +1003,30 @@ impl Place {
         Ok(true)
     }
 
+    /// An ordinary file named vault can be the notice left by a move.
+    /// Look at the entry itself so an unavailable target still counts.
+    fn linked_old_vault(&self) -> Result<bool, Error> {
+        Ok(self.data != self.root
+            && looked(&self.root.join("vault"))
+                .map_err(failed)?
+                .as_ref()
+                .is_some_and(rescue::is_link))
+    }
+
     /// Check the roots before looking for marks or taking a lock through
     /// them. A junction must not redirect a restore to a different tree.
     fn restore_paths(&self) -> Result<(), Error> {
+        // Check before any move. An old link beside a current vault is
+        // left alone, but a failed restore's empty destination cannot hide it.
+        if self.linked_old_vault()? && self.current_vault_empty()? {
+            return Err(ErrorKind::LinkedData.into());
+        }
         for folder in [&self.data, &self.next().root] {
             if !self.restore_folder(folder)? {
                 continue;
+            }
+            if folder == &self.data {
+                self.restore_folder(&self.vault)?;
             }
             #[cfg(windows)]
             for name in [RECORD, WHOLE] {
@@ -1609,20 +1627,59 @@ impl Place {
         Place::of(&self.root.join("restoring"), self.memory)
     }
 
+    /// Hold the parent before inspecting its child. For an old layout
+    /// or a selected rescue the parent is the selected folder itself.
+    fn vault_folders(&self, create: bool) -> Result<Option<rescue::Folders>, Error> {
+        let mut folders = rescue::Folders::default();
+        for folder in [&self.data, &self.vault] {
+            if !self.restore_folder(folder)? {
+                if !create {
+                    return Ok(None);
+                }
+                std::fs::create_dir_all(folder).map_err(failed)?;
+            }
+            folders.hold(folder)?;
+        }
+        Ok(Some(folders))
+    }
+
+    /// Taking the lock can itself create a file. Check both directories
+    /// first, then recheck with the lock held before reading any header.
+    fn lock_vault<D: Disk>(
+        &self,
+        disk: &mut D,
+        create: bool,
+    ) -> Result<(D::Lock, rescue::Folders), Error> {
+        let folders = self.vault_folders(create)?.ok_or(ErrorKind::NotFound)?;
+        let lock = disk.lock(&self.vault.join("vault.lock"))?;
+        if !self.restore_folder(&self.data)? || !self.restore_folder(&self.vault)? {
+            return Err(ErrorKind::NotFound.into());
+        }
+        Ok((lock, folders))
+    }
+
     /// Whether there is anything of a vault here, whole or not.
     pub fn is_empty(&self) -> Result<bool, Error> {
-        self.restore_folder(&self.data)?;
-        match std::fs::read_dir(&self.vault) {
-            // The lock file alone is left by a vault that was never made.
-            Ok(mut entries) => Ok(entries.all(|entry| {
+        let empty = self.current_vault_empty()?;
+        if empty && self.linked_old_vault()? {
+            return Err(ErrorKind::LinkedData.into());
+        }
+        Ok(empty)
+    }
+
+    fn current_vault_empty(&self) -> Result<bool, Error> {
+        let Some(_folders) = self.vault_folders(false)? else {
+            return Ok(true);
+        };
+        // The lock file alone is left by a vault that was never made.
+        Ok(std::fs::read_dir(&self.vault)
+            .map_err(failed)?
+            .all(|entry| {
                 entry.is_ok_and(|e| {
                     let name = e.file_name();
                     name == "vault.lock" || (name != "vault.hdr" && is_empty_dir(&e.path()))
                 })
-            })),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Err(error) => Err(failed(error)),
-        }
+            }))
     }
 
     /// Whether a restore moves anything aside from here that is to be told of. Spaces can
@@ -1643,7 +1700,8 @@ impl Place {
         let _alone = if self.data != self.root {
             std::fs::create_dir_all(&self.root).map_err(|e| failed(e))?;
             let lock = RealDisk.lock(&self.root.join(RESTORES))?;
-            if self.has_old_layout().map_err(|e| failed(e))? || self.pending_copy()? {
+            // Check the entries themselves before looking for old folders.
+            if self.pending_copy()? || self.has_old_layout().map_err(|e| failed(e))? {
                 return Err(ErrorKind::Exists.into());
             }
             Some(lock)
@@ -1663,8 +1721,7 @@ impl Place {
         password: &str,
         rescue: bool,
     ) -> Result<(Library<D>, Zeroizing<String>), Error> {
-        std::fs::create_dir_all(&self.vault).map_err(|e| failed(e))?;
-        let lock = disk.lock(&self.vault.join("vault.lock"))?;
+        let (lock, _folders) = self.lock_vault(&mut disk, true)?;
         if !self.is_empty()? {
             return Err(ErrorKind::Exists.into());
         }
@@ -1682,6 +1739,7 @@ impl Place {
     /// Where something can be jotted down while the notes are locked. `header` is that of
     /// the notes if they were open before, as nothing vouches for the one on the disk.
     pub fn inbox(&self, header: Option<&Header>) -> Option<Inbox> {
+        let _folders = self.vault_folders(false).ok()??;
         match header {
             Some(header) => Inbox::of(&self.vault, header),
             None => Inbox::claimed(&mut RealDisk, &self.vault, &self.anchors),
@@ -1705,12 +1763,11 @@ impl Place {
 
     /// Opens the vault, of which nothing is read yet.
     pub fn open(&self, secret: &Secret) -> Result<Opened, Error> {
-        // The data directory may have changed while the form was open.
-        self.restore_folder(&self.data)?;
-        let lock = RealDisk.lock(&self.vault.join("vault.lock"))?;
+        let (lock, folders) = self.lock_vault(&mut RealDisk, false)?;
         let (layout, unlocked) = self.header(&mut RealDisk, secret, false)?;
         Ok(Opened {
             lock,
+            folders,
             layout,
             unlocked,
         })
@@ -1770,6 +1827,7 @@ impl Place {
     pub fn read(&self, vault: Opened) -> Result<Notes, Error> {
         let Opened {
             lock,
+            folders: _folders,
             layout,
             unlocked,
         } = vault;
@@ -2351,12 +2409,37 @@ mod tests {
         found
     }
 
+    fn link_folder(root: &Path, name: &str) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("outside"), root.join(name)).unwrap();
+        #[cfg(windows)]
+        {
+            // A selected rescue uses a canonical drive path. Give cmd.exe
+            // the ordinary drive spelling for its working directory.
+            let root = root.to_str().unwrap();
+            let made = std::process::Command::new("cmd.exe")
+                .current_dir(root.strip_prefix(r"\\?\").unwrap_or(root))
+                .args([
+                    "/d",
+                    "/c",
+                    "mklink",
+                    "/j",
+                    &name.replace('/', "\\"),
+                    "outside",
+                ])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{name}");
+        }
+    }
+
     #[test]
     fn a_restore_refuses_redirected_roots_and_windows_junctions() {
         use std::fs;
         let (found, secret) = backed("restore-redirect");
         for name in [
             "data",
+            "data/vault",
             "restoring",
             #[cfg(windows)]
             "restoring/restored",
@@ -2373,29 +2456,15 @@ mod tests {
             fs::write(&record, "before-restore-1\n").unwrap();
             let link = root.join(name);
             fs::create_dir_all(link.parent().unwrap()).unwrap();
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&other, &link).unwrap();
-            #[cfg(windows)]
-            {
-                let made = std::process::Command::new("cmd.exe")
-                    .current_dir(&root)
-                    .args([
-                        "/d",
-                        "/c",
-                        "mklink",
-                        "/j",
-                        &name.replace('/', "\\"),
-                        "outside",
-                    ])
-                    .output()
-                    .unwrap();
-                assert!(made.status.success(), "{name}");
-            }
+            link_folder(&root, name);
             let kind = place.settle().unwrap_err().kind;
-            if name == "data" {
+            if matches!(name, "data" | "data/vault") {
                 assert_eq!(kind, ErrorKind::LinkedData);
                 let why = explain_store(kind);
-                assert!(why.contains("data") && why.contains("連結"), "{why}");
+                assert!(
+                    why.contains("data") && why.contains("vault") && why.contains("連結"),
+                    "{why}"
+                );
                 assert!(why.contains("原庫") && why.contains("所選資料夾"), "{why}");
                 assert!(why.contains("實體資料夾") && !why.contains("損壞"), "{why}");
                 assert!(!why.contains("還原") && !why.contains("救援"), "{why}");
@@ -2413,15 +2482,74 @@ mod tests {
             place.dismiss();
             assert!(fs::symlink_metadata(&link).is_ok() && set_aside(&root).is_empty());
             assert!(all(&other, "original") && !other.join("vault/vault.lock").exists());
+            assert!(!other.join("vault.lock").exists());
             assert_eq!(fs::read(record).unwrap(), b"before-restore-1\n");
-            if name == "data" {
+            if matches!(name, "data" | "data/vault") {
                 // A broken link still occupies the name. Putting the real folder back works.
                 fs::rename(&other, root.join("kept")).unwrap();
                 assert_eq!(place.settle().unwrap_err().kind, ErrorKind::LinkedData);
+                assert_eq!(place.is_empty().unwrap_err().kind, ErrorKind::LinkedData);
+                assert!(matches!(place.open(&secret), Err(e) if e.kind == ErrorKind::LinkedData));
                 fs::rename(&link, root.join("pointer")).unwrap();
                 fs::rename(root.join("kept"), &link).unwrap();
                 assert!(!place.settle().unwrap() && all(&link, "original"));
             }
+        }
+    }
+
+    #[test]
+    fn the_vault_folder_is_checked_again_for_old_and_selected_rescue_layouts() {
+        use std::fs;
+        let (root, id) = old_layout("linked-vault-old");
+        let mut old = Place::new(&root.canonicalize().unwrap(), 256 << 20);
+        assert!(!old.settle_by(&mut cut_at(1)).unwrap() && old.is_old_layout());
+        let parent = fresh("linked-vault-rescue").canonicalize().unwrap();
+        let secret = Secret::Password(Zeroizing::new(PASSWORD.into()));
+        let saved = old
+            .rescue(&parent, &secret, PASSWORD, Default::default())
+            .unwrap();
+        let selected = old.rescued(&saved.place.root).unwrap();
+        assert!(selected.is_rescue());
+        for place in [old, selected] {
+            assert!(!place.is_empty().unwrap());
+            let kept = place.root.join("kept");
+            fs::rename(&place.vault, &kept).unwrap();
+            let outside = place.root.join("outside");
+            fs::create_dir(&outside).unwrap();
+            link_folder(&place.root, "vault");
+            if place.is_old_layout() {
+                let mut start = Place::new(&place.root, place.memory);
+                assert_eq!(start.settle().unwrap_err().kind, ErrorKind::LinkedData);
+                assert!(!start.data.exists());
+            }
+            assert_eq!(place.is_empty().unwrap_err().kind, ErrorKind::LinkedData);
+            assert!(matches!(place.open(&secret), Err(e) if e.kind == ErrorKind::LinkedData));
+            let flat = Place::of(&place.root, place.memory);
+            assert!(matches!(flat.create(PASSWORD), Err(e) if e.kind == ErrorKind::LinkedData));
+            assert!(is_empty_dir(&outside));
+            fs::rename(&place.vault, place.root.join("pointer")).unwrap();
+            fs::rename(kept, &place.vault).unwrap();
+            opens_with(&place, id);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn both_folders_stay_in_place_while_the_opened_header_is_in_use() {
+        use std::fs;
+        let root = fresh("opened-folders");
+        let place = Place::new(&root, 256 << 20);
+        let (notes, key) = place.create(PASSWORD).unwrap();
+        drop(notes);
+        let opened = place.open(&Secret::Recovery(key)).unwrap();
+        let moved = root.join("moved");
+        for folder in [&place.vault, &place.data] {
+            assert!(fs::rename(folder, &moved).is_err());
+        }
+        drop(opened);
+        for folder in [&place.vault, &place.data] {
+            fs::rename(folder, &moved).unwrap();
+            fs::rename(&moved, folder).unwrap();
         }
     }
 
@@ -3884,6 +4012,77 @@ mod tests {
                     .is_ok());
             }
         }
+    }
+
+    #[test]
+    fn an_empty_destination_cannot_hide_a_link_to_an_older_vault() {
+        use std::fs;
+        for lock in [false, true] {
+            for broken in [true, false] {
+                let root = fresh(&format!("layout-linked-{lock}-{broken}"));
+                let mut place = Place::new(&root, 256 << 20);
+                fs::create_dir(&place.data).unwrap();
+                if lock {
+                    fs::create_dir(&place.vault).unwrap();
+                    File::create_new(place.vault.join("vault.lock")).unwrap();
+                }
+                // The form was offered before the old vault became visible.
+                assert!(!place.settle().unwrap() && place.is_empty().unwrap());
+                let mut original = root.join("outside");
+                fs::create_dir(&original).unwrap();
+                fs::write(original.join("vault.hdr"), b"original").unwrap();
+                link_folder(&root, "vault");
+                if broken {
+                    let kept = root.join("kept");
+                    fs::rename(original, &kept).unwrap();
+                    original = kept;
+                }
+                assert!(
+                    matches!(place.create(PASSWORD), Err(e) if e.kind == ErrorKind::LinkedData)
+                );
+                assert_eq!(place.settle().unwrap_err().kind, ErrorKind::LinkedData);
+                assert_eq!(place.is_empty().unwrap_err().kind, ErrorKind::LinkedData);
+                assert!(rescue::is_link(
+                    &fs::symlink_metadata(root.join("vault")).unwrap()
+                ));
+                assert!(set_aside(&root).is_empty() && !place.next().root.exists());
+                assert_eq!(
+                    fs::read_dir(&place.data).unwrap().count(),
+                    usize::from(lock)
+                );
+                if lock {
+                    assert_eq!(fs::read_dir(&place.vault).unwrap().count(), 1);
+                    assert!(fs::read(place.vault.join("vault.lock")).unwrap().is_empty());
+                }
+                assert_eq!(fs::read(original.join("vault.hdr")).unwrap(), b"original");
+                assert!(!original.join("vault.lock").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn an_old_vault_link_does_not_hide_an_existing_current_vault() {
+        use std::fs;
+        let root = fresh("layout-current-with-old-link");
+        let mut place = Place::new(&root, 256 << 20);
+        let (notes, key) = place.create(PASSWORD).unwrap();
+        drop(notes);
+        let secret = Secret::Recovery(key);
+        let word = root.join("vault");
+        assert_eq!(fs::read_to_string(&word).unwrap(), MOVED);
+        fs::rename(&word, root.join("notice")).unwrap();
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        link_folder(&root, "vault");
+        for broken in [false, true] {
+            if broken {
+                fs::rename(&outside, root.join("kept")).unwrap();
+            }
+            assert!(!place.settle().unwrap() && !place.is_empty().unwrap());
+            place.unlock(&secret).unwrap();
+            assert!(rescue::is_link(&fs::symlink_metadata(&word).unwrap()));
+        }
+        assert!(is_empty_dir(&root.join("kept")));
     }
 
     #[test]
