@@ -66,16 +66,20 @@ pub(super) fn ordinary(path: &Path) -> Result<Metadata> {
     check_kind(meta)
 }
 
-fn check_kind(meta: Metadata) -> Result<Metadata> {
+pub(super) fn is_link(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return Err(ErrorKind::Damaged.into());
+            return true;
         }
     }
-    if !meta.is_dir() && !meta.is_file() {
+    meta.file_type().is_symlink()
+}
+
+fn check_kind(meta: Metadata) -> Result<Metadata> {
+    if is_link(&meta) || (!meta.is_dir() && !meta.is_file()) {
         return Err(ErrorKind::Damaged.into());
     }
     Ok(meta)

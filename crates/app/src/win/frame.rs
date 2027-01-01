@@ -185,6 +185,8 @@ enum Done {
     Another(Found),
     /// Changed the master password, and then opened the notes or not.
     Changed(std::result::Result<Notes, Error>),
+    /// A copy opened, but another header prevented any change.
+    Unchanged,
     /// Tried to change it, and it may be the old one or the new one.
     Unsure(Error),
     /// Found that the secret is the one of the notes that are kept.
@@ -639,6 +641,9 @@ impl App {
                         };
                         Done::Changed(notes)
                     }
+                    // Both checks precede the first write to a header.
+                    Err(error) if error.kind == ErrorKind::NewerVersion => Done::Unchanged,
+                    Err(error) if error.kind == ErrorKind::PasswordTooShort => return Err(error),
                     Err(error) => Done::Unsure(error),
                 })
             };
@@ -748,10 +753,7 @@ impl App {
     }
 
     fn failed(&mut self, kind: ErrorKind, why: &str) {
-        self.screen = Screen::Notice(match kind {
-            ErrorKind::NewerVersion => Notice::newer(why),
-            _ => Notice::failed(why, !self.place.is_rescue()),
-        });
+        self.screen = Screen::Notice(Notice::failed(kind, why, !self.place.is_rescue()));
     }
 
     /// Check the actual buttons again. Other messages can arrive while choosing a folder.
@@ -765,7 +767,7 @@ impl App {
             )
             && match &self.screen {
                 Screen::Ask(gate) => gate.offers(which),
-                Screen::Notice(notice) => notice.offers_rescue(),
+                Screen::Notice(notice) => notice.offers(which),
                 _ => false,
             }
     }
@@ -1132,6 +1134,11 @@ impl App {
                 let words = changed_but_shut(error.kind);
                 self.ask(Ask::Password, Some(&words));
             }
+            Ok(Done::Unchanged) => {
+                let why = maybe_changed(ErrorKind::NewerVersion);
+                let words = format!("{why}可按「取消」，用原主密碼或復原金鑰開啟檢視。");
+                self.ask(self.asked, Some(&words));
+            }
             Ok(Done::Unsure(error)) => {
                 self.quick = None;
                 let words = maybe_changed(error.kind);
@@ -1194,6 +1201,14 @@ impl App {
     /// `done` is what to say first of a restore. `old_layout` if it was refused only
     /// because an older layout could not be moved yet.
     fn refused(&mut self, done: &str, error: Error, old_layout: bool) {
+        if error.kind == ErrorKind::LinkedData && self.kept.is_none() {
+            return self.failed(error.kind, explain_store(error.kind));
+        }
+        if error.kind == ErrorKind::NewerVersion && self.asked.changes() {
+            // Gate only offers Change on a closed vault, never over unsaved notes.
+            debug_assert!(self.kept.is_none());
+            return self.failed(error.kind, &maybe_changed(error.kind));
+        }
         if self.asked.restores() {
             let why = match self.found.as_deref() {
                 Some(found) => found.why(error.kind),

@@ -845,6 +845,7 @@ pub fn explain_unopened(kind: ErrorKind) -> &'static str {
         | ErrorKind::Locked
         | ErrorKind::ReadOnly
         | ErrorKind::NewerVersion
+        | ErrorKind::LinkedData
         | ErrorKind::OutOfMemory
         | ErrorKind::Unusable
         | ErrorKind::Damaged
@@ -864,6 +865,10 @@ pub fn changed_but_shut(kind: ErrorKind) -> String {
 #[track_caller]
 pub fn maybe_changed(kind: ErrorKind) -> String {
     let why = explain_unopened(kind);
+    // An unsupported header stops the change before the first copy is written.
+    if kind == ErrorKind::NewerVersion {
+        return format!("主密碼未更改。{why}");
+    }
     format!("主密碼可能沒有改成：{why}請用新的試試，不行再用原來的，然後重新更改。")
 }
 
@@ -895,6 +900,9 @@ fn store_words(kind: ErrorKind) -> &'static str {
         ErrorKind::Locked => "筆記庫已在另一個視窗開啟。",
         ErrorKind::ReadOnly => "筆記庫目前只能看，不能修改。",
         ErrorKind::NewerVersion => "筆記庫標示較新版本，標頭也可能損壞。請先更新程式。",
+        ErrorKind::LinkedData => {
+            "筆記資料夾是連結或重新分析點。請關閉程式，保留原始資料。若原庫的 data 或 vault 是連結，只將連結本身改名，再把完整的實體資料夾複製到原位。另開的庫請確認所選資料夾和其中的 vault 都是實體資料夾。"
+        }
         ErrorKind::OutOfMemory => "記憶體不足，請先關閉其他程式。",
         ErrorKind::Unusable | ErrorKind::Damaged => "筆記庫損壞，無法開啟。檔案都保留著。",
         ErrorKind::Exists => "這裡已經有筆記庫的檔案，沒有更動。",
@@ -930,6 +938,7 @@ fn unexpected(kind: ErrorKind) -> Option<&'static str> {
         ErrorKind::ParamsOutOfRange => "ParamsOutOfRange",
         ErrorKind::OutOfMemory => "OutOfMemory",
         ErrorKind::NewerVersion => "NewerVersion",
+        ErrorKind::LinkedData => "LinkedData",
         ErrorKind::Damaged => "Damaged",
         ErrorKind::TooLarge => "TooLarge",
         ErrorKind::TimedOut => "TimedOut",
@@ -952,7 +961,7 @@ fn trouble(
     let put_back = copies.folder_behind || renewed;
     let newer = findings.read_only.contains(&Reason::NewerHeader);
     let parts = [
-        (newer, "有檔案是較新的版本寫的，請先更新程式"),
+        (newer, "筆記庫標示較新版本，標頭也可能損壞，請先更新程式"),
         (
             !newer && !findings.read_only.is_empty(),
             "筆記庫的檔案不完整或被動過，請從備份還原",
@@ -1045,6 +1054,19 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_header_stops_a_password_change_before_writing() {
+        let words = maybe_changed(ErrorKind::NewerVersion);
+        assert!(
+            words.contains("主密碼未更改") && words.contains("更新程式"),
+            "{words}"
+        );
+        assert!(
+            !words.contains("試試") && !words.contains("可能沒有改成"),
+            "{words}"
+        );
+    }
+
+    #[test]
     fn a_password_that_may_not_be_changed_is_not_told_with_nothing_changed() {
         for kind in [
             ErrorKind::WrongSecretOrDamaged,
@@ -1052,7 +1074,6 @@ mod tests {
             ErrorKind::PasswordTooShort,
             ErrorKind::Locked,
             ErrorKind::ReadOnly,
-            ErrorKind::NewerVersion,
             ErrorKind::OutOfMemory,
             ErrorKind::Unusable,
             ErrorKind::Damaged,

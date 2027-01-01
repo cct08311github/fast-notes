@@ -1,7 +1,7 @@
-## 尚未發佈
+## 0.1.0.1　修正筆記庫開啟、還原與備份
 
-## 這次修正
-
+- 筆記資料夾或其中的 `vault` 是連結時，會提示如何保留資料並放回實體資料夾。請先確認連結指向的完整資料仍在，只將連結本身改名。詳細步驟見使用說明。
+- 筆記庫標示較新版本時，請先保留原庫並更新程式。更新後仍打不開原庫時，可選擇從備份還原。更改主密碼前也會說明短密碼與舊備份的處理方式。
 - 下載版只開啟筆記，已移除畫面試作、截圖和量測參數。
 - 接連備份時保留原有清單。遇到缺檔或需要確認的筆記庫，保留舊備份。從備份取回的附件也不會在重試清理時被誤刪。
 - 復原或取回舊筆記時核對原來的筆記庫，避免寫進後來加入的團隊。團隊重建後，刪除舊筆記和別人更新同一則筆記的衝突仍會列出來。
@@ -23,7 +23,7 @@ FastNotes 是 Windows（x64）用的離線筆記與工作管理程式。筆記�
 
 ## 怎麼用
 
-下載 `FastNotes-0.1.0.0-win-x64.zip`，解壓縮到本機磁碟後執行 `FastNotes\FastNotes.exe`，不需要安裝。操作方式見裡面的「使用說明.txt」。
+下載 `FastNotes-0.1.0.1-win-x64.zip`，解壓縮到本機磁碟後執行 `FastNotes\FastNotes.exe`，不需要安裝。操作方式見裡面的「使用說明.txt」。
 
 **建立筆記庫後，請把復原金鑰抄在紙上，並設定備份資料夾。** 忘記主密碼又沒有復原金鑰，就打不開。
 
@@ -32,8 +32,8 @@ FastNotes 是 Windows（x64）用的離線筆記與工作管理程式。筆記�
 ## 核對下載
 
 ```powershell
-Get-FileHash FastNotes-0.1.0.0-win-x64.zip -Algorithm SHA256   # 和 .sha256 檔的值相同
-gh attestation verify FastNotes-0.1.0.0-win-x64.zip --repo cct08311github/fast-notes
+Get-FileHash FastNotes-0.1.0.1-win-x64.zip -Algorithm SHA256   # 和 .sha256 檔的值相同
+gh attestation verify FastNotes-0.1.0.1-win-x64.zip --repo cct08311github/fast-notes
 ```
 
 程式沒有數位簽章，Windows 可能會顯示警告。
@@ -42,5 +42,5 @@ gh attestation verify FastNotes-0.1.0.0-win-x64.zip --repo cct08311github/fast-n
 
 - 不能列印或匯出 PDF。同一份筆記庫一次只能在一個視窗開啟。
 - 筆記很多時，整理、匯出與加入大附件可能讓視窗停頓一下。
-- 筆記資料夾要留在原位。把裡面的 `data` 改成連到別處的連結時，程式會說筆記庫損壞而不開啟；筆記其實沒有壞，換回真正的資料夾即可。
+- 筆記資料夾要留在原位。程式不支援把 `data` 或其中的 `vault` 改成連到別處的連結。
 - 還沒在實機驗證強制關機、共用資料夾、睡眠鎖定，以及用真正的 Word、Excel 開啟匯出檔。

@@ -285,6 +285,15 @@ fn a_note_that_was_taken_into_another_is_not_written_over() {
 }
 
 #[test]
+fn a_link_is_renamed_before_the_real_data_folder_is_put_in_its_place() {
+    let words = fastnotes_app::desk::explain_store(ErrorKind::LinkedData);
+    let (first, then) = words.split_once("連結本身改名").unwrap();
+    assert!(first.contains("data") && first.contains("保留"));
+    assert!(then.contains("實體資料夾") && then.contains("另開"));
+    assert!(!words.contains("還原") && !words.contains("救援"));
+}
+
+#[test]
 fn a_newer_header_calls_for_an_update_instead_of_rescue() {
     use fastnotes_vault::segment::file_name;
     use std::fs;
@@ -310,6 +319,55 @@ fn a_newer_header_calls_for_an_update_instead_of_rescue() {
     fs::write(header, bytes).unwrap();
     let words = warning();
     assert!(words.contains("更新程式") && !words.contains("救援到新庫"));
+    assert!(words.contains("標頭也可能損壞"), "{words}");
+
+    // A readable copy permits viewing, but no password change can start.
+    let mut vault = place.open(&secret).unwrap();
+    let error = place
+        .change_password(&mut vault, "another long password")
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NewerVersion);
+    drop(vault);
+    let old = Secret::Password(Zeroizing::new("long enough password".into()));
+    assert!(place.unlock(&old).is_ok());
+}
+
+#[test]
+fn refusing_a_change_leaves_all_header_copies_as_found() {
+    use std::fs;
+
+    let root = folder("change-unwritten");
+    let place = Place::new(&root, 256 << 20);
+    let (made, _) = place.create("long enough password").unwrap();
+    let (layout, _) = made.mine.source();
+    drop(made);
+    let copies = [
+        layout.header.first,
+        layout.header.second,
+        layout.header.outside,
+    ];
+    let read = || copies.each_ref().map(|p| fs::read(p).unwrap());
+    let original = read();
+    let old = Secret::Password(Zeroizing::new("long enough password".into()));
+    let new = Secret::Password(Zeroizing::new("another long password".into()));
+    let check = |password: &str, kind| {
+        let before = read();
+        let mut vault = place.open(&old).unwrap();
+        let error = place.change_password(&mut vault, password).unwrap_err();
+        assert_eq!(error.kind, kind);
+        drop(vault);
+        assert!(read() == before);
+        assert!(place.open(&new).is_err());
+        assert!(place.open(&old).is_ok());
+    };
+    check("short", ErrorKind::PasswordTooShort);
+    for (path, bytes) in copies.iter().zip(&original) {
+        let mut future = bytes.clone();
+        future[4..6].copy_from_slice(&[255, 127]);
+        fs::write(path, future).unwrap();
+        check("another long password", ErrorKind::NewerVersion);
+        fs::write(path, bytes).unwrap();
+    }
 }
 
 #[test]
